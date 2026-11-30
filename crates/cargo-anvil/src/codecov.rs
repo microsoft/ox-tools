@@ -95,10 +95,9 @@ pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
     if uploads.len() != 1 {
         return None;
     }
-    let Ok(upload) = uploads[0].fields() else {
-        // #[gamma::skip(option.none_to_some, reason = "The upload was selected only after fields() succeeded in the filter, so this branch cannot be reached.", tag = "equivalent")]
-        return None;
-    };
+    let upload = uploads[0]
+        .fields()
+        .expect("the upload step was selected after successful field parsing");
     // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot be the required scalar predicate, so the next kind check still returns None.", tag = "equivalent")]
     let Some((_, condition)) = upload.get("if") else {
         return None;
@@ -650,6 +649,7 @@ mod tests {
             "",
             "not a workflow",
             "- item\n",
+            "other: true\n",
             "jobs: []\n",
             "jobs: {}\n",
             "jobs:\n  pr-test: []\n",
@@ -658,6 +658,7 @@ mod tests {
             "jobs:\n  pr-test:\n    strategy: {}\n",
             "jobs:\n  pr-test:\n    strategy:\n      matrix: []\n",
             "jobs:\n  pr-test:\n    strategy:\n      matrix: {}\n",
+            "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        flavor: standard\n",
             "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n",
             "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n    steps: not-a-list\n",
             "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n    steps:\n      - name: Upload coverage to Codecov\n",
