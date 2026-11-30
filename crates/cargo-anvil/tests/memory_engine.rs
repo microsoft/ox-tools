@@ -154,6 +154,25 @@ fn catalog_owned_codecov_configuration_is_not_overwritten() {
 }
 
 #[test]
+fn retired_catalog_codecov_configuration_becomes_repository_owned_default() {
+    let prior_catalog = Catalog::anvil()
+        .into_builder()
+        .with_artifact(Artifact::backend_file(Backend::GitHub, "codecov.yml", "comment: false\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&prior_catalog, &options, &mut io).unwrap();
+
+    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
+    assert!(!io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+}
+
+#[test]
 fn unchanged_historical_region_upgrades_and_preserves_surrounding_content() {
     for newline in ["\n", "\r\n"] {
         let mut io = historical();

@@ -467,8 +467,19 @@ fn plan_codecov_policy(
     }
 
     let mut configurations = Vec::new();
+    let retired_files: BTreeSet<_> = plan
+        .items()
+        .iter()
+        .filter_map(|item| match (&item.target, item.decision) {
+            (Target::File { path }, Decision::Remove) => Some(hosts.resolve_path(repo_root, path)),
+            _ => None,
+        })
+        .collect::<Result<_, _>>()?;
     for candidate in candidates {
         let path = hosts.resolve_path(repo_root, candidate)?;
+        if retired_files.contains(&path) {
+            continue;
+        }
         if let Some(text) = hosts.get_or_read(repo_root, &path)?
             && !configurations
                 .iter()

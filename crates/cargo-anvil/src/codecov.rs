@@ -16,39 +16,64 @@ use saphyr_parser::{Event, Parser};
 
 /// Counts upload-producing platform legs in the generated PR coverage job.
 pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
-    let job_start = if workflow.starts_with("  pr-test:") {
-        0
-    } else {
-        workflow.find("\n  pr-test:")? + 1
+    let root = parse(workflow).ok()?;
+    let jobs = root.fields().ok()?.get("jobs")?.1;
+    let job = jobs.fields().ok()?.get("pr-test")?.1;
+    let job_fields = job.fields().ok()?;
+    let strategy = job_fields.get("strategy")?.1;
+    let matrix = strategy.fields().ok()?.get("matrix")?.1;
+    let matrix_fields = matrix.fields().ok()?;
+    if matrix_fields.len() != 1 {
+        return None;
+    }
+    let os = matrix_fields.get("os")?.1;
+    let platforms = match &os.kind {
+        Kind::Sequence => &os.children,
+        _ => return None,
     };
-    let remaining = &workflow[job_start..];
-    let mut job_end = remaining.find('\n').map_or(remaining.len(), |index| index + 1);
-    for line in remaining[job_end..].split_inclusive('\n') {
-        if line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':') {
-            break;
-        }
-        job_end += line.len();
-    }
-    let job = &remaining[..job_end];
-    let upload_marker = "- name: Upload coverage to Codecov";
-    if job.matches(upload_marker).count() != 1 {
+    let platforms: Option<Vec<_>> = platforms
+        .iter()
+        .map(|platform| match &platform.kind {
+            Kind::Scalar(value) if !platform.shared => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    let platforms = platforms?;
+    if platforms.is_empty() {
         return None;
     }
-    let matrix = job
-        .lines()
-        .find_map(|line| line.trim_start().strip_prefix("os: [").and_then(|value| value.strip_suffix(']')))?;
-    let platforms: Vec<_> = matrix.split(',').map(str::trim).filter(|value| !value.is_empty()).collect();
-    if platforms.is_empty() || platforms.iter().any(|platform| platform.contains([' ', '{'])) {
+
+    let steps = job_fields.get("steps")?.1;
+    let steps = match &steps.kind {
+        Kind::Sequence => &steps.children,
+        _ => return None,
+    };
+    let uploads: Vec<_> = steps
+        .iter()
+        .filter(|step| {
+            step.fields().is_ok_and(|fields| {
+                fields
+                    .get("name")
+                    .is_some_and(|(_, name)| matches!(&name.kind, Kind::Scalar(value) if value == "Upload coverage to Codecov"))
+            })
+        })
+        .collect();
+    if uploads.len() != 1 {
         return None;
     }
-    let upload = job.split_once(upload_marker)?.1;
-    let condition = upload.lines().find_map(|line| line.trim_start().strip_prefix("if: "))?;
+    let upload = uploads[0].fields().ok()?;
+    let Kind::Scalar(condition) = &upload.get("if")?.1.kind else {
+        return None;
+    };
     let excluded = condition
         .split("matrix.os != '")
         .skip(1)
         .filter_map(|value| value.split_once('\''))
         .map(|(platform, _)| platform);
     let excluded: Vec<_> = excluded.collect();
+    if excluded.iter().any(|platform| !platforms.contains(platform)) {
+        return None;
+    }
     let count = platforms.iter().filter(|platform| !excluded.contains(platform)).count();
     (count != 0).then_some(count)
 }
@@ -449,6 +474,24 @@ mod tests {
         let workflow = include_str!("../templates/github/pr-impl-workflow.yml");
         assert_eq!(pull_request_upload_count(workflow), Some(3));
         assert_eq!(pull_request_upload_count("jobs:\n  pr-fast:\n"), None);
+
+        let quoted = workflow.replace(
+            "os: [linux, windows, linux-arm, windows-arm]",
+            "os: ['linux', 'windows', 'linux-arm', 'windows-arm']",
+        );
+        assert_eq!(pull_request_upload_count(&quoted), Some(3));
+
+        let excluded = workflow.replace(
+            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]",
+            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]\n        exclude: [{os: linux-arm}]",
+        );
+        assert_eq!(pull_request_upload_count(&excluded), None);
+
+        let extra_axis = workflow.replace(
+            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]",
+            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]\n        flavor: [standard]",
+        );
+        assert_eq!(pull_request_upload_count(&extra_axis), None);
     }
 
     #[test]
