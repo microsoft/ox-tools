@@ -3,105 +3,46 @@
 
 use super::*;
 
-fn probe_output(status: ExitStatus, stdout: &[u8]) -> Output {
-    Output {
-        status,
-        stdout: stdout.to_vec(),
-        stderr: Vec::new(),
-    }
-}
-
-fn discovery_error(probes: impl IntoIterator<Item = (&'static str, Output)>) -> Box<dyn std::error::Error> {
-    // A verbatim path avoids a host normalization call under Miri.
+#[test]
+fn preserves_the_selected_cargo_home_for_shipped_tests() -> Result<()> {
     #[cfg(windows)]
-    let invocation = PathBuf::from(r"\\?\C:\workspace");
+    let workspace = Path::new(r"\\?\C:\workspace");
     #[cfg(not(windows))]
-    let invocation = PathBuf::from("/workspace");
-    let mut probes = probes.into_iter();
-    let error = CargoInvoker::discover_with(invocation, BTreeMap::new(), None, None, |command| {
-        let (program, output) = probes.next().expect("discovery ran a probe beyond the scripted failure");
-        assert_eq!(command.get_program(), program);
-        Ok(output)
-    })
-    .expect_err("the scripted probe results cannot yield a workspace and toolchain");
-    assert!(probes.next().is_none(), "discovery stopped before the failing probe");
-    error
-}
-
-#[test]
-fn rejects_an_empty_invocation_directory() {
-    let error =
-        CargoInvoker::discover(PathBuf::new(), BTreeMap::new(), None).expect_err("an empty path cannot identify the invocation directory");
-    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::InvalidInput);
-}
-
-#[test]
-fn rejects_a_workspace_manifest_without_a_parent() {
-    let error = discovery_error([("cargo", probe_output(ExitStatus::default(), b""))]);
-    assert_eq!(error.to_string(), "workspace manifest has no parent directory");
-}
-
-#[cfg(any(unix, windows))]
-#[test]
-fn reports_a_failed_rustc_sysroot_probe() {
-    #[cfg(unix)]
-    let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(7 << 8);
-    #[cfg(windows)]
-    let status = <ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(7);
-    let error = discovery_error([
-        ("cargo", probe_output(ExitStatus::default(), b"workspace/Cargo.toml")),
-        ("rustc", probe_output(status, b"")),
-    ]);
-    assert_eq!(error.to_string(), format!("selecting Rust toolchain failed ({status})"));
-}
-
-#[test]
-fn rejects_non_utf8_probe_output() {
-    let error = discovery_error([("cargo", probe_output(ExitStatus::default(), &[0xff]))]);
-    assert!(error.is::<std::string::FromUtf8Error>(), "{error}");
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "uses the host filesystem")]
-fn discovery_resolves_cargo_home_before_switching_to_the_workspace() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let invocation = temp.path().join("invocation");
-    let workspace = temp.path().join("workspace");
-    fs::create_dir(&invocation)?;
-    fs::create_dir(&workspace)?;
-    let manifest = workspace.join("Cargo.toml");
+    let workspace = Path::new("/workspace");
     let key = OsStr::new("CARGO_HOME");
     for (override_home, inherited, expected) in [
         (None, None, None),
-        (None, Some("cache"), Some(invocation.join("cache").into_os_string())),
-        (Some("override"), Some("cache"), Some(invocation.join("override").into_os_string())),
+        (None, Some("cache"), Some(workspace.join("cache").into_os_string())),
+        (Some("override"), Some("cache"), Some(workspace.join("override").into_os_string())),
         (Some(""), Some("cache"), Some(OsString::new())),
     ] {
-        let child_env = override_home.into_iter().map(|home| (key.to_owned(), home.into())).collect();
-        let assert_cargo_home = |command: &Command| {
-            let actual = command.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);
-            assert_eq!(actual, expected.as_deref());
-        };
-        let cargo = CargoInvoker::discover_with(
-            invocation.clone(),
-            child_env,
-            inherited.map(Into::into),
-            Some(temp.path()),
-            |command| {
-                assert_cargo_home(command);
-                match command.get_program().to_str() {
-                    Some("cargo") => Ok(probe_output(ExitStatus::default(), manifest.to_string_lossy().as_bytes())),
-                    Some("rustc") => Ok(probe_output(ExitStatus::default(), b"workspace-toolchain\n")),
-                    _ => panic!("unexpected discovery probe: {command:?}"),
-                }
-            },
-        )?;
-        assert_eq!(cargo.root, workspace.canonicalize()?);
-        let command = cargo.command();
-        assert_eq!(command.get_current_dir(), Some(cargo.root.as_path()));
-        assert_cargo_home(&command);
-        assert_eq!(cargo.scratch.path().parent().unwrap().canonicalize()?, temp.path().canonicalize()?);
+        let mut child_env = override_home.into_iter().map(|home| (key.to_owned(), home.into())).collect();
+        resolve_cargo_home(workspace, &mut child_env, inherited.map(Into::into))?;
+        assert_eq!(child_env.get(key), expected.as_ref());
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn preserves_an_absolute_cargo_home_without_normalizing_it() -> Result<()> {
+    let root = Path::new(r"\\?\C:\workspace");
+    let home = OsString::from(r"C:\cache\..\shared");
+    let mut child_env = BTreeMap::new();
+    resolve_cargo_home(root, &mut child_env, Some(home.clone()))?;
+    assert_eq!(child_env.get(OsStr::new(CARGO_HOME)), Some(&home));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[cfg_attr(miri, ignore = "uses the host filesystem")]
+fn reports_a_cargo_home_that_windows_cannot_resolve() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir_in(parent.path())?;
+    let child_env = BTreeMap::from([(CARGO_HOME.into(), "C:cache\0".into())]);
+    let error = CargoInvoker::new(workspace.path(), child_env, Some(parent.path())).unwrap_err();
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::InvalidInput);
     Ok(())
 }
 
@@ -194,12 +135,28 @@ fn reports_a_missing_workspace_when_preparing_scratch() -> Result<()> {
 
 #[test]
 #[cfg_attr(miri, ignore = "uses the host filesystem")]
-fn rejects_a_scratch_parent_inside_the_workspace() -> Result<()> {
+fn rejects_scratch_at_or_inside_the_workspace() -> Result<()> {
     let workspace = tempfile::tempdir()?;
-    let scratch_parent = tempfile::tempdir_in(workspace.path())?;
-    let error = CargoInvoker::new(workspace.path(), BTreeMap::new(), Some(scratch_parent.path()))
-        .expect_err("scratch must be outside the workspace");
-    assert_eq!(error.to_string(), "select a temporary directory outside the source workspace");
+    let member = tempfile::tempdir_in(workspace.path())?;
+    for parent in [workspace.path(), member.path()] {
+        let error = CargoInvoker::new(workspace.path(), BTreeMap::new(), Some(parent)).unwrap_err();
+        assert_eq!(error.to_string(), "select a temporary directory outside the source workspace");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "uses the host filesystem")]
+fn reports_scratch_creation_failure_when_the_parent_is_a_file() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let error = CargoInvoker::new(workspace.path(), BTreeMap::new(), Some(&manifest)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("preparing release scratch directory in {}: ", manifest.display())),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -261,17 +218,8 @@ fn reports_paths_cargo_cannot_represent_in_patch_toml() {
 #[test]
 fn reports_when_the_required_cargo_process_cannot_start() {
     let mut command = Command::new("cargo");
-    for error in [
-        capture(
-            &mut command,
-            "locating the Cargo workspace",
-            |_| Err(io::ErrorKind::NotFound.into()),
-        )
-        .unwrap_err(),
-        run(&mut command, "testing a candidate", |_| Err(io::ErrorKind::NotFound.into())).unwrap_err(),
-    ] {
-        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotFound);
-    }
+    let error = run(&mut command, "testing a candidate", |_| Err(io::ErrorKind::NotFound.into())).unwrap_err();
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotFound);
 }
 
 #[test]
@@ -320,11 +268,8 @@ fn commands_use_workspace_config_and_keep_builds_in_scratch() -> Result<()> {
 fn package_command_selects_only_the_candidates() -> Result<()> {
     let root = tempfile::tempdir()?;
     let scratch = tempfile::tempdir()?;
-    let cargo = CargoInvoker {
-        root: root.path().to_path_buf(),
-        child_env: BTreeMap::new(),
-        scratch,
-    };
+    let cargo = CargoInvoker::new(root.path(), BTreeMap::new(), Some(scratch.path()))?;
+    assert_eq!(cargo.scratch.path().parent(), Some(scratch.path().canonicalize()?.as_path()));
     let candidates = BTreeMap::from([("consumer".to_owned(), "1.2.0".to_owned()), ("peer".to_owned(), "3.4.0".to_owned())]);
     let command = cargo.package_command(&candidates);
     let artifacts = cargo.scratch.path().join("artifacts");

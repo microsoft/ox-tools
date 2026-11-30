@@ -74,7 +74,10 @@ fn run_check(report: &str, fail_shipped_test: bool) -> Result<(), Box<dyn std::e
     .map_err(io::Error::other)?;
     let child_env = BTreeMap::<OsString, OsString>::from([
         ("PATH".into(), path),
-        ("CARGO_HOME".into(), home_path.clone()),
+        (
+            "CARGO_HOME".into(),
+            Path::new("..").join(home.path().strip_prefix(temp.path())?).into_os_string(),
+        ),
         ("CARGO_NET_OFFLINE".into(), "true".into()),
         ("CARGO_TERM_COLOR".into(), "never".into()),
         ("ARK_FIXTURE_CARGO_HOME".into(), home_path),

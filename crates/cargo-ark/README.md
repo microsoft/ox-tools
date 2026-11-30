@@ -23,13 +23,13 @@ For command-line usage, see the [CLI guide][__link3].
 
 ## Example
 
-Check a candidate in the current workspace:
+Check a candidate from the workspace root using the caller’s toolchain:
 
 ```rust
 use cargo_ark::release_dependencies::{Candidates, CargoInvoker, check};
 
 let candidates = Candidates::from_report(r#"[{"name":"my-crate","new_version":"1.2.0"}]"#)?;
-let cargo = CargoInvoker::discover(std::env::current_dir()?, Default::default(), None)?;
+let cargo = CargoInvoker::new(std::path::Path::new("."), Default::default(), None)?;
 check(candidates, cargo)?;
 ```
 
@@ -39,7 +39,7 @@ check(candidates, cargo)?;
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-ark">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbypUwoXTH24AbXEqeCYa_AiIbOn8uoponDOUbvM-NbkpIwg9hZIGDaWNhcmdvLWFya2UwLjEuMGljYXJnb19hcms
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb9PSGY_pkIqobgNmuKlb9-Tkb3PBBmtvQIwMbA96gBsSKvnZhZIGDaWNhcmdvLWFya2UwLjEuMGljYXJnb19hcms
  [__link0]: https://docs.rs/cargo-ark/0.1.0/cargo_ark/?search=release_dependencies::Candidates
  [__link1]: https://docs.rs/cargo-ark/0.1.0/cargo_ark/?search=release_dependencies::CargoInvoker
  [__link2]: https://docs.rs/cargo-ark/0.1.0/cargo_ark/?search=release_dependencies::check

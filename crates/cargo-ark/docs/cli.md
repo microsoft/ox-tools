@@ -6,7 +6,8 @@ Anvil Release Kit (ARK) provides tools for Rust release workflows through `cargo
 
 `cargo ark release-dependencies` checks whether the selected packages build and
 pass their shipped tests from their `.crate` archives. Run it from the workspace
-and pass the candidates as a JSON array on standard input:
+root with the desired Cargo toolchain selected, and pass the candidates as a JSON
+array on standard input:
 
 ```sh
 echo '[{"name":"my-crate","new_version":"1.2.0"}]' | cargo ark release-dependencies

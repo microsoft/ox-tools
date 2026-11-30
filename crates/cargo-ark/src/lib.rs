@@ -13,14 +13,14 @@
 //!
 //! # Example
 //!
-//! Check a candidate in the current workspace:
+//! Check a candidate from the workspace root using the caller's toolchain:
 //!
 //! ```no_run
 //! use cargo_ark::release_dependencies::{Candidates, CargoInvoker, check};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let candidates = Candidates::from_report(r#"[{"name":"my-crate","new_version":"1.2.0"}]"#)?;
-//! let cargo = CargoInvoker::discover(std::env::current_dir()?, Default::default(), None)?;
+//! let cargo = CargoInvoker::new(std::path::Path::new("."), Default::default(), None)?;
 //! check(candidates, cargo)?;
 //! # Ok(())
 //! # }

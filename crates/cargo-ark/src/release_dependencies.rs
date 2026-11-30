@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Command, ExitStatus};
 
 use flate2::read::GzDecoder;
 use serde_json::Value;
@@ -152,22 +152,27 @@ pub struct CargoInvoker {
     scratch: tempfile::TempDir,
 }
 
+const CARGO_HOME: &str = "CARGO_HOME";
+
 impl CargoInvoker {
     /// Prepares Cargo for a known workspace without launching any processes.
     ///
     /// Cargo runs from `workspace_root` with the supplied child environment
-    /// overrides. Callers must select the desired toolchain and supply an
-    /// absolute path if setting `CARGO_HOME`. Use [`Self::discover`] to find
-    /// the workspace and toolchain from an invocation directory instead.
+    /// overrides and the caller's selected toolchain. A relative `CARGO_HOME`
+    /// is resolved against `workspace_root` so it still identifies the same
+    /// directory in shipped tests. An explicit override, even empty, takes
+    /// precedence over the inherited environment.
     /// `temp_dir`, when present, selects the existing parent of the private
     /// scratch directory.
     ///
     /// # Errors
     ///
-    /// Returns an error if either path cannot be resolved, scratch cannot be
-    /// created, or its parent is the workspace or a directory inside it.
-    pub fn new(workspace_root: &Path, child_env: BTreeMap<OsString, OsString>, temp_dir: Option<&Path>) -> Result<Self> {
+    /// Returns an error if the root, `CARGO_HOME`, or scratch parent cannot
+    /// be resolved, the scratch parent is the workspace or inside it, or
+    /// scratch cannot be created in the selected parent.
+    pub fn new(workspace_root: &Path, mut child_env: BTreeMap<OsString, OsString>, temp_dir: Option<&Path>) -> Result<Self> {
         let root = workspace_root.canonicalize()?;
+        resolve_cargo_home(&root, &mut child_env, std::env::var_os(CARGO_HOME))?;
         let temporary = temp_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
         let scratch_error = |error| format!("preparing release scratch directory in {}: {error}", temporary.display());
         let parent = temporary.canonicalize().map_err(scratch_error)?;
@@ -176,60 +181,6 @@ impl CargoInvoker {
         }
         let scratch = tempfile::tempdir_in(parent).map_err(scratch_error)?;
         Ok(Self { root, child_env, scratch })
-    }
-
-    /// Discovers a workspace and prepares one Cargo invocation context.
-    ///
-    /// Discovery starts in `invocation_dir`. A `CARGO_HOME` override in
-    /// `child_env` takes precedence over the inherited environment. A nonempty
-    /// value is made absolute relative to `invocation_dir` before running
-    /// Cargo. `temp_dir`, when present, selects the existing parent directory
-    /// for the private scratch area.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the invocation directory, `CARGO_HOME`, or scratch
-    /// parent cannot be resolved, Cargo or rustc cannot be executed, discovery
-    /// reports a failure, or the scratch parent resolves to the workspace
-    /// itself or a child directory.
-    pub fn discover(invocation_dir: PathBuf, child_env: BTreeMap<OsString, OsString>, temp_dir: Option<&Path>) -> Result<Self> {
-        Self::discover_with(invocation_dir, child_env, std::env::var_os("CARGO_HOME"), temp_dir, Command::output)
-    }
-
-    fn discover_with(
-        invocation_dir: PathBuf,
-        mut child_env: BTreeMap<OsString, OsString>,
-        inherited_cargo_home: Option<OsString>,
-        temp_dir: Option<&Path>,
-        mut run_output: impl FnMut(&mut Command) -> io::Result<Output>,
-    ) -> Result<Self> {
-        let invocation_dir = std::path::absolute(invocation_dir)?;
-        if let Some(home) = child_env.remove(OsStr::new("CARGO_HOME")).or(inherited_cargo_home) {
-            let home = if home.is_empty() {
-                home
-            } else {
-                std::path::absolute(invocation_dir.join(home))?.into()
-            };
-            child_env.insert("CARGO_HOME".into(), home);
-        }
-
-        let mut locate = Command::new("cargo");
-        locate
-            .current_dir(&invocation_dir)
-            .args(["locate-project", "--workspace", "--message-format", "plain"])
-            .envs(&child_env);
-        let manifest = capture(&mut locate, "locating the Cargo workspace", &mut run_output)?;
-        let manifest = manifest.trim_end_matches(['\r', '\n']);
-        let root = Path::new(manifest).parent().ok_or("workspace manifest has no parent directory")?;
-
-        let mut select_toolchain = Command::new("rustc");
-        select_toolchain
-            .current_dir(&invocation_dir)
-            .args(["--print", "sysroot"])
-            .envs(&child_env);
-        let toolchain = capture(&mut select_toolchain, "selecting Rust toolchain", run_output)?;
-        child_env.insert("RUSTUP_TOOLCHAIN".into(), toolchain.trim().into());
-        Self::new(root, child_env, temp_dir)
     }
 
     fn command(&self) -> Command {
@@ -263,12 +214,16 @@ impl CargoInvoker {
     }
 }
 
-fn capture(command: &mut Command, operation: &str, run_output: impl FnOnce(&mut Command) -> io::Result<Output>) -> Result<String> {
-    let output = run_output(command.stderr(Stdio::inherit()))?;
-    if !output.status.success() {
-        return Err(format!("{operation} failed ({})", output.status).into());
+fn resolve_cargo_home(root: &Path, child_env: &mut BTreeMap<OsString, OsString>, inherited: Option<OsString>) -> io::Result<()> {
+    if let Some(home) = child_env.remove(OsStr::new(CARGO_HOME)).or(inherited) {
+        let home = if home.is_empty() || Path::new(&home).is_absolute() {
+            home
+        } else {
+            std::path::absolute(root.join(home))?.into_os_string()
+        };
+        child_env.insert(CARGO_HOME.into(), home);
     }
-    Ok(String::from_utf8(output.stdout)?)
+    Ok(())
 }
 
 fn run(command: &mut Command, operation: &str, run_status: impl FnOnce(&mut Command) -> io::Result<ExitStatus>) -> Result<()> {
