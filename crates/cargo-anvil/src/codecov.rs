@@ -26,6 +26,7 @@ pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
     let Ok(root_fields) = root.fields() else {
         return None;
     };
+    // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot pass the immediately following jobs-mapping validation.", tag = "equivalent")]
     let Some((_, jobs)) = root_fields.get("jobs") else {
         return None;
     };
@@ -53,6 +54,7 @@ pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
     if matrix_fields.len() != 1 {
         return None;
     }
+    // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot be a scalar platform sequence, so the next kind check still returns None.", tag = "equivalent")]
     let Some((_, os)) = matrix_fields.get("os") else {
         return None;
     };
@@ -94,8 +96,10 @@ pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
         return None;
     }
     let Ok(upload) = uploads[0].fields() else {
+        // #[gamma::skip(option.none_to_some, reason = "The upload was selected only after fields() succeeded in the filter, so this branch cannot be reached.", tag = "equivalent")]
         return None;
     };
+    // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot be the required scalar predicate, so the next kind check still returns None.", tag = "equivalent")]
     let Some((_, condition)) = upload.get("if") else {
         return None;
     };
@@ -664,6 +668,45 @@ mod tests {
     }
 
     #[test]
+    fn upload_condition_requires_exact_supported_predicates() {
+        let platforms = ["linux", "windows", "linux-arm", "windows-arm"];
+        let supported = "always() && matrix.os != 'windows-arm' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''";
+        assert_eq!(upload_count_from_condition(&platforms, supported), Some(3));
+
+        for unsupported in [
+            "",
+            "hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
+            "always() && matrix.os != 'windows-arm'",
+            "always() && hashFiles('target/coverage/lcov-all-features.info') != ''",
+            "always() && always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
+            "always() && matrix.os != 'macos' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
+            "always() && matrix.os != 'linux' && matrix.os != 'linux' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
+            "always() && matrix.os == 'linux' && matrix.os != 'windows-arm' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
+            "always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-all-features.info') != ''",
+            "always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != '' || true",
+        ] {
+            assert_eq!(upload_count_from_condition(&platforms, unsupported), None, "{unsupported}");
+        }
+
+        assert_eq!(
+            upload_count_from_condition(
+                &["windows-arm"],
+                "always() && matrix.os != 'windows-arm' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn anchored_platform_scalars_are_refused() {
+        let workflow = synthetic_workflow(
+            "        os: [&platform linux]\n",
+            "      - name: Upload coverage to Codecov\n        if: always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''\n",
+        );
+        assert_eq!(pull_request_upload_count(&workflow), None);
+    }
+
+    #[test]
     fn patches_existing_policy_and_preserves_other_settings() {
         let source = concat!(
             "comment:\n",
@@ -800,6 +843,13 @@ mod tests {
         error_cause::<UnsupportedStructureError>(&update("comment: false\ncoverage:\n  ? precision\n  : 1\n", 3).unwrap_err());
         error_cause::<UnsupportedStructureError>(
             &update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n", 3).unwrap_err(),
+        );
+        error_cause::<UnsupportedStructureError>(
+            &update(
+                "comment:\n  after_n_builds: &shared 3\ncoverage:\n  status:\n    project: false\n    patch: false\n",
+                3,
+            )
+            .unwrap_err(),
         );
     }
 

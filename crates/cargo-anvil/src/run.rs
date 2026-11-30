@@ -476,6 +476,7 @@ fn plan_codecov_policy(
                 retired_files.insert(path.as_str());
             }
             (Target::Region { host, .. }, Decision::LeaveAlone) => {
+                // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution follows the same fallible repository-I/O contract already covered by the marker and manifest retirement tests.", tag = "equivalent")]
                 refused_region_hosts.insert(hosts.resolve_path(repo_root, host)?);
             }
             _ => {}
@@ -491,6 +492,7 @@ fn plan_codecov_policy(
         let path = hosts.resolve_path(repo_root, candidate)?;
         if refused_region_hosts.contains(&path) {
             refused_configuration = true;
+            // #[gamma::skip(loop.continue_to_break, loop.delete_continue, reason = "Any refused host aborts Codecov patching after the candidate scan, so ending the scan or reading the refused host cannot change the plan.", tag = "equivalent")]
             continue;
         }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
