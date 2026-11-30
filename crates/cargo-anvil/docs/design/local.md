@@ -102,7 +102,8 @@ Pins are recorded in `.anvil/setup.just`. Bootstrap utilities such as cargo-bins
 are not covered by the catalog's exact-version guarantee. Setup recognizes
 cargo-binstall either from Cargo's install inventory or from an explicitly
 supplied prebuilt executable path. The generated container uses the latter for
-its pinned binary.
+its pinned binary, and setup invokes that exact path rather than relying on
+Cargo subcommand discovery through `PATH`.
 
 Generated recipes do not enable Just's unstable list mode. Variadic container
 commands retain their whitespace-delimited string contract, so an existing root

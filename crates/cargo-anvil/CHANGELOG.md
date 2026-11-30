@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.29.3] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: validate container bootstrap contracts
+  - cargo-anvil: repair generated container setup
+
+- 📚 Documentation
+
+  - cargo-anvil: refresh 0.28.6 release notes
+
+- 🧩 Miscellaneous
+
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+
 ## [0.29.2] - 2026-11-27
 
 - ✔️ Tasks

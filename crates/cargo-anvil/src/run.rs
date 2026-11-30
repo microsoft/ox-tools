@@ -1331,12 +1331,20 @@ fn rendered_managed_region_body(current: Option<&str>, spec: &RegionSpec) -> Str
     for line in current.split_inclusive('\n') {
         let line_start = offset;
         offset += line.len();
-        if line.trim() == "set unstable" && managed_range.as_ref().is_none_or(|range| !range.contains(&line_start)) {
+        if is_unstable_setting(line) && managed_range.as_ref().is_none_or(|range| !range.contains(&line_start)) {
             return spec.body.clone();
         }
     }
 
     format!("set unstable\n{}", spec.body)
+}
+
+fn is_unstable_setting(line: &str) -> bool {
+    if line.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    let mut tokens = line.split_ascii_whitespace();
+    matches!((tokens.next(), tokens.next()), (Some("set"), Some("unstable")))
 }
 
 fn seed_justfile_scaffold_if_absent(hosts: &mut HostTextCache, host: &str, spec: &RegionSpec, current: Option<String>) -> Option<String> {
@@ -3473,6 +3481,36 @@ mod tests {
                       import '.anvil/anvil.just'\n\
                       # <<< anvil-managed: anvil-imports\n";
         assert_eq!(rendered_managed_region_body(Some(inside), &spec), format!("set unstable\n{body}"));
+
+        let absent = "# repository content\n\
+                      # >>> anvil-managed: anvil-imports\n\
+                      import '.anvil/anvil.just'\n\
+                      # <<< anvil-managed: anvil-imports\n";
+        assert_eq!(rendered_managed_region_body(Some(absent), &spec), format!("set unstable\n{body}"));
+    }
+
+    #[test]
+    fn unstable_setting_recognizes_top_level_syntax_only() {
+        for line in [
+            "set unstable\n",
+            "set unstable := true\n",
+            "set unstable # required by scripts\n",
+            "set\tunstable\t:= true\r\n",
+        ] {
+            assert!(is_unstable_setting(line), "{line:?}");
+        }
+        for line in [
+            " set unstable",
+            "\tset unstable",
+            "",
+            "set",
+            "set unstable-feature\n",
+            "set unstable_feature\n",
+            "# set unstable\n",
+            "echo \"set unstable\"\n",
+        ] {
+            assert!(!is_unstable_setting(line), "{line:?}");
+        }
     }
 
     /// Minimal identity for tests that exercise catalog mechanics rather than

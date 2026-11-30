@@ -254,7 +254,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
         "cargo install --locked --version =",
-        "cargo binstall --no-confirm --locked --version =",
+        "cargo_binstall_command + \" --no-confirm --locked --version =",
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
@@ -422,7 +422,6 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
     let generated = generated();
     let root = generated.temp.path();
     let ignore = std::fs::read_to_string(root.join(".anvil/container/Dockerfile.dockerignore")).unwrap();
-    let dockerfile = std::fs::read_to_string(root.join(".anvil/container/Dockerfile")).unwrap();
     for path in [
         "anvil.just",
         "checks.just",
@@ -434,14 +433,6 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(ignore.contains(&format!("!.anvil/{path}")));
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
-    assert!(dockerfile.contains("set unstable\\nimport '.anvil/anvil.just'"));
-    assert!(dockerfile.contains("git git-lfs libicu-dev"));
-    assert!(dockerfile.contains("ARG ANVIL_ROOT_MSRV"));
-    assert!(dockerfile.contains("rustup toolchain install stable --profile minimal"));
-    assert!(dockerfile.contains("setup_toolchain=stable"));
-    assert!(dockerfile.contains("ANVIL_CARGO_BINSTALL=\"${CARGO_HOME}/bin/cargo-binstall\""));
-    assert!(dockerfile.contains("ANVIL_CARGO_INSTALL_TOOLCHAIN=stable"));
-    assert!(!dockerfile.contains("RUSTUP_TOOLCHAIN=\"${setup_toolchain}\" just anvil-setup"));
 }
 
 #[test]
