@@ -3287,9 +3287,7 @@ mod tests {
     }
 
     fn git(root: &Utf8Path, args: &[&str]) -> bool {
-        Command::new("git")
-            .arg("-C")
-            .arg(root.as_std_path())
+        crate::fixtures::git_fixture_command(root)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

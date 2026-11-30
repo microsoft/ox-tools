@@ -6505,9 +6505,7 @@ pub(super) mod tests {
         assert_external_target_preserves_git_context(&repository, &target, &expected_head);
 
         let worktree = root.join("w");
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&repository)
+        let output = crate::fixtures::git_fixture_command(&repository)
             .args(["worktree", "add", "--quiet", "--detach"])
             .arg(&worktree)
             .arg("HEAD")
