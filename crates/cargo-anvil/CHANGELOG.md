@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve Codecov migration invariants
   - cargo-anvil: use spellcheck-safe Codecov docs
   - cargo-anvil: finish Codecov review fixes
   - cargo-anvil: harden Codecov policy migration
