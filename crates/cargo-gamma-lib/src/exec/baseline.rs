@@ -52,6 +52,23 @@ pub(super) struct Baseline {
     pub(super) peak: Option<u64>,
 }
 
+impl Baseline {
+    /// The measurement for a run that deliberately took none.
+    ///
+    /// Everything derived from it stands down: no per-binary timeout, no memory ceiling, no stall
+    /// budget. A caller that skips the baseline and one that could not measure both read the same
+    /// absence, so the zero value lives here rather than being spelled out at each call site.
+    pub(super) const fn skipped() -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            wall: Duration::ZERO,
+            quiet: Duration::ZERO,
+            tests: None,
+            peak: None,
+        }
+    }
+}
+
 /// How long one binary gets to produce a baseline before the run gives up on it.
 ///
 /// Generous rather than calibrated, because there is nothing to calibrate from yet: this is the

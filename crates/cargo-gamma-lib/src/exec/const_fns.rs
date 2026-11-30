@@ -18,14 +18,14 @@ use std::time::Instant;
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_gamma_process::MemoryRequest;
 
+use super::baseline::Baseline;
 use super::cargo_options::BuildLimits;
 use super::config::Config;
 use super::events::Events;
-use super::measure::restrict_scope_binaries;
 use super::memory::MemoryPolicy;
 use super::stall::Stall;
-use super::test_binary::{TestBinary, TestScope, reaches_mutant, reaching_packages, test_binaries_with_linkage};
-use super::verdict::{Attempt, Only, Verdict, observe};
+use super::test_binary::{TestBinary, TestScope, reaches_mutant, test_binaries_with_linkage};
+use super::verdict::{Attempt, Only, Verdict};
 use super::workspace::Workspace;
 use crate::Result;
 use crate::discover::{Killer, Plan};
@@ -33,6 +33,22 @@ use crate::error::error;
 use crate::model::Outcome;
 use crate::ops::collect::Shape;
 use crate::parse::{BOM, strip_bom};
+
+/// The campaign settings a const pass reads, held once instead of threaded through each phase.
+///
+/// Both phases — prepare the pristine tree, then judge each mutant — need the same roots, oracle,
+/// and settled limits. Passing them as one value keeps every phase signature to what it actually
+/// varies and stops a new setting from having to be added to each of them.
+#[derive(Clone, Copy)]
+struct Settings<'a> {
+    /// The frozen preflight scope, in the plan's unambiguous package spec form. `None` is the whole
+    /// workspace.
+    roots: Option<&'a [String]>,
+    scope: &'a TestScope<'a>,
+    config: &'a Config,
+    memory: &'a MemoryPolicy,
+    limits: BuildLimits,
+}
 
 /// Runs every pending const-context mutant, writing a verdict for each onto the plan in place.
 ///
@@ -52,29 +68,28 @@ pub(super) fn run(
     limits: BuildLimits,
     events: &mut impl Events,
 ) -> Result<()> {
-    let positions: Vec<usize> = plan
-        .mutants
-        .iter()
-        .enumerate()
-        .filter(|(_index, mutant)| mutant.shape == Shape::Const && mutant.outcome == Outcome::Pending)
-        .map(|(index, _mutant)| index)
-        .collect();
+    let positions = pending_positions(plan);
 
     if positions.is_empty() {
         return Ok(());
     }
 
-    // The unmutated tree the pass measures each edit against. A suite that is already red cannot
-    // distinguish a mutant it caught from a mutant it would have caught anyway, so this runs
-    // before a single edit and stops the pass if it fails.
-    let mut pristine = const_binaries(work, plan, scope, roots, config, limits)?;
+    let settings = Settings {
+        roots,
+        scope,
+        config,
+        memory,
+        limits,
+    };
 
-    // Without a binary there is nothing to arm, admit, or measure, and every const mutant is
-    // unreachable. Settle them that way rather than running a baseline over an empty set.
+    // The unmutated tree the pass measures each edit against. A suite that is already red cannot
+    // distinguish a mutant it caught from a mutant it would have caught anyway, so this runs before
+    // a single edit and stops the pass if it fails.
+    let mut pristine = build_binaries(work, plan, &settings)?;
+
+    // Without a binary there is nothing to admit or measure, and every const mutant is unreachable.
     if pristine.is_empty() {
-        for position in positions {
-            settle_one(plan, position, Outcome::NoCoverage, None, Duration::ZERO, None);
-        }
+        settle_all(plan, &positions, Outcome::NoCoverage);
 
         return Ok(());
     }
@@ -82,130 +97,77 @@ pub(super) fn run(
     // Arm the runner and install resource admission before anything runs, in the same order the
     // ordinary campaign uses. A `--nextest` run must judge these mutants through nextest, and a
     // binary with a `#[gamma::resource(...)]` marker must be admitted under the same capacity the
-    // runtime sweep would enforce; doing either later would judge the const population by
-    // different rules than the mutants beside it.
-    arm_runner(work, &pristine, roots, config)?;
-    install_resources(work, &pristine, config, memory)?;
+    // runtime sweep would enforce; doing either later would judge the const population by different
+    // rules than the mutants beside it.
+    arm_runner(work, &pristine, &settings)?;
+    install_resources(work, &pristine, &settings)?;
 
-    let baseline = observe_baseline(work, &mut pristine, config, memory)?;
+    let baseline = observe_baseline(work, &mut pristine, &settings)?;
     let stall = if config.stall && config.baseline {
         Stall::calibrated(baseline.quiet, config.stall_factor, config.stall_floor)
     } else {
         Stall::NONE
     };
 
-    // Reachability is decided from the measured pristine binaries, after calibration, because it
-    // depends on facts only the baseline settles: whether a binary announced any tests at all. A
-    // mutant no admitted binary executes is `uncovered`, the verdict the sweep gives a runtime
-    // mutant in the same position, and never a survivor.
+    // The pristine set and its calibrated budgets are what every mutant is judged against.
+    let pristine = Judged { binaries: pristine, stall };
+
     for position in positions {
-        let Some(mutant) = plan.mutants.get(position) else {
-            continue;
-        };
-        if !pristine.iter().any(|binary| reaches_mutant(binary, mutant, plan, scope)) {
+        // Reachability is decided from the measured pristine binaries, after calibration, because it
+        // depends on facts only the baseline settles: whether a binary announced any tests at all. A
+        // mutant no admitted binary executes is `uncovered`, the verdict the sweep gives a runtime
+        // mutant in the same position, and never a survivor.
+        if !reachable(&pristine, plan, &settings, position) {
             settle_one(plan, position, Outcome::NoCoverage, None, Duration::ZERO, None);
             continue;
         }
 
-        judge_one(work, plan, scope, &pristine, stall, roots, config, memory, limits, events, position)?;
+        judge(work, plan, &settings, &pristine, position, events)?;
     }
 
     Ok(())
 }
 
-/// Arms the runner the run selected, so the const binaries are launched the way the sweep would.
-///
-/// `roots` is the frozen preflight scope, in the plan's unambiguous package spec form. Nextest
-/// selects packages with `--package`, and `None` there means `--workspace`; passing the actual roots
-/// keeps a `-p a` run from inventorying unrelated members and from producing a binary nextest does
-/// not know.
-fn arm_runner(work: &mut Workspace, binaries: &[TestBinary], roots: Option<&[String]>, config: &Config) -> Result<()> {
-    if config.nextest {
-        work.arm_nextest(binaries, roots, config.test_lib)?;
-    }
-
-    Ok(())
+/// The calibrated pristine tree every const mutant is judged against.
+struct Judged {
+    binaries: Vec<TestBinary>,
+    stall: Stall,
 }
 
-/// Discovers and installs the source-declared shared test resources for the const binaries.
-///
-/// Resource markers live in the tests, so this has to enumerate them from a built tree. Running it
-/// before the baseline makes the baseline, every const mutant, and the runtime sweep that follows
-/// share one admission policy.
-fn install_resources(work: &mut Workspace, binaries: &[TestBinary], config: &Config, memory: &MemoryPolicy) -> Result<()> {
-    let resources =
-        super::resources::Resources::discover(work, binaries, &config.resources, super::measure::listing_memory_request(memory))?;
-    work.set_resources(resources);
-
-    Ok(())
+/// The plan positions of the const-context mutants still waiting for a verdict.
+fn pending_positions(plan: &Plan) -> Vec<usize> {
+    plan.mutants
+        .iter()
+        .enumerate()
+        .filter(|(_index, mutant)| mutant.shape == Shape::Const && mutant.outcome == Outcome::Pending)
+        .map(|(index, _mutant)| index)
+        .collect()
 }
 
-/// Runs the unmutated const tree through the same baseline the ordinary campaign takes.
-///
-/// This is `baseline::measure_baseline` rather than a bare loop for one reason: it records each
-/// binary's duration, peak memory and silence, and `test_binary::calibrate` turns those into the
-/// per-binary timeout budget and memory ceiling the sweep judges runtime mutants against. A const
-/// mutant bounded by anything else would be held to a different policy than the mutants beside it,
-/// and a suite that is already red would be judged as though it were green.
-fn observe_baseline(
-    work: &Workspace,
-    binaries: &mut [TestBinary],
-    config: &Config,
-    memory: &MemoryPolicy,
-) -> Result<super::baseline::Baseline> {
-    if !config.baseline {
-        // A run that skipped the baseline has no measurement to derive a budget or a ceiling from;
-        // the per-binary `None` values that leaves are what the sweep would have too.
-        super::test_binary::calibrate(binaries, config, memory);
-
-        return Ok(super::baseline::Baseline {
-            elapsed: Duration::ZERO,
-            wall: Duration::ZERO,
-            quiet: Duration::ZERO,
-            tests: None,
-            peak: None,
-        });
-    }
-
-    let request = MemoryRequest {
-        calibrating: true,
-        meter: memory.measuring(),
-        limit: memory.baseline_limit,
+/// Whether any measured pristine binary can execute this mutant.
+fn reachable(pristine: &Judged, plan: &Plan, settings: &Settings<'_>, position: usize) -> bool {
+    let Some(mutant) = plan.mutants.get(position) else {
+        return false;
     };
-    let measured = super::baseline::measure_baseline(work, binaries, request, config.jobs, None, || {})?;
 
-    // `measure_baseline` returns only once every binary passed; a failure is an `Err`, which
-    // propagates to the caller and stops the pass before any mutant is judged.
-    super::test_binary::calibrate(binaries, config, memory);
-
-    Ok(measured)
+    pristine
+        .binaries
+        .iter()
+        .any(|binary| reaches_mutant(binary, mutant, plan, settings.scope))
 }
 
-/// The memory request one const run is held to for a binary whose ceiling and metering the pass
-/// derived from the same pristine baseline the sweep uses.
+/// Builds the test binaries for the frozen preflight scope, admits them, and arms their runtime.
 ///
-/// `limit` is the binary's own ceiling, computed by `calibrate` exactly as the sweep computes it,
-/// rather than the fixed campaign-wide ceiling alone. A const mutant that allocates past what its
-/// binary used unmutated is stopped here just as it is in the sweep, and `meter` follows the settled
-/// policy so a peak can be reported when one is asked for.
-const fn request(meter: bool, limit: Option<u64>) -> MemoryRequest {
-    MemoryRequest {
-        calibrating: false,
-        meter,
-        limit,
-    }
-}
-
-/// Builds the test binaries the const pass judges with, and restricts them to the run's oracle.
-fn const_binaries(
-    work: &mut Workspace,
-    plan: &Plan,
-    scope: &TestScope<'_>,
-    roots: Option<&[String]>,
-    config: &Config,
-    limits: BuildLimits,
-) -> Result<Vec<TestBinary>> {
-    let compiled = super::build::build_test_binaries(work, plan, roots, config.test_lib, limits)?;
+/// The returned binaries are restricted to the run's oracle, so every caller judges with the set
+/// the sweep would.
+///
+/// Cargo hands a test binary the runtime environment its build scripts produced: `OUT_DIR`, their
+/// `cargo:rustc-env` variables, a loader path. Cargo sets that when *it* runs the binary; gamma runs
+/// the executable itself, so the environment has to be reconstructed from the build stream that just
+/// succeeded. Arming here, before anything runs, is the same order the ordinary baseline uses: it
+/// arms the runner and only then measures.
+fn build_binaries(work: &mut Workspace, plan: &Plan, settings: &Settings<'_>) -> Result<Vec<TestBinary>> {
+    let compiled = super::build::build_test_binaries(work, plan, settings.roots, settings.config.test_lib, settings.limits)?;
 
     let Some(stdout) = compiled.stdout.as_deref() else {
         return Err(error!(
@@ -222,21 +184,234 @@ fn const_binaries(
     }
 
     let mut binaries = test_binaries_with_linkage(stdout, &work.root, work.rustc_captures().as_deref());
-    restrict_scope_binaries(&mut binaries, plan, scope, config)?;
-
-    // Cargo hands a test binary the runtime environment its build scripts produced: `OUT_DIR`,
-    // their `cargo:rustc-env` variables, a loader path. Cargo sets that when *it* runs the binary;
-    // gamma runs the executable itself, so the environment has to be reconstructed from the build
-    // stream that just succeeded. Arming here, before anything runs, is the same order the ordinary
-    // baseline uses: it arms the runner and only then measures. Without it a suite that reads
-    // anything a build script produced fails exactly as it would with no mutant active, and the
-    // pass would report the project as already red.
+    super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config)?;
     work.arm_test_environment(&binaries, stdout)?;
 
     Ok(binaries)
 }
 
-/// Restores a file to the bytes it held before the pass touched it.
+/// Arms the runner the run selected, so the const binaries are launched the way the sweep would.
+///
+/// `roots` is the frozen preflight scope, in the plan's unambiguous package spec form. Nextest
+/// selects packages with `--package`, and `None` there means `--workspace`; passing the actual roots
+/// keeps a `-p a` run from inventorying unrelated members and from producing a binary nextest does
+/// not know.
+fn arm_runner(work: &mut Workspace, binaries: &[TestBinary], settings: &Settings<'_>) -> Result<()> {
+    if settings.config.nextest {
+        work.arm_nextest(binaries, settings.roots, settings.config.test_lib)?;
+    }
+
+    Ok(())
+}
+
+/// Discovers and installs the source-declared shared test resources for the const binaries.
+///
+/// Resource markers live in the tests, so this has to enumerate them from a built tree. Running it
+/// before the baseline makes the baseline, every const mutant, and the runtime sweep that follows
+/// share one admission policy.
+fn install_resources(work: &mut Workspace, binaries: &[TestBinary], settings: &Settings<'_>) -> Result<()> {
+    let resources = super::resources::Resources::discover(
+        work,
+        binaries,
+        &settings.config.resources,
+        super::measure::listing_memory_request(settings.memory),
+    )?;
+    work.set_resources(resources);
+
+    Ok(())
+}
+
+/// Runs the unmutated tree through the same baseline the ordinary campaign takes.
+///
+/// Calibrating from it is what gives each binary the timeout and memory ceiling the sweep derives,
+/// and running it is what proves the suite is green before a mutant is credited with breaking it.
+fn observe_baseline(work: &Workspace, binaries: &mut [TestBinary], settings: &Settings<'_>) -> Result<Baseline> {
+    if !settings.config.baseline {
+        // A run that skipped the baseline has no measurement to derive a budget or a ceiling from;
+        // the per-binary `None` values that leaves are what the sweep would have too.
+        super::test_binary::calibrate(binaries, settings.config, settings.memory);
+
+        return Ok(Baseline::skipped());
+    }
+
+    let measured = super::baseline::measure_baseline(
+        work,
+        binaries,
+        super::measure::baseline_memory_request(settings.memory),
+        settings.config.jobs,
+        None,
+        || {},
+    )?;
+
+    // `measure_baseline` returns only once every binary passed; a failure is an `Err`, which
+    // propagates to the caller and stops the pass before any mutant is judged.
+    super::test_binary::calibrate(binaries, settings.config, settings.memory);
+
+    Ok(measured)
+}
+
+/// Applies one const mutant, builds it, runs it, records the verdict, and restores the tree.
+fn judge(
+    work: &mut Workspace,
+    plan: &mut Plan,
+    settings: &Settings<'_>,
+    pristine: &Judged,
+    position: usize,
+    events: &mut impl Events,
+) -> Result<()> {
+    let started = Instant::now();
+    let Some(mutant) = plan.mutants.get(position) else {
+        return Ok(());
+    };
+    let (file, span, replacement) = (mutant.file.clone(), mutant.span.clone(), mutant.replacement.clone());
+
+    let pristine_text = Pristine::read(work, file.as_ref())?;
+    let edited = splice(&pristine_text.contents, &span, &replacement)?;
+
+    // A write that fails partway leaves the file truncated, so the restore is what puts the tree
+    // back rather than a cleanup of an edit that was never applied.
+    if let Err(failure) = work.overwrite_source(&pristine_text.path, &edited) {
+        let _restored = restore(work, &pristine_text);
+
+        return Err(failure);
+    }
+
+    // The measurement is fallible, but the restore is not conditional on it succeeding.
+    let measured = measure_edited(work, plan, settings, pristine, position);
+    let restored = restore(work, &pristine_text);
+
+    let (outcome, note, killer) = measured?;
+    restored?;
+
+    settle_one(plan, position, outcome, note, started.elapsed(), killer);
+    events.mutant(&plan.mutants[position]);
+
+    Ok(())
+}
+
+/// Builds and runs the edited tree, returning the verdict the pass should record.
+///
+/// `run_binary_observed` confirms a suspected timeout, stall or memory verdict with a larger budget
+/// before it is recorded. The edit is still installed for that rerun, so the confirmation is about
+/// the same mutant rather than about the unmutated tree.
+fn measure_edited(
+    work: &mut Workspace,
+    plan: &Plan,
+    settings: &Settings<'_>,
+    pristine: &Judged,
+    position: usize,
+) -> Result<(Outcome, Option<String>, Option<Killer>)> {
+    let Some(mutant) = plan.mutants.get(position) else {
+        return Ok((Outcome::NoCoverage, None, None));
+    };
+    let (package, multiplier) = (mutant.package.to_string(), mutant.test_timeout_multiplier);
+
+    // The build and the tests are the two things a const mutant needs that a runtime mutant gets
+    // from the schema's single build.
+    let compiled = super::build::build_test_binaries(work, plan, settings.roots, settings.config.test_lib, settings.limits)?;
+
+    let Some(stdout) = compiled.stdout.as_deref() else {
+        return Err(error!(
+            "the build for a const-context mutant did not finish within its budget\n\n{}",
+            compiled.failure_context
+        ));
+    };
+
+    if !compiled.succeeded {
+        let note = format!(
+            "the const-context mutant did not compile: {}",
+            super::build::first_diagnostic(stdout, &compiled.stderr)
+        );
+
+        return Ok((Outcome::CompileError, Some(note), None));
+    }
+
+    let mut binaries = test_binaries_with_linkage(stdout, &work.root, work.rustc_captures().as_deref());
+    super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config)?;
+    work.arm_test_environment(&binaries, stdout)?;
+    arm_runner(work, &binaries, settings)?;
+
+    // Only binaries `reaches_mutant` admits are run. Without that filter a test in another package
+    // could convict a mutant the run's oracle excludes, which is exactly the case the sweep keeps
+    // out with the same rule.
+    for binary in binaries
+        .iter()
+        .filter(|binary| reaches_mutant(binary, mutant, plan, settings.scope))
+    {
+        let pristine_binary = pristine.binaries.iter().find(|candidate| candidate.path == binary.path);
+
+        // Budget and ceiling come from the binary of the same path in the pristine baseline, which
+        // `calibrate` already derived from what that binary used unmutated. `budget_for` applies the
+        // mutant's own timeout multiplier the way the sweep does, and a `None` budget stays `None`.
+        let attempt = Attempt {
+            active: None,
+            timeout: pristine_binary.and_then(|pristine| pristine.budget_for(multiplier, settings.config.timeout_floor)),
+            stall: pristine.stall,
+            request: MemoryRequest {
+                calibrating: false,
+                meter: settings.memory.measuring(),
+                limit: pristine_binary.and_then(|pristine| pristine.memory),
+            },
+            only: Only::All,
+        };
+
+        match super::verdict::run_binary_observed(work, binary, attempt).verdict {
+            Verdict::Passed => {}
+
+            Verdict::Failed(test) => {
+                let killer = test.map(|test| Killer {
+                    package: package.clone(),
+                    target: binary.killer_target(),
+                    test,
+                });
+
+                return Ok((Outcome::Killed, None, killer));
+            }
+
+            Verdict::TimedOut | Verdict::Stalled(_) => return Ok((Outcome::Timeout, None, None)),
+
+            Verdict::MemoryLimit { peak, limit } => {
+                return Ok((
+                    Outcome::OutOfMemory,
+                    Some(super::sweep::memory_note(&binary.path, peak, limit)),
+                    None,
+                ));
+            }
+
+            // The machinery could not prove containment after this run, so later mutants cannot
+            // safely be launched beside descendants that may still hold the scratch tree. The
+            // ordinary sweep abandons the campaign for the same reason, so this is a run-level error
+            // rather than a verdict: `judge` restores the source before it propagates.
+            Verdict::Unmetered(reason) => return Err(error!("{reason}")),
+
+            // Terminal, never pending: these leave the run sound but this mutant unjudged, which the
+            // pass records rather than reporting unfinished work it is about to finish.
+            verdict @ (Verdict::Unjudged(_) | Verdict::TestEnumerationFailed(_)) => {
+                return Ok((Outcome::NotBuilt, Some(not_judged(&binary.path, &verdict)), None));
+            }
+
+            verdict @ (Verdict::Flaky(_) | Verdict::Unconfirmed(_, _)) => {
+                return Ok((Outcome::Flaky, Some(not_judged(&binary.path, &verdict)), None));
+            }
+        }
+    }
+
+    Ok((Outcome::Survived, None, None))
+}
+
+/// Records why a mutant has no verdict, naming the binary whose run could not be read.
+fn not_judged(path: &Utf8Path, verdict: &Verdict) -> String {
+    format!("the const-context mutant was not judged: the run of `{path}` came back {verdict:?}")
+}
+
+/// Settles every listed position at the same outcome.
+fn settle_all(plan: &mut Plan, positions: &[usize], outcome: Outcome) {
+    for position in positions {
+        settle_one(plan, *position, outcome, None, Duration::ZERO, None);
+    }
+}
+
+/// The pristine bytes of one file, kept so every edit inside it can be undone.
 struct Pristine {
     path: Utf8PathBuf,
     contents: String,
@@ -265,206 +440,6 @@ fn restore(work: &Workspace, pristine: &Pristine) -> Result<()> {
     let _written = work.overwrite_source(&pristine.path, &pristine.contents)?;
 
     Ok(())
-}
-
-/// Applies one const mutant, builds it, runs it, records the verdict, and restores the tree.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the pass carries the plan, the oracle, and the campaign's settled limits explicitly"
-)]
-fn judge_one(
-    work: &mut Workspace,
-    plan: &mut Plan,
-    scope: &TestScope<'_>,
-    pristine_binaries: &[TestBinary],
-    stall: Stall,
-    roots: Option<&[String]>,
-    config: &Config,
-    memory: &MemoryPolicy,
-    limits: BuildLimits,
-    events: &mut impl Events,
-    position: usize,
-) -> Result<()> {
-    let started = Instant::now();
-    let (file, span, replacement) = {
-        let Some(mutant) = plan.mutants.get(position) else {
-            return Ok(());
-        };
-
-        (mutant.file.clone(), mutant.span.clone(), mutant.replacement.clone())
-    };
-
-    let pristine = Pristine::read(work, file.as_ref())?;
-    let edited = splice(&pristine.contents, &span, &replacement)?;
-
-    // A write that fails partway leaves the file truncated, so the restore is what puts the tree
-    // back rather than a cleanup of an edit that was never applied.
-    if let Err(failure) = work.overwrite_source(&pristine.path, &edited) {
-        let _restored = restore(work, &pristine);
-
-        return Err(failure);
-    }
-
-    // The measurement is fallible, but the restore is not conditional on it succeeding.
-    let measured = measure_edited(work, plan, scope, pristine_binaries, stall, roots, config, memory, limits, position);
-    let restored = restore(work, &pristine);
-
-    let (outcome, note, killer) = measured?;
-    restored?;
-
-    settle_one(plan, position, outcome, note, started.elapsed(), killer);
-    events.mutant(&plan.mutants[position]);
-
-    Ok(())
-}
-
-/// Builds and runs the edited tree, returning the verdict the pass should record.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the measurement shares the pass's plan, oracle, and settled limits"
-)]
-fn measure_edited(
-    work: &mut Workspace,
-    plan: &Plan,
-    scope: &TestScope<'_>,
-    pristine_binaries: &[TestBinary],
-    stall: Stall,
-    roots: Option<&[String]>,
-    config: &Config,
-    memory: &MemoryPolicy,
-    limits: BuildLimits,
-    position: usize,
-) -> Result<(Outcome, Option<String>, Option<Killer>)> {
-    let Some(mutant) = plan.mutants.get(position) else {
-        return Ok((Outcome::NoCoverage, None, None));
-    };
-
-    // The build and the tests are the two things a const mutant needs that a runtime mutant gets
-    // from the schema's single build.
-    let compiled = super::build::build_test_binaries(work, plan, roots, config.test_lib, limits)?;
-
-    let Some(stdout) = compiled.stdout.as_deref() else {
-        return Err(error!(
-            "the build for a const-context mutant did not finish within its budget\n\n{}",
-            compiled.failure_context
-        ));
-    };
-
-    if !compiled.succeeded {
-        let note = format!(
-            "the const-context mutant did not compile: {}",
-            super::build::first_diagnostic(stdout, &compiled.stderr)
-        );
-
-        return Ok((Outcome::CompileError, Some(note), None));
-    }
-
-    let mut binaries = test_binaries_with_linkage(stdout, &work.root, work.rustc_captures().as_deref());
-    restrict_scope_binaries(&mut binaries, plan, scope, config)?;
-    work.arm_test_environment(&binaries, stdout)?;
-    arm_runner(work, &binaries, roots, config)?;
-
-    run_binaries(work, plan, scope, &binaries, mutant, pristine_binaries, stall, config, memory)
-}
-
-/// Runs the binaries that reach this mutant against the edited tree until one fails.
-///
-/// Only binaries `reaches_mutant` admits are run. Without that filter a test in another package
-/// could convict a mutant the run's oracle excludes, which is exactly the case the runtime sweep
-/// keeps out with the same rule: a package-local run judges a mutant by its own package's tests, and
-/// a library whose tests live elsewhere is `uncovered` rather than killed from across the workspace.
-///
-/// Budget and ceiling come from the binary of the same path in the pristine baseline, which
-/// `calibrate` already derived from what that binary used unmutated. `budget_for` applies the
-/// mutant's own timeout multiplier the way the sweep does, and a `None` budget stays `None`: a run
-/// with `--no-baseline` asked for no cutoff, and inventing one here would turn an unbounded
-/// configuration into timeouts.
-///
-/// Suspicious outcomes are confirmed through `run_binary_observed`, which reruns a timeout, stall or
-/// memory verdict with a larger budget before believing it. The edit is still installed for that
-/// rerun, so the confirmation is about the same mutant rather than about the unmutated tree.
-#[expect(clippy::too_many_arguments, reason = "the run shares the pass's plan, oracle, and settled limits")]
-fn run_binaries(
-    work: &Workspace,
-    plan: &Plan,
-    scope: &TestScope<'_>,
-    binaries: &[TestBinary],
-    mutant: &crate::model::Mutant,
-    pristine_binaries: &[TestBinary],
-    stall: Stall,
-    config: &Config,
-    memory: &MemoryPolicy,
-) -> Result<(Outcome, Option<String>, Option<Killer>)> {
-    for binary in binaries {
-        if !super::test_binary::reaches_mutant(binary, mutant, plan, scope) {
-            continue;
-        }
-
-        let pristine = pristine_binaries.iter().find(|candidate| candidate.path == binary.path);
-        let attempt = Attempt {
-            active: None,
-            timeout: pristine.and_then(|pristine| pristine.budget_for(mutant.test_timeout_multiplier, config.timeout_floor)),
-            stall,
-            request: request(memory.measuring(), pristine.and_then(|pristine| pristine.memory)),
-            only: Only::All,
-        };
-
-        match super::verdict::run_binary_observed(work, binary, attempt).verdict {
-            Verdict::Passed => {}
-
-            Verdict::Failed(test) => {
-                let killer = test.map(|test| Killer {
-                    package: binary.package.clone(),
-                    target: binary.killer_target(),
-                    test,
-                });
-
-                return Ok((Outcome::Killed, None, killer));
-            }
-
-            Verdict::TimedOut | Verdict::Stalled(_) => return Ok((Outcome::Timeout, None, None)),
-
-            Verdict::MemoryLimit { peak, limit } => {
-                return Ok((
-                    Outcome::OutOfMemory,
-                    Some(super::sweep::memory_note(&binary.path, peak, limit)),
-                    None,
-                ));
-            }
-
-            // The machinery could not prove containment after this run, so later mutants cannot
-            // safely be launched beside descendants that may still hold the scratch tree. The
-            // ordinary sweep abandons the campaign for the same reason, so this is a run-level
-            // error rather than a verdict: `judge_one` restores the source before it propagates.
-            Verdict::Unmetered(reason) => return Err(error!("{reason}")),
-
-            // Terminal, never pending: these leave the run sound but this mutant unjudged, which
-            // the pass records rather than reporting unfinished work it is about to finish.
-            verdict @ (Verdict::Unjudged(_) | Verdict::TestEnumerationFailed(_)) => {
-                return Ok((
-                    Outcome::NotBuilt,
-                    Some(format!(
-                        "the const-context mutant was not judged: the run of `{}` came back {verdict:?}",
-                        binary.path
-                    )),
-                    None,
-                ));
-            }
-
-            verdict @ (Verdict::Flaky(_) | Verdict::Unconfirmed(_, _)) => {
-                return Ok((
-                    Outcome::Flaky,
-                    Some(format!(
-                        "the const-context mutant was not judged: the run of `{}` came back {verdict:?}",
-                        binary.path
-                    )),
-                    None,
-                ));
-            }
-        }
-    }
-
-    Ok((Outcome::Survived, None, None))
 }
 
 /// Splices a replacement into one span, preserving a leading byte-order mark.

@@ -1371,13 +1371,7 @@ fn take_baseline_retaining(
     if !config.baseline {
         events.complete("no baseline was measured");
 
-        return Ok(Baseline {
-            elapsed: Duration::ZERO,
-            wall: Duration::ZERO,
-            quiet: Duration::ZERO,
-            tests: None,
-            peak: None,
-        });
+        return Ok(Baseline::skipped());
     }
 
     let request = baseline_memory_request(memory);
@@ -1469,7 +1463,7 @@ pub(super) fn listing_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
     }
 }
 
-fn baseline_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
+pub(super) fn baseline_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
     MemoryRequest {
         calibrating: true,
         ..listing_memory_request(memory)

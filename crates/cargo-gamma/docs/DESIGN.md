@@ -184,17 +184,22 @@ as direct edits: no ordinal, never instrumented, and never described by the
 guarded schema.
 
 The coordinator settles them in a stage of their own, before the schema build,
-while the scratch tree is still pristine. It first builds the unmutated tree
-and reconstructs the runtime environment for its test binaries, then measures
-the same baseline the ordinary run takes, so the per-binary timeout and memory
-ceiling a const mutant is judged against are the ones the sweep derived and not
-a separate policy. `--test-lib` narrows that build and those binaries the way it
-narrows the run. Then, one at a time and in plan order, it splices the
-replacement into the scratch tree with a single text edit, builds the test
-binaries, runs them, records the verdict, and restores the source before the
-next mutant begins. Only one edit is ever present. A build of the edited tree
-that fails is recorded as a compile error against that mutant; a test that fails
-is a kill. The pass never sets `GAMMA_ACTIVE`, because the edit is the mutation.
+while the scratch tree is still pristine. It builds and arms against the
+pristine-validation scope, not one recomputed from the pending mutants: a member
+that enables a feature of a mutated package decides how that package compiles,
+and dropping it would judge the mutant against a different build than discovery
+and validation agreed on. Nextest is armed for those same roots, so a narrowed
+run inventories exactly the packages it built. It then reconstructs the runtime
+environment for its test binaries and measures the same baseline the ordinary
+run takes, so the per-binary timeout and memory ceiling a const mutant is judged
+against are the ones the sweep derived and not a separate policy. `--test-lib`
+narrows that build and those binaries the way it narrows the run. Then, one at a
+time and in plan order, it splices the replacement into the scratch tree with a
+single text edit, builds the test binaries, runs them, records the verdict, and
+restores the source before the next mutant begins. Only one edit is ever
+present. A build of the edited tree that fails is recorded as a compile error
+against that mutant; a test that fails is a kill. The pass never sets
+`GAMMA_ACTIVE`, because the edit is the mutation.
 
 A const mutant no admitted test binary can reach is `uncovered`, the verdict the
 sweep gives a runtime mutant in the same position, and never a survivor. That
