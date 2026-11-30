@@ -502,6 +502,7 @@ fn filter_reports_with_policy_using(
     let refs = filtered.iter().map(String::as_str).collect::<Vec<_>>();
     // Validate merged checksums before omitting any package's evidence.
     lcov_cov::CoverageReport::from_strs(&refs)?;
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "CoverageReport::from_strs just parsed these identical strings with the same LCOV parser; restoring zero-line sections adds no fallible operation.", tag = "equivalent")]
     let mut reports = source_filter::parse_reports(&refs)?;
     for report in &mut reports {
         report.sections.retain(|key, _| {
@@ -1112,6 +1113,23 @@ mod tests {
         let cause = error_cause::<lcov::report::ParseError>(&error);
         let expected = lcov::Report::from_reader(lcov::Reader::new(input.as_bytes())).unwrap_err();
         assert_eq!(cause.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn policy_filter_propagates_invalid_workspace_and_package_policy() {
+        for workspace_policy in [false, true] {
+            let mut metadata = fixture_metadata();
+            let invalid = json!({"coverage-gate": {"min-lines-percent": "invalid"}});
+            if workspace_policy {
+                metadata.workspace_metadata = invalid;
+            } else {
+                metadata.packages[0].metadata = invalid;
+            }
+            let error = filter_lcov_many_for_target_with_metadata_loader(&[""], None, None, |_| Ok(metadata)).unwrap_err();
+            let cause = error_cause::<crate::error::InvalidThresholdValueError>(&error);
+            assert_eq!(cause.source, if workspace_policy { "workspace" } else { "member" });
+            assert_eq!(cause.min, json!("invalid"));
+        }
     }
 
     #[test]

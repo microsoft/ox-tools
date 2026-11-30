@@ -1652,6 +1652,7 @@ mod tests {
             |_| panic!("failed filtering must never reach gate evaluation"),
         )
         .unwrap_err();
+        assert!(format!("{error:?}").contains("failed to filter LCOV to released Cargo surfaces"));
         let expected = lcov::Report::from_reader(lcov::Reader::new(malformed.as_bytes())).unwrap_err();
         let cause = error
             .find_source::<lcov::report::ParseError>()
