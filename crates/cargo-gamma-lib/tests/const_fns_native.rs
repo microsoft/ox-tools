@@ -542,6 +542,81 @@ fn a_narrowed_run_judges_against_the_scope_the_preflight_validated() {
 
 #[test]
 #[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
+fn a_cross_package_killer_is_recorded_under_the_package_that_ran() {
+    // Under `--test-workspace` a package's test may convict another package's mutant. The persisted
+    // killer has to name the binary that ran, or `TestBinary::matches_killer` can never match it and
+    // the hint is dead on the next run. The mutant lives in `a`; only `b`'s test observes it.
+    let directory = private_system_tempdir("gamma-const-cross-killer-");
+    write_project(
+        directory.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n"),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "a/src/lib.rs",
+                "pub const fn fits(len: usize, cap: usize) -> bool { len > 0 && len <= cap }\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+            ),
+            (
+                "b/src/lib.rs",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn only_b_kills_it() { assert!(!a::fits(9, 4)); }\n}\n",
+            ),
+        ],
+    );
+
+    let (code, host, _report) = invoke(
+        &directory,
+        &["--workspace", "--test-workspace", "--mutators", "logical.and_to_or", "--const-fns"],
+    );
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(
+        recorded_killer_package(&directory).as_deref(),
+        Some("b"),
+        "the persisted killer must name the package whose binary ran, not the mutant's"
+    );
+}
+
+/// The killer package recorded for the only mutant in a finished run's persisted record.
+///
+/// The report lists test names, not the binary that ran them, so the persisted record is the only
+/// place the identity is observable. That identity has to name the package that ran the test, or
+/// `TestBinary::matches_killer` can never match it on the next run.
+fn recorded_killer_package(directory: &tempfile::TempDir) -> Option<String> {
+    let root = camino::Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("the fixture path is UTF-8");
+
+    // The harness pins the cache home to `<root>/target/g`, and the campaign state hangs below it.
+    // Walk that tree rather than guessing one directory level.
+    let mut records = Vec::new();
+    let mut pending = vec![root.join("target/g")];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(next.as_std_path()).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(camino::Utf8PathBuf::from_path_buf(path).expect("cache paths are UTF-8"));
+            } else if path.file_name().is_some_and(|name| name == "last-gamma-run.json") {
+                records.push(path);
+            }
+        }
+    }
+
+    records.into_iter().find_map(|record| {
+        let text = std::fs::read_to_string(record).ok()?;
+        let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+
+        record.get("files")?.as_array()?.iter().find_map(|file| {
+            file.get("mutants")?
+                .as_array()?
+                .iter()
+                .find_map(|mutant| Some(mutant.get("killer")?.get("package")?.as_str()?.to_owned()))
+        })
+    })
+}
+#[test]
+#[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
 fn a_const_mutant_the_oracle_cannot_reach_is_uncovered() {
     // The pass must reach the same conclusion about an unreachable mutant that the runtime sweep
     // does. A survivor would say the suite ran the code and missed the change, which is false: no

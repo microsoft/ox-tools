@@ -320,7 +320,7 @@ fn measure_edited(
     let Some(mutant) = plan.mutants.get(position) else {
         return Ok((Outcome::NoCoverage, None, None));
     };
-    let (package, multiplier) = (mutant.package.to_string(), mutant.test_timeout_multiplier);
+    let multiplier = mutant.test_timeout_multiplier;
 
     // The build and the tests are the two things a const mutant needs that a runtime mutant gets
     // from the schema's single build.
@@ -350,6 +350,11 @@ fn measure_edited(
     // Only binaries `reaches_mutant` admits are run. Without that filter a test in another package
     // could convict a mutant the run's oracle excludes, which is exactly the case the sweep keeps
     // out with the same rule.
+    //
+    // An enumeration failure needs no special case here. `arm_runner` above already had nextest list
+    // this binary against the edited tree, and `Harness::prepare` fails when it cannot, so a listing
+    // that would have come back `Unmetered` from the verdict machinery has already stopped the pass
+    // with nextest's own diagnosis. What remains here is a run whose enumeration succeeded.
     for binary in binaries
         .iter()
         .filter(|binary| reaches_mutant(binary, mutant, plan, settings.scope))
@@ -375,8 +380,12 @@ fn measure_edited(
             Verdict::Passed => {}
 
             Verdict::Failed(test) => {
+                // The killer is the binary that failed, not the package owning the mutant. Under
+                // `--test-workspace` or a cross-package `--test-package`, another package's test can
+                // convict a mutant here, and a persisted identity naming the mutant's package would
+                // never match the binary that actually ran.
                 let killer = test.map(|test| Killer {
-                    package: package.clone(),
+                    package: binary.package.clone(),
                     target: binary.killer_target(),
                     test,
                 });
