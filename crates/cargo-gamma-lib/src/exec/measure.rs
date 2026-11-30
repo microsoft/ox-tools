@@ -711,9 +711,17 @@ fn measure_with_locks(
     let anything_live = instrument_compiler_population(survey, selection, &mut plan, &work, events, &mut converger, exclusions)?;
     let mut stuck = Vec::new();
 
+    // The const pass compiles the same scope the preflight validated: the roots frozen before the
+    // pristine check, which keep feature unification stable across packages that are not being
+    // mutated. Recomputing them from the pending population would drop a member whose feature
+    // selection decides how a mutated package compiles, and the const binaries would then describe
+    // a different build than the one discovery and validation agreed on. `None` means the frozen
+    // scope was the whole workspace, and the const pass builds that too.
+    let frozen_roots = converger.fixed_roots.clone().filter(|roots| !roots.is_empty());
+
     // Computed once and reused: the const pass and the schema build must name the same packages,
     // because a feature selection that differs between them produces binaries that cannot be
-    // compared.
+    // compared. Only the sweep's own narrowing uses it; the const pass keeps the frozen roots.
     let select = build_packages(&plan, &scope);
 
     // Const-context mutants cannot share the schema's single guarded build, so they are settled in
@@ -724,7 +732,16 @@ fn measure_with_locks(
         .iter()
         .any(|mutant| mutant.shape == Shape::Const && mutant.outcome == Outcome::Pending);
     if const_pending {
-        const_fns::run(&mut work, &mut plan, &scope, config, &memory, config.build, events)?;
+        const_fns::run(
+            &mut work,
+            &mut plan,
+            &scope,
+            frozen_roots.as_deref(),
+            config,
+            &memory,
+            config.build,
+            events,
+        )?;
     }
 
     reorder_plan(&mut plan, &mut converger);

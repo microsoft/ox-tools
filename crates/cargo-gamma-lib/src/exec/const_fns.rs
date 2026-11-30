@@ -46,6 +46,7 @@ pub(super) fn run(
     work: &mut Workspace,
     plan: &mut Plan,
     scope: &TestScope<'_>,
+    roots: Option<&[String]>,
     config: &Config,
     memory: &MemoryPolicy,
     limits: BuildLimits,
@@ -63,12 +64,10 @@ pub(super) fn run(
         return Ok(());
     }
 
-    let select = const_build_packages(plan, scope);
-
     // The unmutated tree the pass measures each edit against. A suite that is already red cannot
     // distinguish a mutant it caught from a mutant it would have caught anyway, so this runs
     // before a single edit and stops the pass if it fails.
-    let mut pristine = const_binaries(work, plan, scope, config, &select, limits)?;
+    let mut pristine = const_binaries(work, plan, scope, roots, config, limits)?;
 
     // Without a binary there is nothing to arm, admit, or measure, and every const mutant is
     // unreachable. Settle them that way rather than running a baseline over an empty set.
@@ -85,7 +84,7 @@ pub(super) fn run(
     // binary with a `#[gamma::resource(...)]` marker must be admitted under the same capacity the
     // runtime sweep would enforce; doing either later would judge the const population by
     // different rules than the mutants beside it.
-    arm_runner(work, &pristine, config)?;
+    arm_runner(work, &pristine, roots, config)?;
     install_resources(work, &pristine, config, memory)?;
 
     let baseline = observe_baseline(work, &mut pristine, config, memory)?;
@@ -108,18 +107,21 @@ pub(super) fn run(
             continue;
         }
 
-        judge_one(
-            work, plan, scope, &pristine, stall, config, memory, limits, events, position, &select,
-        )?;
+        judge_one(work, plan, scope, &pristine, stall, roots, config, memory, limits, events, position)?;
     }
 
     Ok(())
 }
 
 /// Arms the runner the run selected, so the const binaries are launched the way the sweep would.
-fn arm_runner(work: &mut Workspace, binaries: &[TestBinary], config: &Config) -> Result<()> {
+///
+/// `roots` is the frozen preflight scope, in the plan's unambiguous package spec form. Nextest
+/// selects packages with `--package`, and `None` there means `--workspace`; passing the actual roots
+/// keeps a `-p a` run from inventorying unrelated members and from producing a binary nextest does
+/// not know.
+fn arm_runner(work: &mut Workspace, binaries: &[TestBinary], roots: Option<&[String]>, config: &Config) -> Result<()> {
     if config.nextest {
-        work.arm_nextest(binaries, None, config.test_lib)?;
+        work.arm_nextest(binaries, roots, config.test_lib)?;
     }
 
     Ok(())
@@ -179,22 +181,6 @@ fn observe_baseline(
     Ok(measured)
 }
 
-/// The packages this pass builds test binaries for.
-///
-/// [`build_packages`] is the right rule but names only packages holding a live ordinal, and a const
-/// mutant never gets one. A package whose only mutants are const-context ones would then be dropped
-/// from the build, and its tests are exactly the oracle the pass needs.
-fn const_build_packages(plan: &Plan, scope: &TestScope<'_>) -> Option<Vec<String>> {
-    let mutated: crate::HashSet<&str> = plan
-        .mutants
-        .iter()
-        .filter(|mutant| (mutant.ordinal > 0 || mutant.shape == Shape::Const) && mutant.outcome == Outcome::Pending)
-        .map(|mutant| &*mutant.package)
-        .collect();
-
-    reaching_packages(&plan.reach, &mutated, scope)
-}
-
 /// The memory request one const run is held to for a binary whose ceiling and metering the pass
 /// derived from the same pristine baseline the sweep uses.
 ///
@@ -215,11 +201,11 @@ fn const_binaries(
     work: &mut Workspace,
     plan: &Plan,
     scope: &TestScope<'_>,
+    roots: Option<&[String]>,
     config: &Config,
-    select: &Option<Vec<String>>,
     limits: BuildLimits,
 ) -> Result<Vec<TestBinary>> {
-    let compiled = super::build::build_test_binaries(work, plan, select.as_deref(), config.test_lib, limits)?;
+    let compiled = super::build::build_test_binaries(work, plan, roots, config.test_lib, limits)?;
 
     let Some(stdout) = compiled.stdout.as_deref() else {
         return Err(error!(
@@ -292,12 +278,12 @@ fn judge_one(
     scope: &TestScope<'_>,
     pristine_binaries: &[TestBinary],
     stall: Stall,
+    roots: Option<&[String]>,
     config: &Config,
     memory: &MemoryPolicy,
     limits: BuildLimits,
     events: &mut impl Events,
     position: usize,
-    select: &Option<Vec<String>>,
 ) -> Result<()> {
     let started = Instant::now();
     let (file, span, replacement) = {
@@ -320,18 +306,7 @@ fn judge_one(
     }
 
     // The measurement is fallible, but the restore is not conditional on it succeeding.
-    let measured = measure_edited(
-        work,
-        plan,
-        scope,
-        pristine_binaries,
-        stall,
-        config,
-        memory,
-        limits,
-        select,
-        position,
-    );
+    let measured = measure_edited(work, plan, scope, pristine_binaries, stall, roots, config, memory, limits, position);
     let restored = restore(work, &pristine);
 
     let (outcome, note, killer) = measured?;
@@ -354,10 +329,10 @@ fn measure_edited(
     scope: &TestScope<'_>,
     pristine_binaries: &[TestBinary],
     stall: Stall,
+    roots: Option<&[String]>,
     config: &Config,
     memory: &MemoryPolicy,
     limits: BuildLimits,
-    select: &Option<Vec<String>>,
     position: usize,
 ) -> Result<(Outcome, Option<String>, Option<Killer>)> {
     let Some(mutant) = plan.mutants.get(position) else {
@@ -366,7 +341,7 @@ fn measure_edited(
 
     // The build and the tests are the two things a const mutant needs that a runtime mutant gets
     // from the schema's single build.
-    let compiled = super::build::build_test_binaries(work, plan, select.as_deref(), config.test_lib, limits)?;
+    let compiled = super::build::build_test_binaries(work, plan, roots, config.test_lib, limits)?;
 
     let Some(stdout) = compiled.stdout.as_deref() else {
         return Err(error!(
@@ -387,7 +362,7 @@ fn measure_edited(
     let mut binaries = test_binaries_with_linkage(stdout, &work.root, work.rustc_captures().as_deref());
     restrict_scope_binaries(&mut binaries, plan, scope, config)?;
     work.arm_test_environment(&binaries, stdout)?;
-    arm_runner(work, &binaries, config)?;
+    arm_runner(work, &binaries, roots, config)?;
 
     run_binaries(work, plan, scope, &binaries, mutant, pristine_binaries, stall, config, memory)
 }

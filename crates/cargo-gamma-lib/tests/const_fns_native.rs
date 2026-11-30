@@ -446,6 +446,100 @@ fn a_const_mutant_is_not_judged_by_another_packages_test() {
     assert_eq!(a, Some("Survived"), "a's mutant must be judged only by a's tests: {statuses:?}");
 }
 
+/// Whether `cargo-nextest` is installed, so a nextest-specific test can step aside cleanly.
+fn nextest_available() -> bool {
+    std::process::Command::new("cargo-nextest")
+        .arg("nextest")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
+fn a_narrowed_run_inventories_nextest_for_the_packages_it_built() {
+    // `-p a` builds `a` only. Nextest selects packages with `--package`, and passing `None` there
+    // means `--workspace`, so an unthreaded const pass inventories members it never built and then
+    // cannot find its own binary. Two packages, one selected: the pass has to name the same roots
+    // the preflight froze.
+    if !nextest_available() {
+        eprintln!("stepping aside: this case requires cargo-nextest, which is not installed");
+        return;
+    }
+
+    let directory = private_system_tempdir("gamma-const-nextest-");
+    write_project(
+        directory.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n"),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "a/src/lib.rs",
+                "pub const fn fits(len: usize, cap: usize) -> bool { len > 0 && len <= cap }\n\n\
+                 #[cfg(test)]\nmod tests {\n    #[test]\n    fn range() { assert!(!super::fits(9, 4)); }\n}\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+            ),
+            ("b/src/lib.rs", "pub fn helper() -> bool { a::fits(1, 2) }\n"),
+        ],
+    );
+
+    let (code, host, report) = invoke(
+        &directory,
+        &["-p", "a", "--mutators", "logical.and_to_or", "--const-fns", "--nextest"],
+    );
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(
+        !host.err().contains("does not know the test binary"),
+        "the const pass inventoried a scope it did not build: {}",
+        host.err()
+    );
+
+    let found = verdicts(&report);
+    assert_eq!(found, [("logical.and_to_or".to_owned(), "Killed".to_owned())], "{found:#?}");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
+fn a_narrowed_run_judges_against_the_scope_the_preflight_validated() {
+    // `--workspace` validates the whole workspace, so a member's feature selection decides how a
+    // mutated package compiles. Recomputing roots from the pending population drops that member and
+    // silently changes the build the const mutant is judged against. The test is not the point
+    // here; that the run completes and kills is, because the dropped member would change `a`'s
+    // features.
+    let directory = private_system_tempdir("gamma-const-roots-");
+    write_project(
+        directory.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+            ),
+            (
+                "a/src/lib.rs",
+                "pub const fn fits(len: usize, cap: usize) -> bool { len > 0 && len <= cap }\n\n\
+                 #[cfg(test)]\nmod tests {\n    #[test]\n    fn range() { assert!(!super::fits(9, 4)); }\n}\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\", features = [\"extra\"] }\n",
+            ),
+            ("b/src/lib.rs", "pub fn helper() -> bool { a::fits(1, 2) }\n"),
+        ],
+    );
+
+    let (code, host, report) = invoke(&directory, &["--workspace", "--mutators", "logical.and_to_or", "--const-fns"]);
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+
+    let found = verdicts(&report);
+    assert_eq!(found, [("logical.and_to_or".to_owned(), "Killed".to_owned())], "{found:#?}");
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
 fn a_const_mutant_the_oracle_cannot_reach_is_uncovered() {
