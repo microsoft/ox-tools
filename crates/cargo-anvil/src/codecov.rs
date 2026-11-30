@@ -158,7 +158,7 @@ pub(crate) fn default_policy(upload_count: usize) -> String {
     )
 }
 
-/// Adds or replaces one scalar field in an unshared block mapping.
+/// Adds or replaces one plain field in a block mapping.
 fn set_scalar_field(text: &str, mapping: &Node, field: &'static str, scalar: &str, edits: &mut Vec<Edit>) -> Result<(), AppError> {
     let fields = mapping.fields()?;
     let Some((key, value)) = fields.get(field) else {
@@ -254,7 +254,7 @@ struct Edit {
 /// YAML shape retained after parser event collection.
 #[derive(Debug, PartialEq, Eq)]
 enum Kind {
-    /// A scalar's parser-normalized value.
+    /// A value normalized by the YAML parser.
     Scalar(String),
     /// A YAML sequence.
     Sequence,
@@ -325,7 +325,7 @@ impl Node {
         Ok(())
     }
 
-    /// Returns the last semantic token while excluding dedent whitespace.
+    /// Returns the last semantic byte offset without following whitespace.
     fn content_end(&self) -> usize {
         self.children.last().map_or(self.end, Self::content_end)
     }
