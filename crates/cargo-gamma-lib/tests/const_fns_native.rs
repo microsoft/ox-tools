@@ -384,6 +384,70 @@ fn unreachable_fixture() -> tempfile::TempDir {
 
 #[test]
 #[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
+fn a_const_mutant_is_not_judged_by_another_packages_test() {
+    // Two packages, each with a const mutant, and a test in `b` that would catch `a`'s. Under the
+    // default package-local oracle, `b`'s tests must not convict `a`'s mutant; the runtime sweep
+    // keeps them out with `reaches_mutant`, and the const pass has to use the same rule. Without
+    // it, `b`'s test kills a mutant the run never admitted, which reads as a stronger suite than
+    // the run actually observed.
+    let directory = private_system_tempdir("gamma-const-cross-package-");
+    write_project(
+        directory.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n"),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                // a's own test uses the one input where `len > 0 && len <= cap` and
+                // `len > 0 || len <= cap` agree, so it cannot observe the mutation.
+                "a/src/lib.rs",
+                "pub const fn fits(len: usize, cap: usize) -> bool { len > 0 && len <= cap }\n\n\
+                 #[cfg(test)]\nmod tests {\n    #[test]\n    fn neither_observes_the_operator() { assert!(super::fits(2, 5)); }\n}\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+            ),
+            (
+                // b's test would kill a's mutant if b were allowed to judge it.
+                "b/src/lib.rs",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn would_catch_a() { assert!(!a::fits(9, 4)); }\n}\n",
+            ),
+        ],
+    );
+
+    let (code, host, report) = invoke(&directory, &["--workspace", "--mutators", "logical.and_to_or", "--const-fns"]);
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+
+    let files = report
+        .get("files")
+        .and_then(|files| files.as_object())
+        .expect("the report holds files");
+    let statuses: Vec<(&str, &str)> = files
+        .iter()
+        .filter_map(|(path, file)| {
+            file.get("mutants")
+                .and_then(|mutants| mutants.as_array())
+                .map(|mutants| (path.as_str(), mutants))
+        })
+        .flat_map(|(path, mutants)| {
+            mutants
+                .iter()
+                .filter_map(move |mutant| Some((path, mutant.get("status").and_then(|status| status.as_str())?)))
+        })
+        .collect();
+
+    // `a` survives because its own test cannot observe the `&&`. If `b`'s test judged it, this
+    // would read `Killed`, which is what a missing per-mutant reach filter produces.
+    let a = statuses
+        .iter()
+        .find(|(path, _status)| path.starts_with("a/"))
+        .map(|(_path, status)| *status);
+    assert_eq!(a, Some("Survived"), "a's mutant must be judged only by a's tests: {statuses:?}");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires a provisioned Cargo and rustc")]
 fn a_const_mutant_the_oracle_cannot_reach_is_uncovered() {
     // The pass must reach the same conclusion about an unreachable mutant that the runtime sweep
     // does. A survivor would say the suite ran the code and missed the change, which is false: no

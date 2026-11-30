@@ -409,7 +409,6 @@ impl Config {
         args.measure.test_lib = args.measure.test_lib || self.test_lib.unwrap_or(false);
         args.measure.test_workspace = args.measure.test_workspace || self.test_workspace.unwrap_or(false);
         args.measure.whole_test_binaries = args.measure.whole_test_binaries || self.whole_test_binaries.unwrap_or(false);
-        args.select.const_fns = args.select.const_fns || self.const_fns.unwrap_or(false);
         args.measure.include_tests.extend(self.include_tests.iter().cloned());
         args.measure.exclude_tests.extend(self.exclude_tests.iter().cloned());
         args.no_baseline = args.no_baseline || self.no_baseline.unwrap_or(false);
@@ -479,6 +478,12 @@ impl Config {
         select.features.features.extend(self.features.iter().cloned());
         select.features.all_features = select.features.all_features || self.all_features.unwrap_or(false);
         select.features.no_default_features = select.features.no_default_features || self.no_default_features.unwrap_or(false);
+
+        // Merged here rather than only in `apply`, so every command that discovers a population
+        // sees the same setting. `list` and `unsuppress` call this directly and never run `apply`,
+        // and a `list mutants` that disagrees with the `run` beside it would under-report the
+        // population that run tests.
+        select.const_fns = select.const_fns || self.const_fns.unwrap_or(false);
 
         // Merged one field at a time on purpose, so that a count in the file and an index on the
         // command line make a whole shard between them — the split every CI matrix wants, since
@@ -1188,6 +1193,33 @@ mod tests {
         args.select.const_fns = false;
 
         assert!(!args.select.selection().expect("the default selector list parses").const_fns());
+    }
+
+    #[test]
+    fn apply_selection_merges_const_fns_so_discovery_commands_see_it() {
+        // `list` and `unsuppress` call `apply_selection` directly and never run `apply`, so a
+        // `const-fns = true` file has to reach them through this function. Otherwise the listing
+        // under-reports the population the `run` beside it tests, which reads as a run finding
+        // mutants its own list did not show.
+        let config = Config::parse("const-fns = true\n").expect("parses");
+
+        let mut select = SelectArgs::default();
+        config
+            .apply_selection(&mut select)
+            .expect("the merged settings do not contradict one another");
+        assert!(select.const_fns, "a discovery command must see the configured opt-in");
+        assert!(select.selection().expect("the default selector list parses").const_fns());
+
+        // A command-line flag is the more specific statement and still wins over a false file key.
+        let config = Config::parse("const-fns = false\n").expect("parses");
+        let mut select = SelectArgs {
+            const_fns: true,
+            ..SelectArgs::default()
+        };
+        config
+            .apply_selection(&mut select)
+            .expect("the merged settings do not contradict one another");
+        assert!(select.const_fns);
     }
 
     #[test]

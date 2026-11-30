@@ -732,7 +732,7 @@ pub(super) fn reaches(binary: &TestBinary, package: &str, plan: &Plan, scope: &T
 }
 
 /// Applies exact source linkage after the package-level admission rule has admitted a binary.
-fn reaches_mutant(binary: &TestBinary, mutant: &Mutant, plan: &Plan, scope: &TestScope<'_>) -> bool {
+pub(super) fn reaches_mutant(binary: &TestBinary, mutant: &Mutant, plan: &Plan, scope: &TestScope<'_>) -> bool {
     reaches(binary, &mutant.package, plan, scope)
         && binary
             .linked_sources

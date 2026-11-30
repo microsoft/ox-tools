@@ -1444,7 +1444,7 @@ fn settle_memory_control(config: &Config, support: Result<(), String>) -> Result
     Ok((policy, None))
 }
 
-fn listing_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
+pub(super) fn listing_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
     MemoryRequest {
         calibrating: false,
         meter: memory.measuring(),
