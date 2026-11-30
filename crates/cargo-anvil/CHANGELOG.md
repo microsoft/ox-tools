@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.29.6] - 2026-11-30
+## [0.29.7] - 2026-11-30
 
 - ⚡ Performance
 
@@ -14,6 +14,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
   - cargo-anvil: regenerate split deny check artifacts
   - cargo-anvil: release 0.28.0 and regenerate scheduled deny routing
 
@@ -24,6 +25,7 @@
 
 - 🧩 Miscellaneous
 
+  - Merge main and preserve deny split with coverage-gate 0.7.6
   - Merge main and preserve deny split with workspace-wide checks
   - Merge main and preserve deny split with test-feature checks
   - Merge main and preserve deny split with gamma 0.8.0
@@ -32,6 +34,21 @@
   - Merge main and preserve deny split with disk diagnostics
   - Merge main and preserve cargo-deny advisory split
   - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
+## [0.29.3] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: reconcile catalog release with main
+  - cargo-anvil: remove non-container PowerShell dependency
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 🧩 Miscellaneous
+
+  - Merge main and reconcile cargo-anvil 0.29.2 release metadata
 
 ## [0.29.2] - 2026-11-27
 
