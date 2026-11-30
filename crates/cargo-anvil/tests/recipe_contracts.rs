@@ -421,7 +421,7 @@ fn generated_root_imports_only_the_hub() {
     let generated = generated();
     let root = std::fs::read_to_string(generated.temp.path().join("Justfile")).unwrap();
     assert!(root.contains("import '.anvil/anvil.just'"));
-    assert_eq!(root.matches("set unstable").count(), 1);
+    assert!(!root.contains("set unstable"));
     assert!(!root.contains("checks.just"));
     assert!(!root.contains("setup.just"));
     assert!(!root.contains("container.just"));

@@ -41,7 +41,7 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
         rustup toolchain install "${setup_toolchain}" --profile minimal \
         && rustup default "${setup_toolchain}"; \
     fi \
-    && printf "set unstable\nimport '.anvil/anvil.just'\n" > Justfile \
+    && printf "import '.anvil/anvil.just'\n" > Justfile \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
         ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
     && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \

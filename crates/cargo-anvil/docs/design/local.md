@@ -106,12 +106,9 @@ supplied prebuilt executable path. The generated container uses the latter for
 its pinned binary, and setup invokes that exact path rather than relying on
 Cargo subcommand discovery through `PATH`.
 
-Generated recipes do not enable Just's unstable list mode. Variadic container
-commands retain their whitespace-delimited string contract, so an existing root
-Justfile does not need to add the unstable setting manually: the managed import
-region supplies it only when the repository has not already declared it in the
-root file or another file imported into the same scope. Settings in `mod`
-submodules do not apply to the root scope.
+Generated recipes use no unstable Just features. Variadic container commands
+retain their whitespace-delimited string contract, and repositories do not need
+to enable unstable mode for the generated import.
 Container images compile Cargo tools with current stable Rust, while repository
 components and checks continue to use the selected workspace toolchain. The
 MSRV group still installs and tests the declared minimum separately.
