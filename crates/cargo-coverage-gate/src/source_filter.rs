@@ -2020,7 +2020,7 @@ mod tests {
                 "homepage": null,
                 "documentation": null,
                 "edition": "2024",
-                "metadata": {"coverage-gate": {"min-lines-percent": 0}},
+                "metadata": {"coverage-gate": {"min-lines-percent": 100}},
                 "links": null,
                 "publish": null,
                 "default_run": null,
@@ -4527,6 +4527,11 @@ mod tests {
             indexed.released_path.as_deref(),
             Some(root.join("member/src/included-test.rs").as_path())
         );
+        let input = lcov_section(&root.join("member/src/included-test.rs"), &[(4, 0)]);
+        let filtered =
+            crate::workspace::metadata_loader_test_seam::with_loader(move |_| Ok(metadata.clone()), || crate::filter_lcov(&input, None))
+                .expect("released source remains published under the source-index fixture policy");
+        assert_eq!(parse_lcov(&filtered), parse_lcov(&input));
     }
 
     #[test]
