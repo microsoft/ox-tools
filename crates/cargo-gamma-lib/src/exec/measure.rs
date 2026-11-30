@@ -920,7 +920,7 @@ fn begin_baseline(events: &mut impl Events) {
 }
 
 fn restrict_binaries(binaries: &mut Vec<TestBinary>, plan: &Plan, scope: &TestScope<'_>, config: &Config) -> Result<usize> {
-    restrict_scope_binaries(binaries, plan, scope, config)
+    restrict_scope_binaries(binaries, plan, scope, config, true)
 }
 
 /// Keeps the test binaries this run's oracle admits, and reports how many name filters dropped.
@@ -928,11 +928,19 @@ fn restrict_binaries(binaries: &mut Vec<TestBinary>, plan: &Plan, scope: &TestSc
 /// Shared with the const-context pass, which builds its own binaries and has to admit exactly the
 /// set the sweep would: a const mutant judged by a binary the oracle excluded would be a verdict
 /// from outside the run's stated scope.
+///
+/// `require_any` asks whether an empty result is a fault. The sweep treats it as one: a
+/// `--test-lib` run that retained no harness was misconfigured before any mutant was considered. The
+/// const pass asks the narrower question, whether a harness can reach the mutants it carries, and
+/// answers "none" with `uncovered` rather than an error. A package can hold a green library harness
+/// while its const mutants live only in a binary target, and that is an unreachable population, not a
+/// broken invocation.
 pub(super) fn restrict_scope_binaries(
     binaries: &mut Vec<TestBinary>,
     plan: &Plan,
     scope: &TestScope<'_>,
     config: &Config,
+    require_any: bool,
 ) -> Result<usize> {
     // A const-context mutant carries no ordinal, because it never enters the guarded schema, but
     // its package's tests are still the only oracle that can convict it. Leaving it out would drop
@@ -947,7 +955,7 @@ pub(super) fn restrict_scope_binaries(
         scope.admits(&binary.package) && (!scope.package_local || mutated.iter().any(|package| reaches(binary, package, plan, scope)))
     });
 
-    if config.test_lib && binaries.is_empty() {
+    if require_any && config.test_lib && binaries.is_empty() {
         return Err(error!(
             "`--test-lib` selected no runnable library unit-test harness; ensure a selected package \
              has a library target with `test = true`"
@@ -958,7 +966,7 @@ pub(super) fn restrict_scope_binaries(
     let present = binaries.len();
     restrict(binaries, &config.include_tests, &config.exclude_tests);
     let filtered = present.saturating_sub(binaries.len());
-    if binaries.is_empty() && present > 0 {
+    if require_any && binaries.is_empty() && present > 0 {
         return Err(error!("`--include-test` and `--exclude-test` left no test target to decide a verdict").usage());
     }
     Ok(filtered)
@@ -2255,6 +2263,33 @@ mod tests {
             .expect("post-convergence preparation errors must retain their discovered population");
         assert_eq!(plan.mutants.len(), 1);
         assert!(failed.session.is_none());
+    }
+
+    #[test]
+    fn the_const_pass_keeps_an_empty_scope_instead_of_failing_the_invocation() {
+        // A package can hold a green library harness while its const mutants live only in a binary
+        // target; `--test-lib` legitimately admits no binary for them. That is an unreachable
+        // population the const pass reports as `uncovered`, not a misconfigured invocation the way
+        // an empty library oracle is for the sweep, so the same filter is asked not to demand one.
+        let (_directory, survey, _selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let plan = survey.skeleton();
+        let scope = TestScope {
+            packages: &[],
+            package_local: true,
+            whole_workspace: false,
+        };
+        let mut binaries = Vec::new();
+
+        let filtered = restrict_scope_binaries(&mut binaries, &plan, &scope, &config, false)
+            .expect("the const pass must not turn an unreachable population into a usage error");
+        assert_eq!(filtered, 0);
+        assert!(binaries.is_empty());
+
+        // The sweep's own rule is unchanged: the same call over a library-only run still refuses,
+        // because there a missing harness means the run was configured wrongly.
+        let error = restrict_scope_binaries(&mut binaries, &plan, &scope, &config, true)
+            .expect_err("a library-only sweep still rejects an empty oracle");
+        assert!(error.is_usage(), "{error}");
     }
 
     #[test]

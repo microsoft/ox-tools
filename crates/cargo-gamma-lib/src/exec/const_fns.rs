@@ -201,7 +201,7 @@ fn build_binaries(work: &mut Workspace, plan: &Plan, settings: &Settings<'_>) ->
     super::test_binary::retain_linked_to_population(&mut binaries, plan, |mutant| {
         mutant.shape == Shape::Const && mutant.outcome == Outcome::Pending
     });
-    super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config)?;
+    super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config, false)?;
     work.arm_test_environment(&binaries, stdout)?;
 
     Ok(binaries)
@@ -343,7 +343,7 @@ fn measure_edited(
     }
 
     let mut binaries = test_binaries_with_linkage(stdout, &work.root, work.rustc_captures().as_deref());
-    super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config)?;
+    super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config, true)?;
     work.arm_test_environment(&binaries, stdout)?;
     arm_runner(work, &binaries, settings)?;
 
