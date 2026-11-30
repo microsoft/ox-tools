@@ -425,6 +425,7 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 | `-D`, `--in-diff` | `<PATH>` | Only mutate lines added or changed by this unified diff, or `-` for standard input. |
 | `-p`, `--package` | `<NAME>` | Only mutate these packages. Defaults to Cargo's package selection for the current directory. |
 | `--workspace` |  | Mutate every package in the workspace. |
+| `--const-fns` |  | Also mutate `const fn` bodies, as direct edits that each need their own build. |
 | `--error` | `<EXPR>` | Additional values for `fn_value.err_with`, which replaces a function body with `Err(...)`. |
 | `--only-survivors` |  | Run only mutants that genuinely survived in the previous cargo-gamma report. |
 | `--mutant` | `<ID>` | Run exactly this current mutant ID; repeat to select more than one. |
@@ -537,6 +538,7 @@ cargo gamma list mutants [OPTIONS]
 | `-D`, `--in-diff` | `<PATH>` | Only mutate lines added or changed by this unified diff, or `-` for standard input. |
 | `-p`, `--package` | `<NAME>` | Only mutate these packages. Defaults to Cargo's package selection for the current directory. |
 | `--workspace` |  | Mutate every package in the workspace. |
+| `--const-fns` |  | Also mutate `const fn` bodies, as direct edits that each need their own build. |
 | `--error` | `<EXPR>` | Additional values for `fn_value.err_with`, which replaces a function body with `Err(...)`. |
 
 **Cargo features**
@@ -583,6 +585,7 @@ cargo gamma list files [OPTIONS]
 | `-D`, `--in-diff` | `<PATH>` | Only mutate lines added or changed by this unified diff, or `-` for standard input. |
 | `-p`, `--package` | `<NAME>` | Only mutate these packages. Defaults to Cargo's package selection for the current directory. |
 | `--workspace` |  | Mutate every package in the workspace. |
+| `--const-fns` |  | Also mutate `const fn` bodies, as direct edits that each need their own build. |
 | `--error` | `<EXPR>` | Additional values for `fn_value.err_with`, which replaces a function body with `Err(...)`. |
 
 **Cargo features**
@@ -750,6 +753,7 @@ cargo gamma unsuppress [OPTIONS]
 | `-D`, `--in-diff` | `<PATH>` | Only mutate lines added or changed by this unified diff, or `-` for standard input. |
 | `-p`, `--package` | `<NAME>` | Only mutate these packages. Defaults to Cargo's package selection for the current directory. |
 | `--workspace` |  | Mutate every package in the workspace. |
+| `--const-fns` |  | Also mutate `const fn` bodies, as direct edits that each need their own build. |
 | `--error` | `<EXPR>` | Additional values for `fn_value.err_with`, which replaces a function body with `Err(...)`. |
 
 **Cargo features**

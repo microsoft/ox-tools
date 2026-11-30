@@ -16,6 +16,7 @@ mod baseline;
 mod build;
 mod cargo_options;
 mod config;
+mod const_fns;
 mod copy;
 mod events;
 #[cfg(test)]

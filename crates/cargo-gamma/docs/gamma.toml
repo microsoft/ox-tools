@@ -175,6 +175,14 @@
 #
 # whole-test-binaries = false
 
+# Also mutate `const fn` bodies, as direct edits that each need their own build.
+#
+# A const context cannot hold the runtime guard every other mutant is wrapped in, so each of these
+# is spliced into the scratch tree alone, built, and run. Only `logical.and_to_or` and
+# `fn_value.none` are applied this way.
+#
+# const-fns = false
+
 # Test target name globs that may decide a verdict. Empty means all of them.
 #
 # include-tests = ["unit_*"]

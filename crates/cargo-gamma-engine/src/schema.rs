@@ -338,6 +338,16 @@ pub fn instrument(text: &str, mutants: &[AssignedMutant<'_>]) -> Result<String> 
 ///
 /// Returns an error if two mutants have spans that overlap without nesting.
 pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Result<(String, HashMap<u32, Guard>)> {
+    // A const-context mutant is applied by the coordinator as a direct source edit, because a
+    // guard is a function call and no const context accepts one. Reaching the guarded schema with
+    // one means a caller decided to encode it anyway, and splicing it would produce a file that
+    // cannot compile with nothing pointing at the cause.
+    if mutants.iter().any(|mutant| mutant.shape == Shape::Const) {
+        return Err(Error::new(
+            "a const-context mutant reached the guarded schema; const mutants are applied as direct source edits and must never be wrapped in a runtime guard",
+        ));
+    }
+
     let mut sites: Vec<&AssignedMutant<'_>> = mutants.iter().filter(|mutant| spliceable(text, mutant.span)).collect();
 
     // Outermost first, and within one span the lowest ordinal first, so that the tree builds by a
@@ -541,6 +551,8 @@ fn render(
             }
             // Written after the pattern rather than before it, so nothing is emitted here.
             Shape::Arm => {}
+            // Refused by `instrument_with_guards` before any tree is built.
+            Shape::Const => {}
         }
     }
 
@@ -605,6 +617,8 @@ fn close_guards(node: &Node<'_>, out: &mut String) {
         Shape::Continue | Shape::Break | Shape::Stmt => " }",
         // The guard is the whole of the change, and it is already written.
         Shape::Arm => "",
+        // Refused by `instrument_with_guards` before any tree is built.
+        Shape::Const => "",
     };
 
     for _ in 0..node.mutants.len() {
@@ -1175,6 +1189,24 @@ mod tests {
             replacement: replacement.to_owned(),
             shape,
         }
+    }
+
+    #[test]
+    fn a_const_context_mutant_is_refused_rather_than_guarded() {
+        // A const-context mutant is applied by the coordinator as a direct source edit. If one ever
+        // reached instrument here it would be spliced into the tree carrying a runtime guard, which
+        // no const context accepts — and the resulting compile error would blame the mutant rather
+        // than the mistake. The refusal has to name the mistake.
+        let text = "const fn f(a: u8, b: u8) -> bool { a > 0 && a <= b }\n";
+        let site = span_of(text, "a > 0 && a <= b");
+        let direct = mutant(site, 1, "None", Shape::Const);
+
+        let error = instrument(text, &[&direct]).expect_err("a const-context mutant must not be guarded");
+        let message = error.to_string();
+
+        assert!(message.contains("const-context mutant"), "{message}");
+        assert!(message.contains("direct source edits"), "{message}");
+        assert!(message.contains("never be wrapped in a runtime guard"), "{message}");
     }
 
     #[test]

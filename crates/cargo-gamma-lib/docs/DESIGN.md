@@ -47,6 +47,11 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   `cargo-gamma-rt`. Its package-local source bundle is exposed only through an
   internal feature used by the coordinator, so published `cargo-gamma-lib`
   packages never depend on repository-relative source paths.
+- The opt-in `--const-fns` pass belongs to the coordinator. A const context
+  cannot hold a runtime guard, so the engine collects those mutants without an
+  ordinal and this crate applies each one as a single direct edit to the scratch
+  tree, builds it, runs it, and restores the source. Nothing about that pass is
+  delegated to the schema or to the engine's instrumentation.
 - Ordinary mutant launches record active-guard reach observations through
   `GAMMA_REACH`. Exact-hint and inferred-test probes remain checked guesses;
   missing reach observations mean whole-binary work, never uncovered code.

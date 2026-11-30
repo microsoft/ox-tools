@@ -92,6 +92,9 @@ pub struct Config {
     /// Run every selected test in each reachable test binary instead of selecting cases by reachability.
     pub whole_test_binaries: Option<bool>,
 
+    /// Also mutate `const fn` bodies, as direct edits that each need their own build.
+    pub const_fns: Option<bool>,
+
     /// Test target name globs whose tests may decide a verdict. Empty means all of them.
     pub include_tests: Vec<String>,
 
@@ -248,6 +251,7 @@ impl Config {
             test_lib: Option<IgnoredAny>,
             test_workspace: Option<IgnoredAny>,
             whole_test_binaries: Option<IgnoredAny>,
+            const_fns: Option<IgnoredAny>,
             include_tests: Option<IgnoredAny>,
             exclude_tests: Option<IgnoredAny>,
             features: Option<IgnoredAny>,
@@ -405,6 +409,7 @@ impl Config {
         args.measure.test_lib = args.measure.test_lib || self.test_lib.unwrap_or(false);
         args.measure.test_workspace = args.measure.test_workspace || self.test_workspace.unwrap_or(false);
         args.measure.whole_test_binaries = args.measure.whole_test_binaries || self.whole_test_binaries.unwrap_or(false);
+        args.select.const_fns = args.select.const_fns || self.const_fns.unwrap_or(false);
         args.measure.include_tests.extend(self.include_tests.iter().cloned());
         args.measure.exclude_tests.extend(self.exclude_tests.iter().cloned());
         args.no_baseline = args.no_baseline || self.no_baseline.unwrap_or(false);
@@ -1104,7 +1109,7 @@ mod tests {
                 "unknown field `no-confirm`, expected one of `mutators`, `files`, `exclude-files`, ",
                 "`exclude-trait-impls`, `min-score`, `max-flaky`, `jobs`, `resources`, `test-timeout-multiplier`, ",
                 "`incremental`, `no-baseline`, `packages`, `test-packages`, `test-lib`, `test-workspace`, ",
-                "`whole-test-binaries`, `include-tests`, `exclude-tests`, `features`, `all-features`, ",
+                "`whole-test-binaries`, `const-fns`, `include-tests`, `exclude-tests`, `features`, `all-features`, ",
                 "`no-default-features`, `profile`, `cargo-args`, `cargo-test-args`, `errors`, `minimum-test-timeout`, ",
                 "`nextest`, `memory`, `memory-multiplier`, `memory-headroom`, `memory-limit`, `baseline-memory-limit`, ",
                 "`build-timeout`, `build-timeout-multiplier`, `artifact-dir`, `shard`",
@@ -1141,6 +1146,48 @@ mod tests {
         config.apply(&mut args).expect("the merged settings do not contradict one another");
 
         assert!(args.measure.whole_test_binaries);
+    }
+
+    #[test]
+    fn const_fns_is_off_unless_the_file_or_the_flag_asks_for_it() {
+        // The pass costs a build per mutant, so a run that never asked for it must not pay for it.
+        // Reading the merged flag is the only place that is decided before discovery.
+        for text in ["", "const-fns = false\n"] {
+            let config = Config::parse(text).unwrap();
+            let mut args = RunArgs::default();
+            config.apply(&mut args).unwrap();
+            assert!(!args.select.const_fns, "{text:?}");
+        }
+
+        let config = Config::parse("const-fns = true\n").expect("the documented key must be accepted");
+        let mut args = RunArgs::default();
+        config.apply(&mut args).expect("the merged settings do not contradict one another");
+        assert!(args.select.const_fns);
+
+        // A flag typed for this one run is the more specific statement of intent, so a false file
+        // setting cannot turn it off.
+        let config = Config::parse("const-fns = false\n").expect("parses");
+        let mut args = RunArgs::default();
+        args.select.const_fns = true;
+        config.apply(&mut args).expect("the merged settings do not contradict one another");
+        assert!(args.select.const_fns);
+    }
+
+    #[test]
+    fn the_selection_carries_the_const_fns_decision_to_the_collector() {
+        // The collector reads the flag from the selection it is handed, so this is the link that
+        // decides whether a `const fn` body is read at all.
+        let config = Config::parse("const-fns = true\n").expect("parses");
+        let mut args = RunArgs::default();
+        config.apply(&mut args).expect("the merged settings do not contradict one another");
+
+        assert!(args.select.selection().expect("the default selector list parses").const_fns());
+
+        let mut args = RunArgs::default();
+        config.apply(&mut args).expect("the merged settings do not contradict one another");
+        args.select.const_fns = false;
+
+        assert!(!args.select.selection().expect("the default selector list parses").const_fns());
     }
 
     #[test]
@@ -1549,6 +1596,7 @@ mod tests {
             test_lib: Some(true),
             test_workspace: Some(false),
             whole_test_binaries: Some(true),
+            const_fns: Some(true),
             include_tests: vec!["included-test-from-the-file".to_owned()],
             exclude_tests: vec!["excluded-test-from-the-file".to_owned()],
             features: vec!["feature-from-the-file".to_owned()],

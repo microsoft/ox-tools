@@ -204,6 +204,19 @@ pub trait Events {
     fn measured(&mut self, _plan: &Plan, _session: &Session) {}
 }
 
+/// A reporter that says nothing.
+///
+/// For a build that runs on behalf of something which reports its own progress. The const-context
+/// pass builds once per mutant, and narrating each build as a phase would flood a display that is
+/// already tracking the mutants.
+pub(super) struct Silent;
+
+impl Events for Silent {
+    fn phase(&mut self, _verb: &str, _detail: &str) {}
+
+    fn mutant(&mut self, _mutant: &Mutant) {}
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod final_survivor_tests {

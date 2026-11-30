@@ -109,6 +109,9 @@ name = "compiler_exclusions"
 required-features = ["internals"]
 
 [[test]]
+name = "const_fns_native"
+required-features = ["system-tests"]
+[[test]]
 name = "discovery"
 required-features = ["internals"]
 

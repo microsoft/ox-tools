@@ -873,14 +873,14 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// What one cargo invocation produced.
 #[derive(Debug)]
-pub(super) struct Compiled {
-    pub(super) succeeded: bool,
+pub(in crate::exec) struct Compiled {
+    pub(in crate::exec) succeeded: bool,
 
     /// Actual termination status and Cargo arguments, for failures without compiler errors.
-    pub(super) failure_context: String,
+    pub(in crate::exec) failure_context: String,
 
     /// Cargo's JSON stream, or `None` if the build was stopped for outstaying its budget.
-    pub(super) stdout: Option<String>,
+    pub(in crate::exec) stdout: Option<String>,
 
     /// What cargo said on stderr.
     ///
@@ -889,7 +889,7 @@ pub(super) struct Compiled {
     /// library, an unresolvable dependency, an ambiguous package. Those failures are explained on
     /// stderr and nowhere else, and discarding it left the reader with a build that failed for no
     /// stated reason.
-    pub(super) stderr: String,
+    pub(in crate::exec) stderr: String,
 }
 
 /// Runs one cargo command in the tree under the build budget.

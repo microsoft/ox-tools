@@ -35,7 +35,10 @@ use blame::{CompilerReason, blame};
 #[cfg(test)]
 use complaints::complaints;
 use complaints::{DIAGNOSTIC_LIMIT, diagnostics, failure_output, leading, manifests_of, prioritize};
+pub(super) use invoke::Compiled;
 use invoke::run_cargo;
+
+use super::events::Silent;
 use isolation::IsolationBudget;
 #[cfg(test)]
 use isolation::{FailureContext, failure_contexts, push_isolation_tiers};
@@ -2180,6 +2183,67 @@ fn withdraw_uncompiled(plan: &mut Plan, compiled: &HashSet<Utf8PathBuf>) {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod mutation_outcome_tests;
+
+/// Builds the test binaries of the selected packages, for a caller that judges with them itself.
+///
+/// The const-context pass needs the executables and nothing else the convergence loop tracks: it
+/// builds one edited tree at a time, runs it, and throws it away. Naming that as one function keeps
+/// the Cargo invocation identical to the one the schema build ends with, which is what lets the
+/// incremental cache serve it.
+///
+/// `test_lib` selects the same narrower scope the run's own preflight and final build use. The pass
+/// runs every admitted binary as its oracle, so a library-only run must not build or run the
+/// integration and binary test targets it deliberately excluded: a known-red one would stop the
+/// whole run at the pristine check, which is exactly what `--test-lib` exists to avoid.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn build_test_binaries(
+    work: &Workspace,
+    plan: &Plan,
+    select: Option<&[String]>,
+    test_lib: bool,
+    limits: BuildLimits,
+) -> Result<Compiled> {
+    let verb: &[&str] = if test_lib {
+        &["test", "--no-run", "--lib", "--no-fail-fast"]
+    } else {
+        &["build", "--tests", "--keep-going"]
+    };
+
+    run_cargo(work, plan, verb, select, limits, None, &mut Silent)
+}
+
+/// The first bounded compiler diagnostic a failed build reported, or its exit status when the
+/// failure carried no diagnostic at all.
+pub(super) fn first_diagnostic(stdout: &str, stderr: &str) -> String {
+    let found = diagnostics(stdout);
+    let text = if found.is_empty() {
+        // A build can fail without the compiler ever being reached, and then the reason is on
+        // stderr and nowhere else.
+        failure_output(stdout, stderr)
+    } else {
+        leading(&found, 1)
+    };
+
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("the build failed");
+
+    crate::model::one_line(line, 160)
+}
+
+/// Quotes a bounded excerpt of everything that explains a failed build.
+pub(super) fn failure_excerpt(stdout: &str, stderr: &str) -> String {
+    let found = diagnostics(stdout);
+    let excerpt = if found.is_empty() {
+        failure_output(stdout, stderr)
+    } else {
+        leading(&found, DIAGNOSTIC_LIMIT)
+    };
+
+    excerpt.trim_end().to_owned()
+}
 
 /// Native integration-test access to schema and compiler adapters.
 #[cfg(any(test, feature = "internals"))]

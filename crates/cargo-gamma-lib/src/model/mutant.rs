@@ -250,7 +250,10 @@ impl Mutant {
             | Shape::IterExpr
             | Shape::IterWrappedBlock { .. }
             | Shape::Continue
-            | Shape::Break => {
+            | Shape::Break
+            // A const-context mutant is a plain text substitution too, and it never carried a guard
+            // for the reader to be shown.
+            | Shape::Const => {
                 format!("replace {} with {}", one_line(&self.original, 40), one_line(&self.replacement, 32))
             }
         }

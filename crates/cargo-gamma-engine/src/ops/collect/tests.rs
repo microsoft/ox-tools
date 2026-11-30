@@ -27,6 +27,16 @@ fn candidates(source: &str, ops: &str) -> Vec<Candidate> {
     collect_with(&file, &selection, &CfgSet::unconditional(), &defaults)
 }
 
+/// The same collection, with `--const-fns` on.
+fn const_candidates(source: &str, ops: &str) -> Vec<Candidate> {
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let mut selection = Selection::parse(ops).unwrap();
+    selection.set_const_fns(true);
+    let defaults = Defaults::of(&file.ast);
+
+    collect_with(&file, &selection, &CfgSet::unconditional(), &defaults)
+}
+
 #[test]
 fn doc_heavy_attributes_preserve_the_collected_population() {
     let plain = "fn f(value: u8) -> u8 { value + 7 }";
@@ -1035,6 +1045,118 @@ fn const_fn_bodies_are_not_mutated() {
     let source = "const fn f(a: i32) -> i32 { a + 1 }\nfn g(a: i32) -> i32 { a + 2 }";
 
     assert!(!candidates(source, "arith").is_empty());
+}
+
+#[test]
+fn a_plain_function_nested_in_a_const_fn_is_runtime_code() {
+    // A `fn` written inside a `const fn` body is ordinary runtime code: a guard is legal there, and
+    // the compiler accepts one. Only the enclosing `const fn` body is the const context. Treating
+    // the nested body as const would splice a bare expression over the braces of a whole-body
+    // `fn_value` mutant and mislabel its shape, which is a build failure blamed on the wrong site.
+    let source = "const fn outer(len: usize, cap: usize) -> bool {\n    fn inner(x: usize) -> Option<usize> { if x > 0 { Some(x) } else { None } }\n    let _ = inner;\n    len > 0 && len <= cap\n}\n";
+    let found = const_candidates(source, "logical,fn_value");
+
+    let consts: Vec<&Candidate> = found.iter().filter(|candidate| candidate.shape == Shape::Const).collect();
+    let runtime: Vec<&Candidate> = found.iter().filter(|candidate| candidate.shape != Shape::Const).collect();
+
+    // The `&&` in `outer`'s body is a const-context site; the `None` inside `inner` is not.
+    assert!(
+        consts.iter().any(|candidate| candidate.mutator == "logical.and_to_or"),
+        "the const fn body's `&&` is still a direct edit: {found:?}"
+    );
+    assert!(
+        consts.iter().all(|candidate| candidate.mutator != "fn_value.none"),
+        "a nested plain fn is not a const context: {found:?}"
+    );
+    assert!(
+        runtime.iter().any(|candidate| candidate.mutator == "fn_value.none"),
+        "the nested fn's Option body must stay a runtime mutant: {found:?}"
+    );
+}
+
+#[test]
+fn const_fns_off_by_default_leave_every_const_context_inert() {
+    // The opt-in is a selection property, not a collector mode: the same source and the same
+    // mutator selector produce nothing unless `--const-fns` reaches the selection, so a run that
+    // never asked for the extra builds cannot pay for them.
+    let source = "const fn f(a: usize, b: usize) -> bool { a > 0 && a <= b }";
+
+    assert!(candidates(source, "logical").is_empty());
+    assert!(candidates(source, "logical.and_to_or").is_empty());
+    assert!(candidates(source, "all").is_empty());
+}
+
+#[test]
+fn const_fns_offer_only_the_and_to_or_mutant_and_mark_it_as_a_direct_edit() {
+    let source = "const fn f(a: usize, b: usize) -> bool { a > 0 && a <= b }";
+    let found = const_candidates(source, "logical");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].mutator, "logical.and_to_or");
+    assert_eq!(found[0].shape, Shape::Const);
+    assert_eq!(found[0].replacement.as_str(), "(a > 0) || (a <= b)");
+}
+
+#[test]
+fn an_ordinary_function_keeps_its_runtime_mutants_beside_const_fns() {
+    // Turning the const pass on must not change a single runtime candidate. Both halves of this
+    // comparison use the same source; only the selection differs.
+    let source = "fn f(a: usize, b: usize) -> bool { a > 0 && a <= b }";
+    let plain = candidates(source, "logical");
+    let with_const = const_candidates(source, "logical");
+
+    assert!(!plain.is_empty());
+    assert_eq!(
+        plain
+            .iter()
+            .map(|candidate| (candidate.mutator, candidate.shape))
+            .collect::<Vec<_>>(),
+        with_const
+            .iter()
+            .map(|candidate| (candidate.mutator, candidate.shape))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_const_fn_body_returning_option_offers_only_the_none_substitution() {
+    // `fn_value.none` is the one whole-body mutant that needs no guard, so it is the only family
+    // that survives the const context. The substitution writes a block, because the span being
+    // replaced is the body block itself rather than something inside it.
+    let source = "const fn decode(a: u8) -> Option<u8> { if a > 9 { return None; } Some(a) }";
+    let found = const_candidates(source, "fn_value");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].mutator, "fn_value.none");
+    assert_eq!(found[0].shape, Shape::Const);
+    assert_eq!(found[0].replacement.as_str(), "{ None }");
+
+    // Every other function-value mutator the same signature would yield at runtime is absent.
+    for mutator in ["fn_value.some", "fn_value.some_default", "fn_value.default"] {
+        assert!(!found.iter().any(|candidate| candidate.mutator == mutator), "{mutator}: {found:?}");
+    }
+}
+
+#[test]
+fn a_const_fn_returning_nothing_optionable_emits_no_function_value_mutant() {
+    // A `const fn` returning a type with no `None` gets nothing from the const function-value
+    // family, because the one shape it can apply does not exist there.
+    let found = const_candidates("const fn twice(a: u8) -> u8 { a + a }", "fn_value");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn const_generics_and_const_blocks_stay_inert_with_const_fns_on() {
+    // Only a `const fn` body is applied as a direct edit. A const generic argument, a const block
+    // and a literal initializer still hold no guard, and the pass never reaches them.
+    assert!(const_candidates("struct Grid(Matrix<3>);", "literal").is_empty());
+    assert!(const_candidates("const N: i32 = 1 + 2;", "arith").is_empty());
+    assert!(const_candidates("fn f() { let _ = const { 1 + 2 }; }", "arith").is_empty());
+
+    // The element of an array value is an ordinary runtime expression and stays mutable, which is
+    // what shows the inertness above is about the const positions and not about the whole item.
+    assert!(!const_candidates("fn f() -> [u8; 4] { [7; 4] }", "literal").is_empty());
 }
 
 #[test]

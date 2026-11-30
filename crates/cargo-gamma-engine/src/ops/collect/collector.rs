@@ -97,6 +97,15 @@ fn saturating_ordinal(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
+/// Returns whether a mutator can be applied inside a `const fn` body.
+///
+/// Exactly the two the coordinator knows how to splice into a scratch tree by itself, build, and
+/// run. Everything else in the catalog assumes a runtime guard it would need to be wrapped in, and
+/// a const context rejects it.
+fn const_direct_mutator(mutator: &str) -> bool {
+    matches!(mutator, "logical.and_to_or" | "fn_value.none")
+}
+
 type ScopedType<'a> = (&'a Type, &'a ScopePath, &'a HashMap<String, Option<Vec<String>>>);
 
 struct ReceiverFacts<'a> {
@@ -182,6 +191,14 @@ pub(super) struct Collector<'a> {
     /// rather than generated and then rolled back.
     inert_depth: usize,
     const_guard_depth: usize,
+
+    /// Depth of nesting inside a `const fn` body being mutated as a direct source edit.
+    ///
+    /// Separate from [`Collector::inert_depth`], which still applies, and from
+    /// [`Collector::const_guard_depth`], which continues to make const generics, const blocks and
+    /// variant discriminants inert: only the body of a `const fn` reaches here, and only when the
+    /// selection asks for const-context mutants.
+    const_direct_depth: usize,
 
     /// Whether the `impl` block being traversed implements `Default`.
     ///
@@ -458,6 +475,7 @@ impl<'a> Collector<'a> {
             ownership_lifts: HashMap::default(),
             inert_depth: 0,
             const_guard_depth: 0,
+            const_direct_depth: 0,
             in_default_impl: false,
             impl_parameters_opaque: false,
             impl_self_type: None,
@@ -691,6 +709,11 @@ impl<'a> Collector<'a> {
         } else {
             shape
         };
+        // A const-context site is applied as one direct source edit, never wrapped in a guard, so
+        // whatever runtime shape the site would otherwise have taken is irrelevant. This is the
+        // last word on the shape because it is a property of where the site sits, not of what kind
+        // of node it is.
+        let shape = if self.const_direct_depth != 0 { Shape::Const } else { shape };
 
         // A mutant that reproduces the code it replaces cannot be caught by any test, because
         // there is nothing to catch. Reporting it would accuse the suite of a gap that does not
@@ -776,7 +799,18 @@ impl<'a> Collector<'a> {
     /// Checked before building any replacement text, so a tree scanned with a mutator switched off
     /// pays nothing for the text it would have spliced.
     fn wants(&self, mutator: &str) -> bool {
-        self.inert_depth == 0 && self.selection.contains(mutator)
+        if self.inert_depth != 0 {
+            return false;
+        }
+
+        // Inside a `const fn` body only the two mutators the coordinator can apply as a direct
+        // edit are offered. Every other candidate would need a guard, which no const context
+        // accepts.
+        if self.const_direct_depth != 0 {
+            return const_direct_mutator(mutator) && self.selection.contains(mutator);
+        }
+
+        self.selection.contains(mutator)
     }
 
     /// The source cutoff is a conservative per-loop cloning/work default shared with `LoopProof`.
@@ -1093,6 +1127,54 @@ impl<'a> Collector<'a> {
         format!("<{self_type} as {trait_path}>")
     }
 
+    /// Emits the one whole-body mutant a `const fn` can carry.
+    ///
+    /// `fn_value.none` is the only value in the catalog that is a direct substitution of the body
+    /// rather than a guard around part of it, so it is the only one the coordinator can apply to a
+    /// const context. The rest of [`return_values`] is generated from the same signature and then
+    /// discarded: which of them exist is a question about the return type, and the answer is
+    /// cheaper to filter than to re-derive.
+    fn const_fn_body(&mut self, sig: &Signature, body: &Block) {
+        if body.stmts.is_empty() {
+            return;
+        }
+
+        let mut abstracts = self.generics.clone();
+
+        abstracts.extend(undefaulted_parameters(&sig.generics, &self.declarations.paths));
+
+        let types = Types {
+            abstracts: &abstracts,
+            defaulted: &self.defaulted,
+            imports: self.current_imports(),
+            defaults: self.defaults,
+            aliases: Some(self.current_aliases()),
+            self_type: self.impl_self_type.as_ref(),
+            self_associated: Some(&self.impl_self_associated),
+        };
+
+        for (index, (mutator, value, confidence)) in return_values(&sig.output, &types).into_iter().enumerate() {
+            if mutator != "fn_value.none" {
+                continue;
+            }
+
+            // The span is the body block, braces included, so the substitution spliced in its place
+            // has to be a block too. A runtime mutant writes `None` *inside* those braces, because
+            // the schema re-renders the block around it; a direct edit replaces the braces
+            // themselves.
+            let replacement = format_compact!("{{ {value} }}");
+
+            self.emit_shaped_with_confidence(
+                mutator,
+                body.extent(),
+                replacement,
+                saturating_ordinal(index),
+                Shape::Const,
+                confidence,
+            );
+        }
+    }
+
     /// Emits the function-value mutants for a function with the given signature and body.
     ///
     /// The bluntest question that can be asked of a test suite: replacing a whole function body
@@ -1103,7 +1185,17 @@ impl<'a> Collector<'a> {
     fn function(&mut self, attrs: &[Attribute], sig: &Signature, body: &Block) {
         // The whole body of a `const fn` is a const context, so nothing in it can call the guard
         // predicate. `visit_const_fn` keeps the subtree inert; this only guards the body value.
+        //
+        // With `--const-fns` on, the one whole-body mutant that is a plain substitution is still
+        // worth offering: replacing the body with `None` needs no guard, so the coordinator can
+        // splice it in and build. Every other family here either inserts a parameter shadow, reads
+        // a stated value, or perturbs a returned number, and all of those need a runtime guard this
+        // context cannot hold.
         if sig.constness.is_some() {
+            if self.selection.const_fns() {
+                self.const_fn_body(sig, body);
+            }
+
             return;
         }
 
@@ -3809,8 +3901,29 @@ impl<'a> Collector<'a> {
     ///
     /// A guard is a function call, which const contexts disallow; mutants generated there would
     /// never compile and end up withdrawn as noise instead of measuring anything.
+    ///
+    /// With `--const-fns` on, a const context is not inert. It is traversed with
+    /// [`Collector::const_direct_depth`] raised instead, which admits only the two mutators the
+    /// coordinator can apply as a direct source edit.
+    ///
+    /// The promoted borrow is the other caller, and raising the depth there is harmless: both
+    /// admitted mutators need a `&&` or a whole function body, and neither can stand inside an
+    /// expression `is_promotable` accepts. Contexts that become inert without calling this at all —
+    /// a literal initializer, an array length, a const generic argument, a variant discriminant —
+    /// stay inert either way.
     fn in_const<T>(&mut self, constant: bool, body: impl FnOnce(&mut Self) -> T) -> T {
-        if constant { self.inert(body) } else { body(self) }
+        if !constant {
+            return body(self);
+        }
+
+        if !self.selection.const_fns() {
+            return self.inert(body);
+        }
+
+        self.const_direct_depth += 1;
+        let result = body(self);
+        self.const_direct_depth -= 1;
+        result
     }
 
     /// Runs `body` with type parameters that explicitly implement standard `Default` in scope.
@@ -5224,6 +5337,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             return;
         }
 
+        // A function's own body is a const context only when it is itself a `const fn`. Whatever
+        // enclosed this item does not reach inside it, so the depth starts from zero here and the
+        // surrounding value is restored afterwards.
+        let outer = core::mem::take(&mut self.const_direct_depth);
+
         self.scoped(&node.sig.ident, |collector| {
             collector.with_function_parameters(&node.sig.generics, |collector| {
                 collector.function(&node.attrs, &node.sig, &node.block);
@@ -5238,12 +5356,16 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 });
             });
         });
+
+        self.const_direct_depth = outer;
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
         if self.skipped(&node.attrs) {
             return;
         }
+
+        let outer = core::mem::take(&mut self.const_direct_depth);
 
         self.scoped(&node.sig.ident, |collector| {
             collector.with_function_parameters(&node.sig.generics, |collector| {
@@ -5259,6 +5381,8 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 });
             });
         });
+
+        self.const_direct_depth = outer;
     }
 
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
@@ -5606,6 +5730,8 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             return;
         }
 
+        let outer = core::mem::take(&mut self.const_direct_depth);
+
         self.scoped(&node.sig.ident, |collector| {
             collector.with_function_parameters(&node.sig.generics, |collector| {
                 if let Some(body) = node.default.as_ref() {
@@ -5625,6 +5751,8 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 });
             });
         });
+
+        self.const_direct_depth = outer;
     }
 
     fn visit_block(&mut self, node: &'ast Block) {

@@ -75,7 +75,7 @@ const SWEEP_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// during the baseline, scaled and given headroom. Only the peak, when a peak is reported at all,
 /// is a measurement — so the wording states the ceiling as what the run allowed rather than as
 /// anything the platform saw.
-fn memory_note(binary: &Utf8Path, peak: Option<u64>, limit: u64) -> String {
+pub(super) fn memory_note(binary: &Utf8Path, peak: Option<u64>, limit: u64) -> String {
     let name = binary.file_name().unwrap_or(binary.as_str());
 
     let Some(peak) = peak else {

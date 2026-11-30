@@ -259,6 +259,13 @@ test-lib = false
 # Explicitly suppress case-level selection and run each reachable test binary whole.
 whole-test-binaries = false
 
+# Also mutate `const fn` bodies, as direct edits that each need their own build.
+#
+# A const context cannot hold the runtime guard every other mutant is wrapped in, so these do not
+# share the schema's single build. Only `logical.and_to_or` and `fn_value.none` are applied this
+# way, and other const contexts stay out of scope. Default: false.
+const-fns = false
+
 # Test target name globs that may or may not decide a verdict.
 include-tests = ["unit_*"]
 exclude-tests = ["*_slow", "e2e_*"]

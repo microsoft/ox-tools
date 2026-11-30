@@ -984,13 +984,25 @@ expressions that fail to build. The cost of the rule is real and runs the other 
 is a number but never explicitly typed or indexed is a question that goes unasked.
 
 A fourth omission has a different cause, and is worth knowing for a different reason. **Const
-contexts generate no mutants at all** — the body of a `const fn`, a `const` or `static`
+contexts generate no mutants by default** — the body of a `const fn`, a `const` or `static`
 initializer, an array length, and anything else evaluated at compile time. The guard that selects
 between the mutant and the original is a function call, which const evaluation does not allow, so a
-mutant there could never compile and would only be withdrawn as noise. The consequence to keep in
-mind is about reading a report rather than about the catalog: a file full of `const fn` will show
-few mutants or none, and that is a statement about where this tool can reach, not evidence that the
-code is well tested.
+mutant there could never share the schema's single build.
+
+`--const-fns` opts into the subset that needs no guard. A `const fn` body is offered to exactly two
+mutators: [`logical.and_to_or`](#logical), which rewrites `a && b` as `a || b` in place, and
+[`fn_value.none`](#fn_value), which replaces the whole body with `None`. Both are plain text
+substitutions, so the coordinator splices each one into its own copy of the scratch tree, builds
+that tree, runs the tests, and restores the source before the next mutant begins. **Each mutant
+costs a build and a test run of its own**, because it cannot share the schema the runtime population
+is measured through.
+
+The other const contexts stay out of scope even with the flag on: a literal initializer, an array
+length, a const generic argument, a const block, a variant discriminant, and a promoted borrow all
+still generate nothing. The same is true of every mutator other than the two named above inside a
+`const fn` body. The consequence to keep in mind is about reading a report rather than about the
+catalog: a file full of `const fn` will show few mutants or none, and that is a statement about
+where this tool can reach, not evidence that the code is well tested.
 
 **Already-default return values are omitted.** `None` in an `Option` return and `false` in a
 boolean return are omitted when `Default::default()` is proven to resolve to the standard trait.

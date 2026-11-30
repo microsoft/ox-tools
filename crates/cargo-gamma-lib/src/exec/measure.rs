@@ -15,6 +15,7 @@ use cargo_gamma_process::MemoryRequest;
 use super::baseline::{Baseline, measure_baseline};
 use super::build::{Abandoned, Build, Converger};
 use super::config::Config;
+use super::const_fns;
 use super::events::Events;
 use super::killers::Killers;
 use super::memory;
@@ -30,6 +31,7 @@ use super::workspace::{Workspace, campaign_base};
 use crate::discover::{LibraryTestTarget, Plan, Survey};
 use crate::error::error;
 use crate::model::{Mutant, Outcome};
+use crate::ops::collect::Shape;
 use crate::ops::registry::Selection;
 use crate::{HashMap, HashSet, Result};
 
@@ -709,6 +711,22 @@ fn measure_with_locks(
     let anything_live = instrument_compiler_population(survey, selection, &mut plan, &work, events, &mut converger, exclusions)?;
     let mut stuck = Vec::new();
 
+    // Computed once and reused: the const pass and the schema build must name the same packages,
+    // because a feature selection that differs between them produces binaries that cannot be
+    // compared.
+    let select = build_packages(&plan, &scope);
+
+    // Const-context mutants cannot share the schema's single guarded build, so they are settled in
+    // a pass of their own before the schema is built. `anything_live` says nothing about them: it
+    // counts ordinals, and a const mutant never gets one.
+    let const_pending = plan
+        .mutants
+        .iter()
+        .any(|mutant| mutant.shape == Shape::Const && mutant.outcome == Outcome::Pending);
+    if const_pending {
+        const_fns::run(&mut work, &mut plan, &scope, config, &memory, config.build, events)?;
+    }
+
     reorder_plan(&mut plan, &mut converger);
 
     // Nothing was live anywhere, or everything live was in a build that could not be made to
@@ -729,7 +747,6 @@ fn measure_with_locks(
 
     // Compiler convergence may retain wider validation roots for stable feature unification.
     // Restrict its emitted test binaries to the oracle before measuring them below.
-    let select = build_packages(&plan, &scope);
     begin_schema_build(events, converger.historical_exclusions.saturating_add(converger.census.len()));
 
     // Check the complete schema to convergence, then generate its test binaries. The successful
@@ -886,10 +903,27 @@ fn begin_baseline(events: &mut impl Events) {
 }
 
 fn restrict_binaries(binaries: &mut Vec<TestBinary>, plan: &Plan, scope: &TestScope<'_>, config: &Config) -> Result<usize> {
+    restrict_scope_binaries(binaries, plan, scope, config)
+}
+
+/// Keeps the test binaries this run's oracle admits, and reports how many name filters dropped.
+///
+/// Shared with the const-context pass, which builds its own binaries and has to admit exactly the
+/// set the sweep would: a const mutant judged by a binary the oracle excluded would be a verdict
+/// from outside the run's stated scope.
+pub(super) fn restrict_scope_binaries(
+    binaries: &mut Vec<TestBinary>,
+    plan: &Plan,
+    scope: &TestScope<'_>,
+    config: &Config,
+) -> Result<usize> {
+    // A const-context mutant carries no ordinal, because it never enters the guarded schema, but
+    // its package's tests are still the only oracle that can convict it. Leaving it out would drop
+    // every binary of the package-local scope a run of nothing but const mutants has.
     let mutated: crate::HashSet<&str> = plan
         .mutants
         .iter()
-        .filter(|mutant| mutant.ordinal > 0 && mutant.outcome == Outcome::Pending)
+        .filter(|mutant| (mutant.ordinal > 0 || mutant.shape == Shape::Const) && mutant.outcome == Outcome::Pending)
         .map(|mutant| &*mutant.package)
         .collect();
     binaries.retain(|binary| {

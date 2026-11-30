@@ -175,6 +175,48 @@ unscanned module could bring additional Rust source into the crate. Gamma
 does not resolve `include!` arguments, expand macros, or follow modules outside
 the inventory.
 
+#### The opt-in const pass
+
+A const context cannot hold the runtime guard every other mutant is wrapped in,
+so `const fn` bodies generate nothing unless `--const-fns` asks for them. With
+the flag on, the population gains a small set of mutants whose shape marks them
+as direct edits: no ordinal, never instrumented, and never described by the
+guarded schema.
+
+The coordinator settles them in a stage of their own, before the schema build,
+while the scratch tree is still pristine. It first builds the unmutated tree
+and reconstructs the runtime environment for its test binaries, then measures
+the same baseline the ordinary run takes, so the per-binary timeout and memory
+ceiling a const mutant is judged against are the ones the sweep derived and not
+a separate policy. `--test-lib` narrows that build and those binaries the way it
+narrows the run. Then, one at a time and in plan order, it splices the
+replacement into the scratch tree with a single text edit, builds the test
+binaries, runs them, records the verdict, and restores the source before the
+next mutant begins. Only one edit is ever present. A build of the edited tree
+that fails is recorded as a compile error against that mutant; a test that fails
+is a kill. The pass never sets `GAMMA_ACTIVE`, because the edit is the mutation.
+
+A const mutant no admitted test binary can reach is `uncovered`, the verdict the
+sweep gives a runtime mutant in the same position, and never a survivor. That
+covers a package outside the oracle, a library-only run whose package has no
+library harness, and any population the reach rules exclude entirely.
+
+A plain `fn` written inside a `const fn` body is ordinary runtime code: a guard
+is legal there, so its body is mutated through the schema like any other
+function, and only the enclosing `const fn` body is a direct edit.
+
+Const mutants take no ordinal, so sharding does not divide them. Every shard
+runs the whole const pass, each paying one build per mutant, and `merge`
+deduplicates the results by stable identity. A sharded campaign therefore spends
+the const pass's cost once per shard rather than once overall.
+
+Nothing here mixes with the runtime guards: a const mutant that reached the
+schema is refused outright, since instrumenting one would produce a file that
+cannot compile with nothing pointing at the cause. Each const mutant costs a
+build of its own rather than sharing the schema's single build, which is why the
+whole pass is off by default and why a run that never asks for it issues exactly
+the same Cargo invocations it did before the pass existed.
+
 ### Source policy
 
 Source suppressions and configured exclusions are reviewed policy, distinct from

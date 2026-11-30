@@ -22,6 +22,9 @@ pub struct Selection {
     names: HashSet<&'static str>,
     errors: Vec<String>,
     optimistic: HashSet<&'static str>,
+
+    /// Whether `const fn` bodies are offered to the two mutators that can be applied there.
+    const_fns: bool,
 }
 
 impl Selection {
@@ -32,6 +35,7 @@ impl Selection {
             names: REGISTRY.iter().filter(|m| m.default_on).map(|m| m.name).collect(),
             errors: Vec::new(),
             optimistic: HashSet::default(),
+            const_fns: false,
         }
     }
 
@@ -42,6 +46,7 @@ impl Selection {
             names: REGISTRY.iter().map(|m| m.name).collect(),
             errors: Vec::new(),
             optimistic: REGISTRY.iter().map(|m| m.name).collect(),
+            const_fns: false,
         }
     }
 
@@ -81,6 +86,20 @@ impl Selection {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    /// Returns whether `const fn` bodies are also mutated.
+    ///
+    /// Off by default. A const-context mutant cannot carry a runtime guard, so each one costs a
+    /// build and a test run of its own rather than sharing the schema's single build.
+    #[must_use]
+    pub const fn const_fns(&self) -> bool {
+        self.const_fns
+    }
+
+    /// Sets whether `const fn` bodies are also mutated.
+    pub const fn set_const_fns(&mut self, const_fns: bool) {
+        self.const_fns = const_fns;
     }
 
     /// Returns whether unresolved semantic guesses were explicitly requested.

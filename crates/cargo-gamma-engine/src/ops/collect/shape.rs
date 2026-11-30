@@ -77,4 +77,13 @@ pub enum Shape {
     /// hundred-arm dispatch would emit a hundred copies of itself and price the family out of any
     /// codebase large enough to want it.
     Arm,
+
+    /// A const-context site, applied by the coordinator as one direct source edit.
+    ///
+    /// A guard is a function call, so nothing in a const context can hold one. These mutants are
+    /// therefore never written into the schema: the coordinator splices the replacement into the
+    /// scratch tree by itself, builds the tree, runs it, and restores the source before the next
+    /// one. The shape travels with the mutant so every runtime stage can recognize one it must
+    /// leave alone.
+    Const,
 }

@@ -1136,6 +1136,11 @@ impl Workspace {
     /// Reconstructs the environment Cargo would give the test executables from the metadata and
     /// successful build stream that produced them.
     pub(super) fn arm_test_environment(&mut self, binaries: &[TestBinary], artifacts: &str) -> Result<()> {
+        // A second arming for a different binary set has to re-derive the launch environment: the
+        // loader path it carries is built from the binaries' directories, and the const-context
+        // pass arms once for its pristine build and again for each rebuilt mutant. Resetting the
+        // lock also keeps the search-path assertion below true on every call.
+        self.launch = OnceLock::new();
         self.prepend_test_search_paths(binaries);
         let metadata = self.capture_cargo_metadata()?;
         self.test_environment = Some(TestEnvironment::from_cargo(

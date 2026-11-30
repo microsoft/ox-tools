@@ -323,6 +323,15 @@ pub struct SelectArgs {
     #[arg(long, conflicts_with = "packages")]
     pub workspace: bool,
 
+    /// Also mutate `const fn` bodies, as direct edits that each need their own build.
+    ///
+    /// A const context cannot hold the runtime guard every other mutant is wrapped in, so these
+    /// mutants cannot share the schema's single build. Each one is spliced into the scratch tree
+    /// alone, built, tested, and then removed. Only `logical.and_to_or` and `fn_value.none` are
+    /// applied this way; other const contexts remain out of scope.
+    #[arg(long)]
+    pub const_fns: bool,
+
     /// Additional values for `fn_value.err_with`, which replaces a function body with `Err(...)`.
     ///
     /// `fn_value.err_default` only reaches error types that implement `Default`. Naming a value
@@ -929,6 +938,7 @@ impl Default for SelectArgs {
             in_diff: None,
             packages: Vec::new(),
             workspace: false,
+            const_fns: false,
             errors: Vec::new(),
             features: FeatureArgs::default(),
             config: ConfigArgs::default(),
@@ -948,6 +958,8 @@ impl SelectArgs {
         if selection.contains("fn_value.err_with") {
             selection.set_errors(self.errors.clone());
         }
+
+        selection.set_const_fns(self.const_fns);
 
         Ok(selection)
     }

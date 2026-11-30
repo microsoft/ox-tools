@@ -31,6 +31,7 @@ use crate::error::{Error, error};
 use crate::exec::CargoOptions;
 use crate::model::{Channel, Interner, Mutant, MutantId, Outcome, Suppression};
 use crate::ops::collect;
+use crate::ops::collect::Shape;
 use crate::ops::registry::Selection;
 use crate::parse::SourceFile;
 use crate::report::encode_controls;
@@ -950,7 +951,11 @@ impl Survey {
         // sharding: letting them occupy shard slots would make one night's shard cheaper than
         // another for no reason, and would hide how much of the population is actually being
         // exercised.
-        let is_live = |mutant: &Mutant| mutant.outcome == Outcome::Pending;
+        //
+        // A const-context mutant is the same case for a different reason: it is settled by a pass
+        // of its own rather than by a shard slot, so it is neither counted as withheld nor dropped
+        // by a shard that does not own it.
+        let is_live = |mutant: &Mutant| mutant.outcome == Outcome::Pending && mutant.shape != Shape::Const;
         let before = mutants.iter().filter(|mutant| is_live(mutant)).count();
 
         if let Some((count, index)) = self.shard {
@@ -966,6 +971,10 @@ impl Survey {
         let mut live = 0_usize;
 
         for mutant in &mut mutants {
+            // A const-context mutant is settled by the coordinator's own pass, which applies each
+            // one as a direct edit and builds it. An ordinal is what names a mutant to the guarded
+            // schema and to `GAMMA_ACTIVE`, and neither has any business with one, so it stays at
+            // zero and the mutant stays `Pending` until that pass decides it.
             if is_live(mutant) {
                 live = live.saturating_add(1);
                 *ordinals = ordinals.saturating_add(1);
@@ -5967,6 +5976,70 @@ mod tests {
             }),
             "the plan did not restore source order"
         );
+    }
+
+    /// A const-context mutant takes no ordinal, so it is neither named to the guarded schema nor
+    /// counted as work sharding set aside.
+    ///
+    /// Both halves matter. An ordinal would name it to `GAMMA_ACTIVE` and to the schema, neither of
+    /// which has any business with a direct edit. Counting it against `sharded_out` would report a
+    /// run's population as withheld for a reason that is not the reason, and a shard would then
+    /// decide which const mutants get built at all.
+    #[test]
+    fn const_context_mutants_take_no_ordinal_and_are_not_counted_as_sharded_out() {
+        let (_directory, root) = workspace();
+        // The fixture's `core` library carries one ordinary function and one `const fn`, so the two
+        // populations are distinguishable in one scan.
+        write(
+            &root,
+            "core/src/lib.rs",
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n\
+             pub const fn fits(len: usize, cap: usize) -> bool {\n    len > 0 && len <= cap\n}\n",
+        );
+        let survey = survey(&root, SelectArgs::default());
+        let mut selection = Selection::parse("@default,@pedantic").expect("selection");
+        let mut ordinals = 0;
+        let plain = survey.scan(None, &selection, &mut ordinals).expect("scan without the opt-in");
+
+        assert!(
+            plain.mutants.iter().all(|mutant| mutant.shape != Shape::Const),
+            "a default run must discover no const-context mutant at all"
+        );
+
+        selection.set_const_fns(true);
+        let mut ordinals = 0;
+        let opted = survey.scan(None, &selection, &mut ordinals).expect("scan with the opt-in");
+
+        let const_mutants: Vec<&Mutant> = opted.mutants.iter().filter(|mutant| mutant.shape == Shape::Const).collect();
+
+        assert!(
+            !const_mutants.is_empty(),
+            "the fixture's const fn must produce a const-context mutant"
+        );
+
+        for mutant in const_mutants {
+            assert_eq!(
+                mutant.ordinal, 0,
+                "a const-context mutant must not be named to the schema: {mutant:?}"
+            );
+            assert_eq!(
+                mutant.outcome,
+                Outcome::Pending,
+                "a const-context mutant stays pending for its own pass"
+            );
+        }
+
+        // The runtime population is untouched by the opt-in: same count, same ordinals.
+        let runtime = |mutants: &[Mutant]| -> Vec<u32> {
+            mutants
+                .iter()
+                .filter(|mutant| mutant.shape != Shape::Const)
+                .map(|mutant| mutant.ordinal)
+                .collect()
+        };
+
+        assert_eq!(runtime(&opted.mutants), runtime(&plain.mutants));
+        assert_eq!(opted.sharded_out, plain.sharded_out);
     }
 
     #[test]
