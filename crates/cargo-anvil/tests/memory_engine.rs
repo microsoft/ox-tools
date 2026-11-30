@@ -199,6 +199,45 @@ fn invalid_codecov_configurations_are_refused_without_partial_policy() {
 }
 
 #[test]
+fn github_backend_updates_every_supported_codecov_path() {
+    for path in [
+        "codecov.yml",
+        ".codecov.yml",
+        "dev/codecov.yml",
+        "dev/.codecov.yml",
+        ".github/codecov.yml",
+        ".github/.codecov.yml",
+    ] {
+        let mut io = repository();
+        io.insert(path, "comment: false\n");
+        let mut options = UpdateOptions::default();
+        options.backends = vec![Backend::GitHub];
+
+        let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+        assert!(result.refusals.is_empty(), "{path}: {}", result.summary);
+        assert!(io.files[path].contains("project: false"), "{path}");
+        assert!(!io.files[".anvil/manifest.toml"].contains(&format!("path = \"{path}\"")));
+    }
+}
+
+#[test]
+fn inactive_backend_does_not_own_codecov_configuration() {
+    let catalog = Catalog::anvil()
+        .into_builder()
+        .with_artifact(Artifact::backend_file(Backend::Ado, "codecov.yml", "comment: false\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    update(&catalog, &options, &mut io).unwrap();
+
+    assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
+}
+
+#[test]
 fn unanalysable_workflow_matrix_defers_codecov_policy() {
     let mut catalog = Catalog::anvil().into_builder();
     catalog = catalog.replace_artifact(

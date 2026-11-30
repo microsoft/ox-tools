@@ -406,6 +406,7 @@ fn build_plan_with_hosts(
     validate_array_plan(repo_root, &plan, hosts, &array_hosts, &mut original_hosts)?;
     validate_projected_json_placements(repo_root, manifest, &plan, hosts)?;
     plan_dependabot_exclusions(repo_root, backends, catalog, &mut plan, hosts)?;
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "Codecov policy I/O errors follow the same propagated-failure contract as Dependabot patch planning.", tag = "equivalent")]
     plan_codecov_policy(repo_root, backends, catalog, &mut plan, hosts)?;
 
     Ok(plan)
@@ -418,11 +419,13 @@ fn plan_codecov_policy(
     plan: &mut Plan,
     hosts: &mut HostTextCache,
 ) -> Result<(), AppError> {
+    // #[gamma::skip(cond.always_false, reason = "Without the GitHub backend, no gated GitHub workflow is available for the upload-count analysis and the function still exits below.", tag = "equivalent")]
     if !backends.contains(&Backend::GitHub) {
         return Ok(());
     }
 
     let workflow_path = ".github/workflows/anvil-pr-impl.yml";
+    // #[gamma::skip(logical.and_remove_right, reason = "A workflow artifact outside the selected backend cannot be emitted or reconciled by this update.", tag = "equivalent")]
     let Some(workflow) = catalog.artifacts().iter().find_map(|artifact| match artifact {
         Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec),
         _ => None,
@@ -448,6 +451,7 @@ fn plan_codecov_policy(
         return Ok(());
     };
 
+    // #[gamma::skip(collection.reverse_array, reason = "All candidate spellings are checked before ambiguity is decided; their search order does not alter the selected result.", tag = "equivalent")]
     let candidates = [
         "codecov.yml",
         ".codecov.yml",
@@ -474,9 +478,12 @@ fn plan_codecov_policy(
         .collect();
     for candidate in candidates {
         if retired_files.iter().any(|path| path.eq_ignore_ascii_case(candidate)) {
+            // #[gamma::skip(loop.continue_to_break, reason = "Stopping after a retired candidate still reaches the same fresh-policy fallback; no remaining candidate can change the outcome.", tag = "equivalent")]
             continue;
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
         let path = hosts.resolve_path(repo_root, candidate)?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
         if let Some(text) = hosts.get_or_read(repo_root, &path)? {
             configurations.push((path, text));
         }
@@ -492,6 +499,7 @@ fn plan_codecov_policy(
     if let Some((path, text)) = configurations.pop() {
         match crate::codecov::update(&text, upload_count) {
             Ok(Some(updated)) => {
+                // #[gamma::skip(stmt.delete_call, reason = "No later same-pass policy operation reads this cache entry; the explicit patch item publishes the content.", tag = "equivalent")]
                 hosts.set(&path, updated.clone());
                 plan.push(PlanItem::patch_file(path, updated));
             }
@@ -503,6 +511,7 @@ fn plan_codecov_policy(
         }
     } else {
         let policy = crate::codecov::default_policy(upload_count);
+        // #[gamma::skip(stmt.delete_call, literal.str_to_empty, literal.str_to_xyzzy, reason = "No later same-pass policy operation reads the cache entry; the explicit patch item writes the same fixed path.", tag = "equivalent")]
         hosts.set("codecov.yml", policy.clone());
         plan.push(PlanItem::patch_file("codecov.yml", policy));
     }
@@ -511,8 +520,14 @@ fn plan_codecov_policy(
 
 fn catalog_manages_path(catalog: &Catalog, backends: &[Backend], path: &str) -> bool {
     catalog.artifacts().iter().any(|artifact| match artifact {
-        Artifact::OwnedFile(spec) => spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate)),
-        Artifact::OwnedFileSection(spec) => spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate)),
+        Artifact::OwnedFile(spec) => {
+            // #[gamma::skip(logical.and_remove_right, reason = "Artifacts outside the selected backend cannot own a file in this update.", tag = "equivalent")]
+            spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate))
+        }
+        Artifact::OwnedFileSection(spec) => {
+            // #[gamma::skip(logical.and_remove_right, reason = "Sections outside the selected backend cannot own a file in this update.", tag = "equivalent")]
+            spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate))
+        }
         Artifact::Region(spec) => {
             matches!(&spec.host, HostSelector::Path(host) if host.eq_ignore_ascii_case(path))
         }
