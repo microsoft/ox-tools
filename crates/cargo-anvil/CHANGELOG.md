@@ -2,19 +2,12 @@
 
 ## [Unreleased]
 
-## [0.29.2] - 2026-11-28
+## [0.29.2] - 2026-11-27
 
-- 🐛 Bug Fixes
+- ✔️ Tasks
 
-  - cargo-anvil: repair generated container setup
-
-- 📚 Documentation
-
-  - cargo-anvil: refresh 0.28.6 release notes
-
-- 🧩 Miscellaneous
-
-  - Merge origin/main into fix-anvil-container-bootstrap
+  - cargo-anvil: prepare 0.29.1 collector pin update
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6
 
 ## [0.29.1] - 2026-11-27
 
