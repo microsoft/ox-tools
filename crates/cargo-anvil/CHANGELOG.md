@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: harden Codecov policy migration
   - cargo-anvil: remove non-container PowerShell dependency ([#409](https://github.com/microsoft/ox-tools/pull/409))
 
 - ✔️ Tasks
