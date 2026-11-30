@@ -182,6 +182,29 @@ default roots. Configure it for repositories requiring authenticated uploads.
 The generated workflow does not enable Codecov OIDC authentication. Codecov
 upload errors are non-blocking; the local coverage gate determines the verdict.
 
+With the GitHub backend, Anvil creates or updates one repository Codecov YAML
+file. It recognizes supported root, `dev/`, and `.github/` spellings of
+`codecov.yml` and `.codecov.yml`; a fresh repository receives `codecov.yml` at
+the root. The file remains repository-owned. Anvil preserves unrelated comment,
+display, ignore, flag, and upload settings while enforcing
+`codecov.notify.manual_trigger`, `coverage.status.project: false`, and
+`coverage.status.patch: false`. Multiple files, unsupported YAML structures
+on the edited paths, and invalid YAML are refused without changing them.
+
+The coverage matrices continue to make one upload per supported native
+platform. A separate notification job waits for the matrix to finish and calls
+Codecov's manual notification trigger once. Failed matrix legs can still finish
+notification after uploading completed reports, while cancellation skips it;
+notification errors remain non-blocking. This avoids coupling the comment to a
+fixed upload count when the matrix changes.
+
+Anvil enables this policy only while both generated implementation workflows
+can receive the matching notification jobs. If either workflow contains
+repository customizations, Anvil preserves it and does not enable manual
+notifications until the proposed workflow update is reconciled. Consumers
+with additional, independent Codecov uploads must ensure their last upload
+finishes before the generated trigger.
+
 ### Gamma reports and code scanning
 
 After PR mutation or scheduled exhaustive checks, completed Gamma reports

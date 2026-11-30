@@ -53,6 +53,12 @@ Empty owned files follow the same rules. They can disable an artifact without
 being regenerated on every run; a later catalog change may produce a proposal.
 Deleting a live owned file instead requests regeneration.
 
+Some GitHub backend policy is deliberately untracked. Anvil patches its
+Dependabot generated-file exclusions and Codecov coordination policy into
+existing repository-owned files without recording whole-file ownership. These
+patches preserve unrelated settings and refuse ambiguous structures rather
+than serializing the document or claiming it as generated.
+
 ### Composed owned files
 
 The generated `.anvil/*.just` files are physical owned files composed from

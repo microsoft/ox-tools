@@ -98,6 +98,12 @@
 //! `# anvil: keep-generated-action-updates` in the configuration's leading
 //! comment block. Existing exclusions are never removed.
 //!
+//! The GitHub backend also creates or updates a repository `codecov.yml`.
+//! Anvil retains per-platform coverage uploads, delays Codecov notifications
+//! until the coverage matrix finishes, and disables Codecov's duplicate project
+//! and patch merge statuses. Existing unrelated Codecov settings stay in place;
+//! the file remains owned by the repository rather than the generator.
+//!
 //! ## Running checks
 //!
 //! The generated command interface uses
@@ -474,6 +480,7 @@ pub(crate) mod backend;
 pub(crate) mod catalog;
 pub(crate) mod checksum;
 pub(crate) mod cli;
+pub(crate) mod codecov;
 pub(crate) mod decision;
 pub(crate) mod dependabot;
 pub(crate) mod emit;

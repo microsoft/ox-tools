@@ -185,6 +185,23 @@ mod tests {
     }
 
     #[test]
+    fn codecov_notifications_follow_the_coverage_matrices() {
+        for (artifact, matrix_job) in [(pr_impl_workflow(), "pr-test"), (scheduled_impl_workflow(), "scheduled-test")] {
+            let Artifact::OwnedFile(spec) = artifact else {
+                panic!("workflow must be an owned file");
+            };
+            let uploads = spec.body.matches("Upload coverage to Codecov").count();
+            let notifications = spec.body.matches("Send Codecov notifications").count();
+            assert_eq!(uploads, 1, "{} must retain its matrix upload step", spec.path);
+            assert_eq!(notifications, 1, "{} must signal completion once", spec.path);
+            assert!(spec.body.contains(&format!("needs: {matrix_job}")));
+            assert!(spec.body.contains("if: ${{ !cancelled() && needs."));
+            assert!(spec.body.contains("run_command: send-notifications"));
+            assert!(spec.body.contains("continue-on-error: true"));
+        }
+    }
+
+    #[test]
     fn setup_installs_the_checkout_toolchain_before_cargo_backed_steps() {
         let toolchain = SETUP_ACTION
             .find("    - name: Install checkout Rust toolchain\n")
