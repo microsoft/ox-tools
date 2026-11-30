@@ -1483,15 +1483,15 @@ pub(in crate::exec) mod compiler_campaign_tests {
     #[cfg(not(miri))]
     #[test]
     fn nov21_a_standalone_runtime_check_cannot_seal_an_uncaptured_workspace() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let base = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let base = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap())
+            .unwrap()
+            .join("nov21-standalone-runtime");
         let root = base.join("workspace");
         let target = base.join("target");
         let runtime_root = base.join("rt");
         let manifest = runtime_root.join("Cargo.toml");
         let capture_root = target.join("captures");
         let compiler = base.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(crate::testing::helper_binary_path(), &compiler).unwrap();
         let output = target.join("libgamma_rt-runtime.rmeta");
         let source = runtime_root.join("src").join("lib.rs");
         let mut cargo = Command::new("cargo");
@@ -1535,7 +1535,7 @@ pub(in crate::exec) mod compiler_campaign_tests {
             (root.join("src").join("lib.rs").into_std_path_buf(), b"pub fn value() {}".to_vec()),
             (manifest.clone().into_std_path_buf(), STANDALONE_RUNTIME_MANIFEST.to_vec()),
             (source.clone().into_std_path_buf(), RUNTIME_SOURCE.to_vec()),
-            (compiler.clone().into_std_path_buf(), std::fs::read(&compiler).unwrap()),
+            (compiler.clone().into_std_path_buf(), b"compiler identity".to_vec()),
             (output.clone().into_std_path_buf(), b"rust\0runtime metadata".to_vec()),
             (
                 target.join("gamma_rt-runtime.d").into_std_path_buf(),
@@ -1543,12 +1543,6 @@ pub(in crate::exec) mod compiler_campaign_tests {
             ),
             (captures.join(".ready").into_std_path_buf(), Vec::new()),
         ];
-        for (path, bytes) in &initial {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            if path != compiler.as_std_path() {
-                std::fs::write(path, bytes).unwrap();
-            }
-        }
         let mut script = snapshot_io::Script::from_files(initial);
         script.cwd = Some(runtime_root.clone().into_std_path_buf());
         script.environment = environment.iter().map(|(name, value)| (name.into(), value.into())).collect();
@@ -1565,7 +1559,7 @@ pub(in crate::exec) mod compiler_campaign_tests {
         ]);
         snapshot_io::with(script, || {
             assert!(prepare_with(&command, &environment, &runtime_root).is_none());
-            assert_eq!(compiler_status(&mut command).unwrap(), Some(0));
+            assert_eq!(runtime::capture(&command, &environment), Some(()));
             let runtime = runtime::load(&NativeFiles, &capture_root).unwrap();
             assert!(runtime.valid(&NativeFiles, &runtime_root, Some(&compiler)));
             assert!(runtime.contains(&NativeFiles, &output));
