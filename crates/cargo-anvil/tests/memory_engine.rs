@@ -173,6 +173,38 @@ fn retired_catalog_codecov_configuration_becomes_repository_owned_default() {
 }
 
 #[test]
+fn refused_retired_codecov_region_preserves_user_edits() {
+    let prior_catalog = Catalog::anvil()
+        .into_builder()
+        .with_artifact(Artifact::region(RegionSpec {
+            host: HostSelector::Path("codecov.yml".to_owned()),
+            id: RegionId::new("repository-codecov"),
+            body: "coverage:\n  precision: 1\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        }))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&prior_catalog, &options, &mut io).unwrap();
+    io.insert(
+        "codecov.yml",
+        &io.files["codecov.yml"].replace("coverage:\n  precision: 1", "coverage:\n  precision: 2"),
+    );
+    let edited = io.files["codecov.yml"].clone();
+
+    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    assert!(
+        result.refusals.iter().any(|refusal| refusal.contains("repository-codecov")),
+        "{:?}",
+        result.refusals
+    );
+    assert_eq!(io.files["codecov.yml"], edited);
+}
+
+#[test]
 fn invalid_codecov_configurations_are_refused_without_partial_policy() {
     for (files, expected) in [
         (

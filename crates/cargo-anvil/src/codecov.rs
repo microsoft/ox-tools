@@ -8,7 +8,7 @@
 //! display, ignore, and other repository settings in their original form.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use ohno::{AppError, IntoAppError as _};
@@ -102,17 +102,43 @@ pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
     let Kind::Scalar(condition) = &condition.kind else {
         return None;
     };
-    // #[gamma::skip(literal.int_decrement, reason = "The prefix cannot contain the separator, so including it produces no additional platform.", tag = "equivalent")]
-    let excluded = condition
-        .split("matrix.os != '")
-        .skip(1)
-        .filter_map(|value| value.split_once('\''))
-        .map(|(platform, _)| platform);
-    let excluded: Vec<_> = excluded.collect();
-    if excluded.iter().any(|platform| !platforms.contains(platform)) {
+    upload_count_from_condition(&platforms, condition)
+}
+
+/// Computes the upload count from the supported coverage-step predicate.
+fn upload_count_from_condition(platforms: &[&str], condition: &str) -> Option<usize> {
+    let mut always = false;
+    let mut reports = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    for clause in condition.split("&&").map(str::trim) {
+        if clause == "always()" {
+            if !always {
+                always = true;
+                continue;
+            }
+            return None;
+        }
+        if let Some(platform) = clause.strip_prefix("matrix.os != '").and_then(|value| value.strip_suffix('\'')) {
+            if !platforms.contains(&platform) || !excluded.insert(platform) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(report) = clause.strip_prefix("hashFiles('").and_then(|value| value.strip_suffix("') != ''"))
+            && matches!(
+                report,
+                "target/coverage/lcov-all-features.info" | "target/coverage/lcov-no-default.info"
+            )
+            && reports.insert(report)
+        {
+            continue;
+        }
         return None;
     }
-    let count = platforms.iter().filter(|platform| !excluded.contains(platform)).count();
+    if !always || reports.len() != 2 {
+        return None;
+    }
+    let count = platforms.iter().filter(|platform| !excluded.contains(*platform)).count();
     (count != 0).then_some(count)
 }
 
@@ -524,6 +550,10 @@ struct SharedContainerError {
 mod tests {
     use super::*;
 
+    fn error_cause<T: std::error::Error + 'static>(error: &AppError) -> &T {
+        error.find_source::<T>().expect("the refusal must retain the expected typed cause")
+    }
+
     fn synthetic_workflow(matrix: &str, steps: &str) -> String {
         format!("jobs:\n  pr-test:\n    strategy:\n      matrix:\n{matrix}    steps:\n{steps}")
     }
@@ -560,6 +590,13 @@ mod tests {
             "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]\n        flavor: [standard]",
         );
         assert_eq!(pull_request_upload_count(&extra_axis), None);
+        assert_eq!(
+            pull_request_upload_count(&workflow.replace(
+                "always() && matrix.os != 'windows-arm'",
+                "always() && matrix.os == 'linux' && matrix.os != 'windows-arm'"
+            )),
+            None
+        );
 
         for invalid in [
             synthetic_workflow(
@@ -593,7 +630,7 @@ mod tests {
         assert_eq!(
             pull_request_upload_count(&synthetic_workflow(
                 "        os: [linux]\n",
-                "      - name: Upload coverage to Codecov\n        if: always()\n"
+                "      - name: Upload coverage to Codecov\n        if: always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''\n"
             )),
             Some(1)
         );
@@ -673,14 +710,21 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_yaml_features() {
-        for source in [
-            "coverage: &shared\n  status:\n    project: false\n    patch: false\n",
-            "coverage:\n  status: {project: true, patch: true}\n",
-            "coverage:\n  status:\n    project: false\n    project: true\n    patch: false\n",
+        let shared = update("coverage: &shared\n  status:\n    project: false\n    patch: false\n", 3).unwrap_err();
+        assert_eq!(error_cause::<SharedContainerError>(&shared).path, "coverage");
+
+        let flow = update("coverage:\n  status: {project: true, patch: true}\n", 3).unwrap_err();
+        error_cause::<UnsupportedStructureError>(&flow);
+
+        let duplicate = update("coverage:\n  status:\n    project: false\n    project: true\n    patch: false\n", 3).unwrap_err();
+        assert_eq!(error_cause::<DuplicateKeyError>(&duplicate).key, "project");
+
+        let merged = update(
             "defaults: &defaults\n  layout: diff\ncomment:\n  <<: *defaults\ncoverage:\n  status:\n    project: false\n    patch: false\n",
-        ] {
-            assert!(update(source, 3).is_err(), "{source}");
-        }
+            3,
+        )
+        .unwrap_err();
+        error_cause::<MergedMappingError>(&merged);
     }
 
     #[test]
@@ -721,35 +765,42 @@ mod tests {
             children: Vec::new(),
             append_offset: 0,
         };
-        assert!(insert_fields("", &empty_mapping, "field: true", &mut Vec::new()).is_err());
+        let empty = insert_fields("", &empty_mapping, "field: true", &mut Vec::new()).unwrap_err();
+        error_cause::<UnsupportedStructureError>(&empty);
         assert_eq!(append_prefix("", "\n"), "");
         assert_eq!(append_prefix("value", "\n"), "\n\n");
 
         let explicit = parse("comment:\n  ? layout\n  : diff\n").unwrap();
         let comment = explicit.fields().unwrap()["comment"].1;
-        assert!(insert_fields("comment:\n  ? layout\n  : diff\n", comment, "after_n_builds: 3", &mut Vec::new()).is_err());
+        let explicit = insert_fields("comment:\n  ? layout\n  : diff\n", comment, "after_n_builds: 3", &mut Vec::new()).unwrap_err();
+        error_cause::<UnsupportedStructureError>(&explicit);
 
         let sequence = parse("- item\n").unwrap();
-        _ = sequence.fields().unwrap_err();
+        error_cause::<ExpectedMappingError>(&sequence.fields().unwrap_err());
         let complex_key = parse("? [key]\n: value\n").unwrap();
-        _ = complex_key.fields().unwrap_err();
+        error_cause::<UnsupportedStructureError>(&complex_key.fields().unwrap_err());
         let scalar = parse("true\n").unwrap();
-        _ = scalar.block_mapping("true\n", "value").unwrap_err();
+        assert_eq!(
+            error_cause::<ExpectedPathMappingError>(&scalar.block_mapping("true\n", "value").unwrap_err()).path,
+            "value"
+        );
         let alias = parse("value: &value true\ncopy: *value\n").unwrap();
         let copy = alias.fields().unwrap()["copy"].1;
-        assert!(copy.require_replaceable().is_err());
+        error_cause::<UnsupportedStructureError>(&copy.require_replaceable().unwrap_err());
     }
 
     #[test]
     fn parser_rejects_multiple_documents_and_empty_input() {
-        _ = parse("").unwrap_err();
-        _ = parse("---\na: b\n---\nc: d\n").unwrap_err();
-        _ = update("- item\n", 3).unwrap_err();
-        _ = update("coverage: !tagged {status: {project: false}}\n", 3).unwrap_err();
-        _ = update("comment: &shared\n  layout: diff\n", 3).unwrap_err();
-        _ = update("comment:\n  ? layout\n  : diff\n", 3).unwrap_err();
-        _ = update("comment: false\ncoverage:\n  ? precision\n  : 1\n", 3).unwrap_err();
-        _ = update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n", 3).unwrap_err();
+        error_cause::<EmptyConfigurationError>(&parse("").unwrap_err());
+        error_cause::<MultipleDocumentsError>(&parse("---\na: b\n---\nc: d\n").unwrap_err());
+        error_cause::<ExpectedMappingError>(&update("- item\n", 3).unwrap_err());
+        error_cause::<SharedContainerError>(&update("coverage: !tagged {status: {project: false}}\n", 3).unwrap_err());
+        error_cause::<SharedContainerError>(&update("comment: &shared\n  layout: diff\n", 3).unwrap_err());
+        error_cause::<UnsupportedStructureError>(&update("comment:\n  ? layout\n  : diff\n", 3).unwrap_err());
+        error_cause::<UnsupportedStructureError>(&update("comment: false\ncoverage:\n  ? precision\n  : 1\n", 3).unwrap_err());
+        error_cause::<UnsupportedStructureError>(
+            &update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n", 3).unwrap_err(),
+        );
     }
 
     #[test]

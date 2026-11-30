@@ -468,14 +468,20 @@ fn plan_codecov_policy(
     }
 
     let mut configurations = Vec::new();
-    let retired_files: BTreeSet<_> = plan
-        .items()
-        .iter()
-        .filter_map(|item| match (&item.target, item.decision) {
-            (Target::File { path }, Decision::Remove) => Some(path.as_str()),
-            _ => None,
-        })
-        .collect();
+    let mut retired_files = BTreeSet::new();
+    let mut refused_region_hosts = BTreeSet::new();
+    for item in plan.items() {
+        match (&item.target, item.decision) {
+            (Target::File { path }, Decision::Remove) => {
+                retired_files.insert(path.as_str());
+            }
+            (Target::Region { host, .. }, Decision::LeaveAlone) => {
+                refused_region_hosts.insert(hosts.resolve_path(repo_root, host)?);
+            }
+            _ => {}
+        }
+    }
+    let mut refused_configuration = false;
     for candidate in candidates {
         if retired_files.iter().any(|path| path.eq_ignore_ascii_case(candidate)) {
             // #[gamma::skip(loop.continue_to_break, reason = "Stopping after a retired candidate still reaches the same fresh-policy fallback; no remaining candidate can change the outcome.", tag = "equivalent")]
@@ -483,10 +489,17 @@ fn plan_codecov_policy(
         }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
         let path = hosts.resolve_path(repo_root, candidate)?;
+        if refused_region_hosts.contains(&path) {
+            refused_configuration = true;
+            continue;
+        }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
         if let Some(text) = hosts.get_or_read(repo_root, &path)? {
             configurations.push((path, text));
         }
+    }
+    if refused_configuration {
+        return Ok(());
     }
     if configurations.len() > 1 {
         plan.refusal(
