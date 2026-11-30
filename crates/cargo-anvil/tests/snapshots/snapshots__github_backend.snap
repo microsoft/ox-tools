@@ -2332,7 +2332,7 @@ set lazy
 installed_cargo_tools := `cargo install --list`
 cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^:\r\n]+):\r?$.*\z', '$1')
 cargo_binstall_path := env("ANVIL_CARGO_BINSTALL", "")
-cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& " + quote(cargo_binstall_path) } else { quote(cargo_binstall_path) }
+cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& '" + replace(cargo_binstall_path, "'", "''") + "'" } else { quote(cargo_binstall_path) }
 cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
     "true"
 } else if cargo_binstall_path == "" {
