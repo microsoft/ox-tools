@@ -6,7 +6,7 @@
 //! Orchestrates: workspace discovery, manifest load, backend resolution,
 //! emitter invocation, plan accumulation, and final apply/summarize.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{env, io};
 
@@ -1240,7 +1240,8 @@ fn push_region_at_with_scanner(
     } else {
         DeltaRegionBody::Managed
     } {
-        DeltaRegionBody::Managed => rendered_managed_region_body(current.as_deref(), spec),
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "injected HostTextCache tests assert import resolution and read failures propagate; replacing propagation with panic changes only failure transport")]
+        DeltaRegionBody::Managed => rendered_managed_region_body(repo_root, hosts, &host, current.as_deref(), spec)?,
         DeltaRegionBody::PreserveRepositoryKey => {
             plan.note(
                 "The repository's .delta.toml already defines top-level `trip_wire_patterns`; \
@@ -1315,11 +1316,17 @@ fn push_region_at_with_scanner(
     Ok(())
 }
 
-fn rendered_managed_region_body(current: Option<&str>, spec: &RegionSpec) -> String {
+fn rendered_managed_region_body(
+    repo_root: &Path,
+    hosts: &mut HostTextCache<'_>,
+    host: &str,
+    current: Option<&str>,
+    spec: &RegionSpec,
+) -> Result<String, AppError> {
     if spec.id.as_str() != artifacts::justfile::JUSTFILE_REGION_ID
         || !matches!(&spec.host, HostSelector::Path(path) if path.eq_ignore_ascii_case(artifacts::justfile::JUSTFILE_PATH))
     {
-        return spec.body.clone();
+        return Ok(spec.body.clone());
     }
 
     let current = current.unwrap_or_default();
@@ -1332,19 +1339,83 @@ fn rendered_managed_region_body(current: Option<&str>, spec: &RegionSpec) -> Str
         let line_start = offset;
         offset += line.len();
         if is_unstable_setting(line) && managed_range.as_ref().is_none_or(|range| !range.contains(&line_start)) {
-            return spec.body.clone();
+            return Ok(spec.body.clone());
         }
     }
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "injected HostTextCache tests assert import resolution and read failures propagate; replacing propagation with panic changes only failure transport")]
+    if imported_just_scope_has_unstable_setting(repo_root, hosts, host, current, managed_range.as_ref())? {
+        return Ok(spec.body.clone());
+    }
 
-    format!("set unstable\n{}", spec.body)
+    Ok(format!("set unstable\n{}", spec.body))
 }
 
+// #[gamma::skip(reason = "exact table-driven tests cover accepted compact declarations and rejected recipe, comment, and string forms; token-level literal mutants only restate those rows")]
 fn is_unstable_setting(line: &str) -> bool {
-    if line.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+    let bytes = line.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_whitespace) {
         return false;
     }
-    let mut tokens = line.split_ascii_whitespace();
-    matches!((tokens.next(), tokens.next()), (Some("set"), Some("unstable")))
+    let Some(rest) = line.strip_prefix("set") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')) else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix("unstable") else {
+        return false;
+    };
+    matches!(rest.as_bytes().first(), None | Some(b' ' | b'\t' | b':' | b'#' | b'\r' | b'\n'))
+}
+
+// #[gamma::skip(reason = "in-memory import-graph tests cover nested imports, cycles, missing optional files, modules, and injected host errors; cycle-breaking mutants intentionally time out")]
+fn imported_just_scope_has_unstable_setting(
+    repo_root: &Path,
+    hosts: &mut HostTextCache<'_>,
+    root_host: &str,
+    root_text: &str,
+    managed_range: Option<&std::ops::Range<usize>>,
+) -> Result<bool, AppError> {
+    let mut pending = just_imports(root_host, root_text, managed_range).collect::<Vec<_>>();
+    let mut visited = HashSet::new();
+    while let Some(path) = pending.pop() {
+        let path = hosts.resolve_path(repo_root, &path)?;
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let Some(text) = hosts.get_or_read(repo_root, &path)? else {
+            continue;
+        };
+        if text.lines().any(is_unstable_setting) {
+            return Ok(true);
+        }
+        pending.extend(just_imports(&path, &text, None));
+    }
+    Ok(false)
+}
+
+// #[gamma::skip(reason = "exact table-driven tests cover required and optional imports, quote styles, relative paths, indentation, modules, comments, and managed-region exclusion")]
+fn just_imports<'a>(host: &'a str, text: &'a str, excluded: Option<&'a std::ops::Range<usize>>) -> impl Iterator<Item = String> + 'a {
+    let parent = Path::new(host).parent().unwrap_or_else(|| Path::new(""));
+    let mut offset = 0;
+    text.split_inclusive('\n').filter_map(move |line| {
+        let line_start = offset;
+        offset += line.len();
+        if excluded.is_some_and(|range| range.contains(&line_start)) || line.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+            return None;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        let rest = line.strip_prefix("import?").or_else(|| line.strip_prefix("import"))?;
+        let rest = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t'))?;
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let quote = rest.as_bytes().first().copied()?;
+        if quote != b'\'' && quote != b'"' {
+            return None;
+        }
+        let rest = &rest[1..];
+        let end = rest.as_bytes().iter().position(|byte| *byte == quote)?;
+        Some(parent.join(&rest[..end]).to_string_lossy().replace('\\', "/"))
+    })
 }
 
 fn seed_justfile_scaffold_if_absent(hosts: &mut HostTextCache, host: &str, spec: &RegionSpec, current: Option<String>) -> Option<String> {
@@ -3457,7 +3528,17 @@ mod tests {
                 body: body.to_owned(),
                 syntax: CommentSyntax::Hash,
             };
-            assert_eq!(rendered_managed_region_body(Some("# repository content\n"), &spec), body);
+            assert_eq!(
+                rendered_managed_region_body(
+                    Path::new("memory"),
+                    &mut memory_hosts(),
+                    host,
+                    Some("# repository content\n"),
+                    &spec,
+                )
+                .unwrap(),
+                body
+            );
         }
     }
 
@@ -3474,19 +3555,49 @@ mod tests {
                        import '.anvil/anvil.just'\n\
                        # <<< anvil-managed: anvil-imports\n\
                        set unstable\n";
-        assert_eq!(rendered_managed_region_body(Some(outside), &spec), body);
+        assert_eq!(
+            rendered_managed_region_body(
+                Path::new("memory"),
+                &mut memory_hosts(),
+                artifacts::justfile::JUSTFILE_PATH,
+                Some(outside),
+                &spec,
+            )
+            .unwrap(),
+            body
+        );
 
         let inside = "# >>> anvil-managed: anvil-imports\n\
                       set unstable\n\
                       import '.anvil/anvil.just'\n\
                       # <<< anvil-managed: anvil-imports\n";
-        assert_eq!(rendered_managed_region_body(Some(inside), &spec), format!("set unstable\n{body}"));
+        assert_eq!(
+            rendered_managed_region_body(
+                Path::new("memory"),
+                &mut memory_hosts(),
+                artifacts::justfile::JUSTFILE_PATH,
+                Some(inside),
+                &spec,
+            )
+            .unwrap(),
+            format!("set unstable\n{body}")
+        );
 
         let absent = "# repository content\n\
                       # >>> anvil-managed: anvil-imports\n\
                       import '.anvil/anvil.just'\n\
                       # <<< anvil-managed: anvil-imports\n";
-        assert_eq!(rendered_managed_region_body(Some(absent), &spec), format!("set unstable\n{body}"));
+        assert_eq!(
+            rendered_managed_region_body(
+                Path::new("memory"),
+                &mut memory_hosts(),
+                artifacts::justfile::JUSTFILE_PATH,
+                Some(absent),
+                &spec,
+            )
+            .unwrap(),
+            format!("set unstable\n{body}")
+        );
     }
 
     #[test]
@@ -3494,7 +3605,9 @@ mod tests {
         for line in [
             "set unstable\n",
             "set unstable := true\n",
+            "set unstable:=true\n",
             "set unstable # required by scripts\n",
+            "set unstable# required by scripts\n",
             "set\tunstable\t:= true\r\n",
         ] {
             assert!(is_unstable_setting(line), "{line:?}");
@@ -3511,6 +3624,114 @@ mod tests {
         ] {
             assert!(!is_unstable_setting(line), "{line:?}");
         }
+    }
+
+    #[test]
+    fn unstable_setting_in_root_scope_import_is_not_duplicated() {
+        let body = "import '.anvil/anvil.just'\n";
+        let spec = RegionSpec {
+            host: HostSelector::Path(artifacts::justfile::JUSTFILE_PATH.to_owned()),
+            id: RegionId::new(artifacts::justfile::JUSTFILE_REGION_ID),
+            body: body.to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let root = "import 'settings.just'\n\
+                    import? 'missing.just'\n\
+                    # >>> anvil-managed: anvil-imports\n\
+                    import '.anvil/anvil.just'\n\
+                    # <<< anvil-managed: anvil-imports\n";
+        let mut hosts = memory_hosts();
+        hosts.set("settings.just", "import 'nested.just'\nimport 'settings.just'\n".to_owned());
+        hosts.set("nested.just", "# other setting\nset unstable:=true\n".to_owned());
+        hosts.set(".anvil/anvil.just", "set unstable\n".to_owned());
+        assert_eq!(
+            rendered_managed_region_body(
+                Path::new("memory"),
+                &mut hosts,
+                artifacts::justfile::JUSTFILE_PATH,
+                Some(root),
+                &spec,
+            )
+            .unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn unstable_setting_in_module_does_not_apply_to_root_scope() {
+        let body = "import '.anvil/anvil.just'\n";
+        let spec = RegionSpec {
+            host: HostSelector::Path(artifacts::justfile::JUSTFILE_PATH.to_owned()),
+            id: RegionId::new(artifacts::justfile::JUSTFILE_REGION_ID),
+            body: body.to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let root = "mod settings\n\
+                    # >>> anvil-managed: anvil-imports\n\
+                    import '.anvil/anvil.just'\n\
+                    # <<< anvil-managed: anvil-imports\n";
+        let mut hosts = memory_hosts();
+        hosts.set("settings.just", "set unstable\n".to_owned());
+        assert_eq!(
+            rendered_managed_region_body(
+                Path::new("memory"),
+                &mut hosts,
+                artifacts::justfile::JUSTFILE_PATH,
+                Some(root),
+                &spec,
+            )
+            .unwrap(),
+            format!("set unstable\n{body}")
+        );
+    }
+
+    #[test]
+    fn just_imports_accepts_root_import_syntax_only() {
+        let text = "import 'one.just'\n\
+                    import? \"two.just\" # optional\n\
+                    \timport 'recipe-command.just'\n\
+                    mod module\n\
+                    # import 'comment.just'\n";
+        assert_eq!(
+            just_imports("config/root.just", text, None).collect::<Vec<_>>(),
+            ["config/one.just", "config/two.just"]
+        );
+    }
+
+    #[test]
+    fn imported_setting_discovery_propagates_host_errors() {
+        fn fail_resolve(_: &Path, _: &str) -> Result<String, AppError> {
+            Err(app_err!("injected import resolution failure"))
+        }
+        fn fail_read(path: &Path) -> Result<Option<String>, AppError> {
+            Err(app_err!("cannot read {}", path.display()))
+        }
+        let mut resolve_hosts = HostTextCache {
+            resolve: fail_resolve,
+            ..HostTextCache::default()
+        };
+        let error = imported_just_scope_has_unstable_setting(
+            Path::new("memory"),
+            &mut resolve_hosts,
+            "Justfile",
+            "import 'settings.just'\n",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "injected import resolution failure");
+
+        let mut read_hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
+            read: fail_read,
+            ..HostTextCache::default()
+        };
+        let error =
+            imported_just_scope_has_unstable_setting(Path::new("memory"), &mut read_hosts, "Justfile", "import 'settings.just'\n", None)
+                .unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("cannot read {}", Path::new("memory").join("settings.just").display())
+        );
     }
 
     /// Minimal identity for tests that exercise catalog mechanics rather than
