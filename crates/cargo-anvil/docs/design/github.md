@@ -187,23 +187,23 @@ file. It recognizes supported root, `dev/`, and `.github/` spellings of
 `codecov.yml` and `.codecov.yml`; a fresh repository receives `codecov.yml` at
 the root. The file remains repository-owned. Anvil preserves unrelated comment,
 display, ignore, flag, and upload settings while enforcing
-`codecov.notify.manual_trigger`, `coverage.status.project: false`, and
-`coverage.status.patch: false`. Multiple files, unsupported YAML structures
-on the edited paths, and invalid YAML are refused without changing them.
+`comment.after_n_builds`, `coverage.status.project: false`, and
+`coverage.status.patch: false`. A repository that sets `comment: false` keeps
+that opt-out. Multiple files, unsupported YAML structures on the edited
+paths, and invalid YAML are refused without changing them.
 
 The coverage matrices continue to make one upload per supported native
-platform. A separate notification job waits for the matrix to finish and calls
-Codecov's manual notification trigger once. Failed matrix legs can still finish
-notification after uploading completed reports, while cancellation skips it;
-notification errors remain non-blocking. This avoids coupling the comment to a
-fixed upload count when the matrix changes.
+platform. Anvil derives `comment.after_n_builds` from the effective PR coverage
+matrix, so Codecov waits for all expected uploads before posting or updating the
+PR comment. A leg that produces no report prevents a complete comment rather
+than presenting partial coverage. Upload errors remain non-blocking; the local
+coverage gate still determines the verdict.
 
-Anvil enables this policy only while both generated implementation workflows
-can receive the matching notification jobs. If either workflow contains
-repository customizations, Anvil preserves it and does not enable manual
-notifications until the proposed workflow update is reconciled. Consumers
-with additional, independent Codecov uploads must ensure their last upload
-finishes before the generated trigger.
+Anvil enables this policy only while the generated PR implementation workflow
+is in sync and its upload matrix is analyzable. Repository customizations are
+preserved; the policy waits for the proposed workflow update to be reconciled.
+Consumers with additional, independent Codecov uploads must account for those
+uploads when choosing their repository-owned comment settings.
 
 ### Gamma reports and code scanning
 

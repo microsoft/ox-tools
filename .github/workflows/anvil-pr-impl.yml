@@ -227,26 +227,6 @@ jobs:
         shell: pwsh -NoProfile -Command ". '{0}'"
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
-  codecov-notify:
-    name: Notify Codecov after coverage uploads
-    needs: pr-test
-    if: ${{ !cancelled() && needs.pr-test.result != 'skipped' }}
-    runs-on: ${{ inputs.linux_runner }}
-    steps:
-      - name: Send Codecov notifications
-        continue-on-error: true
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          run_command: send-notifications
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
-
-      - name: Report disk usage
-        if: always()
-        continue-on-error: true
-        shell: pwsh -NoProfile -Command ". '{0}'"
-        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
-
   pr-msrv:
     name: "Check Group: MSRV Tests (${{ matrix.os }})"
     permissions:

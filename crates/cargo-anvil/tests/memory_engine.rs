@@ -83,6 +83,77 @@ fn fresh_generation_selects_only_explicit_backends_and_deduplicates() {
 }
 
 #[test]
+fn github_backend_patches_existing_codecov_policy_without_owning_it() {
+    let mut io = repository();
+    io.insert(
+        "codecov.yml",
+        concat!(
+            "comment:\n",
+            "  layout: condensed_header, condensed_files\n",
+            "coverage:\n",
+            "  precision: 1\n",
+            "  status:\n",
+            "    project:\n",
+            "      default:\n",
+            "        target: 98.7\n",
+            "ignore:\n",
+            "  - fixtures\n",
+        ),
+    );
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    let output = &io.files["codecov.yml"];
+    assert!(output.contains("layout: condensed_header, condensed_files"));
+    assert!(output.contains("precision: 1"));
+    assert!(output.contains("ignore:\n  - fixtures"));
+    assert!(output.contains("after_n_builds: 3"));
+    assert!(output.contains("project: false"));
+    assert!(output.contains("patch: false"));
+    assert!(!output.contains("target: 98.7"));
+    assert!(!io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+}
+
+#[test]
+fn customized_workflows_defer_unsynchronized_codecov_policy() {
+    let mut io = repository();
+    io.insert(".github/workflows/anvil-pr-impl.yml", "# repository-owned workflow\n");
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    assert!(
+        result
+            .refusals
+            .iter()
+            .any(|refusal| refusal.contains("upload count and comment delay"))
+    );
+    assert!(!io.files.contains_key("codecov.yml"));
+}
+
+#[test]
+fn catalog_owned_codecov_configuration_is_not_overwritten() {
+    let policy = "comment: false\n";
+    let catalog = Catalog::anvil()
+        .into_builder()
+        .with_artifact(Artifact::backend_file(Backend::GitHub, "codecov.yml", policy))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    let result = update(&catalog, &options, &mut io).unwrap();
+
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert_eq!(io.files["codecov.yml"], policy);
+    assert!(io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+}
+
+#[test]
 fn unchanged_historical_region_upgrades_and_preserves_surrounding_content() {
     for newline in ["\n", "\r\n"] {
         let mut io = historical();

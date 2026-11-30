@@ -422,27 +422,34 @@ fn plan_codecov_policy(
         return Ok(());
     }
 
-    let workflows = [".github/workflows/anvil-pr-impl.yml", ".github/workflows/anvil-scheduled-impl.yml"];
-    for workflow in workflows {
-        let catalog_manages_workflow = catalog.artifacts().iter().any(|artifact| match artifact {
-            Artifact::OwnedFile(spec) => spec.path == workflow && spec.gate.is_none_or(|gate| backends.contains(&gate)),
-            _ => false,
-        });
-        if !catalog_manages_workflow {
-            return Ok(());
-        }
-        let compatible = plan.items().iter().any(|item| {
-            matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow))
-                && matches!(item.decision, Decision::Write | Decision::InSync)
-        });
-        if !compatible {
-            plan.refusal(format!(
-                "Refused to enable manual Codecov notifications because {workflow} retains repository customizations. \
-                 Reconcile its cargo-anvil proposal and rerun cargo anvil so uploads and the final notification stay coordinated."
-            ));
-            return Ok(());
-        }
+    let workflow_path = ".github/workflows/anvil-pr-impl.yml";
+    let Some(artifact) = catalog.artifacts().iter().find(|artifact| {
+        matches!(artifact, Artifact::OwnedFile(spec)
+            if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)))
+    }) else {
+        return Ok(());
+    };
+    let Artifact::OwnedFile(workflow) = artifact else {
+        unreachable!("the workflow lookup selected an owned file")
+    };
+    let compatible = plan.items().iter().any(|item| {
+        matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow_path))
+            && matches!(item.decision, Decision::Write | Decision::InSync)
+    });
+    if !compatible {
+        plan.refusal(format!(
+            "Refused to configure Codecov because {workflow_path} retains repository customizations. \
+             Reconcile its cargo-anvil proposal and rerun cargo anvil so the upload count and comment delay stay coordinated."
+        ));
+        return Ok(());
     }
+    let Some(upload_count) = crate::codecov::pull_request_upload_count(&workflow.body) else {
+        plan.refusal(format!(
+            "Refused to configure Codecov because {workflow_path} does not declare a single analyzable upload-producing matrix. \
+             Restore the generated coverage matrix or update the downstream catalog and rerun cargo anvil."
+        ));
+        return Ok(());
+    };
 
     let candidates = [
         "codecov.yml",
@@ -452,6 +459,13 @@ fn plan_codecov_policy(
         ".github/codecov.yml",
         ".github/.codecov.yml",
     ];
+    if candidates
+        .iter()
+        .any(|candidate| catalog_manages_path(catalog, backends, candidate))
+    {
+        return Ok(());
+    }
+
     let mut configurations = Vec::new();
     for candidate in candidates {
         let path = hosts.resolve_path(repo_root, candidate)?;
@@ -472,20 +486,7 @@ fn plan_codecov_policy(
     }
 
     if let Some((path, text)) = configurations.pop() {
-        if catalog.artifacts().iter().any(|artifact| match artifact {
-            Artifact::OwnedFile(spec) => spec.path.eq_ignore_ascii_case(&path),
-            Artifact::OwnedFileSection(spec) => spec.path.eq_ignore_ascii_case(&path),
-            Artifact::Region(spec) => {
-                matches!(&spec.host, HostSelector::Path(host) if host.eq_ignore_ascii_case(&path))
-            }
-        }) {
-            plan.refusal(format!(
-                "Refused to patch {path}: the catalog already manages this Codecov configuration. \
-                 Add the manual notification and informative-only status policy to its catalog source instead."
-            ));
-            return Ok(());
-        }
-        match crate::codecov::update(&text) {
+        match crate::codecov::update(&text, upload_count) {
             Ok(Some(updated)) => {
                 hosts.set(&path, updated.clone());
                 plan.push(PlanItem::patch_file(path, updated));
@@ -497,11 +498,21 @@ fn plan_codecov_policy(
             )),
         }
     } else {
-        let policy = crate::codecov::default_policy();
+        let policy = crate::codecov::default_policy(upload_count);
         hosts.set("codecov.yml", policy.clone());
         plan.push(PlanItem::patch_file("codecov.yml", policy));
     }
     Ok(())
+}
+
+fn catalog_manages_path(catalog: &Catalog, backends: &[Backend], path: &str) -> bool {
+    catalog.artifacts().iter().any(|artifact| match artifact {
+        Artifact::OwnedFile(spec) => spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate)),
+        Artifact::OwnedFileSection(spec) => spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate)),
+        Artifact::Region(spec) => {
+            matches!(&spec.host, HostSelector::Path(host) if host.eq_ignore_ascii_case(path))
+        }
+    })
 }
 
 fn plan_dependabot_exclusions(
@@ -9587,7 +9598,7 @@ mod tests {
             assert!(tmp.path().join(expected).is_file(), "expected '{expected}' after github update");
         }
         let codecov = fs::read_to_string(tmp.path().join("codecov.yml")).unwrap();
-        assert!(codecov.contains("manual_trigger: true"));
+        assert!(codecov.contains("after_n_builds: 3"));
         assert!(codecov.contains("project: false"));
         assert!(codecov.contains("patch: false"));
     }
@@ -9608,76 +9619,6 @@ mod tests {
             !second.plan.has_changes(),
             "second github run should be a no-op:\n{}",
             second.plan.summary(Some(&second.previous_manifest))
-        );
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
-    #[test]
-    fn github_backend_patches_existing_codecov_policy_without_owning_it() {
-        let tmp = empty_workspace();
-        let source = concat!(
-            "comment:\n",
-            "  layout: condensed_header, condensed_files\n",
-            "coverage:\n",
-            "  precision: 1\n",
-            "  status:\n",
-            "    project:\n",
-            "      default:\n",
-            "        target: 98.7\n",
-            "ignore:\n",
-            "  - fixtures\n",
-        );
-        write(&tmp.path().join("codecov.yml"), source);
-        let args = Cli {
-            backends: vec!["github".to_owned()],
-            no_backends: false,
-            dry_run: false,
-            force: false,
-        };
-
-        run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
-
-        let output = fs::read_to_string(tmp.path().join("codecov.yml")).unwrap();
-        assert!(output.contains("layout: condensed_header, condensed_files"));
-        assert!(output.contains("precision: 1"));
-        assert!(output.contains("ignore:\n  - fixtures"));
-        assert!(output.contains("manual_trigger: true"));
-        assert!(output.contains("project: false"));
-        assert!(output.contains("patch: false"));
-        assert!(!output.contains("target: 98.7"));
-        assert!(
-            !Manifest::load(tmp.path()).unwrap().files.contains_key("codecov.yml"),
-            "the repository keeps ownership of its Codecov policy"
-        );
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
-    #[test]
-    fn customized_workflows_do_not_enable_untriggered_codecov_policy() {
-        let tmp = empty_workspace();
-        write(
-            &tmp.path().join(".github/workflows/anvil-pr-impl.yml"),
-            "# repository-owned workflow\n",
-        );
-        let args = Cli {
-            backends: vec!["github".to_owned()],
-            no_backends: false,
-            dry_run: false,
-            force: false,
-        };
-
-        let outcome = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
-
-        assert!(
-            outcome
-                .plan
-                .refusals()
-                .iter()
-                .any(|refusal| refusal.contains("manual Codecov notifications"))
-        );
-        assert!(
-            !tmp.path().join("codecov.yml").exists(),
-            "manual-trigger YAML must not outlive the workflow that sends the trigger"
         );
     }
 

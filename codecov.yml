@@ -5,7 +5,6 @@ coverage:
   status:
     patch: false
     project: false
-# cargo-anvil sends this notification after its coverage matrix completes.
-codecov:
-  notify:
-    manual_trigger: true
+# Wait for every generated coverage upload before posting the comment.
+comment:
+  after_n_builds: 3

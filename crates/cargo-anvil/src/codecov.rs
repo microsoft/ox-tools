@@ -14,32 +14,65 @@ use std::fmt::Write as _;
 use ohno::{AppError, IntoAppError as _};
 use saphyr_parser::{Event, Parser};
 
+/// Counts upload-producing platform legs in the generated PR coverage job.
+pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
+    let job_start = if workflow.starts_with("  pr-test:") {
+        0
+    } else {
+        workflow.find("\n  pr-test:")? + 1
+    };
+    let remaining = &workflow[job_start..];
+    let mut job_end = remaining.find('\n').map_or(remaining.len(), |index| index + 1);
+    for line in remaining[job_end..].split_inclusive('\n') {
+        if line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':') {
+            break;
+        }
+        job_end += line.len();
+    }
+    let job = &remaining[..job_end];
+    let upload_marker = "- name: Upload coverage to Codecov";
+    if job.matches(upload_marker).count() != 1 {
+        return None;
+    }
+    let matrix = job
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("os: [").and_then(|value| value.strip_suffix(']')))?;
+    let platforms: Vec<_> = matrix.split(',').map(str::trim).filter(|value| !value.is_empty()).collect();
+    if platforms.is_empty() || platforms.iter().any(|platform| platform.contains([' ', '{'])) {
+        return None;
+    }
+    let upload = job.split_once(upload_marker)?.1;
+    let condition = upload.lines().find_map(|line| line.trim_start().strip_prefix("if: "))?;
+    let excluded = condition
+        .split("matrix.os != '")
+        .skip(1)
+        .filter_map(|value| value.split_once('\''))
+        .map(|(platform, _)| platform);
+    let excluded: Vec<_> = excluded.collect();
+    let count = platforms.iter().filter(|platform| !excluded.contains(platform)).count();
+    (count != 0).then_some(count)
+}
+
 /// Applies Anvil's Codecov policy without serializing unrelated YAML.
-pub(crate) fn update(text: &str) -> Result<Option<String>, AppError> {
+pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, AppError> {
     let newline = crate::region::text_newline(text);
     let root = parse(text)?;
+    let append_offset = root.append_offset;
     let fields = root.fields()?;
     let mut edits = Vec::new();
     let mut appended = String::new();
 
-    match fields.get("codecov") {
+    match fields.get("comment") {
         Some((_, value)) => {
-            let codecov = value.block_mapping(text, "codecov")?;
-            let fields = codecov.fields()?;
-            match fields.get("notify") {
-                Some((_, value)) => {
-                    let notify = value.block_mapping(text, "codecov.notify")?;
-                    set_scalar_field(text, notify, "manual_trigger", "true", &mut edits)?;
-                }
-                None => {
-                    insert_fields(text, codecov, &format!("notify:{newline}  manual_trigger: true"), &mut edits)?;
-                }
+            if value.kind != Kind::Scalar("false".to_owned()) {
+                let comment = value.block_mapping(text, "comment")?;
+                set_scalar_field(text, comment, "after_n_builds", &upload_count.to_string(), &mut edits)?;
             }
         }
         None => {
             let _ = write!(
                 appended,
-                "# cargo-anvil sends this notification after its coverage matrix completes.{newline}codecov:{newline}  notify:{newline}    manual_trigger: true{newline}"
+                "# Wait for every generated coverage upload before posting the comment.{newline}comment:{newline}  after_n_builds: {upload_count}{newline}"
             );
         }
     }
@@ -73,9 +106,9 @@ pub(crate) fn update(text: &str) -> Result<Option<String>, AppError> {
 
     if !appended.is_empty() {
         edits.push(Edit {
-            start: text.len(),
-            end: text.len(),
-            body: append_prefix(text, newline) + &appended,
+            start: append_offset,
+            end: append_offset,
+            body: append_prefix(&text[..append_offset], newline) + &appended,
         });
     }
     if edits.is_empty() {
@@ -93,24 +126,15 @@ pub(crate) fn update(text: &str) -> Result<Option<String>, AppError> {
 }
 
 /// Renders a complete repository policy when no Codecov file exists.
-pub(crate) fn default_policy() -> String {
-    concat!(
-        "# cargo-anvil sends this notification after its coverage matrix completes.\n",
-        "codecov:\n",
-        "  notify:\n",
-        "    manual_trigger: true\n",
-        "\n",
-        "# cargo-anvil is the merge gate; Codecov remains a coverage display.\n",
-        "coverage:\n",
-        "  status:\n",
-        "    project: false\n",
-        "    patch: false\n",
+pub(crate) fn default_policy(upload_count: usize) -> String {
+    format!(
+        "# Wait for every generated coverage upload before posting the comment.\ncomment:\n  after_n_builds: {upload_count}\n\n\
+         # cargo-anvil is the merge gate; Codecov remains a coverage display.\ncoverage:\n  status:\n    project: false\n    patch: false\n"
     )
-    .to_owned()
 }
 
 /// Adds or replaces one scalar field in an unshared block mapping.
-fn set_scalar_field(text: &str, mapping: &Node, field: &'static str, scalar: &'static str, edits: &mut Vec<Edit>) -> Result<(), AppError> {
+fn set_scalar_field(text: &str, mapping: &Node, field: &'static str, scalar: &str, edits: &mut Vec<Edit>) -> Result<(), AppError> {
     let fields = mapping.fields()?;
     let Some((key, value)) = fields.get(field) else {
         insert_fields(text, mapping, &format!("{field}: {scalar}"), edits)?;
@@ -228,6 +252,8 @@ struct Node {
     shared: bool,
     /// Ordered mapping pairs or sequence elements.
     children: Vec<Self>,
+    /// Offset before an explicit YAML document-end marker, or EOF.
+    append_offset: usize,
 }
 
 impl Node {
@@ -242,6 +268,9 @@ impl Node {
                 Kind::Scalar(key) => key.as_str(),
                 _ => return Err(UnsupportedStructureError::new("a non-scalar mapping key").into()),
             };
+            if key == "<<" {
+                return Err(MergedMappingError::new().into());
+            }
             if fields.insert(key, (&pair[0], &pair[1])).is_some() {
                 return Err(DuplicateKeyError::new(key.to_owned()).into());
             }
@@ -301,6 +330,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
                     end: offsets[span.end.index()],
                     shared: anchor != 0 || tag.is_some(),
                     children: Vec::new(),
+                    append_offset: text.len(),
                 },
             )?,
             Event::SequenceStart(anchor, tag) => stack.push(Node {
@@ -309,6 +339,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
                 end: 0,
                 shared: anchor != 0 || tag.is_some(),
                 children: Vec::new(),
+                append_offset: text.len(),
             }),
             Event::MappingStart(anchor, tag) => stack.push(Node {
                 kind: Kind::Mapping,
@@ -316,6 +347,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
                 end: 0,
                 shared: anchor != 0 || tag.is_some(),
                 children: Vec::new(),
+                append_offset: text.len(),
             }),
             Event::Alias(anchor) => push_node(
                 &mut stack,
@@ -326,12 +358,21 @@ fn parse(text: &str) -> Result<Node, AppError> {
                     end: offsets[span.end.index()],
                     shared: false,
                     children: Vec::new(),
+                    append_offset: text.len(),
                 },
             )?,
             Event::SequenceEnd | Event::MappingEnd => {
                 let mut node = stack.pop().expect("the YAML parser balances collection start and end events");
                 node.end = offsets[span.end.index()];
                 push_node(&mut stack, &mut root, node)?;
+            }
+            Event::DocumentEnd => {
+                let offset = offsets[span.start.index()];
+                if text[offset..].starts_with("...") {
+                    root.as_mut()
+                        .expect("an explicit YAML document end follows the parsed root")
+                        .append_offset = offset;
+                }
             }
             _ => {}
         }
@@ -374,6 +415,10 @@ struct DuplicateKeyError {
 }
 
 #[ohno::error]
+#[display("expand YAML merge keys in the Codecov mappings that Anvil updates")]
+struct MergedMappingError;
+
+#[ohno::error]
 #[display("cannot edit the Codecov YAML because it contains {structure}")]
 struct UnsupportedStructureError {
     structure: &'static str,
@@ -392,11 +437,18 @@ mod tests {
 
     #[test]
     fn creates_complete_default_policy() {
-        let policy = default_policy();
-        assert_eq!(update(&policy).unwrap(), None);
-        assert!(policy.contains("manual_trigger: true"));
+        let policy = default_policy(3);
+        assert_eq!(update(&policy, 3).unwrap(), None);
+        assert!(policy.contains("after_n_builds: 3"));
         assert!(policy.contains("project: false"));
         assert!(policy.contains("patch: false"));
+    }
+
+    #[test]
+    fn derives_upload_count_from_the_generated_matrix() {
+        let workflow = include_str!("../templates/github/pr-impl-workflow.yml");
+        assert_eq!(pull_request_upload_count(workflow), Some(3));
+        assert_eq!(pull_request_upload_count("jobs:\n  pr-fast:\n"), None);
     }
 
     #[test]
@@ -414,34 +466,34 @@ mod tests {
             "ignore:\n",
             "  - fixtures\n",
         );
-        let output = update(source).unwrap().unwrap();
+        let output = update(source, 3).unwrap().unwrap();
         assert!(output.contains("layout: condensed_header, condensed_files"));
         assert!(output.contains("precision: 1"));
         assert!(!output.contains("target: 98.7"));
         assert!(output.contains("ignore:\n  - fixtures"));
         assert!(output.contains("project: false"));
         assert!(output.contains("patch: false"));
-        assert!(output.contains("manual_trigger: true"));
-        assert_eq!(update(&output).unwrap(), None);
+        assert!(output.contains("after_n_builds: 3"));
+        assert_eq!(update(&output, 3).unwrap(), None);
     }
 
     #[test]
     fn adds_missing_nested_mappings_without_reordering_existing_settings() {
-        let source = "codecov:\n  branch: stable\ncoverage:\n  precision: 2\n";
-        let output = update(source).unwrap().unwrap();
-        assert!(output.starts_with("codecov:\n  notify:\n    manual_trigger: true\n  branch: stable"));
+        let source = "comment:\n  layout: diff\ncoverage:\n  precision: 2\n";
+        let output = update(source, 3).unwrap().unwrap();
+        assert!(output.starts_with("comment:\n  after_n_builds: 3\n  layout: diff"));
         assert!(output.contains("coverage:\n  status:\n    project: false\n    patch: false\n  precision: 2"));
-        assert_eq!(update(&output).unwrap(), None);
+        assert_eq!(update(&output, 3).unwrap(), None);
     }
 
     #[test]
     fn preserves_crlf_and_unicode_offsets() {
         let source = "comment:\r\n  layout: diff # café\r\ncoverage:\r\n  status:\r\n    project: true\r\n    patch: false\r\n";
-        let output = update(source).unwrap().unwrap();
+        let output = update(source, 3).unwrap().unwrap();
         assert!(!output.replace("\r\n", "").contains('\n'));
         assert!(output.contains("# café\r\n"));
-        assert_eq!(output.matches("manual_trigger").count(), 1);
-        assert_eq!(update(&output).unwrap(), None);
+        assert_eq!(output.matches("after_n_builds").count(), 1);
+        assert_eq!(update(&output, 3).unwrap(), None);
     }
 
     #[test]
@@ -450,8 +502,25 @@ mod tests {
             "coverage: &shared\n  status:\n    project: false\n    patch: false\n",
             "coverage:\n  status: {project: true, patch: true}\n",
             "coverage:\n  status:\n    project: false\n    project: true\n    patch: false\n",
+            "defaults: &defaults\n  layout: diff\ncomment:\n  <<: *defaults\ncoverage:\n  status:\n    project: false\n    patch: false\n",
         ] {
-            assert!(update(source).is_err(), "{source}");
+            assert!(update(source, 3).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn preserves_comment_opt_out() {
+        let source = "comment: false\ncoverage:\n  status:\n    project: false\n    patch: false\n";
+        assert_eq!(update(source, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn inserts_fields_before_an_explicit_document_end() {
+        let source = "comment: false\n...\n# trailing\n";
+        let output = update(source, 3).unwrap().unwrap();
+        assert!(output.contains("patch: false\n...\n# trailing"));
+        assert!(output.contains("...\n# trailing"));
+        assert!(output.find("coverage:").unwrap() < output.find("...\n").unwrap());
+        assert_eq!(update(&output, 3).unwrap(), None);
     }
 }

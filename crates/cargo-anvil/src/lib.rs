@@ -99,10 +99,11 @@
 //! comment block. Existing exclusions are never removed.
 //!
 //! The GitHub backend also creates or updates a repository `codecov.yml`.
-//! Anvil retains per-platform coverage uploads, delays Codecov notifications
-//! until the coverage matrix finishes, and disables Codecov's duplicate project
-//! and patch merge statuses. Existing unrelated Codecov settings stay in place;
-//! the file remains owned by the repository rather than the generator.
+//! Anvil retains per-platform coverage uploads, configures Codecov comments to
+//! wait for every upload in the generated PR matrix, and disables Codecov's
+//! duplicate project and patch merge statuses. Existing unrelated Codecov
+//! settings stay in place; the file remains owned by the repository rather
+//! than the generator.
 //!
 //! ## Running checks
 //!
