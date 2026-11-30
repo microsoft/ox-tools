@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: cover Codecov refusal paths
   - cargo-anvil: reject incomplete Codecov predicates
   - cargo-anvil: preserve Codecov migration invariants
   - cargo-anvil: use spellcheck-safe Codecov docs
@@ -18,6 +19,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
   - cargo-anvil: release v0.30.0
 
