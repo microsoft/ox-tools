@@ -10,12 +10,13 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: use spellcheck-safe Codecov docs
   - cargo-anvil: finish Codecov review fixes
   - cargo-anvil: harden Codecov policy migration
-  - cargo-anvil: remove non-container PowerShell dependency ([#409](https://github.com/microsoft/ox-tools/pull/409))
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.30.0 release notes
   - cargo-anvil: release v0.30.0
 
 ## [0.29.3] - 2026-11-30
