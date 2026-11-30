@@ -432,7 +432,8 @@ fn plan_codecov_policy(
             return Ok(());
         }
         let compatible = plan.items().iter().any(|item| {
-            matches!(&item.target, Target::File { path } if path == workflow) && matches!(item.decision, Decision::Write | Decision::InSync)
+            matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow))
+                && matches!(item.decision, Decision::Write | Decision::InSync)
         });
         if !compatible {
             plan.refusal(format!(

@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use ohno::{AppError, IntoAppError as _};
 use saphyr_parser::{Event, Parser};
@@ -36,39 +37,38 @@ pub(crate) fn update(text: &str) -> Result<Option<String>, AppError> {
             }
         }
         None => {
-            appended.push_str(&format!(
+            let _ = write!(
+                appended,
                 "# cargo-anvil sends this notification after its coverage matrix completes.{newline}codecov:{newline}  notify:{newline}    manual_trigger: true{newline}"
-            ));
+            );
         }
     }
 
-    match fields.get("coverage") {
-        Some((_, value)) => {
-            let coverage = value.block_mapping(text, "coverage")?;
-            let fields = coverage.fields()?;
-            match fields.get("status") {
-                Some((_, value)) => {
-                    let status = value.block_mapping(text, "coverage.status")?;
-                    set_boolean_statuses(text, status, &mut edits)?;
-                }
-                None => {
-                    insert_fields(
-                        text,
-                        coverage,
-                        &format!("status:{newline}  project: false{newline}  patch: false"),
-                        &mut edits,
-                    )?;
-                }
+    if let Some((_, value)) = fields.get("coverage") {
+        let coverage = value.block_mapping(text, "coverage")?;
+        let fields = coverage.fields()?;
+        match fields.get("status") {
+            Some((_, value)) => {
+                let status = value.block_mapping(text, "coverage.status")?;
+                set_boolean_statuses(text, status, &mut edits)?;
+            }
+            None => {
+                insert_fields(
+                    text,
+                    coverage,
+                    &format!("status:{newline}  project: false{newline}  patch: false"),
+                    &mut edits,
+                )?;
             }
         }
-        None => {
-            if !appended.is_empty() {
-                appended.push('\n');
-            }
-            appended.push_str(&format!(
-                "# cargo-anvil is the merge gate; Codecov remains a coverage display.{newline}coverage:{newline}  status:{newline}    project: false{newline}    patch: false{newline}"
-            ));
+    } else {
+        if !appended.is_empty() {
+            appended.push('\n');
         }
+        let _ = write!(
+            appended,
+            "# cargo-anvil is the merge gate; Codecov remains a coverage display.{newline}coverage:{newline}  status:{newline}    project: false{newline}    patch: false{newline}"
+        );
     }
 
     if !appended.is_empty() {
@@ -144,11 +144,12 @@ fn set_boolean_statuses(text: &str, status: &Node, edits: &mut Vec<Edit>) -> Res
 fn insert_fields(text: &str, mapping: &Node, fields: &str, edits: &mut Vec<Edit>) -> Result<(), AppError> {
     let first = mapping
         .children
-        .chunks_exact(2)
-        .next()
+        .as_chunks::<2>()
+        .0
+        .first()
         .ok_or_else(|| UnsupportedStructureError::new("an edited mapping is empty"))?
         .first()
-        .expect("chunks_exact guarantees a first key");
+        .expect("a YAML mapping pair always contains its key");
     let start = line_start(text, first.offset);
     let prefix = &text[start..first.offset];
     if !prefix.chars().all(|character| character == ' ') {
@@ -171,10 +172,12 @@ fn insert_fields(text: &str, mapping: &Node, fields: &str, edits: &mut Vec<Edit>
 
 /// Returns the separator needed before an appended root mapping entry.
 fn append_prefix(text: &str, newline: &str) -> String {
-    if text.is_empty() || text.ends_with(newline) {
+    if text.is_empty() {
         String::new()
-    } else {
+    } else if text.ends_with(newline) {
         newline.to_owned()
+    } else {
+        format!("{newline}{newline}")
     }
 }
 
@@ -270,7 +273,7 @@ impl Node {
 
     /// Returns the last semantic token while excluding dedent whitespace.
     fn content_end(&self) -> usize {
-        self.children.last().map_or(self.end, Node::content_end)
+        self.children.last().map_or(self.end, Self::content_end)
     }
 }
 
@@ -414,7 +417,7 @@ mod tests {
         let output = update(source).unwrap().unwrap();
         assert!(output.contains("layout: condensed_header, condensed_files"));
         assert!(output.contains("precision: 1"));
-        assert!(output.contains("target: 98.7") == false);
+        assert!(!output.contains("target: 98.7"));
         assert!(output.contains("ignore:\n  - fixtures"));
         assert!(output.contains("project: false"));
         assert!(output.contains("patch: false"));
@@ -435,7 +438,7 @@ mod tests {
     fn preserves_crlf_and_unicode_offsets() {
         let source = "comment:\r\n  layout: diff # café\r\ncoverage:\r\n  status:\r\n    project: true\r\n    patch: false\r\n";
         let output = update(source).unwrap().unwrap();
-        assert!(!output.contains('\n') || output.replace("\r\n", "").contains('\n') == false);
+        assert!(!output.replace("\r\n", "").contains('\n'));
         assert!(output.contains("# café\r\n"));
         assert_eq!(output.matches("manual_trigger").count(), 1);
         assert_eq!(update(&output).unwrap(), None);

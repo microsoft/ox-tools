@@ -56,7 +56,7 @@ Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
 the repository’s declared MSRV. Building this release of cargo-anvil from
 source requires **Rust 1.97 or newer**. Generated recipes require
 **Just 1.47.0 or newer**, Git, and rustup. PowerShell Core (`pwsh`) is
-needed for container commands and as the recipe interpreter on Windows.
+needed for container commands and scoped unused-dependency checks.
 They target one Cargo workspace or single-crate package at the repository root.
 Older adopter toolchains and multi-workspace orchestration are unsupported.
 
@@ -97,6 +97,12 @@ enable Dependabot or suppress security updates. Catalog source repositories
 can retain generated-action update PRs by putting the exact comment
 `# anvil: keep-generated-action-updates` in the configuration’s leading
 comment block. Existing exclusions are never removed.
+
+The GitHub backend also creates or updates a repository `codecov.yml`.
+Anvil retains per-platform coverage uploads, delays Codecov notifications
+until the coverage matrix finishes, and disables Codecov’s duplicate project
+and patch merge statuses. Existing unrelated Codecov settings stay in place;
+the file remains owned by the repository rather than the generator.
 
 ### Running checks
 
@@ -473,7 +479,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbRn6i_FfxHScbWyPXISddPD0bUJQKpQsMPnobvxjW-uTkGqRhZIGDa2NhcmdvLWFudmlsZjAuMjkuM2tjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbCbp5Ly38Ny4bQxGQAN3z5UwbiIntvGxrNxAbfjXUlshJG_thZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
@@ -493,14 +499,14 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
  [__link23]: https://crates.io/crates/cargo-gamma
  [__link24]: https://crates.io/crates/cargo-hack
  [__link25]: https://crates.io/crates/cargo-coverage-gate
- [__link26]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/?search=Catalog::anvil
- [__link27]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/?search=Artifact
- [__link28]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/fn.run_app.html
- [__link29]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/?search=update
+ [__link26]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/?search=Catalog::anvil
+ [__link27]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/?search=Artifact
+ [__link28]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/fn.run_app.html
+ [__link29]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/?search=update
  [__link3]: https://crates.io/crates/cargo-each
- [__link30]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/?search=UpdateOptions
- [__link31]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/?search=UpdateIo
- [__link32]: https://docs.rs/cargo-anvil/0.29.3/cargo_anvil/?search=UpdateResult
+ [__link30]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/?search=UpdateOptions
+ [__link31]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/?search=UpdateIo
+ [__link32]: https://docs.rs/cargo-anvil/0.30.0/cargo_anvil/?search=UpdateResult
  [__link4]: https://crates.io/crates/cargo-sort
  [__link5]: https://crates.io/crates/cargo-heather
  [__link6]: https://crates.io/crates/cargo-ensure-no-cyclic-deps

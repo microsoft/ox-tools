@@ -2,6 +2,90 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-11-30
+
+- ✨ Features
+
+  - cargo-anvil: coordinate Codecov notifications
+  - cargo-anvil: guard publishable crates against test features ([#385](https://github.com/microsoft/ox-tools/pull/385))
+  - cargo-anvil: run cargo-unused-deps in pr-fast ([#397](https://github.com/microsoft/ox-tools/pull/397))
+  - cargo-anvil: report disk usage at the end of CI jobs ([#388](https://github.com/microsoft/ox-tools/pull/388))
+  - cargo-anvil: add cargo-unused-deps check ([#378](https://github.com/microsoft/ox-tools/pull/378))
+  - cargo-anvil: consolidate generated infrastructure ([#204](https://github.com/microsoft/ox-tools/pull/204))
+  - cargo-anvil: scope dirty workspace impact checks ([#372](https://github.com/microsoft/ox-tools/pull/372))
+  - support in-process cargo-anvil updates with fakeable repository I/O ([#340](https://github.com/microsoft/ox-tools/pull/340))
+  - cargo-anvil: pin cargo-coverage-gate 0.7.3 ([#329](https://github.com/microsoft/ox-tools/pull/329))
+  - cargo-anvil: exclude generated actions from downstream Dependabot updates ([#316](https://github.com/microsoft/ox-tools/pull/316))
+  - cargo-anvil: adopt cargo-each 0.6 package selection ([#291](https://github.com/microsoft/ox-tools/pull/291))
+  - cargo-anvil: manage JSON array entries ([#283](https://github.com/microsoft/ox-tools/pull/283))
+  - cargo-anvil: execute examples during verification ([#286](https://github.com/microsoft/ox-tools/pull/286))
+  - cargo-anvil: roll out released-surface coverage
+  - cargo-gamma: improve campaign reliability and mutation detection ([#282](https://github.com/microsoft/ox-tools/pull/282))
+  - cargo-anvil: add XML managed-region comment support ([#237](https://github.com/microsoft/ox-tools/pull/237))
+  - cargo-gamma: resume interrupted campaigns and streamline mutant testing ([#248](https://github.com/microsoft/ox-tools/pull/248))
+  - cargo-anvil: support managed TOML array entries ([#235](https://github.com/microsoft/ox-tools/pull/235))
+  - cargo-anvil: add package-isolated all-targets checks ([#224](https://github.com/microsoft/ox-tools/pull/224))
+  - add determinism-first test review guidance to cargo-anvil ([#228](https://github.com/microsoft/ox-tools/pull/228))
+  - cargo-gamma: improve campaign scheduling and UX ([#208](https://github.com/microsoft/ox-tools/pull/208))
+  - cargo-anvil: select platform-specific mutants configs ([#203](https://github.com/microsoft/ox-tools/pull/203))
+  - cargo-unused-deps: complete dependency analysis ([#188](https://github.com/microsoft/ox-tools/pull/188))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: address audit findings ([#381](https://github.com/microsoft/ox-tools/pull/381))
+  - cargo-gamma: strengthen admission proofs and compiler isolation ([#367](https://github.com/microsoft/ox-tools/pull/367))
+  - stabilize scheduled checks and close Linux mutation coverage gaps ([#357](https://github.com/microsoft/ox-tools/pull/357))
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.5 ([#350](https://github.com/microsoft/ox-tools/pull/350))
+  - cargo-gamma: honor active cfgs and reduce console noise ([#352](https://github.com/microsoft/ox-tools/pull/352))
+  - cargo-anvil: release 0.23.5 with coverage-gate 0.7.4 ([#343](https://github.com/microsoft/ox-tools/pull/343))
+  - cargo-anvil: prepare the Miri sysroot during setup ([#328](https://github.com/microsoft/ox-tools/pull/328))
+  - cargo-anvil: drop test-only PowerShell 7.6 restriction ([#337](https://github.com/microsoft/ox-tools/pull/337))
+  - make SemVer checks reproducible with locked API snapshots ([#334](https://github.com/microsoft/ox-tools/pull/334))
+  - cargo-anvil: isolate mutation diffs and normalize Git prefixes ([#323](https://github.com/microsoft/ox-tools/pull/323))
+  - cargo-anvil: isolate recipe tests from host rustup ([#324](https://github.com/microsoft/ox-tools/pull/324))
+  - cargo-anvil: install APRZ 1.2.1 from crates.io ([#313](https://github.com/microsoft/ox-tools/pull/313))
+  - cargo-anvil: refresh action pins and coverage gate in 0.20.1 ([#310](https://github.com/microsoft/ox-tools/pull/310))
+  - cargo-anvil: update immutable action pins and release 0.15.1 ([#288](https://github.com/microsoft/ox-tools/pull/288))
+  - cargo-anvil: hide internal recipes from just listings ([#272](https://github.com/microsoft/ox-tools/pull/272))
+  - pass release and container inputs explicitly ([#265](https://github.com/microsoft/ox-tools/pull/265))
+  - cargo-anvil: use just_executable for nested invocations ([#266](https://github.com/microsoft/ox-tools/pull/266))
+  - cargo-anvil: restore eager libclang setup ([#262](https://github.com/microsoft/ox-tools/pull/262))
+  - validate live PR title on workflow reruns ([#234](https://github.com/microsoft/ox-tools/pull/234))
+  - exclude test modules from coverage ([#229](https://github.com/microsoft/ox-tools/pull/229))
+  - cargo-anvil: clarify generated configuration comments ([#223](https://github.com/microsoft/ox-tools/pull/223))
+  - cargo-anvil: skip bin-only doctest scopes ([#218](https://github.com/microsoft/ox-tools/pull/218))
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+  - cargo-anvil: streamline PR checks and isolate Linux fuzzing ([#336](https://github.com/microsoft/ox-tools/pull/336))
+  - cargo-anvil: keep Miri under 30 minutes ([#279](https://github.com/microsoft/ox-tools/pull/279))
+
+- 📚 Documentation
+
+  - cargo-anvil: focus documentation on current contracts ([#355](https://github.com/microsoft/ox-tools/pull/355))
+
+- ✔️ Tasks
+
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+  - update dependencies, build tools, actions, and Rust ([#330](https://github.com/microsoft/ox-tools/pull/330))
+  - cargo-anvil: pin cargo-delta 0.5.0 ([#311](https://github.com/microsoft/ox-tools/pull/311))
+  - clean up cargo-deny warnings without narrowing license policy ([#287](https://github.com/microsoft/ox-tools/pull/287))
+  - cargo-anvil: release v0.14.1 ([#267](https://github.com/microsoft/ox-tools/pull/267))
+  - cargo-anvil: release v0.14.0 ([#252](https://github.com/microsoft/ox-tools/pull/252))
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: make spellcheck and impact recipes portable ([#396](https://github.com/microsoft/ox-tools/pull/396))
+  - cargo-anvil: clarify locked SemVer snapshot policy ([#339](https://github.com/microsoft/ox-tools/pull/339))
+
+- 🧩 Miscellaneous
+
+  - Adopt cargo-gamma in Anvil and remediate campaign survivors ([#327](https://github.com/microsoft/ox-tools/pull/327))
+  - Kill a bunch of mutants ([#315](https://github.com/microsoft/ox-tools/pull/315))
+  - Address Sander's 'Tsunami of Feedback' ([#221](https://github.com/microsoft/ox-tools/pull/221))
+
 ## [0.29.3] - 2026-11-30
 
 - 🐛 Bug Fixes
