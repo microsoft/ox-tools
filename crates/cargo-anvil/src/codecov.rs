@@ -460,6 +460,10 @@ struct SharedContainerError {
 mod tests {
     use super::*;
 
+    fn synthetic_workflow(matrix: &str, steps: &str) -> String {
+        format!("jobs:\n  pr-test:\n    strategy:\n      matrix:\n{matrix}    steps:\n{steps}")
+    }
+
     #[test]
     fn creates_complete_default_policy() {
         let policy = default_policy(3);
@@ -492,6 +496,47 @@ mod tests {
             "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]\n        flavor: [standard]",
         );
         assert_eq!(pull_request_upload_count(&extra_axis), None);
+
+        for invalid in [
+            synthetic_workflow(
+                "        os: linux\n",
+                "      - name: Upload coverage to Codecov\n        if: always()\n",
+            ),
+            synthetic_workflow(
+                "        os: []\n",
+                "      - name: Upload coverage to Codecov\n        if: always()\n",
+            ),
+            synthetic_workflow(
+                "        os: [&platform linux]\n",
+                "      - name: Upload coverage to Codecov\n        if: always()\n",
+            ),
+            synthetic_workflow("        os: [linux]\n", "      - name: Other step\n"),
+            synthetic_workflow(
+                "        os: [linux]\n",
+                "      - name: Upload coverage to Codecov\n        if: [always()]\n",
+            ),
+            synthetic_workflow(
+                "        os: [linux]\n",
+                "      - name: Upload coverage to Codecov\n        if: always() && matrix.os != 'macos'\n",
+            ),
+            synthetic_workflow(
+                "        os: [windows-arm]\n",
+                "      - name: Upload coverage to Codecov\n        if: always() && matrix.os != 'windows-arm'\n",
+            ),
+        ] {
+            assert_eq!(pull_request_upload_count(&invalid), None, "{invalid}");
+        }
+        assert_eq!(
+            pull_request_upload_count(&synthetic_workflow(
+                "        os: [linux]\n",
+                "      - name: Upload coverage to Codecov\n        if: always()\n"
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            pull_request_upload_count(&synthetic_workflow("        os: [linux]\n", "      coverage")),
+            None
+        );
     }
 
     #[test]
@@ -555,6 +600,52 @@ mod tests {
     fn preserves_comment_opt_out() {
         let source = "comment: false\ncoverage:\n  status:\n    project: false\n    patch: false\n";
         assert_eq!(update(source, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn adds_both_root_sections_to_an_existing_document() {
+        let source = "ignore:\n  - fixtures";
+        let output = update(source, 3).unwrap().unwrap();
+        assert!(output.starts_with("ignore:\n  - fixtures\n"), "{output}");
+        assert!(output.find("comment:").unwrap() > output.find("ignore:").unwrap());
+        assert!(output.contains("comment:\n  after_n_builds: 3"));
+        assert!(output.contains("coverage:\n  status:"));
+        assert_eq!(update(&output, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn helper_functions_refuse_unsupported_edits() {
+        let empty_mapping = Node {
+            kind: Kind::Mapping,
+            offset: 0,
+            end: 0,
+            shared: false,
+            children: Vec::new(),
+            append_offset: 0,
+        };
+        assert!(insert_fields("", &empty_mapping, "field: true", &mut Vec::new()).is_err());
+        assert_eq!(append_prefix("", "\n"), "");
+        assert_eq!(append_prefix("value", "\n"), "\n\n");
+
+        let explicit = parse("comment:\n  ? layout\n  : diff\n").unwrap();
+        let comment = explicit.fields().unwrap()["comment"].1;
+        assert!(insert_fields("comment:\n  ? layout\n  : diff\n", comment, "after_n_builds: 3", &mut Vec::new()).is_err());
+
+        let sequence = parse("- item\n").unwrap();
+        _ = sequence.fields().unwrap_err();
+        let complex_key = parse("? [key]\n: value\n").unwrap();
+        _ = complex_key.fields().unwrap_err();
+        let scalar = parse("true\n").unwrap();
+        _ = scalar.block_mapping("true\n", "value").unwrap_err();
+        let alias = parse("value: &value true\ncopy: *value\n").unwrap();
+        let copy = alias.fields().unwrap()["copy"].1;
+        assert!(copy.require_replaceable().is_err());
+    }
+
+    #[test]
+    fn parser_rejects_multiple_documents_and_empty_input() {
+        _ = parse("").unwrap_err();
+        _ = parse("---\na: b\n---\nc: d\n").unwrap_err();
     }
 
     #[test]

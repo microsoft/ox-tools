@@ -423,14 +423,11 @@ fn plan_codecov_policy(
     }
 
     let workflow_path = ".github/workflows/anvil-pr-impl.yml";
-    let Some(artifact) = catalog.artifacts().iter().find(|artifact| {
-        matches!(artifact, Artifact::OwnedFile(spec)
-            if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)))
+    let Some(workflow) = catalog.artifacts().iter().find_map(|artifact| match artifact {
+        Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec),
+        _ => None,
     }) else {
         return Ok(());
-    };
-    let Artifact::OwnedFile(workflow) = artifact else {
-        unreachable!("the workflow lookup selected an owned file")
     };
     let compatible = plan.items().iter().any(|item| {
         matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow_path))
@@ -471,20 +468,16 @@ fn plan_codecov_policy(
         .items()
         .iter()
         .filter_map(|item| match (&item.target, item.decision) {
-            (Target::File { path }, Decision::Remove) => Some(hosts.resolve_path(repo_root, path)),
+            (Target::File { path }, Decision::Remove) => Some(path.as_str()),
             _ => None,
         })
-        .collect::<Result<_, _>>()?;
+        .collect();
     for candidate in candidates {
-        let path = hosts.resolve_path(repo_root, candidate)?;
-        if retired_files.contains(&path) {
+        if retired_files.iter().any(|path| path.eq_ignore_ascii_case(candidate)) {
             continue;
         }
-        if let Some(text) = hosts.get_or_read(repo_root, &path)?
-            && !configurations
-                .iter()
-                .any(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(&path))
-        {
+        let path = hosts.resolve_path(repo_root, candidate)?;
+        if let Some(text) = hosts.get_or_read(repo_root, &path)? {
             configurations.push((path, text));
         }
     }

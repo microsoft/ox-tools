@@ -16,7 +16,7 @@ use std::path::Path;
 
 use cargo_anvil::{
     Artifact, Backend, Catalog, CliMeta, CommentSyntax, HostSelector, RegionId, RegionSpec, RepositoryEntry, UpdateIo, UpdateOptions,
-    update,
+    artifacts, update,
 };
 use memory::MemoryRepository;
 use ohno::{AppError, app_err};
@@ -170,6 +170,57 @@ fn retired_catalog_codecov_configuration_becomes_repository_owned_default() {
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
     assert!(!io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+}
+
+#[test]
+fn invalid_codecov_configurations_are_refused_without_partial_policy() {
+    for (files, expected) in [
+        (
+            vec![("codecov.yml", "comment: false\n"), (".codecov.yml", "comment: false\n")],
+            "multiple repository Codecov YAML files",
+        ),
+        (vec![("codecov.yml", "comment: [unterminated\n")], "not valid YAML"),
+    ] {
+        let mut io = repository();
+        for (path, contents) in files {
+            io.insert(path, contents);
+        }
+        let mut options = UpdateOptions::default();
+        options.backends = vec![Backend::GitHub];
+
+        let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+        assert!(
+            result.refusals.iter().any(|refusal| refusal.contains(expected)),
+            "{:?}",
+            result.refusals
+        );
+    }
+}
+
+#[test]
+fn unanalysable_workflow_matrix_defers_codecov_policy() {
+    let mut catalog = Catalog::anvil().into_builder();
+    catalog = catalog.replace_artifact(
+        artifacts::github::pr_impl_workflow()
+            .with_body("jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: linux\n    steps: []\n"),
+    );
+    let catalog = catalog.build().unwrap();
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    let result = update(&catalog, &options, &mut io).unwrap();
+
+    assert!(
+        result
+            .refusals
+            .iter()
+            .any(|refusal| refusal.contains("single analyzable upload-producing matrix")),
+        "{:?}",
+        result.refusals
+    );
+    assert!(!io.files.contains_key("codecov.yml"));
 }
 
 #[test]
