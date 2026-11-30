@@ -41,9 +41,15 @@ use crate::parse::{BOM, strip_bom};
 /// varies and stops a new setting from having to be added to each of them.
 #[derive(Clone, Copy)]
 struct Settings<'a> {
-    /// The frozen preflight scope, in the plan's unambiguous package spec form. `None` is the whole
-    /// workspace.
+    /// The frozen preflight scope as bare package names, which is what Cargo's `--package` and
+    /// [`Plan::spec`] both accept as input. `None` is the whole workspace.
     roots: Option<&'a [String]>,
+
+    /// The same scope as unambiguous package IDs, which is what nextest receives. A bare name is
+    /// ambiguous the moment a workspace member shares it with a registry crate, and nextest forwards
+    /// each argument verbatim rather than resolving it the way gamma's build does.
+    specs: Option<&'a [String]>,
+
     scope: &'a TestScope<'a>,
     config: &'a Config,
     memory: &'a MemoryPolicy,
@@ -74,8 +80,11 @@ pub(super) fn run(
         return Ok(());
     }
 
+    let specs = roots.map(|roots| roots.iter().map(|package| plan.spec(&work.root, package)).collect::<Vec<_>>());
+
     let settings = Settings {
         roots,
+        specs: specs.as_deref(),
         scope,
         config,
         memory,
@@ -184,6 +193,14 @@ fn build_binaries(work: &mut Workspace, plan: &Plan, settings: &Settings<'_>) ->
     }
 
     let mut binaries = test_binaries_with_linkage(stdout, &work.root, work.rustc_captures().as_deref());
+
+    // Drop a target whose captured sources prove it cannot reach any mutant this pass will judge,
+    // with the same rule the schema build applies. Without it an unrelated failing target in the
+    // build scope aborts the pristine baseline even though no const mutant depends on it. Unknown
+    // linkage is kept, and an empty result stays empty: `run` settles that as `uncovered`.
+    super::test_binary::retain_linked_to_population(&mut binaries, plan, |mutant| {
+        mutant.shape == Shape::Const && mutant.outcome == Outcome::Pending
+    });
     super::measure::restrict_scope_binaries(&mut binaries, plan, settings.scope, settings.config)?;
     work.arm_test_environment(&binaries, stdout)?;
 
@@ -192,13 +209,12 @@ fn build_binaries(work: &mut Workspace, plan: &Plan, settings: &Settings<'_>) ->
 
 /// Arms the runner the run selected, so the const binaries are launched the way the sweep would.
 ///
-/// `roots` is the frozen preflight scope, in the plan's unambiguous package spec form. Nextest
-/// selects packages with `--package`, and `None` there means `--workspace`; passing the actual roots
-/// keeps a `-p a` run from inventorying unrelated members and from producing a binary nextest does
-/// not know.
+/// `specs` is the frozen preflight scope as unambiguous package IDs, which is the form nextest
+/// forwards verbatim. `None` there means `--workspace`; passing the actual roots keeps a `-p a` run
+/// from inventorying unrelated members and from producing a binary nextest does not know.
 fn arm_runner(work: &mut Workspace, binaries: &[TestBinary], settings: &Settings<'_>) -> Result<()> {
     if settings.config.nextest {
-        work.arm_nextest(binaries, settings.roots, settings.config.test_lib)?;
+        work.arm_nextest(binaries, settings.specs, settings.config.test_lib)?;
     }
 
     Ok(())

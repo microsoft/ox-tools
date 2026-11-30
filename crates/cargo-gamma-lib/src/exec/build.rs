@@ -2061,7 +2061,7 @@ impl Converger {
 
         let captures = work.rustc_captures();
         let mut binaries = test_binaries_with_linkage(&stdout, &work.root, captures.as_deref());
-        retain_linked_to_population(&mut binaries, plan);
+        retain_linked_to_population(&mut binaries, plan, super::test_binary::pending_mutant);
         let packages = roots.map(|roots| roots.iter().map(|package| plan.spec(&work.root, package)).collect());
 
         Ok(Build {

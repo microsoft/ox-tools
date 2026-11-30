@@ -557,7 +557,7 @@ fn external_package_id(package_id: &str) -> bool {
         ["(registry+", "(git+"].iter().any(|marker| package_id.contains(marker))
 }
 
-fn pending_mutant(mutant: &Mutant) -> bool {
+pub(super) fn pending_mutant(mutant: &Mutant) -> bool {
     // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Discovery assigns positive ordinals to live pending mutants; resume rejects pending ordinal zero.")]
     mutant.ordinal != 0 && mutant.outcome == Outcome::Pending
 }
@@ -612,11 +612,17 @@ fn no_target_patterns(include: &[String], exclude: &[String]) -> bool {
 ///
 /// Unknown linkage remains in the population, so this can only save baseline and launch work; it
 /// cannot turn missing capture into a verdict.
-pub(super) fn retain_linked_to_population(binaries: &mut Vec<TestBinary>, plan: &Plan) {
+/// Retains the binaries compiler-captured linkage proves can reach the population `plan` carries.
+///
+/// `linked` decides which mutants count. The ordinary build passes the live ordinal population, so
+/// an unrelated failing target is dropped with the same rule the sweep applies. The const pass
+/// passes its pending const mutants, because they carry no ordinal and would otherwise count as
+/// nothing at all.
+pub(super) fn retain_linked_to_population(binaries: &mut Vec<TestBinary>, plan: &Plan, linked: impl Fn(&Mutant) -> bool) {
     let pending: crate::HashSet<&Utf8Path> = plan
         .mutants
         .iter()
-        .filter(|mutant| pending_mutant(mutant))
+        .filter(|mutant| linked(mutant))
         .map(|mutant| mutant.file.as_ref())
         .collect();
 
@@ -1061,7 +1067,7 @@ mod tests {
                 ..crate::testing::test_binary(file)
             })
             .to_vec();
-        retain_linked_to_population(&mut binaries, &plan);
+        retain_linked_to_population(&mut binaries, &plan, pending_mutant);
         assert_eq!(
             binaries.iter().map(|binary| binary.target.as_str()).collect::<Vec<_>>(),
             ["src/pending.rs"]
@@ -1437,7 +1443,7 @@ mod tests {
         let mut plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
         plan.mutants[0].file = Utf8PathBuf::from("src/lib.rs").into();
         let mut admitted = binaries.clone();
-        retain_linked_to_population(&mut admitted, &plan);
+        retain_linked_to_population(&mut admitted, &plan, pending_mutant);
         let reach = Reachability::build(&plan, &binaries, &ANY);
         let reachable = reach.reachable(&plan.mutants[0]).expect("pending mutant");
 
