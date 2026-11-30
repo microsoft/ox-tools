@@ -6,17 +6,16 @@
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: validate container bootstrap contracts
-  - cargo-anvil: repair generated container setup
+  - cargo-anvil: reconcile catalog release with main
+  - cargo-anvil: remove non-container PowerShell dependency
 
-- 📚 Documentation
+- ⚡ Performance
 
-  - cargo-anvil: refresh 0.28.6 release notes
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
 
 - 🧩 Miscellaneous
 
-  - Merge origin/main into fix-anvil-container-bootstrap
-  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge main and reconcile cargo-anvil 0.29.2 release metadata
 
 ## [0.29.2] - 2026-11-27
 
