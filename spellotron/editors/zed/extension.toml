@@ -1,0 +1,54 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+id = "spellotron"
+name = "spellotron"
+description = "Spell checking for source code and prose, over the Language Server Protocol."
+version = "0.1.0"
+schema_version = 1
+authors = ["Martin Taillefer"]
+repository = "https://github.com/microsoft/ox-tools"
+
+# The list is the languages Zed knows about that `spellotron` has an extractor for. A language that
+# is not named here gets no diagnostics; a language that is named but has no extractor gets none
+# either, because the server decides that per file, so the cost of a wrong entry is nothing.
+[language_servers.spellotron]
+name = "spellotron"
+languages = [
+  "C",
+  "C++",
+  "C#",
+  "CSS",
+  "Dart",
+  "Dockerfile",
+  "Elixir",
+  "Go",
+  "GraphQL",
+  "HTML",
+  "Haskell",
+  "JSON",
+  "Java",
+  "JavaScript",
+  "Kotlin",
+  "Lua",
+  "Markdown",
+  "Nix",
+  "PHP",
+  "Perl",
+  "Plain Text",
+  "Proto",
+  "Python",
+  "R",
+  "Ruby",
+  "Rust",
+  "SQL",
+  "Scala",
+  "Shell Script",
+  "Swift",
+  "TOML",
+  "TSX",
+  "TypeScript",
+  "XML",
+  "YAML",
+  "Zig",
+]

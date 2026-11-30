@@ -43,8 +43,14 @@ cargo-gamma-lib = { path = "crates/cargo-gamma-lib", default-features = false, v
 cargo-gamma-process = { path = "crates/cargo-gamma-process", default-features = false, version = "=0.8.0" }
 cargo-gamma-rt = { path = "crates/cargo-gamma-rt", default-features = false, version = "=0.8.0" }
 cargo-gamma-unsafe = { path = "crates/cargo-gamma-unsafe", default-features = false, version = "=0.8.0" }
-# external dependencies
 cargo-platform = { version = "0.3.3", default-features = false }
+# Internal Spellotron crates form one versioned unit: exact pins prevent mixed implementation releases.
+cargo-spellotron-engine = { path = "crates/cargo-spellotron-engine", default-features = false, version = "=0.1.0" }
+cargo-spellotron-extract = { path = "crates/cargo-spellotron-extract", default-features = false, version = "=0.1.0" }
+cargo-spellotron-lib = { path = "crates/cargo-spellotron-lib", default-features = false, version = "=0.1.0" }
+cargo-spellotron-lsp = { path = "crates/cargo-spellotron-lsp", default-features = false, version = "=0.1.0" }
+cargo-spellotron-text = { path = "crates/cargo-spellotron-text", default-features = false, version = "=0.1.0" }
+# external dependencies
 cargo_metadata = { version = "0.23.1", default-features = false }
 cc = { version = "1.10.0", default-features = false }
 cel = { version = "0.15.0", default-features = false }
@@ -136,6 +142,22 @@ wiremock = { version = "0.6.5", default-features = false }
 xmlparser = { version = "0.13.6", default-features = false }
 yaml_serde = { version = "0.10.7", default-features = false }
 zstd = { version = "0.14.3", default-features = false }
+
+atomicwrites = { version = "0.4", default-features = false }
+caseless = { version = "0.2", default-features = false }
+crossbeam-channel = { version = "0.5", default-features = false }
+crossterm = { version = "0.29", default-features = false }
+dirs = { version = "6.0", default-features = false }
+divan = { version = "0.1", default-features = false }
+foldhash = { version = "0.1.5", default-features = false }
+globset = { version = "0.4", default-features = false }
+lsp-server = { version = "0.10", default-features = false }
+lsp-types = { version = "0.97", default-features = false }
+memchr = { version = "2.8", default-features = false }
+proptest = { version = "1.9", default-features = false }
+rustix = { version = "1.1", default-features = false }
+spellbook = { version = "0.4", default-features = false }
+unicode-segmentation = { version = "1.13", default-features = false }
 
 # >>> anvil-managed: anvil-workspace-rust-lints
 [workspace.lints.rust]
@@ -230,6 +252,13 @@ wildcard_imports = "allow"
 [profile.release]
 debug = "line-tables-only"
 
+# Distributed release binaries: whole-program optimization, keeping line tables for backtraces.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "none"
+
 # Best perf possible for benchmarks
 [profile.bench]
 lto = "fat"
@@ -241,7 +270,18 @@ codegen-units = 1
 [profile.test]
 debug = "full"
 
+# Spellotron's findings cache hashes the running executable, which an unoptimized SHA-256 takes
+# seconds to do over a test binary with full debug info.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # No debug info for mutation testing to speed up compilation
 [profile.mutants]
 inherits = "test"
 debug = "none"
+
+[profile.fuzz]
+inherits = "dev"
+opt-level = 3
+incremental = false
+codegen-units = 1

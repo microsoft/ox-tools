@@ -1,0 +1,6 @@
+# Findings this project has agreed to carry, written by `spellotron baseline`.
+#
+# Each line is a path, the word that was reported, a fingerprint of the line it was
+# on, and which identical occurrence it was. Moving the line does not resurrect the
+# finding; editing it does.
+docs/frozen.rs brwn 6e7cff4c #0
