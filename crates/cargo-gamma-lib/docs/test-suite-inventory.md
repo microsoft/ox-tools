@@ -153,3 +153,50 @@ The ordinary policy suite should work under both Cargo test and nextest
 without spawning or relying on their isolation. Run the native witnesses on
 their supported platforms, including the reported ARM MSRV lane; preserve
 the in-process property, Miri and Loom coverage separately.
+
+### Phase 2: how native tests get their executables
+
+Folo's useful distinction is **who owns the executable**. Its
+[test recipe](https://github.com/folo-rs/folo/blob/10c09ff46614eefb38ba2b154705276757b8aabc/justfiles/just_testing.just#L152-L161)
+prepares `cargo-bench-history-faker` and, on Windows, `dure-test-helper`.
+It passes their paths to nextest as `CBH_FAKER` and `DURE_TEST_HELPER`.
+The [artifact selector](https://github.com/folo-rs/folo/blob/10c09ff46614eefb38ba2b154705276757b8aabc/scripts/build/CargoExecutable.psm1)
+reads the named executable from Cargo's JSON output rather than guessing a
+`target/debug` path. This is a property of the prepared run, not of every
+Folo invocation: for example, [Dure's locator](https://github.com/folo-rs/folo/blob/10c09ff46614eefb38ba2b154705276757b8aabc/packages/dure-test-helper/src/locate.rs)
+builds on demand when the variable is absent. Gamma should adopt the handoff,
+**not** the fallback.
+
+| What the Gamma test needs to prove | Which executable to use |
+|---|---|
+| Capture-generation ordering, wrapper selection, or interpretation of child output | None. Supply the identity, result or bytes in-process. Prebuilding a renamed harness would preserve the wrong design. |
+| The shipped `cargo-gamma` accepts Cargo's arguments, acts as a wrapper, or returns the correct process status | Use `CARGO_BIN_EXE_cargo-gamma` from the CLI package's integration target. Cargo already supplies the right binary; no locator or helper package is needed. |
+| Pipes, descendant lifetime, or termination under the OS | Start with the process crate's [existing Cargo-built helper](../../cargo-gamma-process/tests/support/README.md). Replace `testing::helper_binary_path`'s first-use `rustc` build for remaining native scenarios. Only if several packages need a separate binary, use a nonpublished test-only package like [Dure's](https://github.com/folo-rs/folo/blob/10c09ff46614eefb38ba2b154705276757b8aabc/packages/dure-test-helper/Cargo.toml), not a new binary shipped with Gamma. A probe of real libtest behavior still needs a real libtest binary, not a helper that prints a plausible transcript. |
+
+For a cross-package helper, the native test entry point should build it once
+with the lane's locked toolchain for the machine that will execute it, select
+its Cargo artifact, and supply its absolute path **before** starting either
+`cargo test` or nextest. Report a missing or invalid prerequisite with the
+preparation command; never search `PATH`, silently skip the case, or compile
+on first use. Wire this into the native MSRV and coverage invocations that
+select those cases, not into pure tests. Apply the same division to the
+prebuilt guard library and host proc macro: pass their library artifact paths,
+but still compile the *generated subject* when compiler acceptance is the test.
+
+The path must remain usable until the last child exits. A job-private target
+directory already meets this need if nothing else rebuilds or cleans it.
+Where preparations overlap, Folo's [faker ownership design](https://github.com/folo-rs/folo/blob/10c09ff46614eefb38ba2b154705276757b8aabc/packages/cargo-bench-history-faker/docs/implementation.md#executable-ownership)
+shares intermediate build files but gives each preparation its own final
+output directory. Adopt that split only for shared build trees; let the runner
+clean its output after its consumers finish. A useful acceptance check is to
+prepare A, prepare B, then launch A from a different working directory. That
+tests both path and lifetime without trying to reproduce `ETXTBSY` by timing.
+
+Finally, keep a retained helper's protocol smaller than libtest. Dure's
+[scenario fixture](https://github.com/folo-rs/folo/blob/10c09ff46614eefb38ba2b154705276757b8aabc/packages/dure/tests/fixture/command.rs)
+names the operation and owns its arguments; its child can announce readiness
+and wait for explicit input. For Gamma's native pipe or descendant tests,
+wait for a child-owned ready signal, perform the action, and assert on the
+observed output or termination. An unknown mode should fail. This avoids
+sleep-based ordering and the successful zero-test `--exact` selection without
+turning the helper into another implementation of Gamma's scheduler.
