@@ -191,18 +191,22 @@ fn cargo_commands_preserve_workspace_member_source_identity() {
 }
 
 #[test]
-fn formatting_does_not_require_impact_or_package_dispatch() {
+fn formatting_dispatches_per_package_without_impact() {
     let recipe = include_str!("../templates/justfiles/anvil/checks/fmt.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/fmt.just");
-    assert!(recipe.contains(r#"cargo +{{ rust_nightly }} fmt --all {{ if fix == "true" { "" } else { "--check" } }}"#));
+    assert!(recipe.contains(
+        r#"cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' {{ if fix == "true" { "" } else { "--check" } }}"#
+    ));
+    assert!(setup.contains(
+        r#"anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)"#
+    ));
+    assert!(
+        setup.contains(
+            "anvil-fmt-validate-prereqs: anvil-component-nightly-rustfmt-validate-prereqs anvil-tool-cargo-each-validate-prereqs"
+        )
+    );
     for contents in [recipe, setup] {
-        for scoped_dependency in [
-            "anvil-impact",
-            "anvil_modified_selection",
-            "cargo-each",
-            "cargo each",
-            "cargo-delta",
-        ] {
+        for scoped_dependency in ["anvil-impact", "anvil_modified_selection", "cargo-delta"] {
             assert!(!contents.contains(scoped_dependency), "unexpected dependency: {scoped_dependency}");
         }
     }

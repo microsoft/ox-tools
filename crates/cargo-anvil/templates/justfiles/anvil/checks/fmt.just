@@ -5,7 +5,10 @@
 # Regenerate with cargo-anvil to update this file.
 
 # Check or fix Rust formatting across the workspace.
+# Dispatch per package to avoid Windows command-line size limits. Return to
+# cargo fmt --all once our pinned rustfmt includes the fix for
+# https://github.com/rust-lang/rustfmt/issues/6934.
 [group("anvil")]
 [arg("fix", long, value="true")]
 anvil-fmt fix="false": anvil-fmt-validate-prereqs
-    cargo +{{ rust_nightly }} fmt --all {{ if fix == "true" { "" } else { "--check" } }}
+    cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' {{ if fix == "true" { "" } else { "--check" } }}

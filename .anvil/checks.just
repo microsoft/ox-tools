@@ -102,10 +102,13 @@ anvil-external-types: anvil-external-types-validate-prereqs anvil-impact
     cargo +{{ rust_nightly_external_types }} each {{ anvil_affected_selection }} --filter target-kind:lib --keep-going -- cargo +{{ rust_nightly_external_types }} check-external-types --manifest-path '{manifest}'
 
 # Check or fix Rust formatting across the workspace.
+# Dispatch per package to avoid Windows command-line size limits. Return to
+# cargo fmt --all once our pinned rustfmt includes the fix for
+# https://github.com/rust-lang/rustfmt/issues/6934.
 [group("anvil")]
 [arg("fix", long, value="true")]
 anvil-fmt fix="false": anvil-fmt-validate-prereqs
-    cargo +{{ rust_nightly }} fmt --all {{ if fix == "true" { "" } else { "--check" } }}
+    cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' {{ if fix == "true" { "" } else { "--check" } }}
 
 # Verify source files carry the required license header.
 anvil-license-headers: anvil-license-headers-validate-prereqs
