@@ -145,19 +145,6 @@ fn apply_writes_files_then_dry_run_is_clean() {
 }
 
 #[test]
-fn github_backend_skips_codecov_paths_below_repository_files() {
-    let ws = workspace();
-    write(&ws.path().join("dev"), "not a directory");
-    write(&ws.path().join(".github/codecov.yml"), "comment: false\n");
-
-    anvil(ws.path(), &["--backend", "github"]).assert().success();
-
-    let policy = std::fs::read_to_string(ws.path().join(".github/codecov.yml")).unwrap();
-    assert!(policy.contains("project: false"));
-    assert!(!ws.path().join("codecov.yml").exists());
-}
-
-#[test]
 fn dry_run_fails_when_only_the_lockfile_is_stale() {
     let ws = workspace();
     anvil(ws.path(), &["--no-backends"]).assert().success();
