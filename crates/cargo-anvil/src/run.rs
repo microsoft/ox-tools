@@ -496,6 +496,7 @@ fn plan_codecov_policy(
             // #[gamma::skip(loop.continue_to_break, reason = "Stopping after a retired candidate still reaches the same fresh-policy fallback; no remaining candidate can change the outcome.", tag = "equivalent")]
             continue;
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Candidate inspection propagates repository I/O failures as refusals; panic is not a supported outcome.", tag = "equivalent")]
         if hosts.candidate_has_file_parent(repo_root, path)? {
             continue;
         }

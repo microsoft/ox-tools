@@ -272,6 +272,7 @@ fn set_scalar_field_from_fields(
     }
     // The explicit-key marker occupies the key's physical line. Searching from
     // the true line start avoids mistaking earlier nested keys for this field.
+    // #[gamma::skip(call.replace_with_default, call_result.default, expr.decrement, expr.increment, range.exclusive_to_inclusive, reason = "The only observable use is whether this physical line contains an explicit-key marker; small boundary changes that retain the marker and defaulting into an earlier safe prefix are equivalent.", tag = "equivalent")]
     if text[line_start(text, key.offset)..key.offset].contains('?') {
         return Err(ExplicitKeyError::new().into());
     }
@@ -473,6 +474,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
         let (event, span) = event.into_app_err("Codecov configuration is not valid YAML")?;
         let start = marker_offset(&offsets, span.start.index())?;
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Marker conversion is fallible for malformed parser bounds; the error path is exercised directly in the marker test.", tag = "equivalent")]
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Parser end markers are checked fallibly; a synthetic unwrap changes error handling only for impossible in-range parser state.", tag = "equivalent")]
         let end = marker_offset(&offsets, span.end.index())?;
         match event {
             // #[gamma::skip(try.propagate_to_unwrap, reason = "The parser balances events and push_node can fail only for a second top-level document, which is detected by the multiple-document test.", tag = "equivalent")]
@@ -955,6 +957,13 @@ mod tests {
         assert_eq!(line_start("field: 1", 5), 0);
         assert_eq!(line_start("first\n  field: 1", 13), 6);
         assert_eq!(line_start("first\r\n  field: 1", 14), 7);
+    }
+
+    #[test]
+    fn explicit_key_detection_does_not_scan_earlier_lines() {
+        let source = "? unrelated\n: value\ncoverage:\n  status:\n    project: true\n    patch: false\n";
+        let output = update(source, 3).unwrap().unwrap();
+        assert!(output.contains("project: false"));
     }
 
     #[test]
