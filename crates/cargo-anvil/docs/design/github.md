@@ -57,10 +57,10 @@ secrets in the shell environment rather than interpolating them into Just
 command text. Local Just runs are unchanged.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. The rules flag work added to build or
-setup scripts when only test code consumes the output or setting. They exclude
-production build steps and runner or CI provisioning. These are agent
-guidance, not CI jobs.
+under `.github/skills/code-review/`. The rules flag steps added to a Cargo
+crate build script when only test code consumes the output or setting. Steps
+needed by production builds are outside this rule, even when tests also use
+their output. These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
 are emitted for all backends.
 
