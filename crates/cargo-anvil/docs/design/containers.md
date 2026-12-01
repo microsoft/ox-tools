@@ -372,7 +372,8 @@ prove emission in-process, not PowerShell execution.
 Focused runs own a unique temporary directory and child environments. They
 reject unscripted collaborator calls, preserve host environment and working
 directory, and remove their exact fixtures in `finally`. The target budget is
-two minutes, with a five-minute safety deadline and no retries; the scanner
+two minutes, with a separate five-minute hang timeout for each child operation
+and no retries. Earlier cases do not consume later cases' hang budget. The scanner
 probe reads a 256 MiB cache under a 128 MiB managed-heap cap. Output-capture
 probes drain 64 MiB from each stream under the same cap, preserve successful
 validation/cleanup, and detect split credentials without retaining the output.

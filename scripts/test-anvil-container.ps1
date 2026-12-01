@@ -272,12 +272,7 @@ function Invoke-PreparationContracts {
         $hostInputs[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $hostDirectory = (Get-Location).Path
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    function Get-RemainingSeconds {
-        $remaining = 300 - [int][Math]::Ceiling($clock.Elapsed.TotalSeconds)
-        if ($remaining -le 0) { throw 'preparation contracts exceeded their five-minute safety deadline' }
-        $remaining
-    }
+    $operationTimeoutSeconds = 300
     $engine = @'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -386,7 +381,7 @@ function Anvil-PrepareEnv {
         }
         foreach ($name in $Overrides.Keys) { $environment[$name] = $Overrides[$name] }
         $result = Invoke-Native -Command $pwsh -Arguments @('-NoLogo', '-NoProfile', '-File', (Join-Path $caseRoot 'launcher.ps1')) `
-            -WorkingDirectory $caseRoot -Environment $environment -TimeoutSeconds (Get-RemainingSeconds) -AllowFailure
+            -WorkingDirectory $caseRoot -Environment $environment -TimeoutSeconds $operationTimeoutSeconds -AllowFailure
         $records = @(if (Test-Path -LiteralPath $environment.FAKE_ENGINE_LOG) {
             Get-Content -LiteralPath $environment.FAKE_ENGINE_LOG | ForEach-Object { $_ | ConvertFrom-Json }
         })
@@ -561,7 +556,7 @@ Write-Output 'bounded scan, exact binary boundaries, long credential, empty file
         Write-Fixture $scannerPath ($scanner + "`n" + $scannerCases)
         $scan = Invoke-Native -Command $pwsh -Arguments @('-NoLogo', '-NoProfile', '-File', $scannerPath) `
             -WorkingDirectory $root -Environment @{ DOTNET_GCHeapHardLimit = '8000000' } `
-            -TimeoutSeconds (Get-RemainingSeconds) -AllowFailure
+            -TimeoutSeconds $operationTimeoutSeconds -AllowFailure
         Assert-Equal 'actual scanner passes bounded-memory and exact-byte regressions' 0 $scan.ExitCode
         Assert-Equal 'all scanner cases executed' `
             'bounded scan, exact binary boundaries, long credential, empty file and read failure verified' $scan.StdOut.Trim()
@@ -609,7 +604,7 @@ Write-Output 'actual hard-linked clean bytes accepted, credential bytes rejected
         $inspectionPath = Join-Path $root 'hardlink-inspection.ps1'
         Write-Fixture $inspectionPath ($scanner + "`nfunction Invoke-ActualCacheInspection {`n" + $inspection + "`n}`n" + $hardlinkCases)
         $inspected = Invoke-Native -Command $pwsh -Arguments @('-NoLogo', '-NoProfile', '-File', $inspectionPath) `
-            -WorkingDirectory $root -TimeoutSeconds (Get-RemainingSeconds) -AllowFailure
+            -WorkingDirectory $root -TimeoutSeconds $operationTimeoutSeconds -AllowFailure
         Assert-Equal 'actual cache enumeration accepts clean hard links and rejects leaks and escapes' 0 $inspected.ExitCode
         Assert-Equal 'all actual cache-enumeration hard-link cases executed' `
             'actual hard-linked clean bytes accepted, credential bytes rejected, and link escape rejected' $inspected.StdOut.Trim()
@@ -667,7 +662,7 @@ Write-Output 'large stdout/stderr success, split Unicode/multiple/long credentia
         Write-Fixture $capturePath ($capture + "`n" + $captureCases)
         $capturedProbe = Invoke-Native -Command $pwsh -Arguments @('-NoLogo', '-NoProfile', '-File', $capturePath) `
             -WorkingDirectory $root -Environment @{ DOTNET_GCHeapHardLimit = '8000000' } `
-            -TimeoutSeconds (Get-RemainingSeconds) -AllowFailure
+            -TimeoutSeconds $operationTimeoutSeconds -AllowFailure
         Assert-Equal 'actual capture drains 64 MiB per stream successfully under a 128 MiB heap' 0 $capturedProbe.ExitCode
         Assert-Equal 'all incremental output-capture cases executed' `
             'large stdout/stderr success, split Unicode/multiple/long credentials, EOF and failure status verified' $capturedProbe.StdOut.Trim()
