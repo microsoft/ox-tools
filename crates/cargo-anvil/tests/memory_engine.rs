@@ -261,15 +261,17 @@ fn github_backend_updates_every_supported_codecov_path() {
 
 #[test]
 fn files_at_optional_codecov_parent_paths_do_not_block_generation() {
-    let mut io = repository();
-    io.insert("dev", "repository file");
-    let mut options = UpdateOptions::default();
-    options.backends = vec![Backend::GitHub];
+    for parent in ["dev", "DEV"] {
+        let mut io = repository();
+        io.insert(parent, "repository file");
+        let mut options = UpdateOptions::default();
+        options.backends = vec![Backend::GitHub];
 
-    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+        let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
 
-    assert!(result.refusals.is_empty(), "{}", result.summary);
-    assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
+        assert!(result.refusals.is_empty(), "{parent}: {}", result.summary);
+        assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
+    }
 }
 
 #[test]

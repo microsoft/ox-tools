@@ -1242,6 +1242,8 @@ impl HostTextCache<'_> {
         if parent.as_os_str().is_empty() {
             return Ok(false);
         }
+        let parent = self.resolve_path(repo_root, parent.to_string_lossy().as_ref())?;
+        let parent = Path::new(&parent);
         if let Some(io) = self.io {
             if io.read_directory(&repo_root.join(parent))?.is_some() {
                 return Ok(false);
