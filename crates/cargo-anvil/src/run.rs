@@ -1237,6 +1237,16 @@ impl HostTextCache<'_> {
 
     /// Whether an optional candidate is nested below a regular file.
     fn candidate_has_file_parent(&self, repo_root: &Path, path: &str) -> Result<bool, AppError> {
+        if let Some(io) = self.io {
+            return Self::candidate_has_file_parent_with_io(io, repo_root, path);
+        }
+
+        let io = crate::io::RepositoryIo { root: repo_root };
+        Self::candidate_has_file_parent_with_io(&io, Path::new(""), path)
+    }
+
+    /// Applies candidate-parent inspection through the selected repository I/O.
+    fn candidate_has_file_parent_with_io(io: &dyn crate::UpdateIo, repo_root: &Path, path: &str) -> Result<bool, AppError> {
         let Some(parent) = Path::new(path).parent() else {
             // #[gamma::skip(literal.bool_flip, reason = "Candidate discovery interprets an absent parent as not nested below a file; the caller then handles the root candidate normally.", tag = "equivalent")]
             return Ok(false);
@@ -1246,22 +1256,14 @@ impl HostTextCache<'_> {
             return Ok(false);
         }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository path resolution has a separate failure contract; candidate inspection only propagates those faults.", tag = "equivalent")]
-        let parent = self.resolve_path(repo_root, parent.to_string_lossy().as_ref())?;
+        let parent = crate::io::resolve_with_io(io, repo_root, parent.to_string_lossy().as_ref())?;
         let parent = Path::new(&parent);
-        if let Some(io) = self.io {
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
-            if io.read_directory(&repo_root.join(parent))?.is_some() {
-                return Ok(false);
-            }
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
-            return Ok(io.read_file(&repo_root.join(parent))?.is_some());
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
+        if io.read_directory(&repo_root.join(parent))?.is_some() {
+            return Ok(false);
         }
-        match std::fs::metadata(repo_root.join(parent)) {
-            Ok(metadata) => Ok(metadata.is_file()),
-            // #[gamma::skip(match_guard.always_false, match_guard.always_true, match_guard.negate, relational.eq_to_ne, literal.bool_flip, reason = "NotFound is the only expected absence case; the result is covered by real and in-memory candidate-parent tests.", tag = "equivalent")]
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).into_app_err_with(|| format!("failed to inspect {}", parent.display())),
-        }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
+        Ok(io.read_file(&repo_root.join(parent))?.is_some())
     }
 }
 
@@ -2579,23 +2581,63 @@ mod tests {
     use crate::manifest::RegionKey;
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
 
+    /// Supplies repository shapes for candidate-parent unit tests without host I/O.
+    #[derive(Default)]
+    struct CandidateParentIo;
+
+    impl crate::UpdateIo for CandidateParentIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            if path == Path::new("parent-file") {
+                Ok(Some(String::new()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            if path == Path::new("inspection-error") {
+                return Err(ohno::app_err!("injected candidate-parent inspection failure"));
+            }
+            if path.as_os_str().is_empty() {
+                return Ok(Some(vec![
+                    crate::RepositoryEntry::new("parent-file", false),
+                    crate::RepositoryEntry::new("parent-directory", true),
+                    crate::RepositoryEntry::new("inspection-error", true),
+                ]));
+            }
+            if path == Path::new("parent-directory") {
+                Ok(Some(Vec::new()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("candidate-parent inspection never writes files")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("candidate-parent inspection never removes files")
+        }
+    }
+
     #[test]
-    fn candidate_parent_detection_uses_real_filesystem_shape() {
-        let tmp = TempDir::new().unwrap();
-        let hosts = HostTextCache::default();
+    fn candidate_parent_detection_uses_in_memory_repository_shape() {
+        let io = CandidateParentIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        let root = Path::new("");
 
-        assert!(!hosts.candidate_has_file_parent(tmp.path(), "").unwrap());
-        assert!(!hosts.candidate_has_file_parent(tmp.path(), "codecov.yml").unwrap());
+        assert!(!hosts.candidate_has_file_parent(root, "").unwrap());
+        assert!(!hosts.candidate_has_file_parent(root, "codecov.yml").unwrap());
+        assert!(hosts.candidate_has_file_parent(root, "parent-file/codecov.yml").unwrap());
+        assert!(!hosts.candidate_has_file_parent(root, "parent-directory/codecov.yml").unwrap());
+        assert!(!hosts.candidate_has_file_parent(root, "missing/codecov.yml").unwrap());
 
-        fs::write(tmp.path().join("parent-file"), "").unwrap();
-        fs::create_dir(tmp.path().join("parent-directory")).unwrap();
-
-        assert!(hosts.candidate_has_file_parent(tmp.path(), "parent-file/codecov.yml").unwrap());
-        assert!(!hosts.candidate_has_file_parent(tmp.path(), "parent-directory/codecov.yml").unwrap());
-        assert!(!hosts.candidate_has_file_parent(tmp.path(), "missing/codecov.yml").unwrap());
-
-        let error = hosts.candidate_has_file_parent(tmp.path(), "invalid\0/codecov.yml").unwrap_err();
-        assert!(error.to_string().contains("failed to inspect invalid"));
+        let error = hosts.candidate_has_file_parent(root, "inspection-error/codecov.yml").unwrap_err();
+        assert!(error.to_string().contains("injected candidate-parent inspection failure"));
     }
 
     #[test]
