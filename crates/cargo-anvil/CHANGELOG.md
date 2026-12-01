@@ -2,11 +2,79 @@
 
 ## [Unreleased]
 
-## [0.29.1] - 2026-11-27
+## [0.29.5] - 2026-12-01
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve the runtime-analysis CI job layout
 
 - ⚡ Performance
 
   - shorten runtime analysis without truncating model exploration
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 runtime-analysis catalog
+
+- 🧩 Miscellaneous
+
+  - Align runtime-analysis tests with repository policy
+
+## [0.29.4] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: qualify Cargo package selectors by source
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 📚 Documentation
+
+  - cargo-anvil: describe selectors in present tense
+
+- ✔️ Tasks
+
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - cargo-anvil: prepare 0.29.1 catalog artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate cargo-anvil 0.29.3 catalog
+  - Merge main and reconcile cargo-anvil catalog version
+
+## [0.29.3] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: reconcile catalog release with main
+  - cargo-anvil: remove non-container PowerShell dependency
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 🧩 Miscellaneous
+
+  - Merge main and reconcile cargo-anvil 0.29.2 release metadata
+
+## [0.29.2] - 2026-11-27
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 collector pin update
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6
+
+## [0.29.1] - 2026-11-27
+
+- ✨ Features
+
+  - cargo-anvil: guard publishable crates against test features ([#385](https://github.com/microsoft/ox-tools/pull/385))
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
 
 ## [0.29.0] - 2026-11-27
 

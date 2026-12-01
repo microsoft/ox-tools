@@ -17,8 +17,9 @@ compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
 Local execution also requires rustup and **just 1.47.0+**. PowerShell 7+
-(`pwsh`) is needed for container commands and the scoped unused-dependency
-check. Impact analysis uses portable Just logic and cargo-delta. Spellcheck
+(`pwsh`) is needed for container commands and as the recipe interpreter on
+Windows. Non-container recipes use
+portable Just logic and Cargo tools. Impact analysis uses cargo-delta. Spellcheck
 dictionary preparation and source-build prerequisite checks use
 `cargo-spellcheck-helper` without PowerShell. Setup installs catalog tools and
 Rust components; install the prerequisites needed by the selected recipes
@@ -56,7 +57,9 @@ just anvil-full
 Individual checks compose into groups, then tiers. `anvil-pr-slow` runs the
 test, MSRV, runtime-analysis, fuzzing, and mutation groups sequentially.
 CI can run those groups in parallel. Scheduled groups and the scheduled/full
-tiers always cover the full workspace; PR checks use impact scoping.
+tiers always cover the full workspace; expensive PR checks use impact scoping.
+Lightweight formatting, manifest sorting, and license-header checks always run
+over their full workspace/input domain, including for an empty impact set.
 
 `just --list` shows checks, groups, tiers, development commands, setup, and
 container commands. Scoped setup and validation recipes are hidden from the
@@ -217,6 +220,15 @@ recipe arguments; no selector files, publication copies, or runtime wrappers
 are needed. The invocation id defaults to the Just process id and is inherited
 by nested invocations. Local package files remain until `target/` is cleaned;
 they are not an impact-result cache and are recomputed on each invocation.
+
+Cargo-each 0.9.0 or newer resolves these portable name/version inputs against
+workspace members. Cargo-facing commands use `{cargo-specs}` in once mode and
+`{cargo-spec}` per package or target, preserving the exact Cargo metadata IDs
+so a workspace member remains unambiguous when a dependency has the same name
+and version. Untouched full-workspace selections use `--workspace`;
+filtered selections use explicit member IDs, and empty selections run nothing.
+Coverage-gate uses `{packages}` because its own selector interface accepts
+workspace names and name/version specifications, not Cargo metadata IDs.
 
 Cargo-delta caches baseline and current snapshots under the Cargo target
 directory's `cargo-delta/`. Its embedded keys include checkout content,

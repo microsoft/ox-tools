@@ -316,11 +316,11 @@ cargo_audit_version := "0.22.2"
 cargo_bolero_version := "0.13.5"
 cargo_careful_version := "0.4.10"
 cargo_check_external_types_version := "0.5.0"
-cargo_coverage_gate_version := "0.7.5"
+cargo_coverage_gate_version := "0.7.6"
 cargo_delta_version := "0.5.0"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
-cargo_each_version := "0.8.0"
+cargo_each_version := "0.9.0"
 cargo_ensure_no_cyclic_deps_version := "0.2.0"
 cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
@@ -333,7 +333,7 @@ cargo_sort_version := "2.1.4"
 cargo_spellcheck_version := "0.15.7"
 cargo_spellcheck_helper_version := "0.1.0"
 cargo_udeps_version := "0.1.61"
-cargo_unused_deps_version := "0.2.1"
+cargo_unused_deps_version := "0.3.0"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
@@ -565,11 +565,11 @@ anvil-external-types-validate-prereqs: anvil-toolchain-nightly-external-types-va
 
 # Install prerequisites for the `anvil-fmt` recipe.
 [private]
-anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)
+anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install
 
 # Validate prerequisites for the `anvil-fmt` recipe.
 [private]
-anvil-fmt-validate-prereqs: anvil-component-nightly-rustfmt-validate-prereqs anvil-tool-cargo-each-validate-prereqs
+anvil-fmt-validate-prereqs: anvil-component-nightly-rustfmt-validate-prereqs
 
 # Install prerequisites for the `anvil-license-headers` recipe.
 [group("anvil-setup")]

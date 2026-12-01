@@ -174,6 +174,68 @@ pub(crate) fn crate_dir(name: &str, source: &str) -> (tempfile::TempDir, Utf8Pat
     crate_dir_in(crate::testing::workdir(name), source)
 }
 
+/// Runs Git in the fixture, independent of any repository-local environment inherited from a hook.
+#[cfg(not(miri))]
+pub(crate) fn git_fixture_command(root: &camino::Utf8Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root);
+    // Match `git rev-parse --local-env-vars` without starting another process.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Commits `pathspec` in a new fixture repository and returns its HEAD.
+#[cfg(not(miri))]
+pub(crate) fn commit_git_fixture(root: &camino::Utf8Path, pathspec: &str) -> String {
+    let git = |args: &[&str]| {
+        let output = git_fixture_command(root)
+            .args(args)
+            .output()
+            .expect("the native Git fixture requires git on PATH");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    git(&["init", "--quiet", "--template="]);
+    // Override user hooks in this throwaway repository, including for linked worktrees.
+    git(&["config", "--local", "core.hooksPath", ".git/fixture-hooks"]);
+    // Fixture files are written with LF. Linked worktrees must also check them out unchanged.
+    git(&["config", "--local", "core.autocrlf", "input"]);
+    git(&["add", "--", pathspec]);
+    git(&[
+        "-c",
+        "user.name=cargo-gamma test",
+        "-c",
+        "user.email=cargo-gamma@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "--quiet",
+        "-m",
+        "fixture",
+    ]);
+    String::from_utf8(git(&["rev-parse", "HEAD"]))
+        .expect("Git object names are ASCII")
+        .trim()
+        .to_owned()
+}
+
 pub(crate) fn private_crate_dir(name: &str, source: &str) -> (tempfile::TempDir, Utf8PathBuf) {
     crate_dir_in(crate::testing::private_system_tempdir(name), source)
 }

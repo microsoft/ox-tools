@@ -1714,11 +1714,15 @@ fn filter_report_with<'a>(
     }
     report.sections = filtered;
 
+    Ok(serialize_report(report))
+}
+
+pub(crate) fn serialize_report(report: lcov::Report) -> String {
     let mut output = String::new();
     for record in report.into_records() {
         writeln!(&mut output, "{record}").expect("writing LCOV records to a String cannot fail");
     }
-    Ok(output)
+    output
 }
 
 fn validate_section_lines(path: &Path, section: &lcov::report::section::Value, line_count: usize) -> Result<(), CoverageGateError> {
@@ -1741,7 +1745,7 @@ pub(crate) fn filter_reports_with_metadata(reports: Vec<lcov::Report>, metadata:
     filter_reports_with_compiler_loader(reports, metadata, discover_compiler_library)
 }
 
-fn filter_reports_with_compiler_loader(
+pub(crate) fn filter_reports_with_compiler_loader(
     reports: Vec<lcov::Report>,
     metadata: &Metadata,
     load_compiler_library: impl FnOnce(&Path) -> Result<Option<PathBuf>, CoverageGateError>,
@@ -1922,6 +1926,8 @@ fn parse_report(input: &str) -> Result<lcov::Report, CoverageGateError> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    mod native;
+
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
     #[cfg(windows)]
@@ -2016,7 +2022,7 @@ mod tests {
                 "homepage": null,
                 "documentation": null,
                 "edition": "2024",
-                "metadata": {"coverage-gate": {"min-lines-percent": 0}},
+                "metadata": {"coverage-gate": {"min-lines-percent": 100}},
                 "links": null,
                 "publish": null,
                 "default_run": null,
@@ -4523,6 +4529,11 @@ mod tests {
             indexed.released_path.as_deref(),
             Some(root.join("member/src/included-test.rs").as_path())
         );
+        let input = lcov_section(&root.join("member/src/included-test.rs"), &[(4, 0)]);
+        let filtered =
+            crate::workspace::metadata_loader_test_seam::with_loader(move |_| Ok(metadata.clone()), || crate::filter_lcov(&input, None))
+                .expect("released source remains published under the source-index fixture policy");
+        assert_eq!(parse_lcov(&filtered), parse_lcov(&input));
     }
 
     #[test]
