@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: resolve Codecov parent casing
   - cargo-anvil: harden Codecov policy migration
   - cargo-anvil: cover Codecov refusal paths
   - cargo-anvil: reject incomplete Codecov predicates
@@ -24,6 +25,30 @@
   - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
   - cargo-anvil: release v0.30.0
+
+## [0.29.4] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: qualify Cargo package selectors by source
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 📚 Documentation
+
+  - cargo-anvil: describe selectors in present tense
+
+- ✔️ Tasks
+
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - cargo-anvil: prepare 0.29.1 catalog artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate cargo-anvil 0.29.3 catalog
+  - Merge main and reconcile cargo-anvil catalog version
 
 ## [0.29.3] - 2026-11-30
 
