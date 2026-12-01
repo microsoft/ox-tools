@@ -685,6 +685,7 @@ mod tests {
                 "        os: linux\n",
                 "      - name: Upload coverage to Codecov\n        if: always()\n",
             ),
+            synthetic_workflow("        os: [linux]\n", "      - name: Upload coverage to Codecov\n"),
             synthetic_workflow(
                 "        os: []\n",
                 "      - name: Upload coverage to Codecov\n        if: always()\n",
@@ -970,6 +971,7 @@ mod tests {
     fn parser_rejects_multiple_documents_and_empty_input() {
         error_cause::<EmptyConfigurationError>(&parse("").unwrap_err());
         error_cause::<MultipleDocumentsError>(&parse("---\na: b\n---\nc: d\n").unwrap_err());
+        error_cause::<MultipleDocumentsError>(&parse("---\nfirst\n---\nsecond\n").unwrap_err());
         error_cause::<ExpectedMappingError>(&update("- item\n", 3).unwrap_err());
         error_cause::<SharedContainerError>(&update("coverage: !tagged {status: {project: false}}\n", 3).unwrap_err());
         error_cause::<SharedContainerError>(&update("comment: &shared\n  layout: diff\n", 3).unwrap_err());

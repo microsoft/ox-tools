@@ -2580,6 +2580,25 @@ mod tests {
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
 
     #[test]
+    fn candidate_parent_detection_uses_real_filesystem_shape() {
+        let tmp = TempDir::new().unwrap();
+        let hosts = HostTextCache::default();
+
+        assert!(!hosts.candidate_has_file_parent(tmp.path(), "").unwrap());
+        assert!(!hosts.candidate_has_file_parent(tmp.path(), "codecov.yml").unwrap());
+
+        fs::write(tmp.path().join("parent-file"), "").unwrap();
+        fs::create_dir(tmp.path().join("parent-directory")).unwrap();
+
+        assert!(hosts.candidate_has_file_parent(tmp.path(), "parent-file/codecov.yml").unwrap());
+        assert!(!hosts.candidate_has_file_parent(tmp.path(), "parent-directory/codecov.yml").unwrap());
+        assert!(!hosts.candidate_has_file_parent(tmp.path(), "missing/codecov.yml").unwrap());
+
+        let error = hosts.candidate_has_file_parent(tmp.path(), "invalid\0/codecov.yml").unwrap_err();
+        assert!(error.to_string().contains("failed to inspect invalid"));
+    }
+
+    #[test]
     fn array_preflight_returns_unpaired_json_marker_errors() {
         let text = "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[\n// >>> anvil-managed: unmatched\n]}}\n";
         let mut hosts = memory_hosts();
