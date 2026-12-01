@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-11-27
+## [0.30.0] - 2026-12-02
 
 - ✨ Features
 
@@ -22,6 +22,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: regenerate installer detection artifacts
   - cargo-anvil: regenerate bootstrap setting artifacts
   - cargo-anvil: regenerate list conversion artifacts
   - cargo-anvil: regenerate list argument artifacts
@@ -34,6 +35,52 @@
   - cargo-anvil: regenerate bounded preparation artifacts
   - cargo-anvil: reconcile main release metadata
   - cargo-anvil: regenerate the optional preparation catalog
+
+## [0.29.4] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: qualify Cargo package selectors by source
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 📚 Documentation
+
+  - cargo-anvil: describe selectors in present tense
+
+- ✔️ Tasks
+
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - cargo-anvil: prepare 0.29.1 catalog artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate cargo-anvil 0.29.3 catalog
+  - Merge main and reconcile cargo-anvil catalog version
+
+## [0.29.3] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: reconcile catalog release with main
+  - cargo-anvil: remove non-container PowerShell dependency
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 🧩 Miscellaneous
+
+  - Merge main and reconcile cargo-anvil 0.29.2 release metadata
+
+## [0.29.2] - 2026-11-27
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 collector pin update
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6
 
 ## [0.29.1] - 2026-11-27
 
