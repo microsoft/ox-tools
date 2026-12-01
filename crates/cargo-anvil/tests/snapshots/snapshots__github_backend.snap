@@ -3568,7 +3568,7 @@ license: MIT
 This skill applies when reviewing pull requests. It does not apply to the coding
 agent when it writes code — see `AGENTS.md` for that.
 
-Apply [Test review rules](test-review.md) to tests (including tests in `examples/`) and test helpers. Apply them even in a script-only diff when `build.rs` or another setup script changes how it supplies inputs or settings used only by test code. Provisioning the test runner or CI environment is outside that scope.
+Apply [Test review rules](test-review.md) to tests (including tests in `examples/`) and test helpers. Also apply them when a Cargo crate build script (`build.rs` or the `package.build` path in `Cargo.toml`) changes how it supplies inputs or settings used only by test code, even if no test file changes.
 
 Every rule below exists because a review comment was filed, argued, and
 withdrawn. The cost of a wrong comment is not zero: the author has to reproduce
@@ -3714,7 +3714,7 @@ for it, leave it out.
 
 Scope: every test target that `cargo test` runs (unit tests in `src/`, integration tests under `tests/`, and doctests), their helpers, and tests in Cargo example targets under `<crate>/examples/`. Benchmarks are out of scope. End-to-end or system tests that need provisioned services, credentials, or dedicated CI jobs are also out of scope: such coverage requires a separate design document defining purpose, boundaries, prerequisites, isolation, and runtime budget, so do not suggest it ad hoc.
 
-This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to new or changed test behavior and setup, including test-only work in build scripts. Adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
+This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to new or changed test behavior and setup, including test-only work in Cargo crate build scripts. Adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
 
 ## Determinism first
 
@@ -3784,9 +3784,9 @@ Tests must not write input fixtures to disk during setup. Prefer in-memory value
 
 Markers: `fs::write`, `File::create`, `create_dir_all`.
 
-### Build scripts for test setup
+### Cargo crate build scripts
 
-Flag an added build or setup step when only test code consumes its output or setting. For example, `build.rs` might generate a fixture or helper, or another script might probe a tool and pass the result to a test. Cite the step and the test code that consumes the result. In a mixed-use script, leave steps needed by production builds alone, even when tests also use their output. Provisioning the runner or CI environment, such as installing or version-checking `cargo-nextest`, is not test-code setup.
+In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
 
 Request in-memory inputs or checked-in fixtures, ordinary test helper code, or injected configuration and tool results. Moving a prohibited fixture write or subprocess from a test into a build step is not a fix.
 
