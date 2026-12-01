@@ -108,7 +108,7 @@ anvil-fmt fix="false": anvil-fmt-validate-prereqs
     # Dispatch per package to avoid Windows command-line size limits. Return to
     # cargo fmt --all once our pinned rustfmt includes the fix for
     # https://github.com/rust-lang/rustfmt/issues/6934.
-    cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' {{ if fix == "true" { "" } else { "--check" } }}
+    cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}
 
 # Verify source files carry the required license header.
 anvil-license-headers: anvil-license-headers-validate-prereqs

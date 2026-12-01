@@ -48,7 +48,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 
 | Check | Contract |
 |-------|----------|
-| `fmt` | Runs pinned-nightly `cargo fmt` per workspace package through cargo-each, regardless of impact. Non-member path dependencies are excluded. Local `--fix` applies the same scope. |
+| `fmt` | Runs pinned-nightly `cargo fmt` per explicitly selected workspace package through cargo-each, including root packages, regardless of impact. Non-member path dependencies are excluded. Local `--fix` applies the same scope. |
 | `clippy` | Checks selected packages with all targets and features, locked dependencies, and warnings as errors. |
 | `cargo-sort` | Checks dependency ordering and manifest formatting, preserving blank-line-separated dependency groups. |
 | `license-headers` | Checks workspace license headers with cargo-heather. |

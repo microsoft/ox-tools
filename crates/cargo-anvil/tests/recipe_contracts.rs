@@ -191,11 +191,11 @@ fn cargo_commands_preserve_workspace_member_source_identity() {
 }
 
 #[test]
-fn formatting_dispatches_per_package_without_impact() {
+fn formatting_dispatches_explicit_package_including_root_without_impact() {
     let recipe = include_str!("../templates/justfiles/anvil/checks/fmt.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/fmt.just");
     assert!(recipe.contains(
-        r#"cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' {{ if fix == "true" { "" } else { "--check" } }}"#
+        r#"cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}"#
     ));
     assert!(setup.contains(
         r#"anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)"#
