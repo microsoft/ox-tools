@@ -2,12 +2,14 @@
 
 ## [Unreleased]
 
-## [0.29.4] - 2026-11-30
+## [0.29.4] - 2026-12-01
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: require Just 1.51
+  - cargo-anvil: escape Windows binstall paths
+  - cargo-anvil: invoke configured binstall on Windows
   - cargo-anvil: inspect imported Just settings
-  - cargo-anvil: remove non-container PowerShell dependency ([#409](https://github.com/microsoft/ox-tools/pull/409))
   - cargo-anvil: address bootstrap review feedback
   - cargo-anvil: validate container bootstrap contracts
   - cargo-anvil: repair generated container setup
@@ -15,6 +17,14 @@
 - 📚 Documentation
 
   - cargo-anvil: refresh 0.28.6 release notes
+
+- ✔️ Tasks
+
+  - cargo-anvil: synchronize 0.29.4 catalog
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: remove unstable Just requirement
 
 - 🧩 Miscellaneous
 
