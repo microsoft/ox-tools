@@ -11,7 +11,7 @@ license: MIT
 This skill applies when reviewing pull requests. It does not apply to the coding
 agent when it writes code — see `AGENTS.md` for that.
 
-When reviewing tests, test helpers, or tests in `examples/`, apply [Test review rules](test-review.md).
+Apply [Test review rules](test-review.md) to tests (including tests in `examples/`) and test helpers. Apply them even in a script-only diff when `build.rs` or another setup script changes how it supplies inputs or settings used only by test code. Provisioning the test runner or CI environment is outside that scope.
 
 Every rule below exists because a review comment was filed, argued, and
 withdrawn. The cost of a wrong comment is not zero: the author has to reproduce
