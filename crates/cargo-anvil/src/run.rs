@@ -1242,7 +1242,7 @@ impl HostTextCache<'_> {
         }
 
         let io = crate::io::RepositoryIo { root: repo_root };
-        Self::candidate_has_file_parent_with_io(&io, Path::new(""), path)
+        Self::candidate_has_file_parent_with_io(&io, &PathBuf::new(), path)
     }
 
     /// Applies candidate-parent inspection through the selected repository I/O.
