@@ -199,9 +199,10 @@ PR comment. A leg that produces no report prevents a complete comment rather
 than presenting partial coverage. Upload errors remain non-blocking; the local
 coverage gate still determines the verdict.
 
-Anvil enables this policy only while the generated PR implementation workflow
-is in sync and its upload matrix is analyzable. Repository customizations are
-preserved; the policy waits for the proposed workflow update to be reconciled.
+Anvil enables this policy only while the selected PR implementation workflow
+already matches the catalog or can be updated to match in the same run, and its
+upload matrix is analyzable. Repository customizations are preserved; an
+incompatible customized workflow can manage its Codecov policy independently.
 Consumers with additional, independent Codecov uploads must account for those
 uploads when choosing their repository-owned comment settings.
 

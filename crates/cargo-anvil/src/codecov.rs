@@ -9,10 +9,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::iter::once;
 
 use ohno::{AppError, IntoAppError as _};
 use saphyr_parser::{Event, Parser};
+
+use crate::region::text_newline;
 
 /// Counts upload-producing platform legs in the generated PR coverage job.
 #[expect(
@@ -87,8 +89,8 @@ pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
         .filter(|step| {
             step.fields().is_ok_and(|fields| {
                 fields
-                    .get("name")
-                    .is_some_and(|(_, name)| matches!(&name.kind, Kind::Scalar(value) if value == "Upload coverage to Codecov"))
+                    .get("uses")
+                    .is_some_and(|(_, action)| matches!(&action.kind, Kind::Scalar(value) if value.starts_with("codecov/codecov-action@")))
             })
         })
         .collect();
@@ -147,27 +149,28 @@ fn upload_count_from_condition(platforms: &[&str], condition: &str) -> Option<us
 
 /// Applies Anvil's Codecov policy without serializing unrelated YAML.
 pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, AppError> {
-    let newline = crate::region::text_newline(text);
+    let newline = text_newline(text);
     let root = parse(text)?;
     let append_offset = root.append_offset;
     let fields = root.fields()?;
     let mut edits = Vec::new();
     let mut appended = String::new();
 
-    match fields.get("comment") {
-        Some((_, value)) => {
-            if value.kind != Kind::Scalar("false".to_owned()) {
-                // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "The path is diagnostic context for an already typed mapping refusal, not an API contract.")]
-                let comment = value.block_mapping(text, "comment")?;
-                set_scalar_field(text, comment, "after_n_builds", &upload_count.to_string(), &mut edits)?;
-            }
+    if let Some((_, value)) = fields.get("comment") {
+        if value.kind != Kind::Scalar("false".to_owned()) {
+            // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "The path is diagnostic context for an already typed mapping refusal, not an API contract.")]
+            let comment = value.block_mapping(text, "comment")?;
+            set_scalar_field(text, comment, "after_n_builds", &upload_count.to_string(), &mut edits)?;
         }
-        None => {
-            let _ = write!(
-                appended,
-                "# Wait for every generated coverage upload before posting the comment.{newline}comment:{newline}  after_n_builds: {upload_count}{newline}"
-            );
-        }
+    } else {
+        let delay = format!("  after_n_builds: {upload_count}");
+        append_policy_section(
+            &mut appended,
+            newline,
+            "# Wait for every generated coverage upload before posting the comment.",
+            "comment:",
+            &[&delay],
+        );
     }
 
     if let Some((_, value)) = fields.get("coverage") {
@@ -192,12 +195,12 @@ pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, 
             }
         }
     } else {
-        if !appended.is_empty() {
-            appended.push('\n');
-        }
-        let _ = write!(
-            appended,
-            "# cargo-anvil is the merge gate; Codecov remains a coverage display.{newline}coverage:{newline}  status:{newline}    project: false{newline}    patch: false{newline}"
+        append_policy_section(
+            &mut appended,
+            newline,
+            "# cargo-anvil is the merge gate; Codecov remains a coverage display.",
+            "coverage:",
+            &["  status:", "    project: false", "    patch: false"],
         );
     }
 
@@ -212,6 +215,8 @@ pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, 
         return Ok(None);
     }
 
+    // Every range refers to the original source. Applying from back to front
+    // keeps the offsets of all remaining edits valid after length-changing replacements.
     edits.sort_unstable_by_key(|edit| Reverse(edit.start));
     let mut updated = text.to_owned();
     for edit in edits {
@@ -225,22 +230,48 @@ pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, 
 
 /// Renders a complete repository policy when no Codecov file exists.
 pub(crate) fn default_policy(upload_count: usize) -> String {
-    format!(
-        "# Wait for every generated coverage upload before posting the comment.\ncomment:\n  after_n_builds: {upload_count}\n\n\
-         # cargo-anvil is the merge gate; Codecov remains a coverage display.\ncoverage:\n  status:\n    project: false\n    patch: false\n"
-    )
+    let mut output = String::new();
+    append_policy_section(
+        &mut output,
+        "\n",
+        "# Wait for every generated coverage upload before posting the comment.",
+        "comment:",
+        &[&format!("  after_n_builds: {upload_count}")],
+    );
+    append_policy_section(
+        &mut output,
+        "\n",
+        "# cargo-anvil is the merge gate; Codecov remains a coverage display.",
+        "coverage:",
+        &["  status:", "    project: false", "    patch: false"],
+    );
+    output
 }
 
 /// Adds or replaces one plain field in a block mapping.
 fn set_scalar_field(text: &str, mapping: &Node, field: &'static str, scalar: &str, edits: &mut Vec<Edit>) -> Result<(), AppError> {
     let fields = mapping.fields()?;
+    set_scalar_field_from_fields(text, mapping, &fields, field, scalar, edits)
+}
+
+fn set_scalar_field_from_fields(
+    text: &str,
+    mapping: &Node,
+    fields: &BTreeMap<&str, (&Node, &Node)>,
+    field: &'static str,
+    scalar: &str,
+    edits: &mut Vec<Edit>,
+) -> Result<(), AppError> {
     let Some((key, value)) = fields.get(field) else {
         insert_fields(text, mapping, &format!("{field}: {scalar}"), edits)?;
         return Ok(());
     };
     // #[gamma::skip(logical.and_remove_left, logical.and_remove_right, logical.and_to_or, reason = "A parser-normalized scalar with exact matching source is the only idempotent case; the alternate predicates either rewrite an already-correct value or preserve a quoted equivalent.", tag = "equivalent")]
-    if value.kind == Kind::Scalar(scalar.to_owned()) && value_source(text, value).is_some_and(|source| source == scalar) {
+    if matches!(&value.kind, Kind::Scalar(value) if value == scalar) && value_source(text, value).is_some_and(|source| source == scalar) {
         return Ok(());
+    }
+    if text[line_start(text, key.offset)..key.offset].contains('?') {
+        return Err(ExplicitKeyError::new().into());
     }
     value.require_replaceable()?;
     let trailing = match &value.kind {
@@ -257,9 +288,10 @@ fn set_scalar_field(text: &str, mapping: &Node, field: &'static str, scalar: &st
 
 /// Sets the two Codecov status checks that duplicate Anvil's coverage gate.
 fn set_boolean_statuses(text: &str, status: &Node, edits: &mut Vec<Edit>) -> Result<(), AppError> {
+    let fields = status.fields()?;
     // #[gamma::skip(collection.reverse_array, reason = "Both independent fields are patched by identity; insertion order cannot change the resulting mapping.", tag = "equivalent")]
     for field in ["project", "patch"] {
-        set_scalar_field(text, status, field, "false", edits)?;
+        set_scalar_field_from_fields(text, status, &fields, field, "false", edits)?;
     }
     Ok(())
 }
@@ -273,27 +305,24 @@ fn insert_fields(text: &str, mapping: &Node, fields: &str, edits: &mut Vec<Edit>
         .0
         .first()
         // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This describes the same unsupported structure; no caller branches on the text.", tag = "equivalent")]
-        .ok_or_else(|| UnsupportedStructureError::new("an edited mapping is empty"))?
+        .ok_or_else(EmptyMappingError::new)?
         .first()
         .expect("a YAML mapping pair always contains its key");
     let start = line_start(text, first.offset);
     let prefix = &text[start..first.offset];
     if !prefix.chars().all(|character| character == ' ') {
         // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This describes the same unsupported structure; no caller branches on the text.", tag = "equivalent")]
-        return Err(UnsupportedStructureError::new("an edited mapping uses an explicit key marker").into());
+        return Err(ExplicitKeyError::new().into());
     }
     let newline = crate::region::text_newline(text);
     let indent = " ".repeat(prefix.len());
-    let body = fields
-        .lines()
-        .map(|line| format!("{indent}{line}"))
-        .collect::<Vec<_>>()
-        .join(newline);
-    edits.push(Edit {
-        start,
-        end: start,
-        body: format!("{body}{newline}"),
-    });
+    let mut body = String::new();
+    for line in fields.lines() {
+        body.push_str(&indent);
+        body.push_str(line);
+        body.push_str(newline);
+    }
+    edits.push(Edit { start, end: start, body });
     Ok(())
 }
 
@@ -305,6 +334,21 @@ fn append_prefix(text: &str, newline: &str) -> String {
         newline.to_owned()
     } else {
         format!("{newline}{newline}")
+    }
+}
+
+/// Appends one complete policy section with the caller's line-ending style.
+fn append_policy_section(output: &mut String, newline: &str, comment: &str, heading: &str, lines: &[&str]) {
+    if !output.is_empty() {
+        output.push_str(newline);
+    }
+    output.push_str(comment);
+    output.push_str(newline);
+    output.push_str(heading);
+    output.push_str(newline);
+    for line in lines {
+        output.push_str(line);
+        output.push_str(newline);
     }
 }
 
@@ -320,7 +364,6 @@ fn value_source<'a>(text: &'a str, value: &Node) -> Option<&'a str> {
 }
 
 /// One source-preserving replacement in a Codecov document.
-#[derive(Debug)]
 struct Edit {
     /// First byte to replace.
     start: usize,
@@ -350,7 +393,9 @@ struct Node {
     kind: Kind,
     /// Inclusive byte offset at the node's opening token.
     offset: usize,
-    /// Exclusive byte offset after the node's closing token.
+    /// Exclusive parser-reported source boundary after the node.
+    ///
+    /// Block collections can include trailing or indentation whitespace here.
     end: usize,
     /// Whether editing this node could affect or depend on shared YAML syntax.
     shared: bool,
@@ -371,7 +416,7 @@ impl Node {
             let key = match &pair[0].kind {
                 Kind::Scalar(key) => key.as_str(),
                 // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The typed refusal distinguishes this case; its wording is diagnostic only.", tag = "equivalent")]
-                _ => return Err(UnsupportedStructureError::new("a non-scalar mapping key").into()),
+                _ => return Err(NonScalarKeyError::new().into()),
             };
             if key == "<<" {
                 return Err(MergedMappingError::new().into());
@@ -393,16 +438,16 @@ impl Node {
         }
         if text[self.offset..].starts_with('{') {
             // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The typed refusal distinguishes this case; its wording is diagnostic only.", tag = "equivalent")]
-            return Err(UnsupportedStructureError::new("a flow-style mapping in the edited path").into());
+            return Err(FlowMappingError::new().into());
         }
         Ok(self)
     }
 
-    /// Rejects aliases and tagged collections where replacement could change sharing.
+    /// Rejects aliases, anchors, and tags whose sharing can affect replacement.
     fn require_replaceable(&self) -> Result<(), AppError> {
         if matches!(self.kind, Kind::Alias(_)) || self.shared {
             // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The typed refusal distinguishes this case; its wording is diagnostic only.", tag = "equivalent")]
-            return Err(UnsupportedStructureError::new("an alias, tag, or collection value in the edited path").into());
+            return Err(SharedValueError::new().into());
         }
         Ok(())
     }
@@ -424,11 +469,13 @@ fn parse(text: &str) -> Result<Node, AppError> {
         .char_indices()
         // #[gamma::skip(arith.add_to_sub, reason = "For BOM input the prefix is deliberately added to parser character offsets; this has a direct BOM regression.", tag = "equivalent")]
         .map(|(index, _)| index + prefix)
-        .chain(std::iter::once(text.len()))
+        .chain(once(text.len()))
         .collect();
 
     for event in Parser::new_from_str(source) {
         let (event, span) = event.into_app_err("Codecov configuration is not valid YAML")?;
+        let start = marker_offset(&offsets, span.start.index())?;
+        let end = marker_offset(&offsets, span.end.index())?;
         match event {
             // #[gamma::skip(try.propagate_to_unwrap, reason = "The parser balances events and push_node can fail only for a second top-level document, which is detected by the multiple-document test.", tag = "equivalent")]
             Event::Scalar(value, _, anchor, tag) => push_node(
@@ -436,8 +483,8 @@ fn parse(text: &str) -> Result<Node, AppError> {
                 &mut root,
                 Node {
                     kind: Kind::Scalar(value.into_owned()),
-                    offset: offsets[span.start.index()],
-                    end: offsets[span.end.index()],
+                    offset: start,
+                    end,
                     // #[gamma::skip(logical.or_remove_right, reason = "Scalars are edited only when shared is false; anchored and tagged cases have the same refusal contract.", tag = "equivalent")]
                     shared: anchor != 0 || tag.is_some(),
                     children: Vec::new(),
@@ -446,7 +493,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
             )?,
             Event::SequenceStart(anchor, tag) => stack.push(Node {
                 kind: Kind::Sequence,
-                offset: offsets[span.start.index()],
+                offset: start,
                 // #[gamma::skip(literal.int_increment, reason = "Collection end offsets are populated on close before any lookup.", tag = "equivalent")]
                 end: 0,
                 // #[gamma::skip(bool_expr.negate, logical.or_remove_left, logical.or_remove_right, logical.or_to_and, relational.ne_to_eq, literal.int_increment, option.is_some_to_is_none, reason = "Anchored and tagged collections share one refusal contract; only the combined shared flag is observed.", tag = "equivalent")]
@@ -456,7 +503,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
             }),
             Event::MappingStart(anchor, tag) => stack.push(Node {
                 kind: Kind::Mapping,
-                offset: offsets[span.start.index()],
+                offset: start,
                 // #[gamma::skip(literal.int_increment, reason = "Collection end offsets are populated on close before any lookup.", tag = "equivalent")]
                 end: 0,
                 // #[gamma::skip(logical.or_remove_right, reason = "Anchored and tagged mappings share one refusal contract.", tag = "equivalent")]
@@ -470,8 +517,8 @@ fn parse(text: &str) -> Result<Node, AppError> {
                 &mut root,
                 Node {
                     kind: Kind::Alias(anchor),
-                    offset: offsets[span.start.index()],
-                    end: offsets[span.end.index()],
+                    offset: start,
+                    end,
                     // #[gamma::skip(literal.bool_flip, reason = "Alias nodes are already rejected by kind before the shared flag is consulted.", tag = "equivalent")]
                     shared: false,
                     children: Vec::new(),
@@ -480,11 +527,11 @@ fn parse(text: &str) -> Result<Node, AppError> {
             )?,
             Event::SequenceEnd | Event::MappingEnd => {
                 let mut node = stack.pop().expect("the YAML parser balances collection start and end events");
-                node.end = offsets[span.end.index()];
+                node.end = end;
                 push_node(&mut stack, &mut root, node)?;
             }
             Event::DocumentEnd => {
-                let offset = offsets[span.start.index()];
+                let offset = start;
                 // #[gamma::skip(cond.always_true, literal.str_to_empty, reason = "Only explicit document-end events carry this marker; implicit ends have no insertion boundary to move.", tag = "equivalent")]
                 if text[offset..].starts_with("...") {
                     root.as_mut()
@@ -496,6 +543,14 @@ fn parse(text: &str) -> Result<Node, AppError> {
         }
     }
     root.ok_or_else(|| EmptyConfigurationError::new().into())
+}
+
+/// Resolves a parser character marker into the corresponding original-source byte offset.
+fn marker_offset(offsets: &[usize], marker: usize) -> Result<usize, AppError> {
+    offsets
+        .get(marker)
+        .copied()
+        .ok_or_else(|| InvalidMarkerError::new(marker, offsets.len()).into())
 }
 
 /// Attaches a completed parser node to its collection parent.
@@ -537,10 +592,16 @@ struct DuplicateKeyError {
 struct MergedMappingError;
 
 #[ohno::error]
-#[display("cannot edit the Codecov YAML because it contains {structure}")]
-struct UnsupportedStructureError {
-    structure: &'static str,
-}
+#[display("cannot edit the Codecov YAML because it contains an alias, anchor, or tag")]
+struct SharedValueError;
+
+#[ohno::error]
+#[display("a non-scalar mapping key")]
+struct NonScalarKeyError;
+
+#[ohno::error]
+#[display("a flow-style mapping on an edited path")]
+struct FlowMappingError;
 
 #[ohno::error]
 #[display("expand aliases, anchors, or tags on Codecov `{path}` before updating the policy")]
@@ -548,8 +609,22 @@ struct SharedContainerError {
     path: &'static str,
 }
 
+#[ohno::error]
+#[display("Codecov YAML parser marker {marker} is outside the {length}-entry source map")]
+struct InvalidMarkerError {
+    marker: usize,
+    length: usize,
+}
+
+#[ohno::error]
+#[display("explicit YAML key entries cannot be replaced safely")]
+struct ExplicitKeyError;
+
+#[ohno::error]
+#[display("an empty mapping")]
+struct EmptyMappingError;
+
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -558,6 +633,10 @@ mod tests {
     }
 
     fn synthetic_workflow(matrix: &str, steps: &str) -> String {
+        let steps = steps.replace(
+            "      - name: Upload coverage to Codecov\n",
+            "      - name: Upload coverage to Codecov\n        uses: codecov/codecov-action@pin\n",
+        );
         format!("jobs:\n  pr-test:\n    strategy:\n      matrix:\n{matrix}    steps:\n{steps}")
     }
 
@@ -699,6 +778,18 @@ mod tests {
     }
 
     #[test]
+    fn upload_detection_uses_the_action_not_the_display_name() {
+        let source = synthetic_workflow(
+            "        os: [linux]\n",
+            "      - name: Renamed upload display\n        uses: codecov/codecov-action@pin\n        if: always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''\n",
+        );
+        assert_eq!(pull_request_upload_count(&source), Some(1));
+
+        let not_upload = source.replace("codecov/codecov-action@pin", "example/not-codecov@pin");
+        assert_eq!(pull_request_upload_count(&not_upload), None);
+    }
+
+    #[test]
     fn anchored_platform_scalars_are_refused() {
         let workflow = synthetic_workflow(
             "        os: [&platform linux]\n",
@@ -735,10 +826,13 @@ mod tests {
 
     #[test]
     fn adds_missing_nested_mappings_without_reordering_existing_settings() {
-        let source = "comment:\n  layout: diff\ncoverage:\n  precision: 2\n";
+        let source = "comment:\n  layout: diff\n  behavior: once\ncoverage:\n  precision: 2\n  range: 80..100\n";
         let output = update(source, 3).unwrap().unwrap();
-        assert!(output.starts_with("comment:\n  after_n_builds: 3\n  layout: diff"));
-        assert!(output.contains("coverage:\n  status:\n    project: false\n    patch: false\n  precision: 2"));
+        assert!(output.contains("after_n_builds: 3"));
+        assert!(output.contains("project: false"));
+        assert!(output.contains("patch: false"));
+        assert!(output.find("layout: diff").unwrap() < output.find("behavior: once").unwrap());
+        assert!(output.find("precision: 2").unwrap() < output.find("range: 80..100").unwrap());
         assert_eq!(update(&output, 3).unwrap(), None);
     }
 
@@ -756,12 +850,15 @@ mod tests {
     fn refuses_ambiguous_yaml_features() {
         let shared = update("coverage: &shared\n  status:\n    project: false\n    patch: false\n", 3).unwrap_err();
         assert_eq!(error_cause::<SharedContainerError>(&shared).path, "coverage");
+        assert!(shared.to_string().contains("coverage"));
 
         let flow = update("coverage:\n  status: {project: true, patch: true}\n", 3).unwrap_err();
-        error_cause::<UnsupportedStructureError>(&flow);
+        error_cause::<FlowMappingError>(&flow);
+        assert!(flow.to_string().contains("flow-style mapping"));
 
         let duplicate = update("coverage:\n  status:\n    project: false\n    project: true\n    patch: false\n", 3).unwrap_err();
         assert_eq!(error_cause::<DuplicateKeyError>(&duplicate).key, "project");
+        assert!(duplicate.to_string().contains("duplicate"));
 
         let merged = update(
             "defaults: &defaults\n  layout: diff\ncomment:\n  <<: *defaults\ncoverage:\n  status:\n    project: false\n    patch: false\n",
@@ -769,6 +866,7 @@ mod tests {
         )
         .unwrap_err();
         error_cause::<MergedMappingError>(&merged);
+        assert!(merged.to_string().contains("merge keys"));
     }
 
     #[test]
@@ -793,6 +891,18 @@ mod tests {
     }
 
     #[test]
+    fn appends_missing_roots_with_consistent_crlf() {
+        let source = "ignore:\r\n  - fixtures\r\n";
+        let output = update(source, 3).unwrap().unwrap();
+        assert!(output.replace("\r\n", "").chars().all(|character| character != '\n'), "{output}");
+        assert_eq!(output.lines().next(), Some("ignore:"));
+        assert!(output.contains("ignore:\r\n  - fixtures\r\n"));
+        assert!(output.contains("\r\ncomment:\r\n  after_n_builds: 3\r\n"));
+        assert!(output.contains("\r\ncoverage:\r\n  status:\r\n"));
+        assert_eq!(update(&output, 3).unwrap(), None);
+    }
+
+    #[test]
     fn append_prefix_handles_every_document_boundary() {
         assert_eq!(append_prefix("", "\n"), "");
         assert_eq!(append_prefix("value\n", "\n"), "\n");
@@ -810,27 +920,39 @@ mod tests {
             append_offset: 0,
         };
         let empty = insert_fields("", &empty_mapping, "field: true", &mut Vec::new()).unwrap_err();
-        error_cause::<UnsupportedStructureError>(&empty);
+        error_cause::<EmptyMappingError>(&empty);
+        assert!(empty.to_string().contains("empty mapping"));
         assert_eq!(append_prefix("", "\n"), "");
         assert_eq!(append_prefix("value", "\n"), "\n\n");
 
         let explicit = parse("comment:\n  ? layout\n  : diff\n").unwrap();
         let comment = explicit.fields().unwrap()["comment"].1;
         let explicit = insert_fields("comment:\n  ? layout\n  : diff\n", comment, "after_n_builds: 3", &mut Vec::new()).unwrap_err();
-        error_cause::<UnsupportedStructureError>(&explicit);
+        error_cause::<ExplicitKeyError>(&explicit);
+        assert!(explicit.to_string().contains("explicit YAML key"));
 
         let sequence = parse("- item\n").unwrap();
         error_cause::<ExpectedMappingError>(&sequence.fields().unwrap_err());
         let complex_key = parse("? [key]\n: value\n").unwrap();
-        error_cause::<UnsupportedStructureError>(&complex_key.fields().unwrap_err());
+        let complex_key = complex_key.fields().unwrap_err();
+        error_cause::<NonScalarKeyError>(&complex_key);
+        assert!(complex_key.to_string().contains("non-scalar mapping key"));
         let scalar = parse("true\n").unwrap();
-        assert_eq!(
-            error_cause::<ExpectedPathMappingError>(&scalar.block_mapping("true\n", "value").unwrap_err()).path,
-            "value"
-        );
+        let scalar = scalar.block_mapping("true\n", "value").unwrap_err();
+        assert_eq!(error_cause::<ExpectedPathMappingError>(&scalar).path, "value");
+        assert!(scalar.to_string().contains("value"));
         let alias = parse("value: &value true\ncopy: *value\n").unwrap();
         let copy = alias.fields().unwrap()["copy"].1;
-        error_cause::<UnsupportedStructureError>(&copy.require_replaceable().unwrap_err());
+        let copy = copy.require_replaceable().unwrap_err();
+        error_cause::<SharedValueError>(&copy);
+        assert!(copy.to_string().contains("alias, anchor, or tag"));
+
+        let key = update(
+            "comment: false\ncoverage:\n  status:\n    ? project\n    : true\n    patch: false\n",
+            3,
+        )
+        .unwrap_err();
+        error_cause::<ExplicitKeyError>(&key);
     }
 
     #[test]
@@ -840,18 +962,19 @@ mod tests {
         error_cause::<ExpectedMappingError>(&update("- item\n", 3).unwrap_err());
         error_cause::<SharedContainerError>(&update("coverage: !tagged {status: {project: false}}\n", 3).unwrap_err());
         error_cause::<SharedContainerError>(&update("comment: &shared\n  layout: diff\n", 3).unwrap_err());
-        error_cause::<UnsupportedStructureError>(&update("comment:\n  ? layout\n  : diff\n", 3).unwrap_err());
-        error_cause::<UnsupportedStructureError>(&update("comment: false\ncoverage:\n  ? precision\n  : 1\n", 3).unwrap_err());
-        error_cause::<UnsupportedStructureError>(
-            &update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n", 3).unwrap_err(),
-        );
-        error_cause::<UnsupportedStructureError>(
+        error_cause::<ExplicitKeyError>(&update("comment:\n  ? layout\n  : diff\n", 3).unwrap_err());
+        error_cause::<ExplicitKeyError>(&update("comment: false\ncoverage:\n  ? precision\n  : 1\n", 3).unwrap_err());
+        error_cause::<SharedValueError>(&update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n", 3).unwrap_err());
+        error_cause::<SharedValueError>(
             &update(
                 "comment:\n  after_n_builds: &shared 3\ncoverage:\n  status:\n    project: false\n    patch: false\n",
                 3,
             )
             .unwrap_err(),
         );
+        assert_eq!(error_cause::<InvalidMarkerError>(&marker_offset(&[0, 4], 2).unwrap_err()).marker, 2);
+        let reserved_directive = std::panic::catch_unwind(|| parse("%é\n---\ncomment: false\n"));
+        assert!(reserved_directive.is_ok(), "reserved directives must return an error, not panic");
     }
 
     #[test]

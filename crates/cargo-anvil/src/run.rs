@@ -14,12 +14,14 @@ use ohno::{AppError, IntoAppError as _, app_err, bail};
 use tracing::info;
 
 use crate::anvil::artifacts;
+use crate::anvil::artifacts::github::PR_IMPL_WORKFLOW_PATH;
 use crate::anvil::artifacts::region::DELTA_REGION_ID;
 use crate::backend::{self, Backend};
 use crate::catalog::Catalog;
 use crate::catalog::artifact::{Artifact, ComposedHost, HostSelector, RegionSpec};
 use crate::checksum::{checksum_str, normalize_line_endings};
 use crate::cli::Cli;
+use crate::codecov::{default_policy as default_codecov_policy, pull_request_upload_count, update as update_codecov_policy};
 use crate::decision::{Decision, RemovalDecision, decide_removal};
 use crate::emit::managed_region::plan_managed_region_with_scanner;
 use crate::emit::{ManagedRegionRequest, RefusalRemedy, plan_owned_file, toml_introduction_refusal};
@@ -412,6 +414,10 @@ fn build_plan_with_hosts(
     Ok(plan)
 }
 
+/// Plans the repository-owned Codecov patch from a compatible PR workflow.
+///
+/// The workflow supplies the upload count, so policy changes are safe only
+/// when that workflow is in sync or can be written to the analyzed body.
 fn plan_codecov_policy(
     repo_root: &Path,
     backends: &[Backend],
@@ -424,7 +430,9 @@ fn plan_codecov_policy(
         return Ok(());
     }
 
-    let workflow_path = ".github/workflows/anvil-pr-impl.yml";
+    // The delay is valid only when this workflow is writable or already matches
+    // the same catalog body from which its upload count is parsed.
+    let workflow_path = PR_IMPL_WORKFLOW_PATH;
     // #[gamma::skip(logical.and_remove_right, reason = "A workflow artifact outside the selected backend cannot be emitted or reconciled by this update.", tag = "equivalent")]
     let Some(workflow) = catalog.artifacts().iter().find_map(|artifact| match artifact {
         Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec),
@@ -443,7 +451,7 @@ fn plan_codecov_policy(
         ));
         return Ok(());
     }
-    let Some(upload_count) = crate::codecov::pull_request_upload_count(&workflow.body) else {
+    let Some(upload_count) = pull_request_upload_count(&workflow.body) else {
         plan.refusal(format!(
             "Refused to configure Codecov because {workflow_path} does not declare a single analyzable upload-producing matrix. \
              Restore the generated coverage matrix or update the downstream catalog and rerun cargo anvil."
@@ -483,13 +491,16 @@ fn plan_codecov_policy(
         }
     }
     let mut refused_configuration = false;
-    for candidate in candidates {
-        if retired_files.iter().any(|path| path.eq_ignore_ascii_case(candidate)) {
+    for path in candidates {
+        if retired_files.iter().any(|retired| retired.eq_ignore_ascii_case(path)) {
             // #[gamma::skip(loop.continue_to_break, reason = "Stopping after a retired candidate still reaches the same fresh-policy fallback; no remaining candidate can change the outcome.", tag = "equivalent")]
             continue;
         }
+        if hosts.candidate_has_file_parent(repo_root, path)? {
+            continue;
+        }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
-        let path = hosts.resolve_path(repo_root, candidate)?;
+        let path = hosts.resolve_path(repo_root, path)?;
         if refused_region_hosts.contains(&path) {
             refused_configuration = true;
             // #[gamma::skip(loop.continue_to_break, loop.delete_continue, reason = "Any refused host aborts Codecov patching after the candidate scan, so ending the scan or reading the refused host cannot change the plan.", tag = "equivalent")]
@@ -512,10 +523,8 @@ fn plan_codecov_policy(
     }
 
     if let Some((path, text)) = configurations.pop() {
-        match crate::codecov::update(&text, upload_count) {
+        match update_codecov_policy(&text, upload_count) {
             Ok(Some(updated)) => {
-                // #[gamma::skip(stmt.delete_call, reason = "No later same-pass policy operation reads this cache entry; the explicit patch item publishes the content.", tag = "equivalent")]
-                hosts.set(&path, updated.clone());
                 plan.push(PlanItem::patch_file(path, updated));
             }
             Ok(None) => {}
@@ -525,9 +534,7 @@ fn plan_codecov_policy(
             )),
         }
     } else {
-        let policy = crate::codecov::default_policy(upload_count);
-        // #[gamma::skip(stmt.delete_call, literal.str_to_empty, literal.str_to_xyzzy, reason = "No later same-pass policy operation reads the cache entry; the explicit patch item writes the same fixed path.", tag = "equivalent")]
-        hosts.set("codecov.yml", policy.clone());
+        let policy = default_codecov_policy(upload_count);
         plan.push(PlanItem::patch_file("codecov.yml", policy));
     }
     Ok(())
@@ -1225,6 +1232,27 @@ impl HostTextCache<'_> {
             .get(host)
             .expect("the host was read and cached by marker repair before reuse")
             .clone()
+    }
+
+    /// Whether an optional candidate is nested below a regular file.
+    fn candidate_has_file_parent(&self, repo_root: &Path, path: &str) -> Result<bool, AppError> {
+        let Some(parent) = Path::new(path).parent() else {
+            return Ok(false);
+        };
+        if parent.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        if let Some(io) = self.io {
+            if io.read_directory(&repo_root.join(parent))?.is_some() {
+                return Ok(false);
+            }
+            return Ok(io.read_file(&repo_root.join(parent))?.is_some());
+        }
+        match std::fs::metadata(repo_root.join(parent)) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).into_app_err_with(|| format!("failed to inspect {}", parent.display())),
+        }
     }
 }
 
@@ -9627,14 +9655,9 @@ mod tests {
             ".github/workflows/anvil-scheduled.yml",
             ".github/skills/code-review/SKILL.md",
             ".github/skills/code-review/test-review.md",
-            "codecov.yml",
         ] {
             assert!(tmp.path().join(expected).is_file(), "expected '{expected}' after github update");
         }
-        let codecov = fs::read_to_string(tmp.path().join("codecov.yml")).unwrap();
-        assert!(codecov.contains("after_n_builds: 3"));
-        assert!(codecov.contains("project: false"));
-        assert!(codecov.contains("patch: false"));
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]

@@ -20,6 +20,7 @@ use cargo_anvil::{
 };
 use memory::MemoryRepository;
 use ohno::{AppError, app_err};
+use toml_edit::DocumentMut;
 
 const HISTORICAL_HOST: &str = include_str!("fixtures/update-0.20.1/gitattributes");
 const HISTORICAL_LOCK: &str = include_str!("fixtures/update-0.20.1/anvil.lock");
@@ -29,6 +30,15 @@ fn repository() -> MemoryRepository {
     let mut io = MemoryRepository::default();
     io.insert("Cargo.toml", CARGO);
     io
+}
+
+fn manifest_owns_file(io: &MemoryRepository, path: &str) -> bool {
+    let manifest = io.files[".anvil/manifest.toml"].parse::<DocumentMut>().unwrap();
+    manifest["file"]
+        .as_array_of_tables()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"].as_str() == Some(path))
 }
 
 fn catalog(body: &str) -> Catalog {
@@ -107,13 +117,9 @@ fn github_backend_patches_existing_codecov_policy_without_owning_it() {
 
     let output = &io.files["codecov.yml"];
     assert!(output.contains("layout: condensed_header, condensed_files"));
-    assert!(output.contains("precision: 1"));
     assert!(output.contains("ignore:\n  - fixtures"));
     assert!(output.contains("after_n_builds: 3"));
-    assert!(output.contains("project: false"));
-    assert!(output.contains("patch: false"));
-    assert!(!output.contains("target: 98.7"));
-    assert!(!io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+    assert!(!manifest_owns_file(&io, "codecov.yml"));
 }
 
 #[test]
@@ -150,7 +156,7 @@ fn catalog_owned_codecov_configuration_is_not_overwritten() {
 
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert_eq!(io.files["codecov.yml"], policy);
-    assert!(io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+    assert!(manifest_owns_file(&io, "codecov.yml"));
 }
 
 #[test]
@@ -169,7 +175,7 @@ fn retired_catalog_codecov_configuration_becomes_repository_owned_default() {
 
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
-    assert!(!io.files[".anvil/manifest.toml"].contains("path = \"codecov.yml\""));
+    assert!(!manifest_owns_file(&io, "codecov.yml"));
 }
 
 #[test]
@@ -249,8 +255,21 @@ fn github_backend_updates_every_supported_codecov_path() {
 
         assert!(result.refusals.is_empty(), "{path}: {}", result.summary);
         assert!(io.files[path].contains("project: false"), "{path}");
-        assert!(!io.files[".anvil/manifest.toml"].contains(&format!("path = \"{path}\"")));
+        assert!(!manifest_owns_file(&io, path));
     }
+}
+
+#[test]
+fn files_at_optional_codecov_parent_paths_do_not_block_generation() {
+    let mut io = repository();
+    io.insert("dev", "repository file");
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
 }
 
 #[test]

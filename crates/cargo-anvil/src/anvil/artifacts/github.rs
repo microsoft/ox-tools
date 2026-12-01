@@ -27,6 +27,9 @@ const IMPACT_ACTION: &str = include_str!("../../../templates/github/impact-actio
 /// Embedded body of the PR reusable workflow.
 const PR_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/pr-impl-workflow.yml");
 
+/// Repository path of the PR implementation workflow.
+pub(crate) const PR_IMPL_WORKFLOW_PATH: &str = ".github/workflows/anvil-pr-impl.yml";
+
 /// Embedded body of the scheduled reusable workflow.
 const SCHEDULED_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-impl-workflow.yml");
 
@@ -87,7 +90,7 @@ pub fn impact_action() -> Artifact {
 /// `.github/workflows/anvil-pr-impl.yml` — the PR reusable workflow.
 #[must_use]
 pub fn pr_impl_workflow() -> Artifact {
-    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-pr-impl.yml", PR_IMPL_WORKFLOW)
+    Artifact::backend_file(Backend::GitHub, PR_IMPL_WORKFLOW_PATH, PR_IMPL_WORKFLOW)
 }
 
 /// `.github/workflows/anvil-scheduled-impl.yml` — the scheduled reusable workflow.
@@ -190,8 +193,8 @@ mod tests {
             let Artifact::OwnedFile(spec) = artifact else {
                 panic!("workflow must be an owned file");
             };
-            let uploads = spec.body.matches("Upload coverage to Codecov").count();
-            assert_eq!(uploads, 1, "{} must retain its matrix upload step", spec.path);
+            let uploads = spec.body.matches("uses: codecov/codecov-action@").count();
+            assert_eq!(uploads, 1, "{} must retain its matrix upload action", spec.path);
         }
         let Artifact::OwnedFile(spec) = pr_impl_workflow() else {
             panic!("workflow must be an owned file");

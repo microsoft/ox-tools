@@ -98,12 +98,18 @@
 //! `# anvil: keep-generated-action-updates` in the configuration's leading
 //! comment block. Existing exclusions are never removed.
 //!
-//! The GitHub backend also creates or updates a repository `codecov.yml`.
-//! Anvil retains per-platform coverage uploads, configures Codecov comments to
-//! wait for every upload in the generated PR matrix, and disables Codecov's
-//! duplicate project and patch merge statuses. Existing unrelated Codecov
-//! settings stay in place; the file remains owned by the repository rather
-//! than the generator.
+//! The GitHub backend also creates a root `codecov.yml` on first adoption or
+//! updates an existing repository-owned Codecov configuration in a supported
+//! location. Anvil retains per-platform coverage uploads and configures PR
+//! comments to wait for every upload in the generated PR matrix. It disables
+//! `codecov/project` (overall coverage) and `codecov/patch` (changed-line
+//! coverage), while Anvil's coverage gate continues to determine the verdict.
+//! Existing unrelated Codecov settings remain repository-owned.
+//!
+//! Policy generation requires the selected PR implementation workflow to match
+//! the catalog now or be writable to match it, and its upload matrix must be
+//! analyzable. Repositories with incompatible workflow changes can manage
+//! their Codecov policy independently.
 //!
 //! ## Running checks
 //!
