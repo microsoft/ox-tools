@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: keep delta worktrees writable
   - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
   - cargo-anvil: require Just 1.51
   - cargo-anvil: escape Windows binstall paths
@@ -34,37 +35,29 @@
   - Merge origin/main into fix-anvil-container-bootstrap
   - Merge origin/main into fix-anvil-container-bootstrap
 
-## [0.29.4] - 2026-12-01
+## [0.29.4] - 2026-11-30
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
-  - cargo-anvil: require Just 1.51
-  - cargo-anvil: escape Windows binstall paths
-  - cargo-anvil: invoke configured binstall on Windows
-  - cargo-anvil: inspect imported Just settings
-  - cargo-anvil: address bootstrap review feedback
-  - cargo-anvil: validate container bootstrap contracts
-  - cargo-anvil: repair generated container setup
+  - cargo-anvil: qualify Cargo package selectors by source
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
 
 - 📚 Documentation
 
-  - cargo-anvil: refresh 0.28.6 release notes
+  - cargo-anvil: describe selectors in present tense
 
 - ✔️ Tasks
 
-  - cargo-anvil: synchronize 0.29.4 catalog
-
-- ♻️ Code Refactoring
-
-  - cargo-anvil: remove unstable Just requirement
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - cargo-anvil: prepare 0.29.1 catalog artifacts
 
 - 🧩 Miscellaneous
 
-  - Merge main into fix-anvil-container-bootstrap
-  - Merge origin/main into fix-anvil-container-bootstrap
-  - Merge origin/main into fix-anvil-container-bootstrap
-  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge main and regenerate cargo-anvil 0.29.3 catalog
+  - Merge main and reconcile cargo-anvil catalog version
 
 ## [0.29.3] - 2026-11-30
 
