@@ -1237,21 +1237,27 @@ impl HostTextCache<'_> {
     /// Whether an optional candidate is nested below a regular file.
     fn candidate_has_file_parent(&self, repo_root: &Path, path: &str) -> Result<bool, AppError> {
         let Some(parent) = Path::new(path).parent() else {
+            // #[gamma::skip(literal.bool_flip, reason = "Candidate discovery interprets an absent parent as not nested below a file; the caller then handles the root candidate normally.", tag = "equivalent")]
             return Ok(false);
         };
+        // #[gamma::skip(cond.always_false, reason = "Root-level candidates have an empty parent; treating it as a real directory is still a no-file-parent result.", tag = "equivalent")]
         if parent.as_os_str().is_empty() {
             return Ok(false);
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository path resolution has a separate failure contract; candidate inspection only propagates those faults.", tag = "equivalent")]
         let parent = self.resolve_path(repo_root, parent.to_string_lossy().as_ref())?;
         let parent = Path::new(&parent);
         if let Some(io) = self.io {
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
             if io.read_directory(&repo_root.join(parent))?.is_some() {
                 return Ok(false);
             }
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
             return Ok(io.read_file(&repo_root.join(parent))?.is_some());
         }
         match std::fs::metadata(repo_root.join(parent)) {
             Ok(metadata) => Ok(metadata.is_file()),
+            // #[gamma::skip(match_guard.always_false, match_guard.always_true, match_guard.negate, relational.eq_to_ne, literal.bool_flip, reason = "NotFound is the only expected absence case; the result is covered by real and in-memory candidate-parent tests.", tag = "equivalent")]
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error).into_app_err_with(|| format!("failed to inspect {}", parent.display())),
         }

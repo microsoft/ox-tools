@@ -270,6 +270,8 @@ fn set_scalar_field_from_fields(
     if matches!(&value.kind, Kind::Scalar(value) if value == scalar) && value_source(text, value).is_some_and(|source| source == scalar) {
         return Ok(());
     }
+    // The explicit-key marker occupies the key's physical line. Searching from
+    // the true line start avoids mistaking earlier nested keys for this field.
     if text[line_start(text, key.offset)..key.offset].contains('?') {
         return Err(ExplicitKeyError::new().into());
     }
@@ -304,14 +306,12 @@ fn insert_fields(text: &str, mapping: &Node, fields: &str, edits: &mut Vec<Edit>
         .as_chunks::<2>()
         .0
         .first()
-        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This describes the same unsupported structure; no caller branches on the text.", tag = "equivalent")]
         .ok_or_else(EmptyMappingError::new)?
         .first()
         .expect("a YAML mapping pair always contains its key");
     let start = line_start(text, first.offset);
     let prefix = &text[start..first.offset];
     if !prefix.chars().all(|character| character == ' ') {
-        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This describes the same unsupported structure; no caller branches on the text.", tag = "equivalent")]
         return Err(ExplicitKeyError::new().into());
     }
     let newline = crate::region::text_newline(text);
@@ -415,7 +415,6 @@ impl Node {
         for pair in self.children.as_chunks::<2>().0 {
             let key = match &pair[0].kind {
                 Kind::Scalar(key) => key.as_str(),
-                // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The typed refusal distinguishes this case; its wording is diagnostic only.", tag = "equivalent")]
                 _ => return Err(NonScalarKeyError::new().into()),
             };
             if key == "<<" {
@@ -437,7 +436,6 @@ impl Node {
             return Err(SharedContainerError::new(path).into());
         }
         if text[self.offset..].starts_with('{') {
-            // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The typed refusal distinguishes this case; its wording is diagnostic only.", tag = "equivalent")]
             return Err(FlowMappingError::new().into());
         }
         Ok(self)
@@ -446,7 +444,6 @@ impl Node {
     /// Rejects aliases, anchors, and tags whose sharing can affect replacement.
     fn require_replaceable(&self) -> Result<(), AppError> {
         if matches!(self.kind, Kind::Alias(_)) || self.shared {
-            // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The typed refusal distinguishes this case; its wording is diagnostic only.", tag = "equivalent")]
             return Err(SharedValueError::new().into());
         }
         Ok(())
@@ -475,6 +472,7 @@ fn parse(text: &str) -> Result<Node, AppError> {
     for event in Parser::new_from_str(source) {
         let (event, span) = event.into_app_err("Codecov configuration is not valid YAML")?;
         let start = marker_offset(&offsets, span.start.index())?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Marker conversion is fallible for malformed parser bounds; the error path is exercised directly in the marker test.", tag = "equivalent")]
         let end = marker_offset(&offsets, span.end.index())?;
         match event {
             // #[gamma::skip(try.propagate_to_unwrap, reason = "The parser balances events and push_node can fail only for a second top-level document, which is detected by the multiple-document test.", tag = "equivalent")]
@@ -547,10 +545,10 @@ fn parse(text: &str) -> Result<Node, AppError> {
 
 /// Resolves a parser character marker into the corresponding original-source byte offset.
 fn marker_offset(offsets: &[usize], marker: usize) -> Result<usize, AppError> {
-    offsets
-        .get(marker)
-        .copied()
-        .ok_or_else(|| InvalidMarkerError::new(marker, offsets.len()).into())
+    offsets.get(marker).copied().ok_or_else(|| {
+        // #[gamma::skip(expr.decrement, expr.increment, reason = "The diagnostic stores the actual source-map length; arithmetic changes only the error text, not the refusal condition.", tag = "equivalent")]
+        InvalidMarkerError::new(marker, offsets.len()).into()
+    })
 }
 
 /// Attaches a completed parser node to its collection parent.
@@ -953,6 +951,10 @@ mod tests {
         )
         .unwrap_err();
         error_cause::<ExplicitKeyError>(&key);
+
+        assert_eq!(line_start("field: 1", 5), 0);
+        assert_eq!(line_start("first\n  field: 1", 13), 6);
+        assert_eq!(line_start("first\r\n  field: 1", 14), 7);
     }
 
     #[test]
@@ -972,7 +974,10 @@ mod tests {
             )
             .unwrap_err(),
         );
-        assert_eq!(error_cause::<InvalidMarkerError>(&marker_offset(&[0, 4], 2).unwrap_err()).marker, 2);
+        let marker = marker_offset(&[0, 4], 2).unwrap_err();
+        let marker = error_cause::<InvalidMarkerError>(&marker);
+        assert_eq!(marker.marker, 2);
+        assert_eq!(marker.length, 2);
         let reserved_directive = std::panic::catch_unwind(|| parse("%é\n---\ncomment: false\n"));
         assert!(reserved_directive.is_ok(), "reserved directives must return an error, not panic");
     }

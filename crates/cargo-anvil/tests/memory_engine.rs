@@ -275,6 +275,21 @@ fn files_at_optional_codecov_parent_paths_do_not_block_generation() {
 }
 
 #[test]
+fn blocked_optional_parent_does_not_hide_existing_codecov_file() {
+    let mut io = repository();
+    io.insert("dev", "repository file");
+    io.insert(".github/codecov.yml", "comment: false\n");
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files[".github/codecov.yml"].contains("project: false"));
+    assert!(!io.files.contains_key("codecov.yml"));
+}
+
+#[test]
 fn inactive_backend_does_not_own_codecov_configuration() {
     let catalog = Catalog::anvil()
         .into_builder()
