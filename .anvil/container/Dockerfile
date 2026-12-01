@@ -135,6 +135,8 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
 # image runs the recipe natively instead of launching another container.
 ENV ANVIL_IN_CONTAINER=1
 
-WORKDIR /workspace
+RUN mkdir -p /workspace/repo && chmod 1777 /workspace
+
+WORKDIR /workspace/repo
 CMD ["bash"]
 # <<< anvil-managed: anvil-container-entry

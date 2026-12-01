@@ -122,15 +122,19 @@ registry tags and restricted push access.
 ## 5. Runtime, mounts, and environment
 
 Each invocation creates one container and removes it on exit. The caller must
-run from inside the repository; its working directory is mapped beneath
-`/workspace`.
+run from inside the repository. Its working directory is mapped beneath
+`/workspace/repo`.
 
 | Host resource | Container path |
 | --- | --- |
-| Repository bind mount, writable | `/workspace` |
+| Repository bind mount, writable | `/workspace/repo` |
 | Common Git directory, for supported redirected checkouts | `/anvil/gitdir` |
 | `anvil-<repo>-cargo-registry` volume | `/usr/local/cargo/registry` |
 | `anvil-<repo>-cargo-git` volume | `/usr/local/cargo/git` |
+
+The `/workspace` parent is writable. cargo-delta creates temporary baseline
+worktrees beside the Git root, so this layout keeps those worktrees inside the
+container without granting write access to `/`.
 
 Linked worktrees and separate-Git-directory clones are supported when their
 Git directory lies within the common directory. Redirected checkouts with

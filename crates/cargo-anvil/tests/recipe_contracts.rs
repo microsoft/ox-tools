@@ -451,6 +451,7 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
     let generated = generated();
     let root = generated.temp.path();
     let ignore = std::fs::read_to_string(root.join(".anvil/container/Dockerfile.dockerignore")).unwrap();
+    let dockerfile = std::fs::read_to_string(root.join(".anvil/container/Dockerfile")).unwrap();
     for path in [
         "anvil.just",
         "checks.just",
@@ -462,6 +463,9 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(ignore.contains(&format!("!.anvil/{path}")));
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
+    assert!(generated.container.contains(r#"anvil_container_workdir := "/workspace/repo""#));
+    assert!(dockerfile.contains("RUN mkdir -p /workspace/repo && chmod 1777 /workspace"));
+    assert!(dockerfile.contains("WORKDIR /workspace/repo"));
 }
 
 #[test]
