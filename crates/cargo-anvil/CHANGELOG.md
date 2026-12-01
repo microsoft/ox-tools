@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-11-30
+## [0.30.0] - 2026-12-01
 
 - ✨ Features
 
@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: harden Codecov policy migration
   - cargo-anvil: cover Codecov refusal paths
   - cargo-anvil: reject incomplete Codecov predicates
   - cargo-anvil: preserve Codecov migration invariants
@@ -19,6 +20,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: record refusal coverage fix
   - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
   - cargo-anvil: release v0.30.0
