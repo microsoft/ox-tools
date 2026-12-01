@@ -2,11 +2,7 @@
 
 ## [Unreleased]
 
-## [0.29.7] - 2026-11-30
-
-- ⚡ Performance
-
-  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+## [0.29.8] - 2026-12-01
 
 - 📚 Documentation
 
@@ -14,7 +10,6 @@
 
 - ✔️ Tasks
 
-  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
   - cargo-anvil: regenerate split deny check artifacts
   - cargo-anvil: release 0.28.0 and regenerate scheduled deny routing
 
@@ -25,6 +20,7 @@
 
 - 🧩 Miscellaneous
 
+  - Merge main and regenerate cargo-anvil 0.29.7 metadata
   - Merge main and preserve deny split with coverage-gate 0.7.6
   - Merge main and preserve deny split with workspace-wide checks
   - Merge main and preserve deny split with test-feature checks
@@ -34,6 +30,30 @@
   - Merge main and preserve deny split with disk diagnostics
   - Merge main and preserve cargo-deny advisory split
   - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
+## [0.29.4] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: qualify Cargo package selectors by source
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 📚 Documentation
+
+  - cargo-anvil: describe selectors in present tense
+
+- ✔️ Tasks
+
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - cargo-anvil: prepare 0.29.1 catalog artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate cargo-anvil 0.29.3 catalog
+  - Merge main and reconcile cargo-anvil catalog version
 
 ## [0.29.3] - 2026-11-30
 
