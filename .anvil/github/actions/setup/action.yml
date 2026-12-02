@@ -148,6 +148,7 @@ runs:
       shell: bash
       # Keep action input out of shell source; validate before recipe-name use.
       env:
+        JUST_VERBOSE: "1"
         ANVIL_GROUP: ${{ inputs.group }}
         GITHUB_TOKEN: ${{ github.token }}
       # Empty means the full catalog; `none` skips tools; any other value names
