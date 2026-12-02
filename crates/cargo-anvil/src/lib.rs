@@ -69,19 +69,16 @@
 //!
 //! To reproduce a failure, rerun the `anvil-<check>` recipe named in the output.
 //! Use `just --list` to discover checks and `just --usage <recipe>` for options.
-//! The [recipe groups](https://github.com/microsoft/ox-tools/blob/main/.anvil/groups.just)
-//! list the checks in each tier; the [setup recipes](https://github.com/microsoft/ox-tools/blob/main/.anvil/setup.just)
-//! list the tools and versions Anvil installs.
+//! See the [tool guide](https://github.com/microsoft/ox-tools/blob/main/crates/cargo-anvil/docs/tools.md)
+//! for the full check catalog and configuration references.
 //!
 //! ## Configuring checks
 //!
 //! Configure the underlying tool rather than editing its generated recipe.
-//! For example, set [formatting rules](https://rust-lang.github.io/rustfmt/) in `rustfmt.toml`,
-//! [lint levels](https://doc.rust-lang.org/cargo/reference/manifest.html#the-lints-section)
-//! in `Cargo.toml`, and [dependency license policy](https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html)
-//! in `deny.toml`. Add project terms to `.spelling`, one per line.
-//! Keep repository settings outside
-//! Anvil-managed regions so updates preserve them.
+//! For example, set formatting rules in `rustfmt.toml`, lint levels in `Cargo.toml`,
+//! and dependency license policy in `deny.toml`. Add project terms to `.spelling`,
+//! one per line. Keep repository settings outside Anvil-managed regions so updates
+//! preserve them.
 //!
 //! ## Updating an existing setup
 //!

@@ -69,19 +69,16 @@ Teammates and CI do not need to install the generator.
 
 To reproduce a failure, rerun the `anvil-<check>` recipe named in the output.
 Use `just --list` to discover checks and `just --usage <recipe>` for options.
-The [recipe groups][__link8]
-list the checks in each tier; the [setup recipes][__link9]
-list the tools and versions Anvil installs.
+See the [tool guide][__link8]
+for the full check catalog and configuration references.
 
 ### Configuring checks
 
 Configure the underlying tool rather than editing its generated recipe.
-For example, set [formatting rules][__link10] in `rustfmt.toml`,
-[lint levels][__link11]
-in `Cargo.toml`, and [dependency license policy][__link12]
-in `deny.toml`. Add project terms to `.spelling`, one per line.
-Keep repository settings outside
-Anvil-managed regions so updates preserve them.
+For example, set formatting rules in `rustfmt.toml`, lint levels in `Cargo.toml`,
+and dependency license policy in `deny.toml`. Add project terms to `.spelling`,
+one per line. Keep repository settings outside Anvil-managed regions so updates
+preserve them.
 
 ### Updating an existing setup
 
@@ -103,14 +100,10 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
 
  [__link0]: https://doc.rust-lang.org/cargo/reference/rust-version.html
  [__link1]: https://git-scm.com/downloads
- [__link10]: https://rust-lang.github.io/rustfmt/
- [__link11]: https://doc.rust-lang.org/cargo/reference/manifest.html#the-lints-section
- [__link12]: https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
  [__link2]: https://rustup.rs/
  [__link3]: https://just.systems/man/en/installation.html
  [__link4]: https://learn.microsoft.com/powershell/scripting/install/installing-powershell
  [__link5]: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-security-and-analysis-settings-for-your-repository
  [__link6]: https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file
  [__link7]: https://learn.microsoft.com/azure/devops/repos/git/branch-policies#build-validation
- [__link8]: https://github.com/microsoft/ox-tools/blob/main/.anvil/groups.just
- [__link9]: https://github.com/microsoft/ox-tools/blob/main/.anvil/setup.just
+ [__link8]: https://github.com/microsoft/ox-tools/blob/main/crates/cargo-anvil/docs/tools.md
