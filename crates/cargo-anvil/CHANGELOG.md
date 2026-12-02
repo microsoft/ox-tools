@@ -23,6 +23,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: release 0.29.6 catalog
   - cargo-anvil: synchronize 0.29.4 catalog
 
 - ♻️ Code Refactoring
