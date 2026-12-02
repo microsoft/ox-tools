@@ -626,6 +626,35 @@ mod tests {
         assert_ne!(error.to_string(), "");
     }
 
+    #[tokio::test]
+    async fn an_unreadable_error_body_preserves_the_http_failure() {
+        let handler = fetch::fake::FakeHandler::from_fn(|_| {
+            fetch::HttpResponseBuilder::new_fake()
+                .status(fetch::StatusCode::BAD_REQUEST)
+                .stream(futures_util::stream::once(async {
+                    Err(fetch::HttpError::from(io::Error::other("body disconnected")))
+                }))
+                .build()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let mut provider = Provider::new(Cache::new(temp.path(), core::time::Duration::MAX, false), None);
+        provider.client = LazyHttpClient::from_client(fetch::HttpClient::new_fake(handler));
+
+        let error = provider
+            .download_zst_core(&test_crate_spec("unreadable", "1.0.0"))
+            .await
+            .unwrap()
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not download docs for unreadable@1.0.0: HTTP {}",
+                fetch::StatusCode::BAD_REQUEST
+            )
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn download_request_failures_do_not_multiply_native_retries() {
         for status in [

@@ -62,7 +62,11 @@ async fn get_repo_core_with_executable(repo_path: &Path, repo_url: &Url, timeout
         |message| log::warn!(target: LOG_TARGET, "{message}"),
     )? {
         if let Some(parent) = repo_path.parent() {
-            fs::create_dir_all(parent).into_app_err_with(|| format!("creating directory '{}'", parent.display()))?;
+            fs::create_dir_all(parent).into_app_err_with(
+                // Real directory-creation failures depend on host permissions and filesystem state.
+                #[cfg_attr(coverage_nightly, coverage(off))]
+                || format!("creating directory '{}'", parent.display()),
+            )?;
         }
 
         return clone_repo_with_executable(path_str, repo_url, timeout, git_executable).await;

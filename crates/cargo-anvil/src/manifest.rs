@@ -487,10 +487,9 @@ pub(crate) fn save_text(repo_root: &Path, text: &str) -> Result<(), AppError> {
 
 fn save_text_with_write(repo_root: &Path, text: &str, write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>) -> Result<(), AppError> {
     let path = Manifest::path_for(repo_root);
-    // #[gamma::skip(try.propagate_to_unwrap, reason = "Manifest::path_for always appends .anvil/manifest.toml, which necessarily has the .anvil parent.", tag = "equivalent")]
     let parent = path
         .parent()
-        .ok_or_else(|| app_err!("manifest path '{}' has no parent directory", path.display()))?;
+        .expect("Manifest::path_for appends .anvil/manifest.toml, which always has a parent");
     // #[gamma::skip(try.propagate_to_unwrap, reason = "This cfg(test/test-util) filesystem adapter delegates to create_dir_all; distinguishing propagation from panic requires a generated disk-failure fixture, which repository test policy prohibits.")]
     std::fs::create_dir_all(parent).into_app_err_with(|| format!("failed to create manifest directory {}", parent.display()))?;
     let tmp = path.with_extension("toml.tmp");
@@ -511,7 +510,13 @@ fn save_text_with_write(repo_root: &Path, text: &str, write: impl FnOnce(&Path, 
         Ok(()) => {}
         // #[gamma::skip(match_guard.always_true, reason = "This cfg(test/test-util) legacy-file adapter would require a generated permission-denied filesystem fixture to distinguish this guard, which repository test policy prohibits.")]
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).into_app_err_with(|| format!("failed to retire legacy manifest {}", legacy.display())),
+        Err(error) => {
+            return Err(error).into_app_err_with(
+                // Native removal failures require host-dependent permissions or file locks.
+                #[cfg_attr(coverage_nightly, coverage(off))]
+                || format!("failed to retire legacy manifest {}", legacy.display()),
+            );
+        }
     }
     Ok(())
 }

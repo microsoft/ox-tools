@@ -117,16 +117,17 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let marker: TokenStream = marker
         .parse()
         .expect("hex-encoded resource and function names always form a valid Rust item");
-    if matches!(target, ResourceTarget::Module) {
-        return marker_inside_module(item.clone(), &marker).unwrap_or_else(|| invalid_resource(ResourceError::ExternalModule, item));
+    match target {
+        ResourceTarget::Module => {
+            marker_inside_module(item.clone(), &marker).unwrap_or_else(|| invalid_resource(ResourceError::ExternalModule, item))
+        }
+        ResourceTarget::Function { marker_attributes, .. } => {
+            let mut output = item;
+            output.extend(marker_attributes);
+            output.extend(marker);
+            output
+        }
     }
-
-    let mut output = item;
-    if let ResourceTarget::Function { marker_attributes, .. } = target {
-        output.extend(marker_attributes);
-    }
-    output.extend(marker);
-    output
 }
 
 fn test_marker_attributes(function: &ItemFn) -> Option<TokenStream> {

@@ -214,7 +214,11 @@ pub fn unpack_with_limits(input: impl Read, destination: &Path, max_bytes: u64, 
         // #[gamma::skip(try.propagate_to_unwrap, reason = "On Windows tar rejects non-Unicode paths before this conversion; the Unix conversion failure has a direct test.", tag = "platform")]
         path
             .to_str()
-            .ok_or_else(|| ohno::app_err!("advisory archive paths must be UTF-8"))?;
+            .ok_or_else(
+                // Windows tar rejects non-Unicode paths in entry.path(), before this check.
+                #[cfg_attr(all(coverage_nightly, windows), coverage(off))]
+                || ohno::app_err!("advisory archive paths must be UTF-8"),
+            )?;
         if text.contains(
             // #[gamma::skip(collection.reverse_array, reason = "This pattern is a character membership set; reversing its order cannot change matching.", tag = "equivalent")]
             ['\\', ':'],

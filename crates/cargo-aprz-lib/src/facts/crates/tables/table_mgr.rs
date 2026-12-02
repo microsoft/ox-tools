@@ -139,14 +139,22 @@ macro_rules! define_tables {
                     $(#[$meta])*
                     // Get file size for the anonymous snapshot.
                     let metadata = file.metadata()
-                        .into_app_err_with(|| format!("getting metadata for {}", <$type>::TABLE_NAME))?;
+                        .into_app_err_with(
+                            // Valid open handles fail metadata queries only at the native I/O boundary.
+                            #[cfg_attr(coverage_nightly, coverage(off))]
+                            || format!("getting metadata for {}", <$type>::TABLE_NAME),
+                        )?;
                     $(#[$meta])*
                     #[expect(clippy::cast_possible_truncation, reason = "Table files won't exceed usize::MAX on any supported platform")]
                     let file_size = metadata.len() as usize;
 
                     $(#[$meta])*
                     let mmap = map_table_file(file, file_size)
-                        .into_app_err_with(|| format!("loading {}", <$type>::TABLE_NAME))?;
+                        .into_app_err_with(
+                            // Native snapshot I/O failures must not require corrupt handles or host faults in tests.
+                            #[cfg_attr(coverage_nightly, coverage(off))]
+                            || format!("loading {}", <$type>::TABLE_NAME),
+                        )?;
 
                     $(#[$meta])*
                     log::debug!(target: LOG_TARGET, "Finished loading snapshot '{}' in {:.3}s", <$type>::TABLE_NAME, mmap_start.elapsed().as_secs_f64());
