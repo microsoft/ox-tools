@@ -25,7 +25,7 @@
 //!   root. Declare its minimum Rust version with [`rust-version`](https://doc.rust-lang.org/cargo/reference/rust-version.html).
 //!   The generated recipes support Rust and Cargo **1.95 or newer**.
 //! - **Local tools:** Install [Git](https://git-scm.com/downloads), [Rust via rustup](https://rustup.rs/),
-//!   and [just 1.47.0 or newer](https://just.systems/man/en/installation.html).
+//!   and [just 1.51.0 or newer](https://just.systems/man/en/installation.html).
 //!   Building the generator with `cargo install` requires **Rust 1.97 or newer**;
 //!   it does not raise your project's minimum to 1.97. Install
 //!   [PowerShell (`pwsh`)](https://learn.microsoft.com/powershell/scripting/install/installing-powershell)

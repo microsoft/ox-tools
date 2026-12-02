@@ -25,7 +25,7 @@ the whole workspace. Both use the same recipes you commit to the repository.
   root. Declare its minimum Rust version with [`rust-version`][__link0].
   The generated recipes support Rust and Cargo **1.95 or newer**.
 * **Local tools:** Install [Git][__link1], [Rust via rustup][__link2],
-  and [just 1.47.0 or newer][__link3].
+  and [just 1.51.0 or newer][__link3].
   Building the generator with `cargo install` requires **Rust 1.97 or newer**;
   it does not raise your project’s minimum to 1.97. Install
   [PowerShell (`pwsh`)][__link4]
