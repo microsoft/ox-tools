@@ -11,8 +11,8 @@
 //! a gap:
 //!
 //! - **Catalog.** Which `[workspace.dependencies]` entries does no member
-//!   inherit? Inheritance is written in the manifest, so this needs no compiler
-//!   and cannot produce a false positive.
+//!   inherit? Entries whose explicit `path` points to a workspace member may
+//!   stay in the catalog without a consumer or an allow-list entry.
 //! - **Unused.** Which declared dependencies did no compiled unit load?
 //! - **Misplaced.** Which `[dependencies]` entries only development units load,
 //!   and therefore belong in `[dev-dependencies]`?
@@ -66,7 +66,7 @@
 //! cargo unused-deps
 //! ```
 //!
-//! Remove the catalog entries nobody inherits:
+//! Remove unused catalog entries, preserving workspace-member paths:
 //!
 //! ```bash
 //! cargo +nightly unused-deps --fix
@@ -105,9 +105,9 @@
 //! `--fix` covers the catalog only. It replaces the manifest atomically -- a
 //! temporary file in the same directory, renamed over the original, carrying the
 //! permissions of the manifest it replaces and following a symlinked manifest to
-//! its target. Before replacement it rechecks workspace membership and every
-//! manifest input; a change detected there aborts the write. This narrows but
-//! cannot close the final comparison-to-rename race.
+//! its target. Before replacement it rechecks workspace membership, the paths
+//! it plans to remove, and every manifest input. A conflict aborts the write.
+//! This narrows but cannot close the final comparison-to-rename race.
 //!
 //! Comments on a removed entry are carried to the next surviving entry, which
 //! keeps a group header attached to the group it introduces. A note about one
@@ -299,8 +299,8 @@ const SUBCOMMAND: &str = "unused-deps";
 
 /// Execute the requested Cargo subcommand checks.
 ///
-/// Returns [`ExitCode::SUCCESS`] when every catalog entry is inherited or
-/// allowed and the selected package checks find no unused or misplaced
+/// Returns [`ExitCode::SUCCESS`] when every catalog entry is inherited, points to
+/// a workspace member, or is allowed and the selected checks find no unused or misplaced
 /// declarations. Under `--fix`, successfully removing uninherited catalog
 /// entries satisfies the catalog half. Returns [`ExitCode::FAILURE`] for any
 /// remaining finding. Returning an exit code (rather than calling
@@ -756,7 +756,13 @@ fn catalog_check_with_hook(manifest_path: &Path, fix: bool, require_workspace: b
     hook(CheckStage::MembersEnumerated);
     let inheritance = detect::inherited(&members)?;
     hook(CheckStage::InheritanceCollected);
-    let (unused, stale) = detect::partition(&catalog, &inheritance.keys, &inheritance.declarations);
+    let root = manifest_path.parent().expect("the workspace manifest was read from a file path");
+    let verify_members = fix.then_some(|| {
+        verify_members_unchanged(&members, members_of(manifest_path))?;
+        hook(CheckStage::MembersVerified);
+        Ok(())
+    });
+    let (unused, stale) = detect::partition(&catalog, &inheritance, root, verify_members, Path::canonicalize)?;
 
     // #[gamma::skip(call_result.default, reason = "report_stale returns unit; diagnostics still execute and () is replaced with ()")]
     report_stale(&stale);
@@ -780,8 +786,6 @@ fn catalog_check_with_hook(manifest_path: &Path, fix: bool, require_workspace: b
     }
 
     let outcome = fix::remove(&mut manifest, &unused);
-    verify_members_unchanged(manifest_path, &members)?;
-    hook(CheckStage::MembersVerified);
     write_back(manifest_path, &original, &inheritance.inputs, &manifest.to_string())?;
 
     println!(
@@ -920,16 +924,19 @@ fn members_of(manifest_path: &Path) -> Result<Vec<PathBuf>> {
         .exec()
         .into_app_err(format!("failed to enumerate the workspace members of {}", manifest_path.display()))?;
 
-    Ok(metadata
+    metadata
         .workspace_packages()
         .into_iter()
-        .map(|package| package.manifest_path.clone().into_std_path_buf())
-        .collect())
+        .map(|package| {
+            let path = package.manifest_path.as_std_path();
+            canonical_manifest(path, path.canonicalize())
+        })
+        .collect()
 }
 
-/// Re-resolve workspace membership and refuse a fix when its input set changed.
-fn verify_members_unchanged(manifest_path: &Path, expected: &[PathBuf]) -> Result<()> {
-    let current = members_of(manifest_path)?;
+/// Refuse a fix unless the fresh membership snapshot contains the same manifests.
+fn verify_members_unchanged(expected: &[PathBuf], current: Result<Vec<PathBuf>>) -> Result<()> {
+    let current = current?;
     let expected: BTreeSet<&Path> = expected.iter().map(PathBuf::as_path).collect();
     let current: BTreeSet<&Path> = current.iter().map(PathBuf::as_path).collect();
 
@@ -1049,12 +1056,16 @@ fn report_carries(carries: &[Carry]) {
     }
 }
 
-/// Report a catalog in which every entry is inherited or allowed.
-fn report_clean(manifest_path: &Path, catalog: &WorkspaceCatalog, inherited: &BTreeSet<String>, members: usize) {
+/// Report a catalog with no unused entries.
+fn report_clean(manifest_path: &Path, catalog: &WorkspaceCatalog<'_>, inherited: &BTreeSet<String>, members: usize) {
     let declared = catalog.declared.len();
-    let covered = catalog.declared.iter().filter(|name| inherited.contains(name.as_str())).count();
+    let covered = catalog.declared.iter().filter(|(key, _)| inherited.contains(*key)).count();
 
-    let qualifier = if declared == covered { "" } else { " or explicitly allowed" };
+    let qualifier = if declared == covered {
+        ""
+    } else {
+        ", points to a workspace member, or is explicitly allowed"
+    };
 
     println!(
         "✅ {}: every workspace dependency is inherited by a workspace member{qualifier} (declared: {declared}, members: {members}).",
@@ -1757,7 +1768,29 @@ mod selection_tests {
 
     use clap::Parser;
 
-    use super::{Check, Cli, PackageSelection, package_specs, resolve_selectors, verdict};
+    use super::{Check, Cli, PackageSelection, package_specs, resolve_selectors, verdict, verify_members_unchanged};
+
+    #[test]
+    fn membership_comparison_ignores_order() {
+        let [alpha, beta] = ["alpha/Cargo.toml", "beta/Cargo.toml"].map(PathBuf::from);
+        let reordered = vec![beta.clone(), alpha.clone()];
+        verify_members_unchanged(&[alpha, beta], Ok(reordered)).unwrap();
+    }
+
+    #[test]
+    fn membership_comparison_rejects_a_new_member() {
+        let error = verify_members_unchanged(&[], Ok(vec![PathBuf::from("new/Cargo.toml")])).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "workspace membership changed while the check was running; not writing"
+        );
+    }
+
+    #[test]
+    fn membership_lookup_failure_is_returned_instead_of_panicking() {
+        let error = verify_members_unchanged(&[], Err(ohno::app_err!("metadata lookup failed"))).unwrap_err();
+        assert_eq!(error.message(), "metadata lookup failed");
+    }
 
     #[test]
     fn package_files_accept_line_endings_bom_and_multiple_inputs_without_trimming_specs() {
@@ -2033,8 +2066,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CheckStage, WriteBackStep, catalog_check, catalog_check_with_hook, verify_members_unchanged, workspace_manifest_resolved_with,
-        write_back, write_back_with_fault,
+        CheckStage, WriteBackStep, catalog_check, catalog_check_with_hook, workspace_manifest_resolved_with, write_back,
+        write_back_with_fault,
     };
     use crate::detect::parse_manifest;
 
@@ -2324,55 +2357,5 @@ mod tests {
             "original",
             "the root manifest must not be replaced"
         );
-    }
-
-    #[test]
-    fn membership_comparison_ignores_order() {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let root = dir.path().join("Cargo.toml");
-        let alpha = dir.path().join("alpha");
-        let beta = dir.path().join("beta");
-        fs::create_dir_all(alpha.join("src")).expect("failed to create alpha");
-        fs::create_dir_all(beta.join("src")).expect("failed to create beta");
-        fs::write(&root, "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n").expect("failed to write root manifest");
-        for (path, name) in [(&alpha, "alpha"), (&beta, "beta")] {
-            fs::write(
-                path.join("Cargo.toml"),
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-            )
-            .expect("failed to write member manifest");
-            fs::write(path.join("src/lib.rs"), "").expect("failed to write member source");
-        }
-        let expected = vec![beta.join("Cargo.toml"), alpha.join("Cargo.toml")];
-
-        verify_members_unchanged(&root, &expected).expect("member order is not significant");
-    }
-
-    #[test]
-    fn membership_comparison_rejects_a_new_member() {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let root = dir.path().join("Cargo.toml");
-        let member = dir.path().join("member");
-        fs::create_dir_all(member.join("src")).expect("failed to create member");
-        fs::write(&root, "[workspace]\nmembers = [\"*\"]\nresolver = \"2\"\n").expect("failed to write root manifest");
-        fs::write(member.join("Cargo.toml"), "[package]\nname = \"member\"\nversion = \"0.1.0\"\n")
-            .expect("failed to write member manifest");
-        fs::write(member.join("src/lib.rs"), "").expect("failed to write member source");
-
-        let error = verify_members_unchanged(&root, &[]).expect_err("a newly matched member must invalidate the fix");
-
-        assert!(
-            error
-                .to_string()
-                .contains("workspace membership changed while the check was running"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn membership_lookup_failure_is_returned_instead_of_panicking() {
-        let error = verify_members_unchanged(std::path::Path::new("a-manifest-that-does-not-exist"), &[])
-            .expect_err("cargo metadata failure must be returned");
-        assert!(error.to_string().contains("failed to enumerate the workspace members"), "{error}");
     }
 }

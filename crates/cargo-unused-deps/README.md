@@ -19,8 +19,8 @@ It answers three questions that usually take two other tools and still leave
 a gap:
 
 * **Catalog.** Which `[workspace.dependencies]` entries does no member
-  inherit? Inheritance is written in the manifest, so this needs no compiler
-  and cannot produce a false positive.
+  inherit? Entries whose explicit `path` points to a workspace member may
+  stay in the catalog without a consumer or an allow-list entry.
 * **Unused.** Which declared dependencies did no compiled unit load?
 * **Misplaced.** Which `[dependencies]` entries only development units load,
   and therefore belong in `[dev-dependencies]`?
@@ -74,7 +74,7 @@ Run only the workspace-global catalog check by omitting package selection:
 cargo unused-deps
 ```
 
-Remove the catalog entries nobody inherits:
+Remove unused catalog entries, preserving workspace-member paths:
 
 ```bash
 cargo +nightly unused-deps --fix
@@ -113,9 +113,9 @@ operationally wrong.
 `--fix` covers the catalog only. It replaces the manifest atomically – a
 temporary file in the same directory, renamed over the original, carrying the
 permissions of the manifest it replaces and following a symlinked manifest to
-its target. Before replacement it rechecks workspace membership and every
-manifest input; a change detected there aborts the write. This narrows but
-cannot close the final comparison-to-rename race.
+its target. Before replacement it rechecks workspace membership, the paths
+it plans to remove, and every manifest input. A conflict aborts the write.
+This narrows but cannot close the final comparison-to-rename race.
 
 Comments on a removed entry are carried to the next surviving entry, which
 keeps a group header attached to the group it introduces. A note about one
