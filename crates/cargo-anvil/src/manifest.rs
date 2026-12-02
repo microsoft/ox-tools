@@ -505,17 +505,15 @@ fn save_text_with_write(repo_root: &Path, text: &str, write: impl FnOnce(&Path, 
     }
     write(&tmp, text.as_bytes()).into_app_err_with(|| format!("failed to write {}", tmp.display()))?;
     std::fs::rename(&tmp, &path).into_app_err_with(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))?;
-    let legacy = repo_root.join(LEGACY_MANIFEST_FILE_NAME);
-    match std::fs::remove_file(&legacy) {
+    retire_legacy_manifest(&repo_root.join(LEGACY_MANIFEST_FILE_NAME), |path| std::fs::remove_file(path))
+}
+
+fn retire_legacy_manifest(legacy: &Path, remove: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<(), AppError> {
+    match remove(legacy) {
         Ok(()) => {}
-        // #[gamma::skip(match_guard.always_true, reason = "This cfg(test/test-util) legacy-file adapter would require a generated permission-denied filesystem fixture to distinguish this guard, which repository test policy prohibits.")]
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(error).into_app_err_with(
-                // Native removal failures require host-dependent permissions or file locks.
-                #[cfg_attr(coverage_nightly, coverage(off))]
-                || format!("failed to retire legacy manifest {}", legacy.display()),
-            );
+            return Err(error).into_app_err_with(|| format!("failed to retire legacy manifest {}", legacy.display()));
         }
     }
     Ok(())
@@ -536,6 +534,33 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn legacy_manifest_retirement_preserves_removal_failures() {
+        let legacy = Path::new(LEGACY_MANIFEST_FILE_NAME);
+        for result in [Ok(()), Err(std::io::Error::from(std::io::ErrorKind::NotFound))] {
+            retire_legacy_manifest(legacy, |requested| {
+                assert_eq!(requested, legacy);
+                result
+            })
+            .unwrap();
+        }
+
+        let error = retire_legacy_manifest(legacy, |requested| {
+            assert_eq!(requested, legacy);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "scripted removal refusal",
+            ))
+        })
+        .unwrap_err();
+        let cause = error.find_source::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(cause.to_string(), "scripted removal refusal");
+        let display = error.to_string();
+        let (context, _) = display.lines().nth(1).unwrap().split_once(" (at ").unwrap();
+        assert_eq!(context, "> failed to retire legacy manifest .anvil.lock");
+    }
 
     #[test]
     fn scanner_host_paths_reject_escapes_with_the_field_context() {
