@@ -10,6 +10,8 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: simplify Codecov suffix preservation
+  - cargo-anvil: replace Codecov flow mappings safely
   - cargo-anvil: resolve Codecov parent casing
   - cargo-anvil: harden Codecov policy migration
   - cargo-anvil: cover Codecov refusal paths
@@ -22,10 +24,34 @@
 - ✔️ Tasks
 
   - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: record refusal coverage fix
   - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
   - cargo-anvil: release v0.30.0
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: inline Codecov suffix boundary
+
+## [0.29.6] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve the runtime-analysis CI job layout
+
+- ⚡ Performance
+
+  - shorten runtime analysis without truncating model exploration
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 runtime-analysis catalog
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate the runtime-analysis catalog as 0.29.5
+  - Align runtime-analysis tests with repository policy
 
 ## [0.29.5] - 2026-12-01
 
