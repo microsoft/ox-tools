@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.29.8"
-catalog_checksum = "sha256:068c166f2961e2f799141a5b9c322a2e7066bf34071924efe8fb1994a0c89b1d"
+tool_version = "0.29.9"
+catalog_checksum = "sha256:c3ceb9f5ee4b031eb9afc2e21abb56d5a25785195e1148dafa3a7ed2d3096233"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -9,7 +9,7 @@ checksum = "sha256:607eeaa37d75a2feade07c55370b277333c2fa66997f0b643c937c7a5a9ee
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:d297dd0e1169bb222a45ed7a4050d54674ce4fa634f404ab689d49194a0081a5"
+checksum = "sha256:cd2e27a6f8e8207a986267c784b213a26c315891a02e9fb58e7ef7e9c9d8d884"
 
 [[file]]
 path = ".anvil/container.just"
@@ -49,7 +49,7 @@ checksum = "sha256:aefaa5461d50a92e323684ce31b8835b7f25c1ee6311a7f505843176dbc13
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:437523e5e0ae31f3542e103996c299083ca587a1e5433c2fab242aa5bf64ac8d"
+checksum = "sha256:5f9a299fbe1e4a5d501d584bca9aaef95c47a5d8a1bb92cc8f46760a30c0b198"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
@@ -160,6 +160,11 @@ checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103a
 
 [[region]]
 host = "crates/cargo-aprz/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-ark/Cargo.toml"
 id = "anvil-lints"
 checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
 

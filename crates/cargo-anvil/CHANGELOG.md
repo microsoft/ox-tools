@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.29.8] - 2026-12-01
+## [0.29.9] - 2026-12-02
 
 - 📚 Documentation
 
@@ -20,6 +20,7 @@
 
 - 🧩 Miscellaneous
 
+  - Merge main and preserve deny split with source-qualified selectors
   - Merge main and regenerate cargo-anvil 0.29.7 metadata
   - Merge main and preserve deny split with coverage-gate 0.7.6
   - Merge main and preserve deny split with workspace-wide checks
@@ -30,6 +31,13 @@
   - Merge main and preserve deny split with disk diagnostics
   - Merge main and preserve cargo-deny advisory split
   - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
+## [0.29.5] - 2026-12-01
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis
+  - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
 
 ## [0.29.4] - 2026-11-30
 
