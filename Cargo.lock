@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.28.2"
+version = "0.29.7"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -533,8 +533,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-ark"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "toml_edit 0.25.17+spec-1.1.0",
+]
+
+[[package]]
 name = "cargo-coverage-gate"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "assert_cmd",
  "cargo-platform",
@@ -552,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-each"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "assert_cmd",
  "cargo_metadata",
@@ -586,6 +598,17 @@ dependencies = [
  "ohno",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "cargo-ensure-no-test-features"
+version = "0.1.0"
+dependencies = [
+ "cargo_metadata",
+ "clap",
+ "ohno",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -646,10 +669,10 @@ dependencies = [
  "blake3",
  "bolero",
  "camino",
+ "cargo-gamma-attrs",
  "cargo-gamma-attrs-impl",
  "cargo-gamma-engine",
  "cargo-gamma-process",
- "cargo-gamma-process-test-helper",
  "cargo-gamma-rt",
  "cargo-gamma-unsafe",
  "cargo_metadata",
@@ -686,16 +709,11 @@ version = "0.8.0"
 dependencies = [
  "bolero",
  "camino",
- "cargo-gamma-process-test-helper",
  "cargo-gamma-unsafe",
  "libc",
  "ohno",
  "tempfile",
 ]
-
-[[package]]
-name = "cargo-gamma-process-test-helper"
-version = "0.0.0"
 
 [[package]]
 name = "cargo-gamma-rt"
@@ -775,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-unused-deps"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cargo_metadata",
  "clap",

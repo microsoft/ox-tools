@@ -2513,7 +2513,7 @@ fn clear_git_storage_overrides(command: &mut Command) {
     }
 }
 
-#[cfg(all(test, feature = "system-tests"))]
+#[cfg(all(test, not(miri), feature = "system-tests"))]
 fn git_path(source: &Utf8Path, arguments: &[&str]) -> Result<Utf8PathBuf> {
     git_path_with(source, arguments, &mut NativeGitMetadataOperations)
 }
@@ -7069,21 +7069,7 @@ pub(super) mod tests {
             ],
         );
 
-        let _ = git_output(source, &["init", "--quiet"]);
-        let _ = git_output(source, &["add", "."]);
-        let _ = git_output(
-            source,
-            &[
-                "-c",
-                "user.name=cargo-gamma test",
-                "-c",
-                "user.email=cargo-gamma@example.invalid",
-                "commit",
-                "--quiet",
-                "-m",
-                "fixture",
-            ],
-        );
+        crate::fixtures::commit_git_fixture(source, ".");
         git_output(source, &["tag", "v1"]);
         fs::write(source.join("second-commit"), "second\n").expect("second commit input");
         let _ = git_output(source, &["add", "second-commit"]);
@@ -7095,6 +7081,7 @@ pub(super) mod tests {
                 "-c",
                 "user.email=cargo-gamma@example.invalid",
                 "commit",
+                "--no-gpg-sign",
                 "--quiet",
                 "-m",
                 "second",
@@ -7102,6 +7089,7 @@ pub(super) mod tests {
         );
         git_output(source, &["config", "core.abbrev", "12"]);
         git_output(source, &["config", "core.autocrlf", "true"]);
+        fs::create_dir_all(source.join(".git/info")).unwrap();
         fs::write(source.join(".git/info/attributes"), "version-input -text\n").unwrap();
 
         String::from_utf8(git_output(source, &["rev-parse", "HEAD"]).stdout)
@@ -7112,8 +7100,8 @@ pub(super) mod tests {
 
     #[cfg(feature = "system-tests")]
     fn git_output(source: &Utf8Path, arguments: &[&str]) -> Output {
-        let mut command = clean_git_command();
-        command.arg("-C").arg(source.as_str()).args(arguments);
+        let mut command = crate::fixtures::git_fixture_command(source);
+        command.args(arguments);
         let output = command.output().expect("Git runs");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         output
@@ -7290,10 +7278,8 @@ pub(super) mod tests {
             .to_owned();
         assert_ne!(selected_head, current_head);
         let worktree = root.join("w");
-        let mut command = clean_git_command();
+        let mut command = crate::fixtures::git_fixture_command(&repository);
         command
-            .arg("-C")
-            .arg(repository.as_str())
             .args(["worktree", "add", "--quiet", "--detach"])
             .arg(worktree.as_str())
             .arg(&selected_head);

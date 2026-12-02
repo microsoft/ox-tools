@@ -589,7 +589,8 @@ as uninherited.
 
 ```text
 cargo +nightly unused-deps [--manifest-path <PATH>]
-    [-p <SPEC>...] [--workspace [--exclude <SPEC>...]]
+    [-p <SPEC>...] [--package-file <PATH>...]
+    [--workspace [--exclude <SPEC>...]]
     [--check <NAME>...] [--fix] [--require-workspace]
 ```
 
@@ -597,6 +598,7 @@ cargo +nightly unused-deps [--manifest-path <PATH>]
 |-----------------------|--------------|------------------------------------------------------------------------------|
 | `--manifest-path`     | `Cargo.toml` | Workspace root or crate manifest to check.                                   |
 | `-p`, `--package`     | *(none)*     | Gather compile evidence for an exact package name or `name@version`. Repeatable. |
+| `--package-file`      | *(none)*     | Read exact package specs from a UTF-8 file, one per line. Repeatable; combined with `--package` and other files. |
 | `--workspace`         | *(off)*      | Gather compile evidence for every workspace member.                          |
 | `--exclude`           | *(none)*     | Exclude an exact package name or `name@version` from `--workspace`. Missing exclusions retain Cargo's warning-only behavior. |
 | `--check`             | *(all)*      | Restrict per-package checks to `unused` and/or `misplaced`; catalog still runs. |
@@ -608,6 +610,21 @@ when no package selector is supplied. Package selection applies only to compile
 evidence. This gives impact-scoped callers a safe zero-selection representation:
 invoke the tool with no selector to check the global catalog without compiling any
 package. An ordinary full-workspace run is explicit as `--workspace`.
+
+Package files accept LF or CRLF line endings and one optional leading UTF-8 BOM.
+Empty lines are ignored alongside package specs, but nonempty whitespace-only
+files are rejected. Nonempty lines must be exact package names or
+`name@version`, without whitespace, comments, glob patterns, or command-line
+tokens. Missing or unreadable files, invalid UTF-8, malformed lines, and specs
+that do not resolve to exactly one workspace member fail explicitly before any
+check or fix. Malformed-line errors identify the file and line number.
+Relative file paths are resolved from the caller's working directory, independently
+of `--manifest-path`. As with `--package`, `--package-file` conflicts with
+`--workspace`.
+
+An empty package file adds no selectors, so supplying only empty files runs the
+global catalog check without loading compiler evidence. It does not skip the
+catalog check or prevent `--fix` from removing uninherited entries.
 
 Package-level checks require nightly because collecting doctest evidence uses
 rustdoc's unstable `--no-run` and `--test-builder` options. A selector-free
@@ -749,17 +766,15 @@ did not happen would send the reviewer hunting for text that is not in the diff.
 ## 7. CI integration
 
 The complete check is intended to replace both `cargo-udeps` and `cargo-machete`.
-Anvil retains `cargo-udeps` in `pr-fast`. The unused-deps recipe is currently an
-opt-in standalone check. Moving it into `pr-fast` requires `cargo-unused-deps`
-0.2.1 to be available on crates.io and will happen in a separate follow-up.
+Anvil runs both `cargo-unused-deps` and `cargo-udeps` in `pr-fast`.
 
-Generated setup installs the pinned 0.2.0 release from crates.io rather than
+Generated setup installs the pinned 0.3.0 release from crates.io rather than
 relying on an unpublished local build.
 
 The Anvil recipe always examines workspace dependencies, even when there are no
 required packages. After `anvil-impact` completes, it obtains the `required` tier
-from the current invocation's `required.packages` file and forwards each exact
-package spec as `--package <spec>`. An empty file produces no package selectors,
+by passing the current invocation's `required.packages` file directly with
+`--package-file`, without PowerShell. An empty file produces no package selectors,
 so only the workspace inheritance check runs. A nonempty whitespace-only file is
 malformed and fails rather than silently suppressing package analysis. With
 impact disabled, the recipe passes `--workspace` and checks every workspace package.

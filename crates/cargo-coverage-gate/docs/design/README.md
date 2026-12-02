@@ -168,9 +168,17 @@ hand, so every change appears in a PR diff and is reviewed.
 - `--jobs <N>` — positive concurrency forwarded consistently to nextest's
   build and test execution.
 - `--coverage-dir <path>` — artifact directory, default
-  `target/coverage`. Each configuration gets a distinct released-surface LCOV
-  file. Those exact files feed evaluation and are the intended CI upload
-  inputs.
+  `target/coverage`. Each configuration gets a distinct LCOV file. By default
+  these files are released-surface filtered, feed evaluation, and are the
+  intended CI upload inputs.
+- `--collect-only` — collect and publish raw LCOV without filtering, evaluating
+  coverage thresholds, or writing a verdict summary. Successful collection
+  releases its scratch builds after preserving raw reports in `--coverage-dir`;
+  collection failures retain diagnostics. Evaluate the published raw reports
+  together in a later invocation so source-ownership evidence from every
+  configuration participates in filtering. These raw files are diagnostic
+  inputs, not released-surface-filtered upload artifacts. Cannot be combined
+  with `--no-coverage-target`.
 - `--no-coverage-target <triple>` — explicitly run plain nextest without
   coverage collection or gating when the effective target matches. Repeatable;
   the default list is empty. The effective target is the explicit `--target`
@@ -231,6 +239,30 @@ The built-in default of `100.0` means **gating is on by default**: a new
 package with no metadata anywhere will only pass if every measured line is
 covered. To opt a package out of gating, set `min-lines-percent = 0.0` explicitly
 (at the package or workspace level). There is no implicit opt-out.
+
+Released-surface LCOV reports omit records owned by packages whose effective
+numeric threshold is **exactly zero**, after resolving package, workspace and
+target-specific policy. This is configured policy, not measured coverage:
+packages with nonzero reduced thresholds retain all released-surface records,
+even with zero hits. Filtering is workspace-wide, independent of the selected
+verdict packages, and uses the same longest-prefix ownership as evaluation.
+Source, line and merged-checksum validation happens before policy omissions;
+unknown or invalid data is not silently discarded.
+
+The omission applies to `filter_lcov`, `filter_lcov_many`, released-surface
+evaluation, and the reports published by `run`. `filter_lcov_many_for_target`
+accepts an explicit policy target; other filtering APIs use host-target policy.
+`run` uses its collection target. Its published reports are the upload inputs
+for Anvil, so no additional Codecov ignore list is needed. Opted-out package
+rows still pass but have no measured counters in these filtered reports.
+`expect-no-coverable-lines = true` is never an omission policy, including when
+the workspace default is zero: unexpected released code remains visible and
+fails the assertion. Instrumentation and test execution are unchanged, as are
+raw `--collect-only` exports and the explicit `evaluate_unfiltered*` APIs.
+Policy omission also removes any zero-line source witness owned by an opted-out
+package. Published reports should be uploaded directly or evaluated with
+`evaluate_unfiltered*`, as `run` does, rather than rediscovering source ownership
+after that evidence has been removed.
 
 #### Qualified test attributes
 
@@ -446,6 +478,13 @@ cargo coverage-gate \
   --lcov target/coverage/lcov-no-default.info
 ```
 
+For runners that cannot retain both feature builds at once, collect each
+configuration with `run --collect-only --configuration <configuration>`,
+then evaluate the two published raw files together as above. Applying filtering
+or the gate to each report separately is not equivalent to filtering and gating
+their combined coverage: source-ownership evidence from one configuration may
+keep lines measured by another.
+
 Library callers get released-surface semantics from the ordinary `evaluate*`
 and `filter_lcov*` APIs. Callers that intentionally need every attributed LCOV
 line, including tests and non-release targets, use the explicitly named
@@ -464,7 +503,15 @@ For each requested feature configuration, `run`:
 2. allocates a fresh private coverage target for each feature configuration
    beneath a unique per-invocation scratch directory;
 3. invokes cargo-llvm-cov with nextest, `--no-report`, `--no-tests=pass`, and
-   `--locked` for the selected package set;
+   `--locked` for the selected package set. It sets
+   `LLVM_PROFILE_FILE_NAME=coverage-%8m.profraw` for this invocation:
+   LLVM merges counters online into an eight-slot pool per instrumented binary
+   signature instead of creating a profile per test process. Eight slots bound
+   raw-profile growth while allowing concurrent writers; LLVM owns profile
+   locking and counter merging. The pattern deliberately omits `%p`, which
+   would isolate each process and defeat reuse. This overrides an inherited
+   filename pattern, remains inside the configuration's private target, and
+   does not change test selection or coverage policy;
 4. invokes `cargo llvm-cov report --lcov` for the same package and target
    selection, delegating raw-profile merging, ordinary and nested trybuild
    object discovery, and the complete default filename exclusions to
@@ -476,6 +523,10 @@ For each requested feature configuration, `run`:
    parsed, or safely owned;
 6. atomically publishes the filtered report to its stable consumer path under
    `--coverage-dir` and passes that exact path to the evaluator.
+
+With `--collect-only`, steps 5 and 6 instead validate and atomically publish
+the raw LCOV to the same stable paths. Source analysis and evaluation are
+deferred to a later multi-LCOV evaluation, after collection scratch is removed.
 
 Selectors are resolved against workspace members only. Before subprocess
 execution, explicit selections become the source-qualified package IDs supplied
@@ -671,14 +722,18 @@ under the member's unambiguous target edition; graph non-reachability is not
 proof that such measured code is invalid or test-only. Measured graph gaps enable
 the same conservative cross-file policy for the entire report batch before any
 section is filtered, so input order cannot erase shared production counters.
-Each published output also carries a canonical source witness for a measured
-graph gap. If filtering removes every test-only counter from that source, a
-standard zero-line `SF:` section preserves the source identity without adding
+Before policy omission, each filtered output also carries a canonical source
+witness for a measured graph gap. If filtering removes every test-only counter
+from that source, a standard zero-line `SF:` section preserves the source identity without adding
 any `DA:`, function, or branch counters. The filtering parser preserves empty
 source sections even though ordinary LCOV aggregation ignores them. Re-filtering
-one published file or the whole feature batch therefore retains the same
-conservative classification, counters, and verdict. This evidence is embedded
-in the LCOV; it does not depend on a sidecar file or an in-memory prior run.
+one published file or the whole feature batch retains the same conservative
+classification, counters, and verdict only while that witness survives policy
+omission. A zero-threshold package's witness is omitted with its other records;
+in that case, upload the published reports directly or use
+`evaluate_unfiltered*`, as described in the threshold-policy guidance above,
+rather than re-filtering with `--lcov`. Retained evidence is embedded in the
+LCOV; it does not depend on a sidecar file or an in-memory prior run.
 
 This is an intentionally conservative line set, **not complete production-only
 classification**. No annotation is required on ordinary test modules.

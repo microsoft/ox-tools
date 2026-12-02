@@ -84,6 +84,7 @@ macro_rules! check_functions {
                 (check_all_targets, "check-all-targets"),
                 (clippy, "clippy"),
                 (deny, "deny"),
+                (deny_test_features, "deny-test-features"),
                 (doc_build, "doc-build"),
                 (doc_test, "doc-test"),
                 (ensure_no_cyclic_deps, "ensure-no-cyclic-deps"),
@@ -192,6 +193,7 @@ const CHECK_FILES: &[(&str, &str)] = split_recipe_files!(
         "check-all-targets",
         "clippy",
         "deny",
+        "deny-test-features",
         "doc-build",
         "doc-test",
         "ensure-no-cyclic-deps",
@@ -229,6 +231,7 @@ const CHECK_SETUP_FILES: &[(&str, &str)] = split_recipe_files!(
         "check-all-targets",
         "clippy",
         "deny",
+        "deny-test-features",
         "doc-build",
         "doc-test",
         "ensure-no-cyclic-deps",
@@ -310,8 +313,7 @@ pub(crate) const JUSTFILE_REGION_ID: &str = "anvil-imports";
 /// has on disk.
 pub(crate) const JUSTFILE_PATH: &str = "Justfile";
 
-const JUSTFILE_SCAFFOLD: &str = "set unstable\n\
-set windows-shell := [\"pwsh.exe\", \"-NoLogo\", \"-NoProfile\", \"-NonInteractive\", \"-Command\"]\n\n";
+const JUSTFILE_SCAFFOLD: &str = "set windows-shell := [\"pwsh.exe\", \"-NoLogo\", \"-NoProfile\", \"-NonInteractive\", \"-Command\"]\n\n";
 
 fn section(path: &'static str, id: impl Into<String>, body: impl Into<String>) -> Artifact {
     Artifact::owned_file_section(path, id, body.into().replace("\r\n", "\n"))

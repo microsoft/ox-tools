@@ -95,7 +95,7 @@ and D:, even after earlier failures. It writes no files and scans no directories
 Reporting failures do not change the checks' verdict. These are final
 observations, not peak usage; runner termination can prevent reporting.
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.47.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
 or newer. Individual tools can impose higher requirements. Stable-toolchain
 selection follows the [local contract](./local.md): caller
 `RUSTUP_TOOLCHAIN`, then native rustup toolchain-file selection, then the root
@@ -164,6 +164,12 @@ or concurrent reruns can leave stale presentation rows. The aggregate native
 check remains authoritative.
 
 ### Coverage
+
+PR and scheduled test groups set both `CARGO_PROFILE_DEV_DEBUG` and
+`CARGO_PROFILE_TEST_DEBUG` to `line-tables-only` to reduce instrumented build
+sizes while retaining coverage line information. Keeping both profiles aligned
+also keeps nested Cargo builds and nextest binary inventories consistent.
+These overrides apply only to the GitHub test-group steps.
 
 PR and scheduled test jobs upload the same released-surface-filtered LCOV
 files evaluated by the local gate. Both `lcov-all-features.info` and

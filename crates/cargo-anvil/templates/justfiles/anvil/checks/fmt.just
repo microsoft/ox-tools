@@ -4,8 +4,11 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Check or fix Rust formatting for modified workspace packages.
+# Check or fix Rust formatting across the workspace.
 [group("anvil")]
 [arg("fix", long, value="true")]
-anvil-fmt fix="false": anvil-fmt-validate-prereqs anvil-impact
-    cargo +{{ rust_nightly }} each {{ anvil_modified_selection }} --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' {{ if fix == "true" { "" } else { "--check" } }}
+anvil-fmt fix="false": anvil-fmt-validate-prereqs
+    # Dispatch per package to avoid Windows command-line size limits. Return to
+    # cargo fmt --all once our pinned rustfmt includes the fix for
+    # https://github.com/rust-lang/rustfmt/issues/6934.
+    cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}

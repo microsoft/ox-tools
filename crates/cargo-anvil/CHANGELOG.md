@@ -2,6 +2,166 @@
 
 ## [Unreleased]
 
+## [0.29.7] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve 0.29.4 release notes
+  - cargo-anvil: keep delta worktrees writable
+  - cargo-anvil: require Just 1.51
+  - cargo-anvil: escape Windows binstall paths
+  - cargo-anvil: invoke configured binstall on Windows
+  - cargo-anvil: inspect imported Just settings
+  - cargo-anvil: address bootstrap review feedback
+  - cargo-anvil: validate container bootstrap contracts
+  - cargo-anvil: repair generated container setup
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
+- 📚 Documentation
+
+  - cargo-anvil: refresh 0.28.6 release notes
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.29.6 catalog
+  - cargo-anvil: synchronize 0.29.4 catalog
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: remove unstable Just requirement
+
+- 🧩 Miscellaneous
+
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+
+## [0.29.6] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve the runtime-analysis CI job layout
+
+- ⚡ Performance
+
+  - shorten runtime analysis without truncating model exploration
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 runtime-analysis catalog
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate the runtime-analysis catalog as 0.29.5
+  - Align runtime-analysis tests with repository policy
+
+## [0.29.5] - 2026-12-01
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis
+  - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
+
+## [0.29.4] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: qualify Cargo package selectors by source
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 📚 Documentation
+
+  - cargo-anvil: describe selectors in present tense
+
+- ✔️ Tasks
+
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6 ([#411](https://github.com/microsoft/ox-tools/pull/411))
+  - cargo-anvil: prepare 0.29.1 catalog artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate cargo-anvil 0.29.3 catalog
+  - Merge main and reconcile cargo-anvil catalog version
+
+## [0.29.3] - 2026-11-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: reconcile catalog release with main
+  - cargo-anvil: remove non-container PowerShell dependency
+
+- ⚡ Performance
+
+  - cargo-anvil: run lightweight checks workspace-wide ([#406](https://github.com/microsoft/ox-tools/pull/406))
+
+- 🧩 Miscellaneous
+
+  - Merge main and reconcile cargo-anvil 0.29.2 release metadata
+
+## [0.29.2] - 2026-11-27
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 collector pin update
+  - cargo-anvil: adopt cargo-coverage-gate 0.7.6
+
+## [0.29.1] - 2026-11-27
+
+- ✨ Features
+
+  - cargo-anvil: guard publishable crates against test features ([#385](https://github.com/microsoft/ox-tools/pull/385))
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+
+## [0.29.0] - 2026-11-27
+
+- ✨ Features
+
+  - cargo-anvil: guard publishable crates against test features
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+
+## [0.28.5] - 2026-11-26
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: align coverage CI dev and test debug profiles
+  - cargo-anvil: reduce coverage CI debug artifact size
+
+- ✔️ Tasks
+
+  - Update anvil to use cargo-gamma 0.8.0
+
+## [0.28.4] - 2026-11-26
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: delegate impact snapshots to cargo-delta
+  - cargo-anvil: use portable spellcheck helpers
+
+- 🎨 Styling
+
+  - cargo-anvil: name the impact skip prefix explicitly
+
+## [0.28.3] - 2026-11-25
+
+- ✨ Features
+
+  - cargo-anvil: run cargo-unused-deps in pr-fast
+
 ## [0.28.2] - 2026-11-25
 
 - ✨ Features

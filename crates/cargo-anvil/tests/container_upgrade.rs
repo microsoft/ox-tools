@@ -477,7 +477,7 @@ fn a_newly_added_region_is_inserted_in_order_not_appended() {
     // Restored in order, not at the end.
     assert!(at("ARG BASE_IMAGE=") < at("FROM ${BASE_IMAGE}"));
     assert!(at("FROM ${BASE_IMAGE}") < at("RUN apt-get update"));
-    assert!(at("RUN apt-get update") < at("WORKDIR /workspace"));
+    assert!(at("RUN apt-get update") < at("WORKDIR /workspace/repo"));
     // And the repository's own lines are still there.
     assert!(composed.contains("# MINE-BEFORE"), "gap content before the region must survive");
     assert!(composed.contains("# MINE-AFTER"), "gap content after the region must survive");

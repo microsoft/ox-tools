@@ -15,12 +15,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-gamma-engine"
-exclude = [
-    "tests/identity.rs",
-    "tests/source.rs",
-    "tests/text.rs",
-    "tests/text_corpus/**",
-]
+exclude = ["tests/repository_policy.rs"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -33,6 +28,9 @@ disable = true
 # Ratchet this from the lowest production-only line result across supported CI platforms; retain
 # the existing precision rather than rounding upward and creating a platform-sensitive failure.
 min-lines-percent = 99.39603
+
+[features]
+test-util = []
 
 [dependencies]
 blake3 = { workspace = true, features = ["std"] }

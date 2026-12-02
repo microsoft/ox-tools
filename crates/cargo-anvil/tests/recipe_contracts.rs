@@ -114,30 +114,21 @@ fn generated_recipes_are_split_by_responsibility() {
 }
 
 #[test]
-fn unused_deps_keeps_scope_and_fixes_explicit() {
-    let generated = generated();
-    assert!(generated.checks.contains(r#"[arg("fix", long, value="true")]"#));
-    assert!(generated.checks.contains(r#"anvil-unused-deps fix="false":"#));
-    assert!(generated.checks.contains(r#"anvil_impact_input_dir + "/required.packages""#));
-    assert!(generated.checks.contains("$pkg += @('--package', $spec)"));
-    assert!(generated.checks.contains("Where-Object { -not [string]::IsNullOrWhiteSpace($_) }"));
-    assert!(generated.setup.contains("cargo_unused_deps_version"));
-    assert!(generated.setup.contains("anvil-tool-cargo-unused-deps-validate-prereqs"));
-}
-
-#[test]
-fn unused_deps_rejects_whitespace_only_package_files() {
-    let generated = generated();
-    assert!(generated.checks.contains("IsNullOrWhiteSpace($packageText)"));
-    assert!(generated.checks.contains("contains whitespace but no package specs"));
+fn unused_deps_runs_immediately_before_udeps_in_pr_fast() {
+    assert!(
+        cargo_anvil::artifacts::justfile::groups::pr_fast()
+            .body()
+            .contains("    anvil-unused-deps \\\n    anvil-udeps \\\n"),
+        "execution order must keep unused-deps immediately before udeps"
+    );
 }
 
 #[test]
 fn common_checks_are_direct_cargo_each_invocations() {
     let recipes = generated().checks;
     for command in [
-        "cargo each {{ anvil_affected_selection }} --once -- cargo {{ anvil_stable_toolchain_arg }} clippy '{packages}'",
-        "cargo each {{ anvil_required_selection }} --once -- cargo {{ anvil_stable_toolchain_arg }} hack '{packages}'",
+        "cargo each {{ anvil_affected_selection }} --once -- cargo {{ anvil_stable_toolchain_arg }} clippy '{cargo-specs}'",
+        "cargo each {{ anvil_required_selection }} --once -- cargo {{ anvil_stable_toolchain_arg }} hack '{cargo-specs}'",
         "cargo +{{ rust_nightly_external_types }} each {{ anvil_affected_selection }} --filter target-kind:lib",
         "cargo each {{ anvil_affected_selection }} --filter doctest -- cargo {{ anvil_stable_toolchain_arg }} test --doc --package '{cargo-spec}'",
         "cargo each {{ anvil_affected_selection }} --filter feature:loom --each-target test --target-filter required-feature:loom --require-target-per-package",
@@ -165,6 +156,94 @@ fn common_checks_are_direct_cargo_each_invocations() {
 }
 
 #[test]
+fn cargo_commands_preserve_workspace_member_source_identity() {
+    use cargo_anvil::artifacts::justfile::{checks, dev, helpers};
+
+    for artifact in [
+        checks::bench(),
+        checks::careful(),
+        checks::cargo_hack(),
+        checks::clippy(),
+        checks::doc_build(),
+        checks::examples(),
+        checks::msrv_test(),
+        checks::udeps(),
+        dev::build(),
+        helpers::checks::miri(),
+    ] {
+        let body = artifact.body();
+        let commands = body.lines().filter(|line| line.contains("--once -- cargo")).collect::<Vec<_>>();
+        assert!(!commands.is_empty(), "missing aggregate Cargo command: {body}");
+        for command in commands {
+            assert!(
+                command.contains("'{cargo-specs}'"),
+                "Cargo must receive source-qualified members: {command}"
+            );
+            assert!(!command.contains("'{packages}'"), "name/version alone can be ambiguous: {command}");
+        }
+    }
+
+    for artifact in [checks::check_all_targets(), checks::bolero()] {
+        let body = artifact.body();
+        assert!(body.contains("--package '{cargo-spec}'"), "missing scalar Cargo identity: {body}");
+        assert!(!body.contains("--package '{spec}'") && !body.contains("--package '{name}'"));
+    }
+}
+
+#[test]
+fn formatting_dispatches_explicit_package_including_root_without_impact() {
+    let recipe = include_str!("../templates/justfiles/anvil/checks/fmt.just");
+    let setup = include_str!("../templates/justfiles/anvil/setup/checks/fmt.just");
+    assert!(recipe.contains(
+        r#"cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}"#
+    ));
+    assert!(setup.contains(
+        r#"anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)"#
+    ));
+    assert!(
+        setup.contains(
+            "anvil-fmt-validate-prereqs: anvil-component-nightly-rustfmt-validate-prereqs anvil-tool-cargo-each-validate-prereqs"
+        )
+    );
+    for contents in [recipe, setup] {
+        for scoped_dependency in ["anvil-impact", "anvil_modified_selection", "cargo-delta"] {
+            assert!(!contents.contains(scoped_dependency), "unexpected dependency: {scoped_dependency}");
+        }
+    }
+}
+
+#[test]
+fn lightweight_workspace_checks_do_not_require_impact() {
+    for (recipe, command) in [
+        (
+            include_str!("../templates/justfiles/anvil/checks/cargo-sort.just"),
+            "cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} sort --workspace --grouped --check --check-format",
+        ),
+        (
+            include_str!("../templates/justfiles/anvil/checks/license-headers.just"),
+            "cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather",
+        ),
+    ] {
+        assert!(recipe.lines().any(|line| line.trim() == command));
+        assert!(!recipe.contains("anvil-impact"));
+        assert!(!recipe.contains("anvil_modified_selection"));
+    }
+}
+
+#[test]
+fn domain_tool_selectors_keep_their_own_input_contracts() {
+    use cargo_anvil::artifacts::justfile::{checks, helpers};
+
+    assert!(
+        helpers::impact()
+            .body()
+            .contains(r#"if anvil_impact_mode == "off" { "" } else { "'{packages}'" }"#)
+    );
+    assert!(checks::llvm_cov().body().contains("{{ anvil_explicit_package_args }} run"));
+    assert!(checks::bolero().body().contains("--package '{json:package}' '{json:test}'"));
+}
+
+#[test]
 fn coverage_is_one_domain_tool_invocation() {
     let recipes = generated().checks;
     assert!(recipes.contains("cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once --"));
@@ -177,6 +256,30 @@ fn coverage_is_one_domain_tool_invocation() {
 }
 
 #[test]
+fn spellcheck_uses_portable_helpers_with_validated_setup() {
+    let spellcheck = include_str!("../templates/justfiles/anvil/checks/spellcheck.just");
+    let setup = include_str!("../templates/justfiles/anvil/setup/checks/spellcheck.just");
+    let tools = include_str!("../templates/justfiles/anvil/setup/tools.just");
+    assert!(spellcheck.contains("cargo spellcheck-helper prepare-dictionary --input .spelling --output target/spelling.dic"));
+    assert!(spellcheck.contains("cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} spellcheck"));
+    assert!(!spellcheck.contains("[script(\"pwsh\", \"-NoProfile\")]\nanvil-spellcheck:"));
+    assert!(setup.contains(
+        "anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellcheck-helper-validate-prereqs anvil-tool-cargo-spellcheck-validate-prereqs anvil-tool-cargo-each-validate-prereqs"
+    ));
+    assert!(
+        tools.contains("anvil-tool-cargo-spellcheck-install installer=\"install\": (anvil-tool-cargo-spellcheck-helper-install installer)")
+    );
+    assert!(tools.contains(
+        "anvil-tool-cargo-spellcheck-helper-install installer=\"install\": (_install-tool \"cargo-spellcheck-helper\" cargo_spellcheck_helper_version installer)"
+    ));
+    assert!(tools.contains(
+        "anvil-tool-cargo-spellcheck-source-deps-check: anvil-tool-cargo-spellcheck-helper-validate-prereqs\n    cargo spellcheck-helper check-source-deps"
+    ));
+    assert!(!setup.contains("[script(\"pwsh\""));
+    assert!(!tools.contains("[script(\"pwsh\""));
+}
+
+#[test]
 fn setup_uses_lazy_inventory_and_exact_install_policy() {
     let generated = generated();
     let recipes = &generated.setup;
@@ -184,7 +287,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
         "cargo install --locked --version =",
-        "cargo binstall --no-confirm --locked --version =",
+        "cargo_binstall_command + \" --no-confirm --locked --version =",
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
@@ -194,6 +297,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
     assert!(!recipes.contains(r#"source_command=(if name == "cargo-each""#));
     assert!(!recipes.contains("anvil-toolchain-stable-install"));
     assert!(generated.setup.contains("set lazy"));
+    assert!(!generated.setup.contains("set lists"));
     assert!(recipes.contains("--disable-strategies compile"));
     assert!(!recipes.contains("`rustup run {{"));
     assert!(!generated.helpers.contains("`rustc +{{"));
@@ -205,10 +309,10 @@ fn released_domain_tool_versions_are_pinned() {
     let recipes = &generated.setup;
     for pin in [
         "cargo_aprz_version := \"1.2.2\"",
-        "cargo_coverage_gate_version := \"0.7.5\"",
+        "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.0\"",
-        "cargo_each_version := \"0.8.0\"",
-        "cargo_gamma_version := \"0.7.0\"",
+        "cargo_each_version := \"0.9.0\"",
+        "cargo_gamma_version := \"0.8.0\"",
     ] {
         assert!(recipes.contains(pin), "missing released tool pin: {pin}");
     }
@@ -270,6 +374,29 @@ fn mutation_diff_setup_includes_the_impact_driver() {
         "anvil-mutants-diff-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs \
          anvil-tool-cargo-each-validate-prereqs"
     ));
+}
+
+#[test]
+fn impact_delegates_snapshot_management_to_delta_without_a_shell_script() {
+    let check = include_str!("../templates/justfiles/anvil/checks/impact.just");
+    let helper = include_str!("../templates/justfiles/anvil/helpers/impact.just");
+    for tier in ["modified", "affected", "required"] {
+        assert!(check.contains(&format!(
+            "impact --base-ref {{{{ quote(anvil_base_ref) }}}} --{tier} --format packages --output {{{{ quote(anvil_impact_input_dir + \"/{tier}.packages\") }}}}"
+        )));
+        assert!(check.contains(&format!("(_anvil-impact-consume-file \"{tier}\")")));
+    }
+    assert!(check.contains(r#"[env("RUSTUP_TOOLCHAIN", anvil_impact_toolchain)]"#));
+    assert!(check.contains(r#"[env("GIT_LFS_SKIP_SMUDGE", "1")]"#));
+    assert!(helper.contains(r#"shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot")"#));
+    assert!(helper.contains("cloud impact computation requires a clean working tree"));
+    assert!(helper.contains(r#""target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID"#));
+    assert!(helper.contains(r#"if read(file) == """#));
+    assert!(helper.contains("download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR"));
+    for recipes in [check, helper] {
+        assert!(!recipes.contains("[script("));
+        assert!(!recipes.contains("_anvil-impact-snapshot"));
+    }
 }
 
 #[test]
@@ -340,10 +467,9 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(ignore.contains(&format!("!.anvil/{path}")));
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
-    assert!(dockerfile.contains("import '.anvil/anvil.just'"));
-    assert!(dockerfile.contains("ARG ANVIL_ROOT_MSRV"));
-    assert!(dockerfile.contains("setup_toolchain=stable"));
-    assert!(dockerfile.contains("RUSTUP_TOOLCHAIN=\"${setup_toolchain}\" just anvil-setup"));
+    assert!(generated.container.contains(r#"anvil_container_workdir := "/workspace/repo""#));
+    assert!(dockerfile.contains("RUN mkdir -p /workspace/repo && chmod 1777 /workspace"));
+    assert!(dockerfile.contains("WORKDIR /workspace/repo"));
 }
 
 #[test]
@@ -351,6 +477,7 @@ fn generated_root_imports_only_the_hub() {
     let generated = generated();
     let root = std::fs::read_to_string(generated.temp.path().join("Justfile")).unwrap();
     assert!(root.contains("import '.anvil/anvil.just'"));
+    assert!(!root.contains("set unstable"));
     assert!(!root.contains("checks.just"));
     assert!(!root.contains("setup.just"));
     assert!(!root.contains("container.just"));
