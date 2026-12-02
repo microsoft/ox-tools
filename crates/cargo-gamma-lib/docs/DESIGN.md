@@ -158,7 +158,7 @@ Git attributes, exclusions and sparse-index inputs are copied into owned files.
 The mirror is rebuilt under the workspace lock on every preparation, including
 cache reuse, and retained with settled or leaked workspaces for testing resume.
 A workspace below its Git worktree root, a symbolic-link Git marker, or a repository
-requiring object alternates or a promisor store is refused before a build.
+requiring object alternates or partial-clone storage is refused before a build.
 Cargo children also discard ambient Git storage-routing and configuration
 overrides so build-script Git commands follow the private pointer. Other
 supported VCS markers retain their existing visibility and link behavior.
