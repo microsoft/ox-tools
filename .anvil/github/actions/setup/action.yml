@@ -123,7 +123,7 @@ runs:
         # cargo-binstall uses GitHub Releases; authenticate its API requests.
         GITHUB_TOKEN: ${{ github.token }}
       run: |
-        $minimum = [version]'1.47.0'
+        $minimum = [version]'1.51.0'
         $installed = if (Get-Command just -ErrorAction SilentlyContinue) {
           [version]((& just --version) -replace '^just\s+', '')
         } else {

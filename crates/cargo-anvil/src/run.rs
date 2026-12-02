@@ -1418,14 +1418,14 @@ fn push_region_at_with_scanner(
     } else {
         DeltaRegionBody::Managed
     } {
-        DeltaRegionBody::Managed => spec.body.as_str(),
+        DeltaRegionBody::Managed => spec.body.clone(),
         DeltaRegionBody::PreserveRepositoryKey => {
             plan.note(
                 "The repository's .delta.toml already defines top-level `trip_wire_patterns`; \
                  the managed anvil-delta region was left empty. Remove the repository key to \
                  adopt the managed trip-wire list.",
             );
-            ""
+            String::new()
         }
         DeltaRegionBody::Malformed(reason) => {
             plan.refusal(format!(
@@ -1445,7 +1445,7 @@ fn push_region_at_with_scanner(
     let request = ManagedRegionRequest {
         host_relpath: &host,
         region_id: spec.id.as_str(),
-        rendered_body: body,
+        rendered_body: &body,
         syntax: spec.syntax,
         placement,
         newline: hosts.newlines.get(&host).copied(),
@@ -7786,7 +7786,6 @@ mod tests {
         assert!(member_manifest.contains("# >>> anvil-managed: anvil-lints"));
         assert!(member_manifest.contains("workspace = true"));
         let justfile = fs::read_to_string(tmp.path().join("Justfile")).unwrap();
-        assert!(justfile.contains("set unstable"));
         assert!(justfile.contains("set windows-shell"));
     }
 

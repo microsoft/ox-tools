@@ -25,6 +25,7 @@
 
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: record refusal coverage fix
   - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
@@ -33,6 +34,46 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: inline Codecov suffix boundary
+
+## [0.29.7] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve 0.29.4 release notes
+  - cargo-anvil: keep delta worktrees writable
+  - cargo-anvil: require Just 1.51
+  - cargo-anvil: escape Windows binstall paths
+  - cargo-anvil: invoke configured binstall on Windows
+  - cargo-anvil: inspect imported Just settings
+  - cargo-anvil: address bootstrap review feedback
+  - cargo-anvil: validate container bootstrap contracts
+  - cargo-anvil: repair generated container setup
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
+- 📚 Documentation
+
+  - cargo-anvil: refresh 0.28.6 release notes
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.29.6 catalog
+  - cargo-anvil: synchronize 0.29.4 catalog
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: remove unstable Just requirement
+
+- 🧩 Miscellaneous
+
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
 
 ## [0.29.6] - 2026-12-02
 
