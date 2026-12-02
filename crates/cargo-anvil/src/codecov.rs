@@ -815,14 +815,20 @@ mod tests {
             "ignore:\n",
             "  - fixtures\n",
         );
+        let expected = concat!(
+            "comment:\n",
+            "  after_n_builds: 3\n",
+            "  layout: condensed_header, condensed_files\n",
+            "coverage:\n",
+            "  precision: 1\n",
+            "  status:\n",
+            "    project: false\n",
+            "    patch: false\n",
+            "ignore:\n",
+            "  - fixtures\n",
+        );
         let output = update(source, 3).unwrap().unwrap();
-        assert!(output.contains("layout: condensed_header, condensed_files"));
-        assert!(output.contains("precision: 1"));
-        assert!(!output.contains("target: 98.7"));
-        assert!(output.contains("ignore:\n  - fixtures"));
-        assert!(output.contains("project: false"));
-        assert!(output.contains("patch: false"));
-        assert!(output.contains("after_n_builds: 3"));
+        assert_eq!(output, expected);
         assert_eq!(update(&output, 3).unwrap(), None);
     }
 
