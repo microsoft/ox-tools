@@ -163,9 +163,6 @@ anvil-readme fix="false": (_anvil-readme if fix == "true" { "generate" } else { 
 # Verify generated crate READMEs are current.
 anvil-readme-check: (_anvil-readme "check")
 
-# Copyright (c) Microsoft Corporation.
-# Licensed under the MIT License.
-
 # Emit publishable new or version-changed workspace packages as JSON.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
@@ -284,26 +281,17 @@ anvil-release-candidates:
     })
     ConvertTo-Json -InputObject $candidates
 
-# Copyright (c) Microsoft Corporation.
-# Licensed under the MIT License.
-
 # Build and test the packaged release candidates.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
 anvil-release-dependencies:
     $ErrorActionPreference = 'Stop'
-    $PSNativeCommandUseErrorActionPreference = $false
-    $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $candidates = $report | ConvertFrom-Json -NoEnumerate
-    if ($candidates.Count -eq 0) {
-        Write-Host 'anvil-release-dependencies: no release candidates'
-        exit 0
-    }
 
-    $stableArgs = @({{ anvil_stable_toolchain_arg }})
-    $sysroot = & rustc @stableArgs --print sysroot
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
+    if (-not $?) { throw '{{ recipe_name() }} failed: could not discover release candidates.' }
+
+    $sysroot = rustc {{ anvil_stable_toolchain_arg }} --print sysroot
+    if (-not $?) { throw '{{ recipe_name() }} failed: could not locate the selected Rust toolchain.' }
     $env:RUSTUP_TOOLCHAIN = $sysroot.Trim()
 
     $tempRoot = $env:RUNNER_TEMP
@@ -311,13 +299,9 @@ anvil-release-dependencies:
     $tempArgs = @()
     if ($tempRoot) { $tempArgs = @('--temp-dir', $tempRoot) }
 
-    $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    if (Test-Path -LiteralPath 'crates/cargo-ark/Cargo.toml' -PathType Leaf) {
-        $report | cargo run --locked --package cargo-ark -- ark release-dependencies @tempArgs
-    } else {
-        $report | cargo ark release-dependencies @tempArgs
-    }
-    exit $LASTEXITCODE
+    $report | cargo ark release-dependencies @tempArgs
+    if (-not $?) { throw '{{ recipe_name() }} failed: cargo-ark exited unsuccessfully.' }
+    Write-Host '{{ recipe_name() }} succeeded'
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs

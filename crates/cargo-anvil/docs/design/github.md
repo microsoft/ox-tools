@@ -82,6 +82,11 @@ fails if any dependency fails, is cancelled, or is skipped. It has the same
 name for pull requests and merge groups, so matrix changes do not require
 enumerating new required checks.
 
+Release observations run on all four PR runner platforms, without consuming
+impact artifacts. They use the event's target commit and log each check's
+outcome. The jobs are non-blocking and are not dependencies of `Required
+Anvil checks`; do not add them to the repository's required contexts.
+
 `pr-fast` retrieves the current PR title from GitHub immediately before running
 each matrix leg. Reruns therefore validate title edits, not the original event
 payload. Lookup failures fail the leg; merge-group runs skip title validation.
@@ -95,7 +100,7 @@ and D:, even after earlier failures. It writes no files and scans no directories
 Reporting failures do not change the checks' verdict. These are final
 observations, not peak usage; runner termination can prevent reporting.
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.53.0
 or newer. Individual tools can impose higher requirements. Stable-toolchain
 selection follows the [local contract](./local.md): caller
 `RUSTUP_TOOLCHAIN`, then native rustup toolchain-file selection, then the root

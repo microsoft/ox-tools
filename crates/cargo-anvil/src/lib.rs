@@ -55,7 +55,7 @@
 //! Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
 //! the repository's declared MSRV. Building this release of cargo-anvil from
 //! source requires **Rust 1.97 or newer**. Generated recipes require
-//! **Just 1.51.0 or newer**, Git, and rustup. PowerShell Core (`pwsh`) is
+//! **Just 1.53.0 or newer**, Git, and rustup. PowerShell Core (`pwsh`) is
 //! needed for container commands and as the recipe interpreter on Windows.
 //! They target one Cargo workspace or single-crate package at the repository root.
 //! Older adopter toolchains and multi-workspace orchestration are unsupported.

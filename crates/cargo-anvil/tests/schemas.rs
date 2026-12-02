@@ -149,6 +149,10 @@ fn just_lists_emitted_recipes() {
         ("anvil-pr-fast", "# Run pull-request static analysis and repository policy checks."),
         ("anvil-pr-msrv", "# Run pull-request compatibility tests under the declared MSRV."),
         ("anvil-pr-mutants", "# Run pull-request mutation testing for changed code."),
+        (
+            "anvil-pr-release",
+            "# Observe release checks without failing pull-request validation.",
+        ),
         ("anvil-pr-runtime-analysis", "# Run pull-request Miri, Careful, and Loom checks."),
         ("anvil-pr-slow", "# Run all slow pull-request groups sequentially."),
         ("anvil-pr-test", "# Run pull-request tests, coverage, doctests, and examples."),

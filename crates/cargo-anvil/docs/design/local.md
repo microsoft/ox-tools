@@ -16,7 +16,7 @@ The recipe validators currently check toolchain availability and workspace MSRV
 compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
-Local execution also requires rustup and **just 1.51.0+**. PowerShell 7+
+Local execution also requires rustup and **just 1.53.0+**. PowerShell 7+
 (`pwsh`) is needed for container commands and as the recipe interpreter on
 Windows. Non-container recipes use
 portable Just logic and Cargo tools. Impact analysis uses cargo-delta. Spellcheck
@@ -72,9 +72,9 @@ just anvil-pr-validate-prereqs
 just --show anvil-clippy-setup
 ```
 
-Checks validate prerequisites before execution. Groups and tiers validate their
-prerequisites up front. Validation is read-only and reports how to install
-missing tools; it does not run setup automatically.
+Required groups and tiers validate their prerequisites up front. Validation
+is read-only and reports how to install missing tools; it does not run setup
+automatically. Release observation prerequisites are not part of that gate.
 
 Tiers execute natively. To use the pinned Linux container explicitly:
 
@@ -304,12 +304,13 @@ determine publishing order.
 
 ## Release dependency validation
 
-`just anvil-release-dependencies` runs discovery once and succeeds without Ark
-if the report is empty. For a populated report it uses the local `cargo-ark`
-source when present in ox-tools, or an installed `cargo-ark` binary. Both
-paths launch Ark from the Cargo workspace root with Anvil's selected toolchain,
-even when `just` is invoked from a member directory. The release recipes
-require PowerShell 7 (`pwsh`), not the `cargo-anvil` binary.
+`just anvil-release-dependencies` runs discovery once and passes its report to
+the installed `cargo-ark`. It invokes Ark from the Cargo workspace root with
+Anvil's selected toolchain, even when `just` is invoked from a member
+directory. Ark reports an empty candidate list and exits successfully without
+packaging anything. Install Ark with
+`just anvil-pr-release-setup`. The release recipes require PowerShell 7
+(`pwsh`), not the `cargo-anvil` binary.
 
 The check runs `cargo package` for exactly the candidates in one batch,
 including Cargo's default verification build. It leaves registry selection
@@ -328,8 +329,24 @@ meets the requirement is also valid. A versionless dev-dependency that Cargo
 omits is not an error on its own. If a shipped test needs an omitted dependency
 or fixture, the test fails. Test targets omitted from the archive are not tested.
 
-The check is standalone: it does not run as part of the PR tier or publish
-anything.
+Neither release check publishes anything. Both standalone `just` recipes
+return a nonzero exit status on failure.
+
+## Release observations
+
+`anvil-pr` includes `anvil-pr-release` in observation mode. The group invokes
+`anvil-release-dependencies` without propagating its failure. If discovery fails,
+Ark does not run.
+
+The check logs `anvil-release-dependencies succeeded` when all commands
+succeed. If a command exits nonzero, the check reports
+`anvil-release-dependencies failed:` with the reason and exits nonzero. An
+empty candidate list is a success; Ark logs `no release candidates`.
+
+The normal PR setup and prerequisite gate do not require Ark. Configured CI
+runs release observations on each PR runner platform, independently of impact
+analysis, and keeps the outcomes in the job logs rather than posting a PR
+comment.
 
 ## 5. Miri execution customization
 

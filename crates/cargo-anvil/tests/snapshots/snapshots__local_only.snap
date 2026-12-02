@@ -188,9 +188,6 @@ anvil-readme fix="false": (_anvil-readme if fix == "true" { "generate" } else { 
 # Verify generated crate READMEs are current.
 anvil-readme-check: (_anvil-readme "check")
 
-# Copyright (c) Microsoft Corporation.
-# Licensed under the MIT License.
-
 # Emit publishable new or version-changed workspace packages as JSON.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
@@ -309,26 +306,17 @@ anvil-release-candidates:
     })
     ConvertTo-Json -InputObject $candidates
 
-# Copyright (c) Microsoft Corporation.
-# Licensed under the MIT License.
-
 # Build and test the packaged release candidates.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
 anvil-release-dependencies:
     $ErrorActionPreference = 'Stop'
-    $PSNativeCommandUseErrorActionPreference = $false
-    $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $candidates = $report | ConvertFrom-Json -NoEnumerate
-    if ($candidates.Count -eq 0) {
-        Write-Host 'anvil-release-dependencies: no release candidates'
-        exit 0
-    }
 
-    $stableArgs = @({{ anvil_stable_toolchain_arg }})
-    $sysroot = & rustc @stableArgs --print sysroot
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
+    if (-not $?) { throw '{{ recipe_name() }} failed: could not discover release candidates.' }
+
+    $sysroot = rustc {{ anvil_stable_toolchain_arg }} --print sysroot
+    if (-not $?) { throw '{{ recipe_name() }} failed: could not locate the selected Rust toolchain.' }
     $env:RUSTUP_TOOLCHAIN = $sysroot.Trim()
 
     $tempRoot = $env:RUNNER_TEMP
@@ -336,13 +324,9 @@ anvil-release-dependencies:
     $tempArgs = @()
     if ($tempRoot) { $tempArgs = @('--temp-dir', $tempRoot) }
 
-    $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    if (Test-Path -LiteralPath 'crates/cargo-ark/Cargo.toml' -PathType Leaf) {
-        $report | cargo run --locked --package cargo-ark -- ark release-dependencies @tempArgs
-    } else {
-        $report | cargo ark release-dependencies @tempArgs
-    }
-    exit $LASTEXITCODE
+    $report | cargo ark release-dependencies @tempArgs
+    if (-not $?) { throw '{{ recipe_name() }} failed: cargo-ark exited unsuccessfully.' }
+    Write-Host '{{ recipe_name() }} succeeded'
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
@@ -1623,7 +1607,8 @@ anvil-container-down:
 [group("anvil")]
 anvil-pr: anvil-pr-validate-prereqs \
     anvil-pr-fast \
-    anvil-pr-slow
+    anvil-pr-slow \
+    anvil-pr-release
 # Run every scheduled check group across the full workspace.
 [group("anvil")]
 anvil-scheduled: (_anvil-unscoped "scheduled")
@@ -1681,6 +1666,11 @@ anvil-pr-fuzzing: anvil-pr-fuzzing-validate-prereqs \
 # Run pull-request mutation testing for changed code.
 [group("anvil")]
 anvil-pr-mutants: anvil-pr-mutants-validate-prereqs anvil-mutants-diff
+
+# Observe release checks without failing pull-request validation.
+[group("anvil")]
+anvil-pr-release:
+    -just anvil-release-dependencies
 
 # Run full-workspace tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -2127,6 +2117,10 @@ anvil-tool-cargo-aprz-validate-prereqs: (_check-tool "cargo-aprz" cargo_aprz_ver
 
 [group("anvil-setup")]
 [private]
+anvil-tool-cargo-ark-install installer="install": (_install-tool "cargo-ark" cargo_ark_version installer)
+
+[group("anvil-setup")]
+[private]
 anvil-tool-cargo-audit-install installer="install": (_install-tool "cargo-audit" cargo_audit_version installer)
 [group("anvil-setup")]
 [private]
@@ -2287,6 +2281,7 @@ rust_nightly := "nightly-2026-10-31"
 rust_nightly_external_types := "nightly-2026-06-22"
 
 cargo_aprz_version := "1.2.2"
+cargo_ark_version := "0.1.0"
 cargo_audit_version := "0.22.2"
 cargo_bolero_version := "0.13.5"
 cargo_careful_version := "0.4.10"
@@ -2833,6 +2828,12 @@ anvil-pr-mutants-validate-prereqs: \
     anvil-tool-cargo-delta-validate-prereqs \
     anvil-mutants-diff-validate-prereqs
 
+# Install optional prerequisites for the release observation group.
+[private]
+anvil-pr-release-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-ark-install installer)
+
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]
 anvil-scheduled-test-setup installer="install": \
@@ -2943,9 +2944,9 @@ applyTo: "**"
 This repository is onboarded to cargo-anvil. Use the generated Anvil recipes
 as the source of truth for local verification.
 
-- The generated recipes require `just` 1.51.0 or newer. If `just` reports a
+- The generated recipes require `just` 1.53.0 or newer. If `just` reports a
   parse error before a recipe starts, upgrade it with
-  `cargo install --locked --version ">=1.51.0" just`.
+  `cargo install --locked --version ">=1.53.0" just`.
 - Run `just anvil-pr` to execute the complete local pull-request tier.
 - If a recipe reports missing tools or toolchains, run `just anvil-setup`, then
   retry the failed command.

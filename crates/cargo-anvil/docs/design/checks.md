@@ -17,16 +17,17 @@ that floor universally.
 | `pr-runtime-analysis` | miri, careful, loom |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
+| `pr-release` | release-dependencies (observation only) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
 | `scheduled-advisories` | deny, audit, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage |
 | `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
-`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs every
-PR group except `pr-fast`. `anvil-scheduled` runs the scheduled groups, and
-`anvil-full` runs both tiers. Local groups run sequentially; CI runs independent
-groups in parallel. Checks within a group run sequentially and a failure stops
-the group.
+`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs the
+test, MSRV, runtime-analysis, fuzzing, and mutation groups. `anvil-scheduled`
+runs the scheduled groups, and `anvil-full` runs both tiers. Local groups run
+sequentially; CI runs independent groups in parallel. Checks within a required
+group run sequentially and a failure stops the group.
 
 ### Default CI platforms
 
@@ -313,12 +314,14 @@ selections as that content committed to a clean tree. `ANVIL_IMPACT=off`
 disables scoping; `consume` reads an existing CI artifact. See
 [impact controls and failures](./local.md#4-impact-scoping-via-the-anvil-impact-recipe).
 
-## 6. Standalone release validation
+## 6. Release validation
 
 `just anvil-release-candidates` compares full-workspace versions and emits a
 candidate report. Discovery is separate from code-impact analysis and does
 not replace the advisory SemVer check.
 
 `just anvil-release-dependencies` consumes that report and builds and tests
-the packaged candidate archives. It is not part of any PR group. See
-[release dependency validation](./local.md#release-dependency-validation).
+the packaged candidate archives. Both standalone recipes fail on errors.
+`anvil-pr-release` observes archive validation without affecting the PR
+verdict. Candidate discovery is a prerequisite, not a check.
+See [release observations](./local.md#release-observations).
