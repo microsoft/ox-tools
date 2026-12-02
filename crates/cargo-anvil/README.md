@@ -71,9 +71,13 @@ Use `just --list` to discover checks and `just --usage <recipe>` for options.
 Install the newer `cargo-anvil` release, then run `cargo anvil --dry-run`
 to preview changes without writing. Run `cargo anvil` to apply them and
 review the diff. Keep repository policy in the underlying tool’s configuration,
-outside Anvil-managed regions. If an update conflicts with a local edit,
-Anvil preserves the edit and writes its proposed change to an `.anvil-proposed`
-sibling for you to review.
+outside Anvil-managed regions.
+
+If an update conflicts with edits to a file Anvil owns, it keeps your file
+and writes the new template alongside it as `<path>.anvil-proposed`.
+If you edited a marked region inside a shared file, Anvil refuses to
+overwrite it and does not write a proposal. Move your settings outside
+the markers, empty the region between them, and rerun `cargo anvil`.
 
 
 <hr/>
