@@ -172,7 +172,6 @@ anvil-readme-check: (_anvil-readme "check")
 anvil-release-candidates:
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $false
-    Set-Location -LiteralPath '{{ replace(justfile_directory(), "'", "''") }}'
     $base = '{{ replace(anvil_base_ref, "'", "''") }}'
     if (-not ($env:BASE_REF -or $env:SYSTEM_PULLREQUEST_TARGETBRANCH -or $env:GITHUB_BASE_REF)) {
         git show-ref --verify --quiet refs/remotes/origin/main
@@ -294,7 +293,6 @@ anvil-release-candidates:
 anvil-release-dependencies:
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $false
-    Set-Location -LiteralPath '{{ replace(justfile_directory(), "'", "''") }}'
     $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $candidates = $report | ConvertFrom-Json -NoEnumerate

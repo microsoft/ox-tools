@@ -7,7 +7,6 @@
 anvil-release-dependencies:
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $false
-    Set-Location -LiteralPath '{{ replace(justfile_directory(), "'", "''") }}'
     $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $candidates = $report | ConvertFrom-Json -NoEnumerate

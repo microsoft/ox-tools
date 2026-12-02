@@ -306,8 +306,10 @@ determine publishing order.
 
 `just anvil-release-dependencies` runs discovery once and succeeds without Ark
 if the report is empty. For a populated report it uses the local `cargo-ark`
-source when present in ox-tools, or an installed `cargo-ark` binary. The
-recipe does not require the `cargo-anvil` binary.
+source when present in ox-tools, or an installed `cargo-ark` binary. Both
+paths launch Ark from the Cargo workspace root with Anvil's selected toolchain,
+even when `just` is invoked from a member directory. The release recipes
+require PowerShell 7 (`pwsh`), not the `cargo-anvil` binary.
 
 The check runs `cargo package` for exactly the candidates in one batch,
 including Cargo's default verification build. It leaves registry selection
@@ -316,8 +318,8 @@ to Cargo and does not impose additional manifest rules.
 Each `.crate` is extracted separately outside the checkout. The Anvil recipe
 passes the CI temp directory when available. Direct callers can set the
 scratch parent with `cargo ark release-dependencies --temp-dir <DIR>`; if
-omitted, the validator uses the OS temp directory. The check runs
-`cargo test` separately with `--all-features` and `--no-default-features`
+omitted, the validator uses the OS temp directory. Ark runs `cargo test`
+separately with `--all-features`, `--no-default-features`, and default features
 from the packaged manifests. Cargo resolves dependencies during testing and
 may update the extracted crate's lockfile. A temporary `[patch.crates-io]`
 makes only the extracted candidates available to crates.io dependencies;
