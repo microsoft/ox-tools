@@ -271,6 +271,21 @@ volumes are removed on success and failure; cleanup errors fail the run.
 Every invocation prepares anew. Missing locked dependencies fail offline;
 there is no retry with credentials or fallback to runtime authentication.
 
+Preparation fetches only the current checkout's locked dependencies, not those
+of a baseline revision. Impact analysis can need baseline-only dependencies
+after an upgrade or removal, and a fresh invocation cache has no such downloads.
+For prepared full-workspace checks, use the existing `ANVIL_IMPACT=off` control:
+
+```powershell
+$env:ANVIL_IMPACT = 'off'
+try { just anvil-container just anvil-pr }
+finally { Remove-Item Env:ANVIL_IMPACT }
+```
+
+This disables impact computation, not the checks: affected-package selections
+expand to the full current workspace. Cargo remains offline and validation
+receives no preparation credentials.
+
 Preparation resolves Cargo/rustc from the image default outside the checkout
 and canonicalizes their complete paths, including parent aliases. Workspace
 toolchain overrides remain effective only in credential-free validation.

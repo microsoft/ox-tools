@@ -1435,6 +1435,14 @@ function Anvil-PrepareEnv {
         ($compiled.StdErr.Contains('BUILD_SCRIPT_CREDENTIAL_FREE') -and $compiled.StdErr.Contains('PROC_MACRO_CREDENTIAL_FREE'))
     Assert-That 'the actual dependency-using test ran' ($compiled.StdOut.Contains('1 passed'))
 
+    $workspaceCheck = Invoke-PreparedCase 'prepared full-workspace checks need no baseline snapshot' `
+        @('just', 'anvil-check-all-targets') $true `
+        @{ ANVIL_IMPACT = 'off'; BASE_REF = 'refs/heads/anvil-missing-baseline' }
+    $checkOutput = $workspaceCheck.StdOut + $workspaceCheck.StdErr
+    Assert-That 'full-workspace checks compile both current workspace members' `
+        ($checkOutput.Contains('Checking anvil-e2e v0.1.0') -and $checkOutput.Contains('Checking probe-macro v0.1.0')) `
+        $checkOutput
+
     Write-Section '11b. Parent-aliased workspace toolchains cannot select preparation tools'
     Write-Fixture (Join-Path $repo 'setup-alias-toolchain.ps1') @'
 $ErrorActionPreference = 'Stop'
