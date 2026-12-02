@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
-## [0.29.9] - 2026-12-02
+## [0.29.10] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
 
 - 📚 Documentation
 
@@ -20,6 +24,7 @@
 
 - 🧩 Miscellaneous
 
+  - Merge main and preserve deny split with per-package formatting
   - Merge main and preserve deny split with source-qualified selectors
   - Merge main and regenerate cargo-anvil 0.29.7 metadata
   - Merge main and preserve deny split with coverage-gate 0.7.6
@@ -31,6 +36,25 @@
   - Merge main and preserve deny split with disk diagnostics
   - Merge main and preserve cargo-deny advisory split
   - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
+## [0.29.6] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve the runtime-analysis CI job layout
+
+- ⚡ Performance
+
+  - shorten runtime analysis without truncating model exploration
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 runtime-analysis catalog
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate the runtime-analysis catalog as 0.29.5
+  - Align runtime-analysis tests with repository policy
 
 ## [0.29.5] - 2026-12-01
 
