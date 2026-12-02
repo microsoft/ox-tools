@@ -42,8 +42,8 @@ The boundary comprises:
   worktree, staged and unstaged version inputs, tags, and split-index state. The
   real build must observe those inputs, including source-local abbreviation and
   newline/attribute settings; successful scratch `git add` and ref updates must
-  leave the source index and refs unchanged. Default and in-repository explicit
-  caches retain usable metadata after settled teardown and repeat the write
+  leave the source index and refs unchanged. Default, external explicit and
+  in-repository explicit caches retain usable metadata after settled teardown and repeat the write
   isolation check after synchronizing with refreshed source inputs.
 - The in-process Git metadata policy tests inject selected-worktree discovery,
   Git command results, filesystem checks, and private-file publication failures;

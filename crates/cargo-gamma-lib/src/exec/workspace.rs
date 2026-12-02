@@ -7282,6 +7282,7 @@ pub(super) mod tests {
         let target = root.join("t");
         let current_head = initialize_git_build_fixture(&repository, &target);
         assert_private_git_metadata_preserves_inputs(&repository, &target, None, &current_head);
+        assert_private_git_metadata_preserves_inputs(&repository, &target, Some(&root.join("c")), &current_head);
 
         let selected_head = String::from_utf8(git_output(&repository, &["rev-parse", "v1^{commit}"]).stdout)
             .unwrap()
