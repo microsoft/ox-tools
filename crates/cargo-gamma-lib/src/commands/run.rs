@@ -442,7 +442,16 @@ pub(super) fn distinguish(score: f64, minimum: f64) -> (String, String) {
 // #[gamma::skip(all, reason = "exit-code gating is covered end-to-end through the injected Host; private branch mutants duplicate the directly tested gate predicates and rendered diagnostics")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn run_session<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: Styler) -> crate::Result<i32> {
-    let executed = measured(host, args, progress_when, styler)?;
+    run_session_using(host, args, styler, |host| measured(host, args, progress_when, styler))
+}
+
+fn run_session_using<H: Host>(
+    host: &mut H,
+    args: &RunArgs,
+    styler: Styler,
+    measure: impl FnOnce(&mut H) -> crate::Result<Executed>,
+) -> crate::Result<i32> {
+    let executed = measure(host)?;
     Ok(finish_run(host, args, styler, executed))
 }
 
@@ -5931,28 +5940,21 @@ mod tests {
 
     #[test]
     fn a_policy_excluded_diff_retains_discovered_suppressions_under_strict_gates() {
+        use crate::discover::acceptance::native_test_util;
+
         let dir = workdir("run-excluded-diff-");
-        let root = subject_root(&dir);
-        fs::write(
-            root.join("src/lib.rs"),
-            "// #[gamma::skip(relational)]\n\
-             pub fn less(a: i32, b: i32) -> bool { a < b }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("change.patch"),
-            "diff --git a/src/lib.rs b/src/lib.rs\n\
-             --- a/src/lib.rs\n\
-             +++ b/src/lib.rs\n\
-             @@ -0,0 +1,2 @@\n\
-             +// #[gamma::skip(relational)]\n\
-             +pub fn less(a: i32, b: i32) -> bool { a < b }\n",
-        )
-        .unwrap();
-        let summary_path = root.join("summary.md");
+        let root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let output = Utf8Path::from_path(dir.path()).unwrap();
+        let summary_path = output.join("summary.md");
+        let mut survey = native_test_util::checked_survey(root.clone());
+        native_test_util::set_file(&mut survey, "tests/fixtures/policy-excluded-diff/lib.rs".into());
+        native_test_util::set_diff(
+            &mut survey,
+            crate::discover::Diff::parse(include_str!("../../tests/fixtures/policy-excluded-diff/change.patch")),
+        );
         let args = RunArgs {
             select: crate::commands::SelectArgs {
-                in_diff: Some(root.join("change.patch")),
+                in_diff: Some("scripted-diff".into()),
                 dir: root,
                 mutators: Some("relational.lt_to_le".to_owned()),
                 ..crate::commands::SelectArgs::default()
@@ -5960,19 +5962,30 @@ mod tests {
             min_score: Some(100.0),
             max_flaky: Some(0),
             annotations: crate::ci::Annotations::Github,
+            artifact_dir: Some(output.to_owned()),
             ..Default::default()
         };
         let mut host = Sink::default().with_env("GITHUB_STEP_SUMMARY", summary_path.as_str());
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).unwrap();
+        let code = run_session_using(&mut host, &args, Styler::new(false), |host| {
+            let selection = args.select.selection()?;
+            let scanned = survey.scan(None, &selection, &mut 0)?;
+            let plan = survey.into_plan(scanned);
+            emit_ci(host, &args, &plan, None, Styler::new(false))?;
+            Ok(Executed {
+                plan: Some(plan),
+                stuck: Vec::new(),
+            })
+        })
+        .unwrap();
 
         assert_eq!(code, EXIT_OK, "{}", host.err());
-        assert!(
-            host.err().contains(
-                "no eligible mutants remain in the diff after source and configuration exclusions; mutation gates are not applicable"
-            ),
-            "{}",
-            host.err()
+        assert_eq!(
+            host.err(),
+            format!(
+                "Wrote  : {}\nno eligible mutants remain in the diff after source and configuration exclusions; mutation gates are not applicable\n",
+                platform_path(&output.join("gamma-report.sarif"))
+            )
         );
         assert_eq!(
             fs::read_to_string(summary_path).unwrap(),

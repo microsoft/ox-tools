@@ -48,6 +48,13 @@ pub fn set_diff(survey: &mut Survey, diff: Diff) {
     survey.diff = Some(diff);
 }
 
+pub fn set_file(survey: &mut Survey, path: Utf8PathBuf) {
+    let absolute = survey.root.join(&path);
+    survey.files[0].path = path;
+    survey.files[0].absolute = absolute.clone();
+    survey.roots.insert("alpha".into(), vec![absolute]);
+}
+
 pub fn set_dependency_roots(survey: &mut Survey, roots: Vec<Utf8PathBuf>, declarations: Vec<Utf8PathBuf>) {
     survey.roots.insert("beta".into(), roots);
     survey.declaration_files.insert("beta".into(), declarations);

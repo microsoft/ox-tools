@@ -1,0 +1,6 @@
+diff --git a/tests/fixtures/policy-excluded-diff/lib.rs b/tests/fixtures/policy-excluded-diff/lib.rs
+--- a/tests/fixtures/policy-excluded-diff/lib.rs
++++ b/tests/fixtures/policy-excluded-diff/lib.rs
+@@ -0,0 +1,2 @@
++// #[gamma::skip(relational)]
++pub fn less(a: i32, b: i32) -> bool { a < b }
