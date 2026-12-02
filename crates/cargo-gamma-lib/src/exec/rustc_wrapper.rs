@@ -118,10 +118,9 @@ fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
             .into_iter()
             .any(|name| name.to_string_lossy().starts_with("CARGO_BIN_EXE_"));
 
-        if let Ok(bytes) = serde_json::to_vec(&invocation) {
-            let directory = Utf8PathBuf::from(directory.to_string_lossy().into_owned());
-            let _published = publish(&directory, &bytes);
-        }
+        let bytes = serde_json::to_vec(&invocation).expect("Invocation contains only JSON-compatible paths, strings and booleans");
+        let directory = Utf8PathBuf::from(directory.to_string_lossy().into_owned());
+        let _published = publish(&directory, &bytes);
     }
 
     Some(

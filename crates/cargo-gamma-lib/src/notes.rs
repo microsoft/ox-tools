@@ -99,7 +99,11 @@ pub(crate) fn note(message: impl Into<String>) {
     let Some(run) = current() else {
         return;
     };
-    let Ok(mut pending) = run.pending.lock() else {
+    note_pending(run.pending.lock(), message);
+}
+
+fn note_pending(pending: std::sync::LockResult<std::sync::MutexGuard<'_, Pending>>, message: impl Into<String>) {
+    let Ok(mut pending) = pending else {
         return;
     };
 
@@ -116,7 +120,11 @@ pub(crate) fn drain() -> Vec<String> {
     let Some(run) = current() else {
         return Vec::new();
     };
-    let Ok(mut pending) = run.pending.lock() else {
+    drain_pending(run.pending.lock())
+}
+
+fn drain_pending(pending: std::sync::LockResult<std::sync::MutexGuard<'_, Pending>>) -> Vec<String> {
+    let Ok(mut pending) = pending else {
         return Vec::new();
     };
 
@@ -153,6 +161,22 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn poisoned_diagnostic_buffers_are_ignored_without_losing_or_exposing_their_contents() {
+        let pending = Mutex::new(Pending {
+            lines: vec!["retained".into()],
+            dropped: 2,
+        });
+        note_pending(Err(std::sync::PoisonError::new(pending.lock().unwrap())), "ignored");
+        assert_eq!(
+            drain_pending(Err(std::sync::PoisonError::new(pending.lock().unwrap()))),
+            Vec::<String>::new()
+        );
+        let pending = pending.into_inner().unwrap();
+        assert_eq!(pending.lines, ["retained"]);
+        assert_eq!(pending.dropped, 2);
+    }
 
     #[test]
     fn notes_come_back_in_the_order_they_were_raised() {

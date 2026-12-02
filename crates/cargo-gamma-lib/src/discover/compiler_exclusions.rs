@@ -159,9 +159,7 @@ impl CompilerExclusions {
     /// Publishes the complete inventory to the campaign output directory.
     pub fn store(&self, base: &Utf8Path) -> Result<()> {
         let text =
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "CompilerExclusions serializer derives solely over u32, BTreeMap<String,String>, and BTreeSet<String>. Every key/value is JSON representable, no user serializer or I/O writer is accepted, so to_string_pretty cannot return Err for panic_on_failure.", tag = "equivalent")]
-        serde_json::to_string_pretty(self)
-            .map_err(|cause| error!("could not serialize compiler exclusion inventory").caused_by(cause))?;
+            serde_json::to_string_pretty(self).expect("CompilerExclusions contains only integer fields and string-keyed maps and sets");
         crate::elements::write(&base.join(FILE), &text)
     }
 

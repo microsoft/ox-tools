@@ -354,6 +354,12 @@ mod tests {
         error.append_artifacts(&mut other);
         assert_eq!(error.artifacts().len(), 2);
         assert!(other.artifacts().is_empty());
+        error.append_artifacts(&mut other);
+        assert_eq!(
+            error.artifacts().len(),
+            2,
+            "appending an empty error must retain the existing diagnostics"
+        );
 
         error.append_message(" context");
         assert_eq!(error.message(), "outer context");

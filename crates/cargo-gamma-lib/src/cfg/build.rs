@@ -1429,6 +1429,30 @@ mod tests {
     }
 
     #[test]
+    fn relative_wrapper_paths_require_a_declaring_config_directory() {
+        assert_eq!(
+            configured_wrapper_chain(None, || vec![(
+                toml::from_str("[build]\nrustc-wrapper = 'tools/wrapper'").unwrap(),
+                "config.toml".into(),
+            )]),
+            RustcWrapperChain::StandDown
+        );
+    }
+
+    #[test]
+    fn string_lists_ignore_nonstring_values_without_manufacturing_configuration() {
+        let config = CargoConfig {
+            tables: vec![(
+                toml::from_str("[build]\ntarget = 42\nrustflags = ['--cfg', 7, 'custom']").unwrap(),
+                "config.toml".into(),
+            )],
+            ..CargoConfig::default()
+        };
+        assert_eq!(config.strings(&["build", "target"]), Vec::<String>::new());
+        assert_eq!(config.strings(&["build", "rustflags"]), ["--cfg", "custom"]);
+    }
+
+    #[test]
     fn nov21_backslash_wrapper_paths_are_relative_to_the_declaring_configuration() {
         let root = Utf8Path::new("wrapper-inputs");
         assert_eq!(

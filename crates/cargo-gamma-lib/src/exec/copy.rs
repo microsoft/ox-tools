@@ -65,6 +65,7 @@ pub struct Reflinks {
 }
 
 impl Default for Reflinks {
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn default() -> Self {
         Self::new()
     }

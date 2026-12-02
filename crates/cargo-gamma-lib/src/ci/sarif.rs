@@ -12,7 +12,7 @@ use super::finding::{describe, findings, relative};
 use super::level::Level;
 use super::truncation::Truncation;
 use crate::model::Mutant;
-use crate::{HashMap, HashSet, Result};
+use crate::{HashMap, HashSet};
 
 /// A SARIF 2.1.0 log.
 #[derive(Debug, Serialize)]
@@ -123,25 +123,15 @@ const SARIF_BYTES: usize = 10 * 1024 * 1024;
 /// dismissal work per operator: a team can permanently dismiss every `literal.int_zero` alert
 /// without touching anything else, and that decision keeps applying to code written next year.
 ///
-/// # Errors
-///
-/// Returns an error if the log cannot be serialized to JSON. Nothing in the document is caller
-/// data of a kind serde can refuse — every value is a string, an integer or a fixed-shape struct —
-/// so this reports a failure that should not be reachable rather than a condition to handle.
-///
 /// Exceeding either the result-count or the byte cap is not an error: the log is shortened until it
 /// fits and the returned [`Truncation`] says what was dropped, because a CI run that uploads
 /// nothing is worse than one that uploads the survivors it had room for.
-pub fn sarif(mutants: &[Mutant], root: &Utf8Path, level: Level) -> Result<(String, Option<Truncation>)> {
+#[must_use]
+pub fn sarif(mutants: &[Mutant], root: &Utf8Path, level: Level) -> (String, Option<Truncation>) {
     sarif_fitting(mutants, root, level, fits)
 }
 
-fn sarif_fitting(
-    mutants: &[Mutant],
-    root: &Utf8Path,
-    level: Level,
-    accepts: impl Fn(usize) -> bool,
-) -> Result<(String, Option<Truncation>)> {
+fn sarif_fitting(mutants: &[Mutant], root: &Utf8Path, level: Level, accepts: impl Fn(usize) -> bool) -> (String, Option<Truncation>) {
     let survivors = findings(mutants);
     let found = survivors.len();
     let kept: Vec<&Mutant> = survivors.into_iter().take(SARIF_LIMIT).collect();
@@ -162,15 +152,8 @@ fn sarif_fitting(
         let rules = rules(&kept[..length], level);
         let log = log(&results[..length], rules);
 
-        if accepts(
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "Concrete SARIF Log and its twelve derived DTOs contain only UTF-8 strings,usize,lists,fixed structs,and HashMap<String,String>. No user Serialize/nonstring map keys exist. Counted::write/flush unconditionally return Ok and String serialization has no external writer. Both measurement and rendering serializers therefore cannot return Err; the wrapped measure likewise has no Err.", tag = "equivalent")]
-            measure(&log)?,
-        ) || length == 0
-        {
-            let text =
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "Concrete SARIF Log and its twelve derived DTOs contain only UTF-8 strings,usize,lists,fixed structs,and HashMap<String,String>. No user Serialize/nonstring map keys exist. Counted::write/flush unconditionally return Ok and String serialization has no external writer. Both measurement and rendering serializers therefore cannot return Err; the wrapped measure likewise has no Err.", tag = "equivalent")]
-            serde_json::to_string_pretty(&log)
-                .map_err(|cause| crate::error::error!("could not serialize the SARIF log").caused_by(cause))?;
+        if accepts(measure(&log)) || length == 0 {
+            let text = serde_json::to_string_pretty(&log).expect("SARIF DTOs contain only JSON-compatible fields");
             let truncation = (found > length).then_some(Truncation { found, written: length });
 
             fitted = Some((text, truncation));
@@ -178,7 +161,7 @@ fn sarif_fitting(
         }
     }
 
-    Ok(fitted.expect("candidate lengths always end with the zero-length document"))
+    fitted.expect("candidate lengths always end with the zero-length document")
 }
 
 /// Candidate prefix lengths, ending at the empty prefix that is guaranteed to fit.
@@ -197,14 +180,12 @@ const fn fits(bytes: usize) -> bool {
 /// # Errors
 ///
 /// Returns an error if the log cannot be serialized.
-fn measure(log: &Log<'_>) -> Result<usize> {
+fn measure(log: &Log<'_>) -> usize {
     let mut counter = Counted::default();
 
-    // #[gamma::skip(try.propagate_to_unwrap, reason = "Concrete SARIF Log and its twelve derived DTOs contain only UTF-8 strings,usize,lists,fixed structs,and HashMap<String,String>. No user Serialize/nonstring map keys exist. Counted::write/flush unconditionally return Ok and String serialization has no external writer. Both measurement and rendering serializers therefore cannot return Err; the wrapped measure likewise has no Err.", tag = "equivalent")]
-    serde_json::to_writer_pretty(&mut counter, log)
-        .map_err(|cause| crate::error::error!("could not serialize the SARIF log").caused_by(cause))?;
+    serde_json::to_writer_pretty(&mut counter, log).expect("SARIF DTOs are JSON-compatible and Counted never fails writes");
 
-    Ok(counter.bytes)
+    counter.bytes
 }
 
 /// A writer that remembers how much was written to it and nothing else.
@@ -325,7 +306,7 @@ mod tests {
     #[test]
     fn recovered_an_empty_sarif_prefix_is_returned_even_when_the_predicate_rejects_every_size() {
         let population = [mutant("/w/src/a.rs", 12, "relational.gt_to_ge", Outcome::Survived)];
-        let (text, truncation) = sarif_fitting(&population, &root(), Level::Warning, |_| false).unwrap();
+        let (text, truncation) = sarif_fitting(&population, &root(), Level::Warning, |_| false);
         let document: Value = from_str(&text).unwrap();
         assert_eq!(document["runs"][0]["results"], json!([]));
         assert_eq!(document["runs"][0]["tool"]["driver"]["rules"], json!([]));
@@ -336,12 +317,11 @@ mod tests {
     #[test]
     fn survivor_one_oversized_sarif_finding_is_removed_instead_of_bypassing_the_byte_budget() {
         let population = [mutant("/w/src/a.rs", 12, "relational.gt_to_ge", Outcome::Survived)];
-        let (empty, _) = sarif(&[], &root(), Level::Warning).expect("the fixed empty document serializes");
-        let (one, _) = sarif(&population, &root(), Level::Warning).expect("one ordinary finding serializes");
+        let (empty, _) = sarif(&[], &root(), Level::Warning);
+        let (one, _) = sarif(&population, &root(), Level::Warning);
         let budget = empty.len() + 1;
         assert!(one.len() > budget, "the budget lies strictly between zero and one actual findings");
-        let (text, truncation) = sarif_fitting(&population, &root(), Level::Warning, |bytes| bytes <= budget)
-            .expect("bounded fitting uses the same real serializer");
+        let (text, truncation) = sarif_fitting(&population, &root(), Level::Warning, |bytes| bytes <= budget);
         let document: Value = from_str(&text).expect("the rendered document is valid JSON");
         assert_eq!(
             document["runs"][0]["results"].as_array().expect("SARIF results are an array").len(),
@@ -361,7 +341,7 @@ mod tests {
             mutant("/w/src/a.rs", 3, "literal.int_zero", Outcome::Survived),
         ];
 
-        let (text, truncation) = sarif(&mutants, &root(), Level::Note).expect("sarif");
+        let (text, truncation) = sarif(&mutants, &root(), Level::Note);
         let log: Value = from_str(&text).expect("valid json");
 
         assert_eq!(truncation, None);
@@ -376,7 +356,7 @@ mod tests {
     #[test]
     fn a_sarif_result_is_fingerprinted_by_mutant_id() {
         let mutants = vec![mutant("/w/src/a.rs", 7, "relational.gt_to_ge", Outcome::Survived)];
-        let (text, _) = sarif(&mutants, &root(), Level::Warning).expect("sarif");
+        let (text, _) = sarif(&mutants, &root(), Level::Warning);
         let log: Value = from_str(&text).expect("valid json");
         let result = &log["runs"][0]["results"][0];
 
@@ -413,7 +393,7 @@ mod tests {
         let document = log(&results, rules(&kept, Level::Warning));
         let expected = to_vec_pretty(&document).expect("valid JSON").len();
 
-        assert_eq!(measure(&document).expect("measurable JSON"), expected);
+        assert_eq!(measure(&document), expected);
     }
 
     /// The count cap only matters at its boundary, and the boundary is the one place nothing
@@ -428,7 +408,7 @@ mod tests {
 
         assert_eq!(mutants.len(), SARIF_LIMIT + 1);
 
-        let (text, truncation) = sarif(&mutants, &root(), Level::Warning).expect("sarif");
+        let (text, truncation) = sarif(&mutants, &root(), Level::Warning);
         let log: Value = from_str(&text).expect("valid json");
         let truncation = truncation.expect("one finding past the cap must be reported as truncated");
 
@@ -450,7 +430,7 @@ mod tests {
             .map(|line| mutant(&deep, line, "relational.gt_to_ge", Outcome::Survived))
             .collect();
 
-        let (text, truncation) = sarif(&mutants, &root(), Level::Warning).expect("sarif");
+        let (text, truncation) = sarif(&mutants, &root(), Level::Warning);
         let truncation = truncation.expect("a log this large cannot have been written whole");
 
         assert!(text.len() <= SARIF_BYTES, "{} bytes", text.len());

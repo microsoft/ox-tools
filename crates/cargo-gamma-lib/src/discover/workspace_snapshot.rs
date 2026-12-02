@@ -81,12 +81,29 @@ impl WorkspaceSnapshot {
     }
 
     /// Captures the workspace and every local path dependency Cargo can compile against.
-    // #[gamma::skip(all, reason = "snapshot capture combines physical filesystem identity, external roots, and parallel traversal; exact cache eligibility is covered by filesystem integration tests and several branches are platform-dependent")]
     pub(super) fn capture_with_external(
         root: &Utf8Path,
         excluded: &[Utf8PathBuf],
         external_roots: &[Utf8PathBuf],
         untracked_build_script_inputs: bool,
+    ) -> Self {
+        Self::capture_using(
+            root,
+            excluded,
+            external_roots,
+            untracked_build_script_inputs,
+            crate::paths::physical,
+            capture_tree,
+        )
+    }
+
+    fn capture_using(
+        root: &Utf8Path,
+        excluded: &[Utf8PathBuf],
+        external_roots: &[Utf8PathBuf],
+        untracked_build_script_inputs: bool,
+        physical: impl Fn(&Utf8Path) -> crate::Result<Utf8PathBuf>,
+        capture: impl Fn(&Utf8Path, &[Utf8PathBuf], &mut bool) -> Vec<SnapshotFile>,
     ) -> Self {
         let mut snapshot = Self {
             // Cargo build scripts can read arbitrary filesystem paths. Unless their inputs have
@@ -97,9 +114,9 @@ impl WorkspaceSnapshot {
             files: Vec::new(),
             external: Vec::new(),
         };
-        snapshot.files = capture_tree(root, &snapshot.excluded, &mut snapshot.complete);
+        snapshot.files = capture(root, &snapshot.excluded, &mut snapshot.complete);
 
-        let workspace = match crate::paths::physical(root) {
+        let workspace = match physical(root) {
             Ok(path) => path,
             Err(_unresolved) => {
                 snapshot.complete = false;
@@ -109,7 +126,7 @@ impl WorkspaceSnapshot {
         let mut roots = Vec::new();
 
         for root in external_roots {
-            match crate::paths::physical(root) {
+            match physical(root) {
                 Ok(root) if !root.starts_with(&workspace) => roots.push(root),
                 Ok(_inside_workspace) => {}
                 Err(_unresolved) => snapshot.complete = false,
@@ -133,7 +150,7 @@ impl WorkspaceSnapshot {
                 excluded.dedup();
             }
 
-            let files = capture_tree(&root, &excluded, &mut snapshot.complete);
+            let files = capture(&root, &excluded, &mut snapshot.complete);
 
             snapshot.external.push(ExternalInput { root, files });
         }
@@ -240,14 +257,8 @@ impl WorkspaceSnapshot {
 /// only shared state is the completion flag, set with a relaxed store because the parallel walk
 /// joins every worker thread before this function reads it back, and the results list, locked only
 /// long enough to push one already-computed [`SnapshotFile`].
-// #[gamma::skip(all, reason = "parallel filesystem walking, symlink handling, and completion propagation are covered by platform-specific snapshot tests; isolated mutations are scheduling or platform dependent")]
 fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) -> Vec<SnapshotFile> {
-    let boundary = fs::canonicalize(root.as_std_path())
-        .ok()
-        .and_then(|path| Utf8PathBuf::from_path_buf(path).ok());
-    if boundary.is_none() {
-        *complete = false;
-    }
+    let boundary = capture_boundary(root, complete, &NativeFiles);
 
     let complete_flag = AtomicBool::new(*complete);
     let files: Mutex<Vec<SnapshotFile>> = Mutex::new(Vec::new());
@@ -257,8 +268,6 @@ fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) 
     let mut builder = WalkBuilder::new(root.as_std_path());
 
     let _builder = builder
-        // Every regular file below the root is a candidate input; none of `ignore`'s conventions
-        // for hidden files, parent-directory ignore files or `.git`-relative rules apply here.
         .hidden(false)
         .parents(false)
         .require_git(false)
@@ -266,7 +275,6 @@ fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) 
         .git_exclude(false)
         .git_global(false)
         .ignore(false)
-        // A link is recorded by its own spelling below, never followed.
         .follow_links(false);
 
     builder.build_parallel().run(|| {
@@ -276,105 +284,177 @@ fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) 
         let complete_flag = &complete_flag;
         let files = &files;
 
-        Box::new(move |entry| {
-            let Ok(entry) = entry else {
-                complete_flag.store(false, Ordering::Relaxed);
-                return WalkState::Continue;
-            };
-            let Ok(path) = Utf8PathBuf::from_path_buf(entry.path().to_path_buf()) else {
-                complete_flag.store(false, Ordering::Relaxed);
-                return WalkState::Continue;
-            };
-            let relative = path.strip_prefix(&root).unwrap_or(&path);
-            let is_dir = entry.file_type().is_some_and(|file_type| file_type.is_dir());
-
-            if excluded.iter().any(|excluded| relative.starts_with(excluded)) {
-                return if is_dir { WalkState::Skip } else { WalkState::Continue };
-            }
-
-            if is_dir {
-                return WalkState::Continue;
-            }
-
-            if entry.path_is_symlink() {
-                let Ok(target) = fs::read_link(path.as_std_path()) else {
-                    complete_flag.store(false, Ordering::Relaxed);
-                    return WalkState::Continue;
-                };
-                let bytes = target.as_os_str().as_encoded_bytes();
-
-                // A link inside the captured tree can point at a file Cargo reads outside it. The
-                // target spelling alone says nothing about that file's bytes, so do not reuse any
-                // outcome when it happens. Dangling links have no referent bytes yet; their
-                // spelling and own timestamp are the complete input until one appears.
-                if let Some(boundary) = &boundary {
-                    match fs::canonicalize(path.as_std_path()) {
-                        Ok(referent) => match Utf8PathBuf::from_path_buf(referent) {
-                            Ok(referent) if referent.starts_with(boundary) => {
-                                let relative = referent.strip_prefix(boundary).expect("the prefix was checked");
-
-                                if excluded.iter().any(|excluded| relative.starts_with(excluded)) {
-                                    complete_flag.store(false, Ordering::Relaxed);
-                                }
-                            }
-                            Ok(_) | Err(_) => complete_flag.store(false, Ordering::Relaxed),
-                        },
-                        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_unresolved) => complete_flag.store(false, Ordering::Relaxed),
-                    }
-                }
-
-                let file = SnapshotFile {
-                    path: relative.to_path_buf(),
-                    digest: digest(bytes),
-                    size: bytes.len() as u64,
-                    modified: symlink_modified_at(&path, native_timestamp),
-                };
-
-                files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
-
-                return WalkState::Continue;
-            }
-
-            match fs::metadata(path.as_std_path()) {
-                Ok(metadata) if metadata.is_file() => {}
-                _other => {
-                    complete_flag.store(false, Ordering::Relaxed);
-                    return WalkState::Continue;
-                }
-            }
-
-            let Ok(bytes) = fs::read(path.as_std_path()) else {
-                complete_flag.store(false, Ordering::Relaxed);
-                return WalkState::Continue;
-            };
-
-            let file = SnapshotFile {
-                path: relative.to_path_buf(),
-                digest: digest(&bytes),
-                size: bytes.len() as u64,
-                // Read after the bytes rather than before them, so that a write landing between
-                // the two leaves a time ahead of the content it describes rather than behind it.
-                // The stale direction would be dangerous: a recorded time older than the bytes
-                // recorded beside it would match a later capture of those same bytes.
-                modified: modified_at(&path, native_timestamp),
-            };
-
-            files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
-
-            WalkState::Continue
-        })
+        // Adapt ignore's native entries; all completeness and inclusion decisions live below.
+        Box::new(
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            move |entry: Result<ignore::DirEntry, ignore::Error>| {
+                let entry = entry.map_err(|_walk_error| ()).and_then(|entry| {
+                    Ok(SnapshotEntry {
+                        path: Utf8PathBuf::from_path_buf(entry.path().to_path_buf()).map_err(|_non_utf8_path| ())?,
+                        directory: entry.file_type().is_some_and(|kind| kind.is_dir()),
+                        symlink: entry.path_is_symlink(),
+                    })
+                });
+                capture_entry(entry, &root, boundary.as_deref(), &excluded, complete_flag, files, &NativeFiles)
+            },
+        )
     });
 
-    // Every worker thread has joined by the time `run` returns, so this ordinary load sees every
-    // relaxed store a worker made; no stronger ordering is needed for a flag that only ever moves
-    // from true to false.
+    // The parallel walk has joined every worker before this load.
     *complete = complete_flag.load(Ordering::Relaxed);
-
     let mut files = files.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-
     files.sort_by(|left, right| left.path.cmp(&right.path));
     files
+}
+
+trait SnapshotFiles {
+    fn canonicalize(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf>;
+    fn read_link(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf>;
+    fn regular_file(&self, path: &Utf8Path) -> std::io::Result<bool>;
+    fn read(&self, path: &Utf8Path) -> std::io::Result<Vec<u8>>;
+    fn modified(&self, path: &Utf8Path, follow: bool) -> Option<u64>;
+}
+
+struct NativeFiles;
+
+// Native operations only; capture_entry owns the cache-safety policy.
+#[cfg_attr(coverage_nightly, coverage(off))]
+impl SnapshotFiles for NativeFiles {
+    fn canonicalize(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf> {
+        fs::canonicalize(path)
+    }
+
+    fn read_link(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf> {
+        fs::read_link(path)
+    }
+
+    fn regular_file(&self, path: &Utf8Path) -> std::io::Result<bool> {
+        fs::metadata(path).map(|metadata| metadata.is_file())
+    }
+
+    fn read(&self, path: &Utf8Path) -> std::io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn modified(&self, path: &Utf8Path, follow: bool) -> Option<u64> {
+        if follow {
+            modified_at(path, native_timestamp)
+        } else {
+            symlink_modified_at(path, native_timestamp)
+        }
+    }
+}
+
+struct SnapshotEntry {
+    path: Utf8PathBuf,
+    directory: bool,
+    symlink: bool,
+}
+
+fn capture_boundary(root: &Utf8Path, complete: &mut bool, filesystem: &impl SnapshotFiles) -> Option<Utf8PathBuf> {
+    let boundary = filesystem
+        .canonicalize(root)
+        .ok()
+        .and_then(|path| Utf8PathBuf::from_path_buf(path).ok());
+    if boundary.is_none() {
+        *complete = false;
+    }
+
+    boundary
+}
+
+fn capture_entry(
+    entry: Result<SnapshotEntry, ()>,
+    root: &Utf8Path,
+    boundary: Option<&Utf8Path>,
+    excluded: &[Utf8PathBuf],
+    complete_flag: &AtomicBool,
+    files: &Mutex<Vec<SnapshotFile>>,
+    filesystem: &impl SnapshotFiles,
+) -> WalkState {
+    let Ok(entry) = entry else {
+        complete_flag.store(false, Ordering::Relaxed);
+        return WalkState::Continue;
+    };
+    let path = entry.path;
+    let relative = path.strip_prefix(root).unwrap_or(&path);
+    let is_dir = entry.directory;
+
+    if excluded.iter().any(|excluded| relative.starts_with(excluded)) {
+        return if is_dir { WalkState::Skip } else { WalkState::Continue };
+    }
+
+    if is_dir {
+        return WalkState::Continue;
+    }
+
+    if entry.symlink {
+        let Ok(target) = filesystem.read_link(&path) else {
+            complete_flag.store(false, Ordering::Relaxed);
+            return WalkState::Continue;
+        };
+        let bytes = target.as_os_str().as_encoded_bytes();
+
+        // A link inside the captured tree can point at a file Cargo reads outside it. The
+        // target spelling alone says nothing about that file's bytes, so do not reuse any
+        // outcome when it happens. Dangling links have no referent bytes yet; their
+        // spelling and own timestamp are the complete input until one appears.
+        if let Some(boundary) = boundary {
+            match filesystem.canonicalize(&path) {
+                Ok(referent) => match Utf8PathBuf::from_path_buf(referent) {
+                    Ok(referent) if referent.starts_with(boundary) => {
+                        let relative = referent.strip_prefix(boundary).expect("the prefix was checked");
+
+                        if excluded.iter().any(|excluded| relative.starts_with(excluded)) {
+                            complete_flag.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(_) | Err(_) => complete_flag.store(false, Ordering::Relaxed),
+                },
+                Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_unresolved) => complete_flag.store(false, Ordering::Relaxed),
+            }
+        }
+
+        let file = SnapshotFile {
+            path: relative.to_path_buf(),
+            digest: digest(bytes),
+            size: bytes.len() as u64,
+            modified: filesystem.modified(&path, false),
+        };
+
+        files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
+
+        return WalkState::Continue;
+    }
+
+    match filesystem.regular_file(&path) {
+        Ok(true) => {}
+        _other => {
+            complete_flag.store(false, Ordering::Relaxed);
+            return WalkState::Continue;
+        }
+    }
+
+    let Ok(bytes) = filesystem.read(&path) else {
+        complete_flag.store(false, Ordering::Relaxed);
+        return WalkState::Continue;
+    };
+
+    let file = SnapshotFile {
+        path: relative.to_path_buf(),
+        digest: digest(&bytes),
+        size: bytes.len() as u64,
+        // Read after the bytes rather than before them, so that a write landing between
+        // the two leaves a time ahead of the content it describes rather than behind it.
+        // The stale direction would be dangerous: a recorded time older than the bytes
+        // recorded beside it would match a later capture of those same bytes.
+        modified: filesystem.modified(&path, true),
+    };
+
+    files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
+
+    WalkState::Continue
 }
 
 /// A file's modification time in nanoseconds since the epoch, where the platform reports one.
@@ -464,6 +544,288 @@ mod tests {
     use camino::Utf8Path;
 
     use super::{TIMESTAMP_VALUES, WorkspaceSnapshot, digest, native_timestamp, timestamp_query_using};
+
+    enum Operation {
+        Canonical(std::io::Result<std::path::PathBuf>),
+        Link(std::io::Result<std::path::PathBuf>),
+        Regular(std::io::Result<bool>),
+        Read(std::io::Result<Vec<u8>>),
+        Modified(bool, Option<u64>),
+    }
+
+    struct Script {
+        path: camino::Utf8PathBuf,
+        operations: std::cell::RefCell<std::collections::VecDeque<Operation>>,
+    }
+
+    impl Script {
+        fn new(path: &Utf8Path, operations: Vec<Operation>) -> Self {
+            Self {
+                path: path.to_owned(),
+                operations: std::cell::RefCell::new(operations.into()),
+            }
+        }
+
+        fn next(&self, path: &Utf8Path) -> Operation {
+            assert_eq!(path, self.path);
+            self.operations.borrow_mut().pop_front().expect("unexpected filesystem operation")
+        }
+
+        fn done(&self) {
+            assert!(self.operations.borrow().is_empty(), "every scripted operation must be consumed");
+        }
+    }
+
+    impl super::SnapshotFiles for Script {
+        fn canonicalize(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf> {
+            let Operation::Canonical(result) = self.next(path) else {
+                panic!("expected canonicalize")
+            };
+            result
+        }
+        fn read_link(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf> {
+            let Operation::Link(result) = self.next(path) else {
+                panic!("expected read_link")
+            };
+            result
+        }
+        fn regular_file(&self, path: &Utf8Path) -> std::io::Result<bool> {
+            let Operation::Regular(result) = self.next(path) else {
+                panic!("expected metadata")
+            };
+            result
+        }
+        fn read(&self, path: &Utf8Path) -> std::io::Result<Vec<u8>> {
+            let Operation::Read(result) = self.next(path) else {
+                panic!("expected read")
+            };
+            result
+        }
+        fn modified(&self, path: &Utf8Path, follow: bool) -> Option<u64> {
+            let Operation::Modified(expected, result) = self.next(path) else {
+                panic!("expected timestamp")
+            };
+            assert_eq!(follow, expected);
+            result
+        }
+    }
+
+    #[test]
+    fn snapshot_entries_require_readable_regular_files_and_skip_excluded_subtrees() {
+        use std::io::ErrorKind::PermissionDenied;
+
+        use Operation::{Modified, Read, Regular};
+
+        use super::{AtomicBool, Mutex, Ordering, SnapshotEntry, WalkState};
+
+        let root = Utf8Path::new("workspace");
+        let path = root.join("input");
+        for (operations, complete, expected) in [
+            (vec![Regular(Err(PermissionDenied.into()))], false, None),
+            (vec![Regular(Ok(false))], false, None),
+            (vec![Regular(Ok(true)), Read(Err(PermissionDenied.into()))], false, None),
+            (
+                vec![Regular(Ok(true)), Read(Ok(b"source".to_vec())), Modified(true, Some(17))],
+                true,
+                Some(super::SnapshotFile {
+                    path: "input".into(),
+                    digest: digest(b"source"),
+                    size: 6,
+                    modified: Some(17),
+                }),
+            ),
+        ] {
+            let script = Script::new(&path, operations);
+            let flag = AtomicBool::new(true);
+            let files = Mutex::new(Vec::new());
+            assert!(matches!(
+                super::capture_entry(
+                    Ok(SnapshotEntry {
+                        path: path.clone(),
+                        directory: false,
+                        symlink: false
+                    }),
+                    root,
+                    Some(root),
+                    &[],
+                    &flag,
+                    &files,
+                    &script
+                ),
+                WalkState::Continue
+            ));
+            assert_eq!(flag.load(Ordering::Relaxed), complete);
+            assert_eq!(files.into_inner().unwrap(), expected.into_iter().collect::<Vec<_>>());
+            script.done();
+        }
+        for (directory, excluded, skip) in [
+            (true, vec![], false),
+            (true, vec!["input".into()], true),
+            (false, vec!["input".into()], false),
+        ] {
+            let script = Script::new(&path, vec![]);
+            let flag = AtomicBool::new(true);
+            let files = Mutex::new(Vec::new());
+            let state = super::capture_entry(
+                Ok(SnapshotEntry {
+                    path: path.clone(),
+                    directory,
+                    symlink: false,
+                }),
+                root,
+                Some(root),
+                &excluded,
+                &flag,
+                &files,
+                &script,
+            );
+            assert_eq!(matches!(state, WalkState::Skip), skip);
+            assert!(flag.load(Ordering::Relaxed));
+            assert_eq!(files.into_inner().unwrap(), []);
+            script.done();
+        }
+        let flag = AtomicBool::new(true);
+        let files = Mutex::new(Vec::new());
+        let script = Script::new(&path, vec![]);
+        let _state = super::capture_entry(Err(()), root, Some(root), &[], &flag, &files, &script);
+        assert!(!flag.load(Ordering::Relaxed), "walk or non-UTF-8 entry errors forbid reuse");
+        assert_eq!(files.into_inner().unwrap(), []);
+        script.done();
+    }
+
+    #[test]
+    fn snapshot_links_record_the_link_itself_but_require_a_tracked_referent() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+        use Operation::{Canonical, Link, Modified};
+
+        use super::{AtomicBool, Mutex, Ordering, SnapshotEntry};
+
+        let root = Utf8Path::new("workspace");
+        let path = root.join("link");
+        let target = std::path::PathBuf::from("target-spelling");
+        let expected = super::SnapshotFile {
+            path: "link".into(),
+            digest: digest(target.as_os_str().as_encoded_bytes()),
+            size: target.as_os_str().as_encoded_bytes().len() as u64,
+            modified: Some(23),
+        };
+        for (boundary, operations, complete, recorded) in [
+            (Some(root), vec![Link(Err(PermissionDenied.into()))], false, false),
+            (
+                Some(root),
+                vec![
+                    Link(Ok(target.clone())),
+                    Canonical(Ok(root.join("source").into_std_path_buf())),
+                    Modified(false, Some(23)),
+                ],
+                true,
+                true,
+            ),
+            (
+                Some(root),
+                vec![
+                    Link(Ok(target.clone())),
+                    Canonical(Ok(root.join("target").join("generated").into_std_path_buf())),
+                    Modified(false, Some(23)),
+                ],
+                false,
+                true,
+            ),
+            (
+                Some(root),
+                vec![Link(Ok(target.clone())), Canonical(Ok("outside".into())), Modified(false, Some(23))],
+                false,
+                true,
+            ),
+            (
+                Some(root),
+                vec![Link(Ok(target.clone())), Canonical(Err(NotFound.into())), Modified(false, Some(23))],
+                true,
+                true,
+            ),
+            (
+                Some(root),
+                vec![
+                    Link(Ok(target.clone())),
+                    Canonical(Err(PermissionDenied.into())),
+                    Modified(false, Some(23)),
+                ],
+                false,
+                true,
+            ),
+            (None, vec![Link(Ok(target)), Modified(false, Some(23))], false, true),
+        ] {
+            let script = Script::new(&path, operations);
+            let flag = AtomicBool::new(boundary.is_some());
+            let files = Mutex::new(Vec::new());
+            let _state = super::capture_entry(
+                Ok(SnapshotEntry {
+                    path: path.clone(),
+                    directory: false,
+                    symlink: true,
+                }),
+                root,
+                boundary,
+                &["target".into()],
+                &flag,
+                &files,
+                &script,
+            );
+            assert_eq!(flag.load(Ordering::Relaxed), complete);
+            assert_eq!(files.into_inner().unwrap(), if recorded { vec![expected.clone()] } else { vec![] });
+            script.done();
+        }
+    }
+
+    #[test]
+    fn unresolved_boundaries_and_roots_never_certify_reusable_snapshots() {
+        let root = Utf8Path::new("workspace");
+        let script = Script::new(root, vec![Operation::Canonical(Err(std::io::ErrorKind::PermissionDenied.into()))]);
+        let mut complete = true;
+        assert_eq!(super::capture_boundary(root, &mut complete, &script), None);
+        assert!(!complete);
+        script.done();
+
+        let snapshot = WorkspaceSnapshot::capture_using(
+            root,
+            &[],
+            &[],
+            false,
+            |_| Err(crate::error::error!("unresolved workspace")),
+            |_, _, _| vec![],
+        );
+        assert!(!snapshot.is_complete());
+        assert_eq!(snapshot.external, []);
+
+        let visited = std::cell::RefCell::new(Vec::new());
+        let snapshot = WorkspaceSnapshot::capture_using(
+            root,
+            &[],
+            &["inside".into(), "unresolved".into(), "external".into(), "external".into()],
+            false,
+            |path| match path.as_str() {
+                "workspace" => Ok(root.into()),
+                "inside" => Ok(root.join("member")),
+                "external" => Ok("external".into()),
+                "unresolved" => Err(crate::error::error!("unresolved dependency")),
+                _ => panic!("unexpected physical path"),
+            },
+            |path, _, _| {
+                visited.borrow_mut().push(path.to_owned());
+                vec![]
+            },
+        );
+        assert!(!snapshot.is_complete());
+        assert_eq!(*visited.borrow(), [root.to_owned(), "external".into()]);
+        assert_eq!(
+            snapshot.external,
+            [super::ExternalInput {
+                root: "external".into(),
+                files: vec![]
+            }]
+        );
+    }
 
     #[test]
     fn oct25_timestamp_query_selects_the_actual_metadata_operation() {

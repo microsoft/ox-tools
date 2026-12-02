@@ -297,9 +297,7 @@ fn emit_empty<H: Host>(host: &mut H, args: &RunArgs, plan: &Plan, dropped: &[Str
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn emit_ci<H: Host>(host: &mut H, args: &RunArgs, plan: &Plan, advice: Option<&str>, styler: Styler) -> crate::Result<()> {
     let path = Documents::resolve(args, &plan.root).sarif;
-    let (log, truncation) =
-    // #[gamma::skip(try.propagate_to_unwrap, reason = "ci::sarif delegates to sarif_fitting, whose only Result failures are serialization of its fixed derived SARIF DTO into String/Vec/Counted. Those DTOs contain only strings, primitive fields, vectors and string-key maps, and the writers are infallible except allocation abort. The fitting loop returns the empty valid prefix even if no nonempty document fits. Thus this call cannot produce Err for panic_on_failure to distinguish.", tag = "equivalent")]
-    crate::ci::sarif(&plan.mutants, &plan.root, args.sarif_level)?;
+    let (log, truncation) = crate::ci::sarif(&plan.mutants, &plan.root, args.sarif_level);
 
     crate::elements::write(&path, &log)?;
 
@@ -1636,6 +1634,7 @@ fn snapshot_captured_report_sources(base: &Utf8Path, plan: &Plan) -> crate::Resu
         base,
         plan,
         |path| fs::symlink_metadata(path).map(|metadata| (metadata.file_type().is_symlink(), metadata.is_dir())),
+        #[cfg_attr(coverage_nightly, coverage(off))]
         |path| fs::remove_dir_all(path),
         |path| fs::create_dir(path),
         crate::elements::write,
@@ -2023,13 +2022,8 @@ fn write_diag_bundle_to(
 
     let bundle = crate::diag::bundle(plan, session, &context);
 
-    crate::elements::write(
-        path,
-        &
-    // #[gamma::skip(try.propagate_to_unwrap, reason = "diag::to_json serializes concrete derived Bundle to an owned String, not a fallible external writer. Its graph is derived DTOs, primitive values/strings/options/vectors and derived Phases; there are no nonstring map keys, custom fallible Serialize implementations or arbitrary serializers. serde_json handles nonfinite numeric leaves as null. Thus this encoding cannot return a recoverable Err for panic_on_failure.", tag = "equivalent")]
-    crate::diag::to_json(&bundle)?,
-    )
-    .map_err(|cause| crate::error::error!("could not write the diagnostics bundle to `{path}`").caused_by(cause))?;
+    crate::elements::write(path, &crate::diag::to_json(&bundle))
+        .map_err(|cause| crate::error::error!("could not write the diagnostics bundle to `{path}`").caused_by(cause))?;
 
     Ok(())
 }

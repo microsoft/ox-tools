@@ -586,14 +586,12 @@ impl<'a> InferredPlanning<'a> {
             .files
             .extend(hints.binaries.iter().map(|file| (file.file.as_path(), file.candidates.as_slice())));
         for cluster in &hints.reach {
-            let Ok(index) = usize::try_from(cluster.test_set) else {
-                // #[gamma::skip(loop.continue_to_break, reason = "InferredPlanning::new first calls GeneralizedHints::supported(), which verifies every reach cluster test_set converts to usize AND is strictly below test_sets.len(). These collections have no interior mutation through the shared borrow. Neither subsequent failed conversion nor absent-set else-continue can execute; replacing either continue by break is inert.", tag = "equivalent")]
-                continue;
-            };
-            let Some(candidates) = hints.test_sets.get(index).map(Vec::as_slice) else {
-                // #[gamma::skip(loop.continue_to_break, reason = "InferredPlanning::new first calls GeneralizedHints::supported(), which verifies every reach cluster test_set converts to usize AND is strictly below test_sets.len(). These collections have no interior mutation through the shared borrow. Neither subsequent failed conversion nor absent-set else-continue can execute; replacing either continue by break is inert.", tag = "equivalent")]
-                continue;
-            };
+            let index = usize::try_from(cluster.test_set).expect("GeneralizedHints::supported validated every test set index");
+            let candidates = hints
+                .test_sets
+                .get(index)
+                .expect("GeneralizedHints::supported validated every test set index")
+                .as_slice();
             planning
                 .reach
                 .entry(&cluster.site)
@@ -1048,11 +1046,16 @@ impl Scheduler {
     }
 
     fn claim_with(&self, abandoned: &OnceLock<String>, before_wait: impl FnMut()) -> Option<usize> {
-        self.claim_with_wait(abandoned, before_wait, |state| {
-            self.changed
-                .wait(state)
-                .expect("a scheduler panic can leave coupled queue and reservation state inconsistent")
-        })
+        self.claim_with_wait(
+            abandoned,
+            before_wait,
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            |state| {
+                self.changed
+                    .wait(state)
+                    .expect("a scheduler panic can leave coupled queue and reservation state inconsistent")
+            },
+        )
     }
 
     fn claim_with_wait<'a>(
@@ -1689,6 +1692,7 @@ pub(super) fn test_all(
         (
             |mutant, killers, cost| work.checkpoint_mutant(mutant, killers, cost),
             |_| None,
+            #[cfg_attr(coverage_nightly, coverage(off))]
             || {},
         ),
     )
@@ -1998,12 +2002,7 @@ fn test_all_with_clock(
                             let index = assignment.index();
                             let position = pending[index];
                             let mut state = lock_pending(states, index);
-                            if
-                            // #[gamma::skip(cond.always_false, reason = "A Scheduler assignment reserves each pending index once. Rebuilding fallback excludes finished PendingState entries, and finishing happens only while holding that same state lock. The already-finished defensive worker branch cannot be entered by the producer; removing or changing its continue is unreachable.", tag = "equivalent")]
-                            state.finished {
-                                // #[gamma::skip(loop.continue_to_break, loop.delete_continue, reason = "A Scheduler assignment reserves each pending index once. Rebuilding fallback excludes finished PendingState entries, and finishing happens only while holding that same state lock. The already-finished defensive worker branch cannot be entered by the producer; removing or changing its continue is unreachable.", tag = "equivalent")]
-                                continue;
-                            }
+                            assert!(!state.finished, "the scheduler reserves each unfinished pending index only once");
 
                             let (ordinal, timeout_multiplier) = ordinals[index];
                             let active = ordinal;

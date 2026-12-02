@@ -1253,6 +1253,10 @@ fn restored_with(
         )
     };
 
+    restoration_result(path, cause, restored)
+}
+
+fn restoration_result(path: &Utf8Path, cause: crate::error::Error, restored: Result<Publication>) -> crate::error::Error {
     match restored {
         Ok(Publication::Published) => cause,
         Ok(Publication::Conflict) => {
@@ -1338,6 +1342,30 @@ mod tests {
     use super::*;
     use crate::fixtures;
     use crate::testing::workdir;
+
+    #[test]
+    fn undurable_restoration_keeps_the_verification_cause_and_reports_the_durability_failure() {
+        let failure = restoration_result(
+            Utf8Path::new("hints.yaml"),
+            error!("verification failed").caused_by(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+            Ok(Publication::PublishedUndurable(error!("directory sync failed"))),
+        );
+        assert!(failure.message().contains("was put back"));
+        assert!(failure.message().contains("directory sync failed"));
+        let verification = std::error::Error::source(&failure)
+            .unwrap()
+            .downcast_ref::<crate::error::Error>()
+            .unwrap();
+        assert_eq!(verification.message(), "verification failed");
+        assert_eq!(
+            std::error::Error::source(verification)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn recovered_failed_hint_verification_restores_only_its_exact_published_generation_in_the_same_lock_domain() {

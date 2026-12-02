@@ -793,13 +793,9 @@ fn redact_toolchain(toolchain: Option<String>, redaction: Redaction) -> Option<S
 ///
 /// Pretty rather than compact because the first thing anyone should do with it is read it, and a
 /// file nobody can read before sending is a file nobody sends.
-///
-/// # Errors
-///
-/// Returns an error if the bundle cannot be serialized.
-pub fn to_json(bundle: &Bundle) -> crate::Result<String> {
-    serde_json::to_string_pretty(bundle)
-        .map_err(|cause| crate::error::error!("could not serialize the diagnostics bundle").caused_by(cause))
+#[must_use]
+pub fn to_json(bundle: &Bundle) -> String {
+    serde_json::to_string_pretty(bundle).expect("Bundle serializes concrete JSON-compatible diagnostic fields into memory")
 }
 
 /// What the instrumented build cost.
@@ -1641,7 +1637,7 @@ mod tests {
             }),
         };
 
-        let json = to_json(&bundle(&plan(), Some(&session_with(phases)), &context())).expect("json");
+        let json = to_json(&bundle(&plan(), Some(&session_with(phases)), &context()));
 
         assert!(json.contains("\"phases\""), "{json}");
         assert!(json.contains("\"elapsedMs\""), "{json}");
@@ -1649,7 +1645,7 @@ mod tests {
         assert!(json.contains("\"probes\""), "{json}");
         assert!(json.contains("\"reachLaunchesSaved\": 1"), "{json}");
 
-        let without_sweep = to_json(&bundle(&plan(), Some(&session_with(crate::exec::Phases::default())), &context())).expect("json");
+        let without_sweep = to_json(&bundle(&plan(), Some(&session_with(crate::exec::Phases::default())), &context()));
 
         assert!(!without_sweep.contains("\"sweep\""), "{without_sweep}");
     }
@@ -1710,7 +1706,7 @@ mod tests {
         for redaction in [Redaction::Names, Redaction::Hashed, Redaction::Omitted] {
             let mut context = context();
             context.redaction = redaction;
-            let document = to_json(&bundle(&plan(), Some(&session), &context)).unwrap();
+            let document = to_json(&bundle(&plan(), Some(&session), &context));
             let json: serde_json::Value = serde_json::from_str(&document).unwrap();
             let reported = &json["phases"]["sweep"];
             assert_eq!(reported["elapsedMs"], 1_500);
@@ -1758,7 +1754,7 @@ mod tests {
     /// public issue is a reason not to attach it.
     #[test]
     fn the_bundle_carries_no_absolute_path_and_no_source_text() {
-        let json = to_json(&bundle(&plan(), None, &context())).expect("json");
+        let json = to_json(&bundle(&plan(), None, &context()));
 
         assert!(!json.contains("/work/subject"), "{json}");
         assert!(!json.contains("projectRoot"), "{json}");
@@ -1799,7 +1795,7 @@ mod tests {
         measured.elapsed_ms = 41;
         plan.mutants = vec![measured];
 
-        let json = to_json(&bundle(&plan, None, &context())).expect("serialized bundle");
+        let json = to_json(&bundle(&plan, None, &context()));
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid bundle");
 
         assert_eq!(value["tool"]["name"], "cargo-gamma");
@@ -1865,7 +1861,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             for redaction in [Redaction::Hashed, Redaction::Omitted] {
                 let context = Context { redaction, ..context() };
-                let json = to_json(&bundle(&plan(), None, &context)).expect("serialized bundle");
+                let json = to_json(&bundle(&plan(), None, &context));
 
                 assert!(!json.contains(PRIVATE), "{redaction:?}: {json}");
             }

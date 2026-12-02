@@ -110,6 +110,7 @@ fn measure_baseline_with(
         failed,
         completed,
         |_worker| Ok(()),
+        #[cfg_attr(coverage_nightly, coverage(off))]
         || {},
     )
 }

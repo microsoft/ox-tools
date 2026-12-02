@@ -175,13 +175,7 @@ fn current_sources(root: &Utf8Path, record: &RunRecord, affected: &crate::HashMa
         }
         let digest = crate::discover::digest(source.as_bytes());
         let directives = crate::suppress::directives(&parsed)?;
-        let package = if
-        // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "A file without current candidates cannot contribute a suppression; its stored package label is never used to identify or edit a mutant.")]
-        current.is_empty() {
-            String::new()
-        } else {
-            (*package).to_owned()
-        };
+        let package = (*package).to_owned();
         let _previous = files.insert(
             file.clone(),
             CurrentSource {

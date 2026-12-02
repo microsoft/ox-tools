@@ -87,7 +87,7 @@ fn publish_record(directory: &Utf8Path, path: &Utf8Path, record: &Record) -> io:
         // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "The caller constructs this path from an owned capture directory and a digest filename.")]
         path
             .file_name()
-            .ok_or_else(|| io::Error::other("replay record has no filename"))?
+            .expect("the caller appends a digest filename to the capture directory")
             .to_owned(),
         source: record.source.clone(),
     };

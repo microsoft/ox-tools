@@ -140,7 +140,7 @@ mod tests {
             "two files must not share one name"
         );
 
-        let (log, _truncation) = sarif(&mutants, &root(), Level::Note).expect("a sarif log");
+        let (log, _truncation) = sarif(&mutants, &root(), Level::Note);
         let document: serde_json::Value = serde_json::from_str(&log).expect("valid json");
         let uris: Vec<String> = document["runs"][0]["results"]
             .as_array()

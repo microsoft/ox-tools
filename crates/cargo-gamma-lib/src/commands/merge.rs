@@ -752,6 +752,7 @@ mod tests {
             (1, "different shard count"),
             (2, "were never run"),
             (3, "still pending"),
+            (4, "2 reports were"),
         ] {
             let mut merged = crate::merge::Merged::default();
             match reason {
@@ -761,6 +762,7 @@ mod tests {
                     merged.shard_count = Some(2);
                     let _ = merged.shards_seen.insert(1);
                 }
+                4 => merged.identity_incompatible.extend(["first".into(), "second".into()]),
                 _ => merged.never_tested = 1,
             }
             let mut host = Sink::default();

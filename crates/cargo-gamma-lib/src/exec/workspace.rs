@@ -636,7 +636,7 @@ impl Workspace {
         self.cargo.profile.as_deref()
     }
 
-    pub(super) fn testing_snapshot(&self) -> Result<serde_json::Value> {
+    pub(super) fn testing_snapshot(&self) -> serde_json::Value {
         #[derive(serde::Serialize)]
         struct Snapshot<'a> {
             base: &'a Utf8Path,
@@ -667,7 +667,7 @@ impl Workspace {
             resources: &self.resources,
             scheduler_version: Some(2),
         })
-        .map_err(|cause| error!("could not encode the prepared testing workspace").caused_by(cause))
+        .expect("the derived workspace snapshot contains only JSON-compatible fields")
     }
 
     pub(super) fn testing_roots(&self) -> Result<Vec<Utf8PathBuf>> {
@@ -840,11 +840,9 @@ impl Workspace {
 
     fn write_live_sweep(&self, cost: &super::session::SweepCost) -> Result<()> {
         let path = self.base.join("gamma-sweep-live.json");
-        let contents =
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "SweepCost::live_json serializes a derived Live DTO containing Option<&SweepAccounting>,u32,u64 into String. SweepAccounting and nested AttemptCost contain only derived bool/Option<usize>/usize/u64 fields. No user Serialize or external writer exists, keys are fixed struct fields, so serialization cannot return Err absent allocation abort; panic_on_failure is inactive.", tag = "equivalent")]
-        cost
+        let contents = cost
             .live_json()
-            .map_err(|cause| error!("could not encode live sweep diagnostics").caused_by(cause))?;
+            .expect("the derived live-sweep DTO contains only JSON-compatible fields");
         #[cfg(test)]
         if let Some(publish) = self.live_sweep_publisher {
             return publish(&path, &contents);
@@ -2218,12 +2216,7 @@ fn expose_vcs_metadata_using(
                 absolute(
                     &marker
                         .parent()
-                        .unwrap_or_else(|| {
-                            Utf8Path::new(
-                                // #[gamma::skip(literal.str_to_xyzzy, reason = "The fallback literal is read only if marker.parent() is None. This private expose_vcs_metadata marker is constructed by find_map over source.ancestors().map(|directory| directory.join(\".git\")); each successful marker necessarily ends in normal component .git and therefore has Some(parent), including a relative .git whose parent is the empty path. The fallback is unreachable regardless of the gitdir file's contents.", tag = "equivalent")]
-                                "",
-                            )
-                        })
+                        .expect("visible Git markers are constructed by appending .git to an ancestor")
                         .join(relative),
                 )
             };
@@ -3327,7 +3320,7 @@ mod testing_resume_tests {
     }
 
     fn snapshot(base: &Utf8Path, scratch: &Utf8Path) -> serde_json::Value {
-        workspace(base, scratch).testing_snapshot().unwrap()
+        workspace(base, scratch).testing_snapshot()
     }
 
     #[test]
@@ -3342,7 +3335,7 @@ mod testing_resume_tests {
         };
         original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
         let _held = original.acquire_resources(&binary, Only::One("one"));
-        let encoded = original.testing_snapshot().unwrap();
+        let encoded = original.testing_snapshot();
         assert!(encoded["resources"].get("active").is_none());
         let calls = RefCell::new(Vec::new());
         let restored = with_cache_home(|| {
@@ -3376,7 +3369,7 @@ mod testing_resume_tests {
         .unwrap();
         assert_eq!(calls.into_inner(), ["scratch", "cache", "journal"]);
         assert!(restored.testing_journal.is_none());
-        assert_eq!(restored.testing_snapshot().unwrap(), encoded);
+        assert_eq!(restored.testing_snapshot(), encoded);
         assert_eq!(restored.reporting_profile(), Some("gamma"));
         assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
         assert_eq!(restored.harness_threads(), Some("3"));
@@ -3453,7 +3446,7 @@ mod testing_resume_tests {
             })
             .unwrap();
             assert_eq!(calls.into_inner(), ["scratch", "journal"]);
-            assert_eq!(restored.testing_snapshot().unwrap(), encoded);
+            assert_eq!(restored.testing_snapshot(), encoded);
         }
     }
 
@@ -5654,7 +5647,7 @@ pub(super) mod tests {
         };
         original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
         let _held = original.acquire_resources(&binary, super::super::verdict::Only::One("one"));
-        let snapshot = original.testing_snapshot().unwrap();
+        let snapshot = original.testing_snapshot();
         assert!(snapshot["resources"].get("active").is_none());
         let restored = Workspace::resume_testing(
             &source,
@@ -5665,7 +5658,7 @@ pub(super) mod tests {
             TestingResumeIo::FILESYSTEM,
         )
         .unwrap();
-        assert_eq!(restored.testing_snapshot().unwrap(), snapshot);
+        assert_eq!(restored.testing_snapshot(), snapshot);
         assert_eq!(restored.reporting_profile(), Some("gamma"));
         assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
         assert_eq!(restored.harness_threads(), Some("3"));
@@ -5699,7 +5692,7 @@ pub(super) mod tests {
             loader: Some("saved-loader".into()),
             stack: "7340032".into(),
         });
-        let snapshot = original.testing_snapshot().unwrap();
+        let snapshot = original.testing_snapshot();
         let foreign = directory.join("foreign");
         let resume = |source: &Utf8Path, snapshot, valid_bytes| {
             Workspace::resume_testing(
@@ -5739,7 +5732,7 @@ pub(super) mod tests {
                 saved["runtime"] = to_value(scratch.join("rt")).unwrap();
             }
             let mut restored = resume(&source, saved.clone(), 7).unwrap();
-            assert_eq!(restored.testing_snapshot().unwrap(), saved);
+            assert_eq!(restored.testing_snapshot(), saved);
             assert_eq!(fs::read(&journal).unwrap(), b"prefix\n");
             assert!(restored.testing_journal.is_some());
             #[expect(
@@ -5791,9 +5784,9 @@ pub(super) mod tests {
         fs::write(base.join("testing-verdicts.jsonl"), "").unwrap();
         let mut original = Workspace::adopt(base.join("workspace"), base.join("target"));
         original.runtime = base.join("rt");
-        let snapshot = original.testing_snapshot().unwrap();
+        let snapshot = original.testing_snapshot();
         let mut restored = Workspace::resume_testing(&source, &base, snapshot.clone(), lock, 0, TestingResumeIo::FILESYSTEM).unwrap();
-        assert_eq!(restored.testing_snapshot().unwrap(), snapshot);
+        assert_eq!(restored.testing_snapshot(), snapshot);
         #[expect(
             clippy::used_underscore_binding,
             reason = "verifying that resumption does not acquire its own lock twice"

@@ -978,7 +978,11 @@ fn run_cargo_with_replay<const SELECTIVE: bool>(
     }
     let mut failure_context = format!("Cargo finished with {}", output.status);
     #[cfg(windows)]
-    if let Some(code) = output.status.code() {
+    {
+        let code = output
+            .status
+            .code()
+            .expect("Windows process exit statuses always contain an exit code");
         let _ = write!(failure_context, " (0x{:08X})", code.cast_unsigned());
     }
     let _ = write!(failure_context, ".\n\nCargo Arguments\n{args:?}");

@@ -1517,9 +1517,7 @@ impl RunRecord {
             file.mutants.retain(|entry| entry.outcome == Outcome::CompileError);
         }
         merged.files.retain(|file| !file.mutants.is_empty());
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "RunRecord serializes only strings, integer/bool fields, sequences, and maps with string keys; its custom serializers also emit only those JSON-compatible values")]
-        let text = serde_json::to_string(&merged)
-            .map_err(|cause| crate::error::error!("could not serialize incomplete compiler learning").caused_by(cause))?;
+        let text = serde_json::to_string(&merged).expect("RunRecord serializers emit only JSON-compatible values");
 
         crate::elements::write(&base.join(INCOMPLETE_FILE), &text)
             .map_err(|cause| crate::error::error!("could not save incomplete compiler learning").caused_by(cause))?;
@@ -1983,9 +1981,7 @@ impl RunRecord {
             .map_err(|failure| crate::error::error!("refusing to overwrite campaign state `{}`", base.join(FILE)).caused_by(failure))?
             .unwrap_or_default();
         let merged = self.absorbing(&earlier, retain_unselected);
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "RunRecord serializes only strings, integer/bool fields, sequences, and maps with string keys; its custom serializers also emit only those JSON-compatible values")]
-        let text = serde_json::to_string(&merged)
-            .map_err(|cause| crate::error::error!("could not serialize completed campaign state").caused_by(cause))?;
+        let text = serde_json::to_string(&merged).expect("RunRecord serializers emit only JSON-compatible values");
 
         match remove(&base.join(INCOMPLETE_FILE)) {
             Ok(()) => {}

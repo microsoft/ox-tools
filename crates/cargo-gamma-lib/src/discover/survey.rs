@@ -552,10 +552,7 @@ impl Survey {
                     roots.entry(package.name.to_string()).or_default().push(source_root.to_owned());
                 }
 
-                let Some(directory) = source_root.parent() else {
-                    // #[gamma::skip(loop.continue_to_break, reason = "Cargo metadata produces absolute target source file paths, not roots or empty paths. Every reached target.src_path therefore has a parent; this None arm cannot occur in the production metadata domain, so continue versus break is unreachable.", tag = "equivalent")]
-                    continue;
-                };
+                let directory = source_root.parent().expect("Cargo target source paths are absolute file paths");
 
                 if !directory_files.contains_key(directory) {
                     let found = walk(directory, &[])?;
@@ -1411,10 +1408,11 @@ fn scan_with_declarations(
             continue;
         }
 
-        if let Some(file) = files.get(index) {
-            let _replaced = digests.insert(file.path.clone(), parsed.digest);
-            let _replaced = sources.insert(file.path.clone(), parsed.source);
-        }
+        let file = files
+            .get(index)
+            .expect("workers return indices claimed from this immutable file list");
+        let _replaced = digests.insert(file.path.clone(), parsed.digest);
+        let _replaced = sources.insert(file.path.clone(), parsed.source);
         mutants.extend(parsed.mutants);
         idle.extend(parsed.idle);
     }
@@ -1846,20 +1844,15 @@ fn selected_declarations(
 ) -> Result<DeclarationOutcome> {
     let key = (file.absolute.clone(), file.package.clone());
     let cached = cache.and_then(|cache| cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned());
-    let outcome = match cached {
-        Some(outcome @ DeclarationOutcome::Declared(..)) => {
-            let DeclarationOutcome::Declared(_, _, _, _, digest) = &outcome else {
-                unreachable!("the enclosing match accepts only declared outcomes");
-            };
-            return if *digest == crate::discover::digest(source.text().as_bytes()) {
-                Ok(outcome)
-            } else {
-                Err(error!("source `{}` changed during discovery; retry the campaign", file.path)
-                    .caused_by(SourceChanged::new(file.path.clone())))
-            };
-        }
-        _ => declaration_of_source(&file.absolute, source, cfg, module_identities::declarations)?,
-    };
+    if let Some(DeclarationOutcome::Declared(_, _, _, _, digest)) = &cached {
+        return if *digest == crate::discover::digest(source.text().as_bytes()) {
+            Ok(cached.expect("the enclosing pattern matched a cached declared outcome"))
+        } else {
+            Err(error!("source `{}` changed during discovery; retry the campaign", file.path)
+                .caused_by(SourceChanged::new(file.path.clone())))
+        };
+    }
+    let outcome = declaration_of_source(&file.absolute, source, cfg, module_identities::declarations)?;
     if let Some(cache) = cache {
         let stored = outcome.clone();
         let _previous = cache.lock().unwrap_or_else(PoisonError::into_inner).insert(key, stored);
@@ -2088,10 +2081,9 @@ fn reachable(metadata: &Metadata) -> HashMap<String, HashSet<String>> {
     let mut opaque: Vec<bool> = vec![false; member_count];
 
     for package in metadata.workspace_packages() {
-        let Some(&src_id) = name_to_id.get(package.name.as_str()) else {
-            // #[gamma::skip(loop.continue_to_break, reason = "reachable constructs name_to_id from exactly metadata.workspace_packages(), then iterates that same immutable set. Every package name has an entry, so src_id lookup cannot take its else-continue arm; replacing that unreachable continue with break is inert.", tag = "equivalent")]
-            continue;
-        };
+        let &src_id = name_to_id
+            .get(package.name.as_str())
+            .expect("name_to_id was built from these immutable workspace packages");
 
         for dependency in &package.dependencies {
             if let Some(&dst_id) = name_to_id.get(dependency.name.as_str()) {
@@ -2661,12 +2653,10 @@ fn external_path_inputs_from_metadata(metadata: &Metadata, root: &Utf8Path) -> R
             continue;
         }
 
-        let Some(directory) = Utf8Path::new(package.manifest_path.as_str()).parent() else {
-            return Err(error!(
-                "Cargo reported a package manifest without a parent at `{}`",
-                package.manifest_path
-            ));
-        };
+        let directory = package
+            .manifest_path
+            .parent()
+            .expect("Cargo manifest paths are absolute file paths");
         let directory = crate::paths::physical(directory)?;
 
         if !directory.starts_with(&workspace) {
@@ -2756,10 +2746,10 @@ fn owning_package(metadata: &Metadata, dir: &Utf8Path) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
 
     for package in metadata.workspace_packages() {
-        let Some(home) = Utf8Path::new(package.manifest_path.as_str()).parent() else {
-            // #[gamma::skip(loop.continue_to_break, reason = "owning_package receives Cargo metadata whose package manifest_path is an absolute path to Cargo.toml, never a filesystem root or empty string. Such a path always has a parent directory. The else-continue arm cannot run; changing it to break does not change valid metadata resolution.", tag = "equivalent")]
-            continue;
-        };
+        let home = package
+            .manifest_path
+            .parent()
+            .expect("Cargo manifest paths are absolute file paths");
 
         let home = home.canonicalize_utf8().unwrap_or_else(|_unresolved| home.to_owned());
 

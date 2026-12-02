@@ -544,7 +544,7 @@ impl TestingState {
             oracle: built.oracle.clone(),
             workspace:
             // #[gamma::skip(try.propagate_to_unwrap, reason = "testing_snapshot is serde_json::to_value of a concrete private Snapshot, with no filesystem operation or fallible user serializer. Its paths/string keys serialize as strings; CargoOptions/Harness are strings, vectors, booleans and string/path-key maps; Resources stores only string/path-key maps, vectors and usize while mutex/condvar are skipped. TestEnvironment encodes OsString maps as vector pairs (not JSON map keys), and Launch's Option<OsString> uses lossless serde native-string representation. scheduler_version is u32 and other options are strings/these DTOs. Thus JSON key and numeric-range errors are impossible for these concrete fields; native non-Unicode loader/environment round-trip is additionally asserted by recovered_native_workspace_snapshot_round_trips_non_unicode_loader_and_environment_values. Allocation exhaustion/panics are not Err paths. panic_on_failure receives Ok on every accepted value.", tag = "equivalent")]
-            built.work.testing_snapshot()?,
+            built.work.testing_snapshot(),
             settings,
             killers,
             record: record.clone(),
@@ -1104,11 +1104,9 @@ fn capture_artifact_with(
 }
 
 fn generated_output(path: &Utf8Path, output: &Utf8Path, roots: &[Utf8PathBuf]) -> bool {
-    let Some(workspace) = output.parent() else {
-        return
-    // #[gamma::skip(literal.bool_flip, reason = "generated_output's workspace=output.parent() else-return false is called only with output=built.work.root.join(\"target\") or that same output passed by tree_paths. A path ending in appended target always has Some parent, including relative/empty roots. This false->true return lies in an unreachable branch for every production caller.", tag = "equivalent")]
-    false;
-    };
+    let workspace = output
+        .parent()
+        .expect("the captured output path is constructed by appending target to the workspace root");
     path.ancestors()
         .take_while(|ancestor| ancestor.starts_with(workspace))
         .filter(|ancestor| ancestor.file_name() == Some("target"))
@@ -2539,10 +2537,7 @@ mod tests {
     fn start_rejects_non_utf8_runtime_artifacts_after_serializing_the_native_environment() {
         let (_directory, state, mut built) = prepared_start();
         built.work.set_test_environment("subject", "OUT_DIR", native_non_utf8_name());
-        built
-            .work
-            .testing_snapshot()
-            .expect("OsString values serialize losslessly before testing_paths validates UTF-8");
+        let _snapshot = built.work.testing_snapshot();
         let Err(failure) = TestingState::start(&state.plan, &built, Killers::default(), state.settings, &state.record, (&[], &[])) else {
             panic!("an unrepresentable runtime artifact must stop campaign preparation")
         };

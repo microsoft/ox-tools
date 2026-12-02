@@ -3505,6 +3505,39 @@ mod final_survivor_tests {
     }
 
     #[test]
+    fn a_memory_ceiling_takes_precedence_over_stall_and_timeout_without_a_named_failure() {
+        let progress = Mutex::new(Progress::new(Watch::Nextest));
+        for stalled in [false, true] {
+            let (verdict, usage, evidence) = settle_budget_with(true, &progress, stalled, false, || {
+                (
+                    MemoryUsage {
+                        peak: Some(2048),
+                        ..MemoryUsage::default()
+                    },
+                    Some(1024),
+                    Collected {
+                        text: Vec::new(),
+                        authoritative: Vec::new(),
+                        stdout_tail: Vec::new(),
+                        stderr_tail: Vec::new(),
+                        tail_truncated: false,
+                        whole: true,
+                    },
+                )
+            });
+            assert_eq!(
+                verdict,
+                Verdict::MemoryLimit {
+                    peak: Some(2048),
+                    limit: 1024
+                }
+            );
+            assert_eq!(usage.peak, Some(2048));
+            assert!(evidence.is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "subprocess fixture launched by the real-pipe reader regression"]
     fn reader_contract_helper() {
         assert_eq!(std::env::var("CARGO_GAMMA_READER_CONTRACT_HELPER").unwrap(), "1");

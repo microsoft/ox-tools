@@ -59,7 +59,10 @@ pub(super) fn of(metadata: &Metadata) -> Vec<Dependency> {
             }
             for target in &owner.targets {
                 for (alias, package) in &aliases {
-                    if let Some(Some(template)) = templates.get(&package.id) {
+                    if let Some(template) = templates
+                        .get(&package.id)
+                        .expect("every alias package was inserted before visiting targets")
+                    {
                         dependencies.push(template.materialize(target.src_path.as_str(), alias));
                     }
                 }
