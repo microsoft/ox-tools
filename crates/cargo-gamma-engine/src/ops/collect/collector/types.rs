@@ -328,6 +328,13 @@ impl Types<'_> {
             .is_some_and(|(source, inline, path)| self.defaults.source_is_enum(source, inline, &path))
     }
 
+    pub(super) fn source_enum_constructor(&self, ty: &Type) -> bool {
+        self.source_path(ty).is_some_and(|(source, inline, path)| {
+            path.split_last()
+                .is_some_and(|(variant, owner)| self.defaults.source_enum_constructor(source, inline, owner, variant))
+        })
+    }
+
     pub(super) fn source_same_type(&self, left: &Path, right: &Path) -> bool {
         let as_type = |path: &Path| {
             Type::Path(syn::TypePath {

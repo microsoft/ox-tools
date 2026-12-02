@@ -54,6 +54,11 @@ pub(super) struct Calls {
 }
 
 impl Calls {
+    pub(super) fn value_item(&self, name: &str, scope: &ScopePath) -> bool {
+        self.value_type(name, scope, None)
+            .is_some_and(|(_, origin)| self.free.contains_key(&(origin.clone(), name.to_owned())))
+    }
+
     /// Finds a value item before an enclosing binding; an unavailable type still shadows outer names.
     pub(super) fn value_type(
         &self,
@@ -395,6 +400,13 @@ impl Calls {
     pub(super) fn is_enum(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
         self.nominal_path(path, scope, imports)
             .is_some_and(|path| self.enums.contains(&path))
+    }
+
+    pub(super) fn enum_constructor(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
+        self.source_path(path, scope, imports).is_some_and(|path| {
+            path.split_last()
+                .is_some_and(|(variant, owner)| self.declarations.identities.enum_constructor(owner, variant))
+        })
     }
 
     pub(super) fn structure(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {

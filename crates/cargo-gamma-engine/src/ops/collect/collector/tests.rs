@@ -1763,7 +1763,7 @@ fn default_recursion_filter_does_not_remove_nonrecursive_value_families() {
                 .iter()
                 .map(|candidate| candidate.replacement.as_str())
                 .collect();
-            assert_eq!(replacements, ["String::new()", "\"xyzzy\".to_owned()"]);
+            assert_eq!(replacements, ["String::new()", "String::from(\"xyzzy\")"]);
             assert!(
                 collector
                     .candidates
@@ -6093,7 +6093,10 @@ fn every_return_type_is_served_the_values_that_belong_to_it() {
         ("&mut str", &[]),
         (
             "String",
-            &["fn_value.empty_string=String::new()", "fn_value.xyzzy_string=\"xyzzy\".to_owned()"],
+            &[
+                "fn_value.empty_string=String::new()",
+                "fn_value.xyzzy_string=String::from(\"xyzzy\")",
+            ],
         ),
         (
             "NonZeroU32",
