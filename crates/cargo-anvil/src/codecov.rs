@@ -280,14 +280,14 @@ fn set_scalar_field_from_fields(
     let trailing = match &value.kind {
         Kind::Sequence | Kind::Mapping => {
             let suffix = &text[value.content_end()..value.end];
-            if text[value.offset..].starts_with(['{', '[']) {
-                // Flow delimiters are syntax of the replaced collection, not
-                // whitespace belonging to the surrounding block mapping.
-                let content_and_delimiters = suffix.trim_end_matches(char::is_whitespace);
-                &suffix[content_and_delimiters.len()..]
-            } else {
-                suffix
-            }
+            // Collection delimiters belong to the value, while only trailing
+            // whitespace belongs to the surrounding mapping.
+            let trailing_start = suffix
+                .char_indices()
+                .rev()
+                .find(|(_, character)| !character.is_whitespace())
+                .map_or(0, |(index, character)| index + character.len_utf8());
+            &suffix[trailing_start..]
         }
         _ => "",
     };
@@ -837,23 +837,13 @@ mod tests {
 
     #[test]
     fn replaces_nested_flow_collection_without_retaining_delimiters() {
-        let source = concat!(
-            "comment: false\n",
-            "coverage:\n",
-            "  status:\n",
-            "    project: {default: {target: 98.7}}\n",
-            "    patch: true\n",
-        );
-        let expected = concat!(
-            "comment: false\n",
-            "coverage:\n",
-            "  status:\n",
-            "    project: false\n",
-            "    patch: false\n",
-        );
+        for (collection, expected_collection) in [("{default: {target: 98.7}}", "false"), ("[{target: 98.7}]", "false")] {
+            let source = format!("comment: false\ncoverage:\n  status:\n    project: {collection}\n    patch: true\n");
+            let expected = format!("comment: false\ncoverage:\n  status:\n    project: {expected_collection}\n    patch: false\n");
 
-        assert_eq!(update(source, 3).unwrap().unwrap(), expected);
-        assert_eq!(update(expected, 3).unwrap(), None);
+            assert_eq!(update(&source, 3).unwrap().unwrap(), expected);
+            assert_eq!(update(&expected, 3).unwrap(), None);
+        }
     }
 
     #[test]
