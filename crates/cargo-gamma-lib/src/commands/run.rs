@@ -5929,6 +5929,57 @@ mod tests {
         assert!(host.err().contains("is below the required 50.0%"), "{}", host.err());
     }
 
+    #[test]
+    fn a_policy_excluded_diff_retains_discovered_suppressions_under_strict_gates() {
+        let dir = workdir("run-excluded-diff-");
+        let root = subject_root(&dir);
+        fs::write(
+            root.join("src/lib.rs"),
+            "// #[gamma::skip(relational)]\n\
+             pub fn less(a: i32, b: i32) -> bool { a < b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("change.patch"),
+            "diff --git a/src/lib.rs b/src/lib.rs\n\
+             --- a/src/lib.rs\n\
+             +++ b/src/lib.rs\n\
+             @@ -0,0 +1,2 @@\n\
+             +// #[gamma::skip(relational)]\n\
+             +pub fn less(a: i32, b: i32) -> bool { a < b }\n",
+        )
+        .unwrap();
+        let summary_path = root.join("summary.md");
+        let args = RunArgs {
+            select: crate::commands::SelectArgs {
+                in_diff: Some(root.join("change.patch")),
+                dir: root,
+                mutators: Some("relational.lt_to_le".to_owned()),
+                ..crate::commands::SelectArgs::default()
+            },
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            annotations: crate::ci::Annotations::Github,
+            ..Default::default()
+        };
+        let mut host = Sink::default().with_env("GITHUB_STEP_SUMMARY", summary_path.as_str());
+
+        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).unwrap();
+
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(
+            host.err().contains(
+                "no eligible mutants remain in the diff after source and configuration exclusions; mutation gates are not applicable"
+            ),
+            "{}",
+            host.err()
+        );
+        assert_eq!(
+            fs::read_to_string(summary_path).unwrap(),
+            "## Mutation testing\n\n**Not applicable**: no eligible mutants remain after source and configuration exclusions.\n\n| Outcome | Count |\n|---|---:|\n| Suppressed | 1 |\n"
+        );
+    }
+
     /// A diff written with `diff.mnemonicPrefix` names its paths `i/` and `w/` rather than `a/` and
     /// `b/`. Every mutant in the change is still a mutant, so the gate still has a population to
     /// judge and still fails on a survivor — where before the paths resolved to nothing, the run
