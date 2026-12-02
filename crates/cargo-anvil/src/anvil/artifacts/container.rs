@@ -322,6 +322,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cargo_binstall_bootstrap_retries_all_curl_failures() {
+        let download = DOCKERFILE_TOOLS
+            .split_once("RUN curl --retry 10 --retry-all-errors --retry-max-time 300")
+            .expect("cargo-binstall must use a bounded all-error retry policy")
+            .1
+            .split_once("    && echo \"${CARGO_BINSTALL_SHA256}")
+            .expect("cargo-binstall download must precede checksum verification")
+            .0;
+        assert!(download.contains("cargo-binstall-x86_64-unknown-linux-musl.tgz"));
+    }
+
     #[cfg_attr(
         miri,
         ignore = "native/cargo-careful retain generated-recipe text contracts; artifact construction and rendering remain interpreted"

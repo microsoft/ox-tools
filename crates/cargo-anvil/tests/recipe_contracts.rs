@@ -102,7 +102,7 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(!generated.groups.lines().any(|line| line.starts_with("_anvil-unscoped ")));
     assert!(!generated.helpers.lines().any(|line| line.starts_with("anvil-impact:")));
     assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-readme ")));
-    assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-unscoped ")));
+    assert!(generated.helpers.contains("[env(\"ANVIL_IMPACT\", \"off\")]\n_anvil-unscoped "));
     assert!(!generated.checks.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("cargo_delta_version"));
@@ -466,9 +466,11 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(ignore.contains(&format!("!.anvil/{path}")));
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
-    assert!(dockerfile.contains("import '.anvil/anvil.just'"));
+    assert!(dockerfile.contains(r#"printf "set unstable\nimport '.anvil/anvil.just'\n" > Justfile"#));
     assert!(dockerfile.contains("ARG ANVIL_ROOT_MSRV"));
     assert!(dockerfile.contains("setup_toolchain=stable"));
+    assert!(dockerfile.contains("unset RUSTUP_TOOLCHAIN"));
+    assert!(dockerfile.contains("rustup toolchain install \\\n"));
     assert!(dockerfile.contains("RUSTUP_TOOLCHAIN=\"${setup_toolchain}\" just anvil-setup"));
 }
 

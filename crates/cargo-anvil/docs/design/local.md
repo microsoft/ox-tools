@@ -40,6 +40,9 @@ before invoking them.
 
 Generated recipe files are tool-owned. The top-level `Justfile` and container
 `Dockerfile` have managed regions, leaving room for repository-specific content.
+Anvil enables `set unstable` when it creates a `Justfile`. In an existing
+`Justfile`, add `set unstable` outside the managed imports if the repository
+does not already enable unstable Just features; the setup recipes use `set lists`.
 See [containers.md](./containers.md) for container configuration.
 
 ## 2. Recipe layers

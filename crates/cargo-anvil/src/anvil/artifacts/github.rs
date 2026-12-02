@@ -201,6 +201,46 @@ mod tests {
         assert!(SETUP_ACTION.contains("run: rustup toolchain install --profile minimal"));
     }
 
+    #[test]
+    fn setup_retries_cargo_binstall_and_propagates_retry_exhaustion() {
+        let action = "uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f";
+        assert_eq!(SETUP_ACTION.matches(action).count(), 3);
+
+        let attempt_1 = SETUP_ACTION
+            .split_once("    - name: Install cargo-binstall (attempt 1 of 3)\n")
+            .expect("setup must start a bounded cargo-binstall retry sequence")
+            .1
+            .split_once("    - name: Wait before cargo-binstall retry 1\n")
+            .expect("setup must delay before the first retry")
+            .0;
+        assert!(attempt_1.contains("      id: cargo_binstall_attempt_1\n"));
+        assert!(attempt_1.contains("      continue-on-error: true\n"));
+        assert!(attempt_1.contains(action));
+
+        let attempt_2 = SETUP_ACTION
+            .split_once("    - name: Install cargo-binstall (attempt 2 of 3)\n")
+            .expect("setup must retry cargo-binstall")
+            .1
+            .split_once("    - name: Wait before cargo-binstall retry 2\n")
+            .expect("setup must delay before the final retry")
+            .0;
+        assert!(attempt_2.contains("      id: cargo_binstall_attempt_2\n"));
+        assert!(attempt_2.contains("      if: steps.cargo_binstall_attempt_1.outcome == 'failure'\n"));
+        assert!(attempt_2.contains("      continue-on-error: true\n"));
+        assert!(attempt_2.contains(action));
+
+        let attempt_3 = SETUP_ACTION
+            .split_once("    - name: Install cargo-binstall (attempt 3 of 3)\n")
+            .expect("setup must make a final cargo-binstall attempt")
+            .1
+            .split_once("    # Setup inventory")
+            .expect("cargo-binstall bootstrap must precede Cargo-backed setup")
+            .0;
+        assert!(attempt_3.contains("      if: steps.cargo_binstall_attempt_2.outcome == 'failure'\n"));
+        assert!(!attempt_3.contains("continue-on-error"));
+        assert!(attempt_3.contains(action));
+    }
+
     fn run_group_step_for_group(group: &str, fake_output: &str, fake_status: i32) -> (ExitStatus, String) {
         let temp = tempdir().expect("the test must be able to create a temporary action workspace");
         let output_path = temp.path().join("github-output");
