@@ -65,7 +65,9 @@ use crate::cgroup::Cgroup;
 #[cfg(not(loom))]
 const SLOTS: usize = 1024;
 #[cfg(loom)]
-const SLOTS: usize = 2;
+// Every model registers at most one group and one cgroup. Extra empty slots
+// add sweep interleavings without adding another watched identity.
+const SLOTS: usize = 1;
 
 /// How many children this module can watch at once.
 ///
@@ -1617,42 +1619,51 @@ mod tests {
 }
 
 #[cfg(loom)]
-mod loom_models {
-    use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use loom::sync::{Arc, Mutex};
+pub(crate) mod loom_models {
+    use core::cell::Cell;
+    use std::sync::Arc;
+
+    use loom::sync::atomic::{AtomicBool, Ordering};
 
     use super::Registry;
 
     /// An arbitrary positive process-group identifier, distinct from the registry's empty marker.
     const PROCESS_GROUP: i32 = 41;
 
-    pub(super) fn extracted_kills_finish_before_release_reap_and_reuse() {
+    pub fn extracted_kills_finish_before_release_reap_and_reuse() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let slot = registry.claim(PROCESS_GROUP, &|_| {}).expect("free slot");
+            let slot = registry
+                .claim(PROCESS_GROUP, &|group| panic!("unexpected kill of {group}"))
+                .expect("a fresh registry has a free process-group slot");
+            assert_eq!(slot, 0);
             let reused = Arc::new(AtomicBool::new(false));
             let sweeping = {
                 let registry = Arc::clone(&registry);
                 let reused = Arc::clone(&reused);
                 loom::thread::spawn(move || {
-                    let _fatal = registry.interrupt(libc::SIGINT, &|group| {
+                    let fatal = registry.interrupt(libc::SIGINT, &|group| {
                         assert_eq!(group, PROCESS_GROUP);
                         loom::thread::yield_now();
                         assert!(!reused.load(Ordering::SeqCst), "kill used an identity after release/reap/reuse");
                     });
+                    assert_eq!(fatal, Some(libc::SIGINT));
                 })
             };
             registry.release(slot, PROCESS_GROUP);
             reused.store(true, Ordering::SeqCst);
-            sweeping.join().expect("sweep thread");
+            sweeping.join().expect("a sweep worker panic indicates a violated model invariant");
         });
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn extracted_cgroup_writes_finish_before_descriptor_close_and_reuse() {
+    pub fn extracted_cgroup_writes_finish_before_descriptor_close_and_reuse() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let slot = registry.claim_cgroup(17, &|_| {}).expect("free descriptor slot");
+            let slot = registry
+                .claim_cgroup(17, &|descriptor| panic!("unexpected kill descriptor {descriptor}"))
+                .expect("a fresh registry has a free cgroup slot");
+            assert_eq!(slot, 0);
             // SeqCst orders only this model witness's observations. It neither publishes nor
             // protects descriptor state: registry release/quiescence must prevent late writes.
             let closed = Arc::new(AtomicBool::new(false));
@@ -1660,99 +1671,109 @@ mod loom_models {
                 let registry = Arc::clone(&registry);
                 let closed = Arc::clone(&closed);
                 loom::thread::spawn(move || {
-                    let _fatal = registry.interrupt_with(libc::SIGINT, &|_| {}, &|descriptor| {
+                    let fatal = registry.interrupt_with(libc::SIGINT, &|group| panic!("unexpected kill of {group}"), &|descriptor| {
                         assert_eq!(descriptor, 17);
                         loom::thread::yield_now();
                         assert!(!closed.load(Ordering::SeqCst), "signal wrote through a closed or reused descriptor");
                     });
+                    assert_eq!(fatal, Some(libc::SIGINT));
                 })
             };
             registry.release_cgroup(slot, 17);
             closed.store(true, Ordering::SeqCst);
-            sweeping.join().expect("signal sweep thread");
+            sweeping.join().expect("a sweep worker panic indicates a violated model invariant");
         });
     }
 
-    pub(super) fn only_the_final_cleanup_owner_can_take_fatal_responsibility() {
+    pub fn only_the_final_cleanup_owner_can_take_fatal_responsibility() {
+        fn cleanup(registry: &Registry, groups_done: &AtomicBool, cgroups_done: &AtomicBool, closing: bool) -> Option<i32> {
+            let kill = |group| {
+                assert_eq!(group, PROCESS_GROUP);
+                loom::thread::yield_now();
+                groups_done.store(true, Ordering::SeqCst);
+            };
+            let kill_cgroup = |descriptor| {
+                assert_eq!(descriptor, 17);
+                loom::thread::yield_now();
+                cgroups_done.store(true, Ordering::SeqCst);
+            };
+            let fatal = if closing {
+                registry.close_with(&kill, &kill_cgroup)
+            } else {
+                registry.interrupt_with(libc::SIGINT, &kill, &kill_cgroup)
+            };
+            assert_eq!(
+                fatal.filter(|_| !groups_done.load(Ordering::SeqCst) || !cgroups_done.load(Ordering::SeqCst)),
+                None,
+                "fatal responsibility preceded completion of group and cgroup cleanup"
+            );
+            fatal
+        }
+
         for final_close in [false, true] {
             loom::model(move || {
                 let registry = Arc::new(Registry::new());
-                let _slot = registry.claim(PROCESS_GROUP, &|_| {}).expect("free slot");
+                let slot = registry
+                    .claim(PROCESS_GROUP, &|group| panic!("unexpected kill of {group}"))
+                    .expect("a fresh registry has a free process-group slot");
+                assert_eq!(slot, 0);
                 registry.cgroups[0].store(18, Ordering::SeqCst);
                 if final_close {
                     registry.open();
                 }
                 let groups_done = Arc::new(AtomicBool::new(false));
                 let cgroups_done = Arc::new(AtomicBool::new(false));
-                let fatalities = Arc::new(AtomicUsize::new(0));
-                let mut threads = Vec::new();
-                for closing in [false, final_close] {
+                let sweeping = {
                     let registry = Arc::clone(&registry);
                     let groups_done = Arc::clone(&groups_done);
                     let cgroups_done = Arc::clone(&cgroups_done);
-                    let fatalities = Arc::clone(&fatalities);
-                    threads.push(loom::thread::spawn(move || {
-                        let kill = |group| {
-                            assert_eq!(group, PROCESS_GROUP);
-                            loom::thread::yield_now();
-                            groups_done.store(true, Ordering::SeqCst);
-                        };
-                        let kill_cgroup = |descriptor| {
-                            assert_eq!(descriptor, 17);
-                            loom::thread::yield_now();
-                            cgroups_done.store(true, Ordering::SeqCst);
-                        };
-                        let fatal = if closing {
-                            registry.close_with(&kill, &kill_cgroup)
-                        } else {
-                            registry.interrupt_with(libc::SIGINT, &kill, &kill_cgroup)
-                        };
-                        if fatal.is_some() {
-                            assert!(groups_done.load(Ordering::SeqCst), "fatal before the extracted group kill");
-                            assert!(cgroups_done.load(Ordering::SeqCst), "fatal before the extracted cgroup kill");
-                            let _previous = fatalities.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }));
+                    loom::thread::spawn(move || cleanup(&registry, &groups_done, &cgroups_done, false))
+                };
+                let main_fatal = cleanup(&registry, &groups_done, &cgroups_done, final_close);
+                let worker_fatal = sweeping
+                    .join()
+                    .expect("a cleanup worker panic indicates a violated model invariant");
+                let mut fatalities = 0;
+                for signal in [main_fatal, worker_fatal].into_iter().flatten() {
+                    assert_eq!(signal, libc::SIGINT);
+                    fatalities += 1;
                 }
-                for thread in threads {
-                    thread.join().expect("cleanup owner");
+                assert!(fatalities >= 1, "fatal responsibility was lost");
+                if final_close {
+                    assert_eq!(fatalities, 1, "only the final owner may accept deferred fatal responsibility");
                 }
-                assert!(fatalities.load(Ordering::SeqCst) >= 1, "fatal responsibility was lost");
             });
         }
     }
 
-    pub(super) fn claim_versus_sweep_never_orphans_the_claimed_group() {
+    pub fn claim_versus_sweep_never_orphans_the_claimed_group() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let killed = Arc::new(Mutex::new(Vec::new()));
 
             let claiming = {
                 let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
                 loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
+                    let killed = Cell::new(false);
+                    let kill = |group| {
+                        assert_eq!(group, PROCESS_GROUP);
+                        killed.set(true);
+                    };
 
-                    assert!(registry.claim(PROCESS_GROUP, &kill).is_some());
+                    assert_eq!(registry.claim(PROCESS_GROUP, &kill), Some(0));
+                    killed.get()
                 })
             };
-            let sweeping = {
-                let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
-                loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
-
-                    assert_eq!(registry.interrupt(libc::SIGINT, &kill), Some(libc::SIGINT));
-                })
+            let killed_on_sweep = Cell::new(false);
+            let kill = |group| {
+                assert_eq!(group, PROCESS_GROUP);
+                killed_on_sweep.set(true);
             };
+            assert_eq!(registry.interrupt(libc::SIGINT, &kill), Some(libc::SIGINT));
 
-            claiming.join().expect("claim thread");
-            sweeping.join().expect("sweep thread");
+            let killed_on_claim = claiming.join().expect("a claim worker panic indicates a violated model invariant");
 
             assert!(
-                killed.lock().expect("kill recorder").contains(&PROCESS_GROUP),
+                killed_on_claim || killed_on_sweep.get(),
                 "the claimed group escaped both sides of the protocol"
             );
         });
@@ -1768,52 +1789,47 @@ mod loom_models {
     ///
     /// Fails as soon as either side's sequentially consistent operation or fence is weakened,
     /// because Dekker's argument is the only thing holding the two reads together.
-    pub(super) fn a_spawn_window_never_leaves_an_unwatched_child() {
+    pub fn a_spawn_window_never_leaves_an_unwatched_child() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let killed = Arc::new(Mutex::new(Vec::new()));
 
-            let spawning = {
-                let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
-                loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
-
-                    registry.open();
-
-                    // Interruption-driven termination may occur at the next instruction, so no
-                    // child may be created after the signal is observed.
-                    let created = if registry.signal() == super::CALM {
-                        assert!(registry.claim(PROCESS_GROUP, &kill).is_some(), "a registry of free slots");
-
-                        true
-                    } else {
-                        false
-                    };
-
-                    let _death = registry.close(&kill);
-
-                    created
-                })
-            };
             let handling = {
                 let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
                 loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
+                    let killed = Cell::new(false);
+                    let kill = |group| {
+                        assert_eq!(group, PROCESS_GROUP);
+                        killed.set(true);
+                    };
 
-                    let _death = registry.interrupt(libc::SIGINT, &kill);
+                    (registry.interrupt(libc::SIGINT, &kill), killed.get())
                 })
             };
 
-            let created = spawning.join().expect("spawn thread");
-
-            handling.join().expect("handler thread");
+            let killed_on_spawn = Cell::new(false);
+            let kill = |group| {
+                assert_eq!(group, PROCESS_GROUP);
+                killed_on_spawn.set(true);
+            };
+            registry.open();
+            let created = registry.signal() == super::CALM;
+            if created {
+                assert_eq!(registry.claim(PROCESS_GROUP, &kill), Some(0));
+            }
+            let spawn_fatal = registry.close(&kill);
+            let (handler_fatal, killed_on_interrupt) = handling
+                .join()
+                .expect("a handler worker panic indicates a violated model invariant");
+            assert!(
+                matches!(
+                    (spawn_fatal, handler_fatal),
+                    (Some(libc::SIGINT), None | Some(libc::SIGINT)) | (None, Some(libc::SIGINT))
+                ),
+                "the signal must retain a re-raise owner"
+            );
 
             assert!(
-                !created || killed.lock().expect("kill recorder").contains(&PROCESS_GROUP),
+                !created || killed_on_spawn.get() || killed_on_interrupt,
                 "a child created during an interrupt was left running by both sides"
             );
         });
@@ -1824,64 +1840,36 @@ mod loom_models {
     /// The other half of the same protocol, and the one a missing kill would not reveal. A handler
     /// that finds a window open defers re-raising the signal to the last spawner leaving the
     /// window. The model records that responsibility rather than process termination itself.
-    pub(super) fn a_terminal_signal_always_has_a_reraise_owner() {
+    pub fn a_terminal_signal_always_has_a_reraise_owner() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let killed = Arc::new(Mutex::new(Vec::new()));
-            let reraises = Arc::new(Mutex::new(0_usize));
 
-            let spawning = {
-                let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-                let reraises = Arc::clone(&reraises);
-
-                loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
-
-                    registry.open();
-
-                    if registry.signal() == super::CALM {
-                        let _slot = registry.claim(PROCESS_GROUP, &kill);
-                    }
-
-                    // A window that was open when the handler ran owns the deferred re-raise.
-                    if registry.close(&kill).is_some() {
-                        *reraises.lock().expect("re-raise recorder") += 1;
-                    }
-                })
-            };
             let handling = {
                 let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-                let reraises = Arc::clone(&reraises);
-
                 loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
+                    let kill = |group| assert_eq!(group, PROCESS_GROUP);
 
-                    if registry.interrupt(libc::SIGINT, &kill).is_some() {
-                        *reraises.lock().expect("re-raise recorder") += 1;
-                    }
+                    registry.interrupt(libc::SIGINT, &kill)
                 })
             };
 
-            spawning.join().expect("spawn thread");
-            handling.join().expect("handler thread");
+            let kill = |group| assert_eq!(group, PROCESS_GROUP);
+            registry.open();
+            if registry.signal() == super::CALM {
+                assert_eq!(registry.claim(PROCESS_GROUP, &kill), Some(0));
+            }
+            let spawn_fatal = registry.close(&kill);
+            let handler_fatal = handling
+                .join()
+                .expect("a handler worker panic indicates a violated model invariant");
 
             assert!(
-                *reraises.lock().expect("re-raise recorder") >= 1,
+                matches!(
+                    (spawn_fatal, handler_fatal),
+                    (Some(libc::SIGINT), None | Some(libc::SIGINT)) | (None, Some(libc::SIGINT))
+                ),
                 "neither side accepted responsibility for re-raising the terminal signal"
             );
         });
     }
-}
-
-#[cfg(loom)]
-pub(crate) fn run_loom_models() {
-    loom_models::extracted_kills_finish_before_release_reap_and_reuse();
-    #[cfg(target_os = "linux")]
-    loom_models::extracted_cgroup_writes_finish_before_descriptor_close_and_reuse();
-    loom_models::only_the_final_cleanup_owner_can_take_fatal_responsibility();
-    loom_models::claim_versus_sweep_never_orphans_the_claimed_group();
-    loom_models::a_spawn_window_never_leaves_an_unwatched_child();
-    loom_models::a_terminal_signal_always_has_a_reraise_owner();
 }
