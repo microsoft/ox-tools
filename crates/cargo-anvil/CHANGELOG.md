@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.29.7] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: repair container bootstrap and preserve unscoped impact
+  - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
 ## [0.29.6] - 2026-12-02
 
 - 🐛 Bug Fixes

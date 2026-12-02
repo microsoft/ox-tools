@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.29.6"
-catalog_checksum = "sha256:e01fb9050a80ee676ea27d8efe6dea03b905789d196763b75875a7a47d0e994f"
+tool_version = "0.29.7"
+catalog_checksum = "sha256:0dd6b8428a77330389fd408990e4708d1ac91d63daee2aa6c9e664ff10fcf3a8"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -33,7 +33,7 @@ checksum = "sha256:05d7a547884d54ab18a0875b4f7b02b68037cb7ebaecccc33e6175ca6225b
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
-checksum = "sha256:6dee48d8a12de0508d0d9e58fc043a0889c5db6e4d39fe411145a8eb1605af5c"
+checksum = "sha256:b96d68c30cd962a21eeecf0996fd9f646e3cce63d04ff57f38e7d3c35ccd28f3"
 
 [[file]]
 path = ".anvil/github/actions/setup/just-problem-matcher.json"
@@ -45,7 +45,7 @@ checksum = "sha256:ae4cb05020de930c251ace4f701e955700343a24f001c35b2a7a6acea8dc1
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:aefaa5461d50a92e323684ce31b8835b7f25c1ee6311a7f505843176dbc139a9"
+checksum = "sha256:62c4541d5f8ae4dcf3039ebfea72adba0b917832989d28cb3350707b1964e3e1"
 
 [[file]]
 path = ".anvil/setup.just"
@@ -101,12 +101,12 @@ checksum = "sha256:7b409a9b560c214e10b50f74330fb6f8c0c12c3d83494e0dcf016f2411b50
 [[region]]
 host = ".anvil/container/Dockerfile"
 id = "anvil-container-setup"
-checksum = "sha256:ac0819ec6199ca5de958ff28da9992aa8a2a35aad60ed0cf0e38d6dbc7e17958"
+checksum = "sha256:185a5be46cb7fab9af9694669d893e45e917c6d191a63ecb06ca3bb69bd6d8b5"
 
 [[region]]
 host = ".anvil/container/Dockerfile"
 id = "anvil-container-tools"
-checksum = "sha256:b51f673590a18b8dc012c66592e76b486460131ece12609e9f7a5b59941a5c9c"
+checksum = "sha256:ed365b30a5dc791d661da9bcebb90fdb509c7b49a34bc0e13197392686def59f"
 
 [[region]]
 host = ".delta.toml"
