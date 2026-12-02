@@ -627,8 +627,13 @@
 //! Only a failing assertion increases the numerator. Timeout, out-of-memory, survivor, and
 //! uncovered verdicts increase only the denominator. An excluded verdict changes neither. If
 //! there are no scored mutants at all, the displayed ratio is 100%, but `--min-score` treats a
-//! nonempty population of only excluded outcomes as ungraded. A run that selects no mutants is a
+//! nonempty population of only excluded outcomes as ungraded, except for the diff case below.
+//! A run that selects no mutants is a
 //! successful no-op, even with score and flaky gates, whether it is full or uses `--in-diff`.
+//! A nonempty `--in-diff` population also succeeds when every mutation has an explicit source or
+//! configuration suppression and none has a source expectation.
+//! Its summary says that gates are not applicable and retains the suppression count instead of
+//! claiming a passing score. Full campaigns with only excluded outcomes still fail the applicable gates.
 //! `--max-flaky` separately gates recorded flaky outcomes. Ordinary test failures are not rerun
 //! without the mutant, so this gate does not detect intermittent assertion failures after baseline.
 //!
