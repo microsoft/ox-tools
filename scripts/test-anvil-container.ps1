@@ -1440,7 +1440,8 @@ function Anvil-PrepareEnv {
         @{ ANVIL_IMPACT = 'off'; BASE_REF = 'refs/heads/anvil-missing-baseline' }
     $checkOutput = $workspaceCheck.StdOut + $workspaceCheck.StdErr
     Assert-That 'full-workspace checks compile both current workspace members' `
-        ($checkOutput.Contains('Checking anvil-e2e v0.1.0') -and $checkOutput.Contains('Checking probe-macro v0.1.0')) `
+        ($checkOutput -match '(?m)^\s*(Checking|Compiling) anvil-e2e v0\.1\.0 ' -and
+         $checkOutput -match '(?m)^\s*(Checking|Compiling) probe-macro v0\.1\.0 ') `
         $checkOutput
 
     Write-Section '11b. Parent-aliased workspace toolchains cannot select preparation tools'
