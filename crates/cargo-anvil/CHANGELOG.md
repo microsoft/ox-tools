@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.29.5] - 2026-12-01
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis
+  - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
+
 ## [0.29.4] - 2026-11-30
 
 - 🐛 Bug Fixes

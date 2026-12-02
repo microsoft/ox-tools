@@ -48,7 +48,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 
 | Check | Contract |
 |-------|----------|
-| `fmt` | Runs pinned-nightly `cargo fmt --all` once, regardless of impact. Cargo includes workspace packages and local path dependencies. Local `--fix` applies the same scope. |
+| `fmt` | Runs pinned-nightly `cargo fmt` per explicitly selected workspace package through cargo-each, including root packages, regardless of impact. Non-member path dependencies are excluded. Local `--fix` applies the same scope. |
 | `clippy` | Checks selected packages with all targets and features, locked dependencies, and warnings as errors. |
 | `cargo-sort` | Checks dependency ordering and manifest formatting, preserving blank-line-separated dependency groups. |
 | `license-headers` | Checks workspace license headers with cargo-heather. |
@@ -285,11 +285,13 @@ Cargo-delta selects packages from the committed diff against the base.
 | required | doc-build, unused-deps (package analysis), udeps, cargo-hack | Include affected packages and their workspace dependencies. |
 | unscoped | fmt, cargo-sort, license-headers, readme-check, spellcheck, pr-title, deny, audit, unused-deps (workspace dependency inheritance analysis), aprz, mutants-full | Run regardless of impact. |
 
-Formatting runs directly without cargo-each or cargo-delta, including during
-setup and prerequisite validation. Manifest sorting and license-header checks
-also run over their full workspace/input domain without impact analysis; they
-retain cargo-each for workspace toolchain selection. README templates and
-spelling dictionaries can be repository-level inputs, so their checks are unscoped.
+Formatting uses cargo-each to keep each rustfmt invocation within Windows
+command-line size limits. It requires cargo-each during setup and prerequisite
+validation, but does not require cargo-delta or impact analysis. Manifest sorting
+and license-header checks also run over their full workspace/input domain without
+impact analysis; they retain cargo-each for workspace toolchain selection. README
+templates and spelling dictionaries can be repository-level inputs, so their
+checks are unscoped.
 Empty categories skip package-scoped work successfully. For `unused-deps`, an
 empty required package file skips package analysis but still runs the workspace
 dependency inheritance check. Invalid reports, unknown package names, and failed
