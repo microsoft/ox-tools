@@ -60,18 +60,29 @@ Teammates and CI do not need to install the generator.
 
 ### Running checks
 
-Use `just anvil-pr` for the complete pull-request checks, including tests,
-coverage, minimum-version checks, runtime analysis, and mutation testing.
-For a quick iteration, use `just anvil-pr-fast`; it runs only the fast checks.
+* `just anvil-pr-fast` checks formatting, Clippy lints, documentation,
+  dependency policy, and public API types. Use it for quick feedback.
+* `just anvil-pr` runs the full PR tier: the fast checks plus tests, coverage,
+  examples, minimum-Rust-version tests, runtime analysis, fuzzing, and mutation testing.
+* `just anvil-scheduled` checks the whole workspace, including feature
+  combinations, benchmark compilation, and a full mutation campaign.
+
 To reproduce a failure, rerun the `anvil-<check>` recipe named in the output.
 Use `just --list` to discover checks and `just --usage <recipe>` for options.
+
+### Configuring checks
+
+Configure the underlying tool rather than editing its generated recipe.
+For example, set formatting rules in `rustfmt.toml`, lint levels in
+`Cargo.toml`, and dependency license policy in `deny.toml`. Add project
+terms to `.spelling`, one per line. Keep repository settings outside
+Anvil-managed regions so updates preserve them.
 
 ### Updating an existing setup
 
 Install the newer `cargo-anvil` release, then run `cargo anvil --dry-run`
 to preview changes without writing. Run `cargo anvil` to apply them and
-review the diff. Keep repository policy in the underlying tool’s configuration,
-outside Anvil-managed regions.
+review the diff.
 
 If an update conflicts with edits to a file Anvil owns, it keeps your file
 and writes the new template alongside it as `<path>.anvil-proposed`.
