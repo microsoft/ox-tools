@@ -156,15 +156,12 @@ fn read_git_log(
         bail!("Invalid crate name: '{crate_name}'");
     }
 
-    let crate_path = Path::new("crates").join(crate_name);
-    if !is_dir(&crate_path) {
-        bail!("Crate directory not found: '{}'", crate_path.display());
+    let crate_path = format!("crates/{crate_name}");
+    if !is_dir(Path::new(&crate_path)) {
+        bail!("Crate directory not found: '{crate_path}'");
     }
 
-    let crate_path = crate_path
-        .to_str()
-        .ok_or_else(|| app_err!("Crate path must be valid UTF-8: '{}'", crate_path.display()))?;
-    let log = git(&["log", "--format=%B", "--encoding=UTF-8", "-z", range, "--", crate_path])?;
+    let log = git(&["log", "--format=%B", "--encoding=UTF-8", "-z", range, "--", &crate_path])?;
     Ok(log
         .split_terminator('\0')
         .map(str::trim)
@@ -278,6 +275,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_tags_without_a_crate_and_version_separator() {
+        let error = parse_tag("sample-1.0.0").expect_err("release tags need the -v separator");
+        assert_eq!(error.to_string(), "Tag 'sample-1.0.0' does not match <crate>-v<version>");
+    }
+
+    #[test]
+    fn rejects_tags_without_a_crate_name() {
+        let error = parse_tag("-v1.0.0").expect_err("release tags need a crate name");
+        assert_eq!(error.to_string(), "Tag '-v1.0.0' has an empty crate name");
+    }
+
+    #[test]
     fn selects_preceding_version_numerically_for_the_same_crate() -> Result<(), AppError> {
         let (_, version) = parse_tag("sample-v1.11.0")?;
         let tags = "sample-v1.9.9\nsample-v1.10.0\nsample-v1.11.0\nsample-v2.0.0\n\
@@ -320,13 +329,12 @@ mod tests {
     #[test]
     fn reads_normalized_full_commit_messages() -> Result<(), AppError> {
         let range = "sample-v1.0.0..sample-v1.1.0";
-        let crate_path = Path::new("crates").join("sample");
-        let path = crate_path.to_str().expect("the fixture path consists entirely of ASCII characters");
+        let path = "crates/sample";
         let commits = read_git_log(
             range,
             "sample",
             |path| {
-                assert_eq!(path, crate_path.as_path());
+                assert_eq!(path, Path::new("crates/sample"));
                 true
             },
             |args| {
@@ -347,14 +355,13 @@ mod tests {
     #[test]
     fn reads_empty_or_blank_history_as_no_commits() -> Result<(), AppError> {
         let tag = "sample-v1.0.0";
-        let crate_path = Path::new("crates").join("sample");
-        let path = crate_path.to_str().expect("the fixture path consists entirely of ASCII characters");
+        let path = "crates/sample";
         for log in ["", "\0 \n\t\0"] {
             let commits = read_git_log(
                 tag,
                 "sample",
                 |path| {
-                    assert_eq!(path, crate_path.as_path());
+                    assert_eq!(path, Path::new("crates/sample"));
                     true
                 },
                 |args| {
@@ -392,7 +399,7 @@ mod tests {
             "sample-v1.0.0",
             "sample",
             |path| {
-                assert_eq!(path, Path::new("crates").join("sample"));
+                assert_eq!(path, Path::new("crates/sample"));
                 directory_checked = true;
                 false
             },
@@ -403,7 +410,7 @@ mod tests {
         let message = error.to_string();
         assert_eq!(
             message.lines().next().expect("AppError should include an error message"),
-            format!("Crate directory not found: '{}'", Path::new("crates").join("sample").display())
+            "Crate directory not found: 'crates/sample'"
         );
     }
 
@@ -505,6 +512,31 @@ mod tests {
     }
 
     #[test]
+    fn includes_maintenance_and_performance_changes_in_release_notes() -> Result<(), AppError> {
+        let commits = [
+            "style: format examples",
+            "ci: cache build outputs",
+            "build: update linker flags",
+            "refactor: simplify tag handling",
+            "perf: reduce allocation",
+            "fix: handle an empty tag",
+            "breaking: drop legacy tags",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            format_release_notes(categorize_commits(&commits))?,
+            "- \u{26a0}\u{fe0f} Breaking\n\n  - drop legacy tags\n\n\
+             - \u{1f41b} Bug Fixes\n\n  - handle an empty tag\n\n\
+             - \u{26a1} Performance\n\n  - reduce allocation\n\n\
+             - \u{267b}\u{fe0f} Code Refactoring\n\n  - simplify tag handling\n\n\
+             - \u{1f3d7}\u{fe0f} Build System\n\n  - update linker flags\n\n\
+             - \u{1f504} Continuous Integration\n\n  - cache build outputs\n\n\
+             - \u{1f3a8} Styling\n\n  - format examples"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_empty_categories_during_formatting() {
         let no_category = BTreeMap::new();
         let error = format_release_notes(no_category).expect_err("formatting without any categories must fail");
@@ -535,8 +567,6 @@ mod tests {
             dry_run: false,
         };
         let mut called = false;
-        let crate_path = Path::new("crates").join("sample");
-        let path = crate_path.to_str().unwrap();
         let log_args = [
             "log",
             "--format=%B",
@@ -544,7 +574,7 @@ mod tests {
             "-z",
             "sample-v1.0.0..sample-v1.1.0",
             "--",
-            path,
+            "crates/sample",
         ];
         let mut git_calls = [
             (&["tag", "--list", "sample-v*"][..], "sample-v1.0.0\nsample-v1.1.0\n"),
@@ -554,7 +584,7 @@ mod tests {
         publish(
             &args,
             |path| {
-                assert_eq!(path, crate_path.as_path());
+                assert_eq!(path, Path::new("crates/sample"));
                 true
             },
             |args| {
