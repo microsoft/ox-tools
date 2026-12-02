@@ -437,11 +437,18 @@ fn workspace_manifest_resolved_with(
     mut is_file: impl FnMut(&Path) -> bool,
 ) -> Result<PathBuf> {
     let manifest = read_manifest(manifest_path)?;
+    let supplied = canonical_manifest(manifest_path, canonicalize(manifest_path))?;
     if matches!(detect::catalog(&manifest)?, Catalog::Workspace(_)) {
-        return Ok(manifest_path.to_path_buf());
+        // Use the same root for Cargo membership, relative catalog paths and
+        // edits. If the backing file isn't named Cargo.toml, only the link
+        // names a manifest Cargo can open.
+        return Ok(if supplied.ends_with("Cargo.toml") {
+            supplied
+        } else {
+            manifest_path.to_path_buf()
+        });
     }
 
-    let supplied = canonical_manifest(manifest_path, canonicalize(manifest_path))?;
     let package_dir = supplied
         .parent()
         .expect("a canonical manifest file path always has a parent directory");
@@ -1397,24 +1404,26 @@ mod source_campaign_tests {
     }
 
     #[test]
-    fn a_supplied_workspace_wins_over_an_enclosing_workspace() {
-        let inner = Path::new("outer/nested/Cargo.toml");
-        let mut reads = Vec::new();
-        let resolved = workspace_manifest_resolved_with(
-            inner,
-            |_| panic!("a supplied workspace must not enumerate an enclosing workspace"),
-            |_| panic!("a supplied workspace must resolve before canonicalization"),
-            |path| {
-                assert_eq!(path, inner, "an enclosing workspace must not be read");
-                reads.push(path.to_path_buf());
-                detect::parse_manifest("[workspace]\n", path)
-            },
-            |_| panic!("a supplied workspace must resolve before ancestor classification"),
-        )
-        .expect("the supplied workspace resolves directly");
-
-        assert_eq!(resolved, inner);
-        assert_eq!(reads, [inner]);
+    fn a_link_to_a_workspace_uses_the_manifest_that_cargo_can_open() {
+        let link = Path::new("outer/linked/Cargo.toml");
+        let root = Path::new("actual/workspace/Cargo.toml");
+        for (target, expected) in [(root, root), (Path::new("config/workspace.toml"), link)] {
+            let resolved = workspace_manifest_resolved_with(
+                link,
+                |_| panic!("a supplied workspace must not enumerate an enclosing workspace"),
+                |path| {
+                    assert_eq!(path, link);
+                    Ok(target.to_path_buf())
+                },
+                |path| {
+                    assert_eq!(path, link);
+                    detect::parse_manifest("[workspace]\n", path)
+                },
+                |_| panic!("a supplied workspace must not search its ancestors"),
+            )
+            .unwrap();
+            assert_eq!(resolved, expected);
+        }
     }
 
     #[test]
