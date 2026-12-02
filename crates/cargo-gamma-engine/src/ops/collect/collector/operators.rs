@@ -60,11 +60,13 @@ impl Collector<'_> {
         } else if output == right_kind {
             Some(right)
         } else {
-            match output {
-                Operand::Duration => Some(syn::parse_quote!(std::time::Duration)),
-                Operand::TimeDelta => Some(syn::parse_quote!(chrono::TimeDelta)),
-                _ => None,
-            }
+            // Only time subtraction produces a type different from both operands.
+            Some(if output == Operand::TimeDelta {
+                syn::parse_quote!(chrono::TimeDelta)
+            } else {
+                assert!(output == Operand::Duration, "result only synthesizes Duration or TimeDelta");
+                syn::parse_quote!(std::time::Duration)
+            })
         }
     }
 

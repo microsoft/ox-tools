@@ -21,9 +21,7 @@ enum Kind {
 }
 
 fn closed_record(file: &syn::File, record_name: &str) -> bool {
-    let Some(schema) = record(file, record_name) else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "Both callers already found this same immutable record declaration before calling closed_record.", tag = "equivalent")]
-    };
+    let schema = record(file, record_name).expect("both callers already resolved this immutable record declaration");
     // Namespace evidence does not expose impl bodies from other physical files.
     // Private records without descendants keep all legal custom implementations
     // in the declaration file; exported records need that missing evidence.

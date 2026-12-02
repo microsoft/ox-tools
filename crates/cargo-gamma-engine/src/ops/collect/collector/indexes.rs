@@ -1141,16 +1141,6 @@ impl<'ast> Visit<'ast> for Walk<'_> {
 pub(super) fn indexes_in(file: &File, selection: &Selection, cfg: &CfgSet) -> Indexes {
     let mut walk = Walk::new(selection, cfg);
 
-    if
-    // #[gamma::skip(cond.always_false, logical.and_remove_left, reason = "indexes_in constructs its Walk only with Walk::new, whose type_evidence is unconditionally true. The original early-exit condition and all three replacements remain false, independent of the numeric selection.", tag = "equivalent")]
-    (
-        // #[gamma::skip(unary.remove_not, reason = "indexes_in constructs its Walk only with Walk::new, whose type_evidence is unconditionally true. The original early-exit condition and all three replacements remain false, independent of the numeric selection.", tag = "equivalent")]
-        !walk.numeric
-    ) && !walk.type_evidence
-    {
-        return walk.indexes;
-    }
-
     walk.visit_file(file);
     walk.into_indexes()
 }

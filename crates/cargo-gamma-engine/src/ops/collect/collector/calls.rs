@@ -299,13 +299,9 @@ impl Calls {
                     let _old = imports.insert(super::types::BLOCK_TYPES.to_owned(), Some(shadows));
                     break;
                 }
-                if
-                // #[gamma::skip(cond.always_false, reason = "Calls::of unconditionally installs the root scope in modules before traversal. Searching ancestor scope prefixes therefore reaches a known module no later than the empty root; the subsequent checked get is present, and popping an already-empty unknown scope is unreachable. These fallback/unwrap mutations change no Calls::of-produced inventory. Campaign outcome was inconclusive: timed out: the test run exceeded its budget; not a confirmed semantic survivor.", tag = "equivalent")]
-                enclosing.pop().is_none() {
-                    // #[gamma::skip(loop.delete_break, reason = "Calls::of unconditionally installs the root scope in modules before traversal. Searching ancestor scope prefixes therefore reaches a known module no later than the empty root; the subsequent checked get is present, and popping an already-empty unknown scope is unreachable. These fallback/unwrap mutations change no Calls::of-produced inventory.", tag = "equivalent")]
-                    // #[gamma::skip(loop.break_to_continue, reason = "Calls::of unconditionally installs the root scope in modules before traversal. Searching ancestor scope prefixes therefore reaches a known module no later than the empty root; the subsequent checked get is present, and popping an already-empty unknown scope is unreachable. These fallback/unwrap mutations change no Calls::of-produced inventory.", tag = "equivalent")]
-                    break;
-                }
+                enclosing
+                    .pop()
+                    .expect("Calls::of installs the root module before annotating imports");
             }
         }
     }

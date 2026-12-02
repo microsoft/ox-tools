@@ -666,9 +666,11 @@ pub(super) fn type_argument_values(ty: &Type) -> Vec<&Type> {
         return Vec::new();
     };
 
-    let Some(segment) = path.path.segments.last() else {
-        return Vec::new();
-    };
+    let segment = path
+        .path
+        .segments
+        .last()
+        .expect("paths parsed from source contain at least one segment");
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
         return Vec::new();
     };

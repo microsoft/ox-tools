@@ -1642,12 +1642,16 @@ impl<'a> Collector<'a> {
         let spans: Vec<_> = elements.iter().map(|element| element.extent().byte_range()).collect();
         let first = spans.first().expect("the length check guarantees a first element");
         let last = spans.last().expect("the length check guarantees a last element");
-        let (Some(head), Some(tail)) = (
-            self.file.text.get(whole.start..first.start),
-            self.file.text.get(last.end..whole.end),
-        ) else {
-            return;
-        };
+        let head = self
+            .file
+            .text
+            .get(whole.start..first.start)
+            .expect("parsed elements are inside the enclosing source range");
+        let tail = self
+            .file
+            .text
+            .get(last.end..whole.end)
+            .expect("parsed elements are inside the enclosing source range");
         let values = spans
             .iter()
             .rev()
@@ -2264,9 +2268,12 @@ impl<'a> Collector<'a> {
             return;
         }
         let body_range = body.extent().byte_range();
-        let Some(body_text) = self.file.text.get(body_range).map(str::to_owned) else {
-            return;
-        };
+        let body_text = self
+            .file
+            .text
+            .get(body_range)
+            .expect("the parsed function body is inside its source text")
+            .to_owned();
         let open = body_text.find('{').expect("a parsed block span includes its opening brace");
 
         for (index, input) in sig.inputs.iter().enumerate() {
@@ -4631,9 +4638,7 @@ fn ident_is_atomic_unsigned(ident: &syn::Ident) -> bool {
 }
 
 fn standard_type_path(path: &syn::Path, imports: &HashMap<String, Option<Vec<String>>>, name: &str, prefix: &[&str]) -> bool {
-    let Some(actual_name) = path.segments.last() else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "A Path parsed from source always contains a segment, so this branch is unreachable.", tag = "equivalent")]
-    };
+    let actual_name = path.segments.last().expect("paths parsed from source contain at least one segment");
     let qualifier_len = path.segments.len() - 1;
 
     (actual_name.ident == name
@@ -4658,9 +4663,10 @@ fn standard_unsigned_argument(callee: &Expr, index: usize, imports: &HashMap<Str
         return false;
     };
     let mut reversed = path.path.segments.iter().rev();
-    let Some(method) = reversed.next().map(|segment| &segment.ident) else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "A Path parsed from source always contains a segment, so this branch is unreachable.", tag = "equivalent")]
-    };
+    let method = &reversed
+        .next()
+        .expect("paths parsed from source contain at least one segment")
+        .ident;
     let Some(ty) = reversed.next().map(|segment| &segment.ident) else {
         return false;
     };

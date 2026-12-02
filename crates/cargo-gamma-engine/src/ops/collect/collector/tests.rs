@@ -39,6 +39,18 @@ fn with_source_facts(source: &str, selector: &str, check: impl FnOnce(&mut Colle
 }
 
 #[test]
+fn standard_enum_predicates_require_positive_receiver_type_evidence() {
+    with_source_facts("fn f(value: Unknown) { value.is_lt(); }", "ordering.is_lt_to_is_ge", |collector| {
+        let call = syn::parse_str("value.is_lt()").unwrap();
+        collector.enum_predicate(&call, "is_lt", None);
+        assert!(
+            collector.candidates.is_empty(),
+            "a method name alone cannot identify the standard Ordering API"
+        );
+    });
+}
+
+#[test]
 fn result_shaped_identity_aliases_do_not_enable_direct_default_replacements() {
     for (name, expected_count) in [("Result", 0), ("Value", 1)] {
         let source = format!("type {name}<T> = T; fn f(value: {name}<u8>) -> {name}<u8> {{ return value; }}");

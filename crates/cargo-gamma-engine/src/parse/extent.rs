@@ -17,6 +17,12 @@ trait Edges {
     fn edge(&self, first: bool) -> Span;
 }
 
+// Only future syn variants or invisible groups, neither produced by parsing source text.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn fallback_span(node: &impl Spanned) -> Span {
+    node.span()
+}
+
 fn token_edge(tokens: &proc_macro2::TokenStream, first: bool) -> Span {
     let mut tokens = tokens.clone().into_iter();
     let token = if first { tokens.next() } else { tokens.last() };
@@ -59,7 +65,7 @@ impl Edges for Expr {
                 match self {
                     $(Self::$variant(node) => node.edge(first),)*
                     Self::Verbatim(tokens) => token_edge(tokens, first),
-                    _ => self.span(),
+                    _ => fallback_span(self),
                 }
             };
         }
@@ -255,11 +261,9 @@ fn signature_first(signature: &syn::Signature) -> Span {
         .constness
         .map(|token| token.span)
         .or_else(|| signature.asyncness.map(|token| token.span))
-        .or(match &signature.safety {
-            // #[gamma::skip(option.some_to_none, tag = "unreachable", reason = "Ordinary parsed function signatures cannot be Safe; foreign signatures never call signature_first.")]
-            syn::Safety::Safe(token) => Some(token.span),
-            syn::Safety::Unsafe(token) => Some(token.span),
+        .or_else(|| match &signature.safety {
             syn::Safety::Default => None,
+            safety => Some(safety.span()),
         })
         .or_else(|| signature.abi.as_ref().map(|abi| abi.extern_token.span))
         .unwrap_or(signature.fn_token.span)
@@ -323,13 +327,7 @@ visible_edges!(
     syn::ItemStruct,
     n,
     n.struct_token.span,
-    n.semi_token.map_or_else(
-        || match &n.fields {
-            syn::Fields::Named(fields) => fields.brace_token.span.close(),
-            _ => n.ident.span(),
-        },
-        |token| token.span
-    )
+    n.semi_token.map_or_else(|| n.fields.span(), |token| token.span)
 );
 visible_edges!(
     syn::ItemTrait,
@@ -383,7 +381,6 @@ impl Edges for syn::Type {
         match self {
             Self::Array(n) => n.edge(first),
             Self::FnPtr(n) => n.edge(first),
-            Self::Group(n) => n.edge(first),
             Self::ImplTrait(n) => n.edge(first),
             Self::Infer(n) => n.edge(first),
             Self::Macro(n) => n.edge(first),
@@ -396,7 +393,7 @@ impl Edges for syn::Type {
             Self::TraitObject(n) => n.edge(first),
             Self::Tuple(n) => n.edge(first),
             Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => self.span(),
+            _ => fallback_span(self),
         }
     }
 }
@@ -436,17 +433,10 @@ impl Edges for syn::TypeParamBound {
                     lifetime.ident.span()
                 }
             }
-            Self::PreciseCapture(capture) => {
-                if
-                // #[gamma::skip(cond.always_false, tag = "unreachable", reason = "Parsed precise captures occur only in impl Trait, which requests their last edge; trait objects reject precise captures.")]
-                first {
-                    capture.use_token.span
-                } else {
-                    capture.gt_token.span
-                }
-            }
+            // Parsed precise captures occur only in impl Trait, which requests the last edge.
+            Self::PreciseCapture(capture) => capture.gt_token.span,
             Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => self.span(),
+            _ => fallback_span(self),
         }
     }
 }
@@ -467,7 +457,6 @@ edges!(
         syn::ReturnType::Type(_, ty) => ty.edge(false),
     }
 );
-edges!(syn::TypeGroup, n, n.group_token.span, n.group_token.span);
 edges!(syn::TypeImplTrait, n, n.impl_token.span, bound_edge(&n.bounds, false));
 edges!(syn::TypeInfer, n, n.underscore_token.span, n.underscore_token.span);
 edges!(syn::TypeMacro, n, n.mac.path.edge(true), n.mac.delimiter.span().close());
@@ -512,7 +501,7 @@ impl Edges for syn::Pat {
             Self::Type(n) => n.edge(first),
             Self::Wild(n) => n.edge(first),
             Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => self.span(),
+            _ => fallback_span(self),
         }
     }
 }
@@ -576,7 +565,7 @@ impl Edges for syn::Item {
             Self::Union(n) => n.edge(first),
             Self::Use(n) => n.edge(first),
             Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => self.span(),
+            _ => fallback_span(self),
         }
     }
 }
@@ -632,14 +621,44 @@ mod tests {
 
     #[test]
     fn type_and_pattern_boundaries_preserve_complete_token_ranges() {
-        for source in ["_", "!", "(u8)", "types!()"] {
+        for source in ["_", "!", "(u8)", "types!()", "for<'a> fn(&'a u8)", "dyn Fn()", "dyn Send +"] {
             let ty = syn::parse_str::<syn::Type>(source).unwrap();
             assert_eq!(ty.extent().byte_range(), 0..source.len(), "{source}");
         }
-        for source in ["crate::VALUE", "1..=3", "&value", ".."] {
-            let pattern = syn::Pat::parse_multi.parse_str(source).unwrap();
+        for source in [
+            "crate::VALUE",
+            "1..=3",
+            "&value",
+            "..",
+            "const { 1 }",
+            "pattern!()",
+            "ref value",
+            "| A | B",
+            "value @ Some(_)",
+            "<T as Trait>::VALUE",
+            "<T as Trait>::Variant(_)",
+        ] {
+            let pattern = syn::Pat::parse_multi_with_leading_vert.parse_str(source).unwrap();
             assert_eq!(pattern.extent().byte_range(), 0..source.len(), "{source}");
         }
+        let source = "value: u8";
+        let pattern = syn::Pat::Type(syn::parse_str(source).unwrap());
+        assert_eq!(pattern.extent().byte_range(), 0..source.len());
+    }
+
+    #[test]
+    fn yield_and_trait_method_boundaries_include_the_complete_source() {
+        for source in ["yield", "yield value"] {
+            let expression = syn::parse_str::<syn::Expr>(source).unwrap();
+            assert_eq!(expression.extent().byte_range(), 0..source.len());
+        }
+        for source in ["fn required();", "fn provided() {}", "unsafe fn unchecked();"] {
+            let method = syn::parse_str::<syn::TraitItemFn>(source).unwrap();
+            assert_eq!(method.extent().byte_range(), 0..source.len());
+        }
+        let source = "unsafe extern \"C\" {}";
+        let item = syn::parse_str::<syn::ItemForeignMod>(source).unwrap();
+        assert_eq!(item.extent().byte_range(), 0..source.len());
     }
 
     #[test]
@@ -751,6 +770,10 @@ mod tests {
             "'label: loop { break 'label 1 }",
             "async move { value.await }",
             "move |x| x + 1",
+            "const |x| x",
+            "for<'a> |x: &'a u8| x",
+            "'label: while true {}",
+            "yield",
             "return Some(7)",
             "&raw const value",
             "<Vec<u8> as Trait>::value()",
@@ -772,6 +795,7 @@ mod tests {
             "fn f() -> impl Iterator<Item = u8> + use<> { 0..7 }",
             "/// doc\nstruct S { /// doc\n pub value: [u8; 1 + 2] }",
             "fn f(value: Option<[u8; 2]>) { match value { Some([first, ..]) if first > 0 => (), _ => () } }",
+            "unsafe trait T { fn declared(); fn provided() {} }",
         ] {
             Check.visit_file(&syn::parse_file(source).unwrap());
         }

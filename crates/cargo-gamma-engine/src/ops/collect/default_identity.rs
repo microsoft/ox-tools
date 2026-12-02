@@ -564,17 +564,12 @@ fn nominal_macro(node: &syn::Macro, paths: &DefaultPaths) -> bool {
                 remaining + 1,
             )
             .collect::<Vec<_>>();
-        if
-        // #[gamma::skip(cond.always_false, reason = "If this early overflow check is removed, the extra sentinel token still exhausts checked_sub(1) and returns false before any queued group is visited. No state escapes this pure predicate; only inspection work differs.", tag = "resource")]
-        tokens.len() > remaining {
+        if tokens.len() > remaining {
             return false;
         }
         let mut inert_group = None;
         for (index, token) in tokens.iter().enumerate() {
-            let Some(next) = remaining.checked_sub(1) else {
-                return false; // #[gamma::skip(literal.bool_flip, return_value.default, reason = "The per-stream length check guarantees at least one remaining unit for every token in this loop, so this failure arm is unreachable. The unchanged value is also bool::default().", tag = "equivalent")]
-            };
-            remaining = next;
+            remaining -= 1;
             match token {
                 proc_macro2::TokenTree::Group(group) if inert_group != Some(index) => pending.push(group.stream()),
                 proc_macro2::TokenTree::Ident(name) if name == "impl" => {
@@ -648,9 +643,6 @@ impl<'ast> Visit<'ast> for BlockImplementations<'_> {
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
         if let Some(name) = &node.ident {
             self.unknown |= value_macro_name(&name.to_string());
-        } else {
-            // #[gamma::skip(stmt.delete_call, reason = "For parsed production blocks, Syn routes anonymous invocations through Stmt::Macro or Expr::Macro directly to visit_macro. Stmt::Item can contain ItemMacro only for a named definition; associated and foreign invocations have distinct visitors, and inline modules stop at visit_item_mod. This anonymous ItemMacro fallback is therefore unreachable here.", tag = "equivalent")]
-            self.visit_macro(&node.mac);
         }
     }
 

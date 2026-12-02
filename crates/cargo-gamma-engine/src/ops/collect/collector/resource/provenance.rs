@@ -94,10 +94,9 @@ impl Collector<'_> {
                 continue;
             }
             let mut path = callee.path.segments.iter().map(|part| part.ident.to_string()).collect::<Vec<_>>();
-            let Some(first) = path.first() else {
-                // #[gamma::skip(loop.continue_to_break, reason = "Parsed callee paths contain a segment, and mapping segments preserves nonempty length.", tag = "equivalent")]
-                continue;
-            };
+            let first = path
+                .first()
+                .expect("mapping parsed callee segments preserves their nonempty length");
             if self.bindings.contains_key(first)
                 || shadows.contains(first)
                 || self.generics.contains(first)
@@ -210,13 +209,6 @@ impl Collector<'_> {
                         continue;
                     }
                 }
-            }
-            if let Some(ty) = self.standard_constructor_type(&call)
-                && let Some(kind @ (Binding::Vec | Binding::VecChar)) = self.resource_binding(&ty, &self.scope_path)
-            {
-                let _prior = bindings.insert(name, kind);
-                // #[gamma::skip(loop.continue_to_break, reason = "standard_constructor_type recognizes String, Result, wrapper, I/O, and time owners, never Vec. Aliases resolve before owner matching, so none of its returned types can satisfy this Vec/VecChar resource_binding pattern.", tag = "equivalent")]
-                continue;
             }
             let Some(signature) = self.call_signature(&call.func) else {
                 continue;
