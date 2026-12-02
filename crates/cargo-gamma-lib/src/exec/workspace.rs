@@ -321,13 +321,12 @@ impl Workspace {
             remove_tree(&self.root)
         };
 
-        let metadata = if self.leak {
+        let metadata = if self.settled.load(Ordering::Relaxed) {
             Ok(())
         } else {
             self.root
                 .parent()
-                .map(|scratch| remove_tree(&scratch.join(GIT_METADATA_DIR)))
-                .unwrap_or(Ok(()))
+                .map_or(Ok(()), |scratch| remove_tree(&scratch.join(GIT_METADATA_DIR)))
         };
 
         // Artifacts are what make the next run incremental, so a run that got far enough to have
@@ -2232,7 +2231,7 @@ const GIT_STORAGE_ENV: [&str; 9] = [
 static NEXT_GIT_METADATA_STAGE: AtomicUsize = AtomicUsize::new(1);
 
 trait GitMetadataOperations {
-    fn discover(&mut self, source: &Utf8Path) -> Vec<Utf8PathBuf>;
+    fn has_git(&mut self, source: &Utf8Path) -> Result<bool>;
     fn run_git(&mut self, command: &mut Command, operation: &str, source: &Utf8Path) -> Result<Vec<u8>>;
     fn path_exists(&mut self, path: &Utf8Path, description: &str) -> Result<bool>;
     fn create_stage(&mut self, scratch: &Utf8Path) -> Result<Utf8PathBuf>;
@@ -2254,8 +2253,10 @@ trait GitMetadataOperations {
 struct NativeGitMetadataOperations;
 
 impl GitMetadataOperations for NativeGitMetadataOperations {
-    fn discover(&mut self, source: &Utf8Path) -> Vec<Utf8PathBuf> {
-        visible_vcs_metadata(source)
+    fn has_git(&mut self, source: &Utf8Path) -> Result<bool> {
+        has_git_marker_with(source, |path| {
+            fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_symlink())
+        })
     }
 
     fn run_git(&mut self, command: &mut Command, operation: &str, source: &Utf8Path) -> Result<Vec<u8>> {
@@ -2314,11 +2315,9 @@ fn prepare_git_metadata_with(
     workspace: &Utf8Path,
     operations: &mut impl GitMetadataOperations,
 ) -> Result<()> {
-    let markers = operations.discover(source);
-    let has_git = markers.iter().any(|marker| marker.file_name() == Some(".git"));
     let workspace_git = workspace.join(".git");
 
-    if !has_git {
+    if !operations.has_git(source)? {
         operations.remove_marker(&workspace_git)?;
         operations.remove_tree(&scratch.join(GIT_METADATA_DIR))?;
         return Ok(());
@@ -2337,7 +2336,7 @@ fn prepare_git_metadata_with(
     let preparation = (|| {
         let mut clone = clean_git_command();
         clone
-            .args(["clone", "--mirror", "--local", "--quiet"])
+            .args(["clone", "--mirror", "--local", "--quiet", "--origin", "origin"])
             .arg(source.as_str())
             .arg(staged_repository.as_str());
         operations.run_git(&mut clone, "create a private mirror", source)?;
@@ -2361,6 +2360,17 @@ fn prepare_git_metadata_with(
         set_private_git_config(&staged_repository, "core.bare", "false", source, operations)?;
         set_private_git_config(&staged_repository, "core.worktree", workspace.as_str(), source, operations)?;
         remove_private_git_config_section(&staged_repository, "remote.origin", source, operations)?;
+        preserve_git_version_configuration(source, &staged_repository, operations)?;
+        for name in ["attributes", "exclude", "sparse-checkout", "grafts"] {
+            let path = git_path_with(source, &["rev-parse", "--git-path", &format!("info/{name}")], operations)?;
+            operations.copy_file(
+                &path,
+                &staged_repository.join("info").join(name),
+                source,
+                "Git version inputs",
+                true,
+            )?;
+        }
         operations.copy_file(&head_path, &staged_repository.join("HEAD"), source, "selected Git HEAD", false)?;
         operations.copy_file(&index_path, &staged_repository.join("index"), source, "selected Git index", true)?;
         for source_file in operations.split_indexes(&git_directory)? {
@@ -2389,6 +2399,67 @@ fn prepare_git_metadata_with(
             "{failure}; additionally, could not remove Git metadata staging directory `{stage}`: {cleanup}"
         )),
     }
+}
+
+fn has_git_marker_with(source: &Utf8Path, mut inspect: impl FnMut(&Path) -> io::Result<bool>) -> Result<bool> {
+    for ancestor in physical(source).ancestors() {
+        let marker = ancestor.join(".git");
+        match inspect(marker.as_std_path()) {
+            Ok(true) => {
+                return Err(error!(
+                    "Git metadata marker `{marker}` is a symbolic link. Use a self-contained checkout with a regular \
+                     `.git` directory or Git-created worktree pointer before running cargo-gamma."
+                )
+                .usage());
+            }
+            Ok(false) => return Ok(true),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+            Err(cause) => return Err(error!("could not inspect Git metadata marker `{marker}`").caused_by(cause)),
+        }
+    }
+    Ok(false)
+}
+
+fn preserve_git_version_configuration(source: &Utf8Path, repository: &Utf8Path, operations: &mut impl GitMetadataOperations) -> Result<()> {
+    let mut command = clean_git_command();
+    command
+        .arg("-C")
+        .arg(source.as_str())
+        .args(["config", "--null", "--list", "--show-scope", "--includes"]);
+    let output = operations.run_git(&mut command, "read version-input configuration", source)?;
+    let text = std::str::from_utf8(&output)
+        .map_err(|cause| error!("Git configuration for `{source}` is not UTF-8; use UTF-8 version-input settings").caused_by(cause))?;
+    let mut records = text.split_terminator('\0');
+    while let Some(scope) = records.next() {
+        let record = records
+            .next()
+            .ok_or_else(|| error!("Git returned an incomplete configuration record for `{source}`"))?;
+        if !matches!(scope, "local" | "worktree") {
+            continue;
+        }
+        let (key, value) = record.split_once('\n').unwrap_or((record, "true"));
+        if key == "extensions.partialclone" || (key.starts_with("remote.") && key.ends_with(".promisor") && value != "false") {
+            return Err(error!(
+                "Git configuration `{key}` in `{source}` requires a promisor object store. \
+                 Use a self-contained checkout containing the required history before running cargo-gamma."
+            )
+            .usage());
+        }
+        if matches!(key, "core.bare" | "core.worktree" | "core.repositoryformatversion" | "include.path")
+            || key.starts_with("remote.")
+            || key.starts_with("includeif.")
+            || key.starts_with("extensions.")
+        {
+            continue;
+        }
+        let mut command = clean_git_command();
+        command
+            .args(["config", "--file"])
+            .arg(repository.join("config"))
+            .args(["--add", key, value]);
+        operations.run_git(&mut command, "preserve version-input configuration", source)?;
+    }
+    Ok(())
 }
 
 fn ensure_git_repository_root(source: &Utf8Path, repository_root: &Utf8Path) -> Result<()> {
@@ -2442,6 +2513,7 @@ fn clear_git_storage_overrides(command: &mut Command) {
     }
 }
 
+#[cfg(all(test, feature = "system-tests"))]
 fn git_path(source: &Utf8Path, arguments: &[&str]) -> Result<Utf8PathBuf> {
     git_path_with(source, arguments, &mut NativeGitMetadataOperations)
 }
@@ -2480,7 +2552,7 @@ fn create_git_metadata_stage(scratch: &Utf8Path) -> Result<Utf8PathBuf> {
         let stage = scratch.join(format!(".cargo-gamma-git-stage-{}-{sequence}", std::process::id()));
         match fs::create_dir(stage.as_std_path()) {
             Ok(()) => return Ok(stage),
-            Err(cause) if cause.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(cause) if cause.kind() == io::ErrorKind::AlreadyExists => {}
             Err(cause) => return Err(error!("could not create Git metadata staging directory `{stage}`").caused_by(cause)),
         }
     }
@@ -4842,10 +4914,23 @@ pub(super) mod tests {
         assert_eq!(failure.message(), format!("could not inspect Git object alternates at `{path}`"));
     }
 
+    #[test]
+    fn git_metadata_marker_discovery_never_hides_links_or_read_failures() {
+        let source = Utf8Path::new("source");
+        let failure = has_git_marker_with(source, |_| Ok(true)).unwrap_err();
+        assert!(failure.message().contains("symbolic link"), "{failure}");
+        assert!(failure.message().contains("self-contained checkout"), "{failure}");
+        let failure = has_git_marker_with(source, |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert!(failure.message().contains("could not inspect Git metadata marker"), "{failure}");
+        assert!(has_git_marker_with(source, |_| Ok(false)).unwrap());
+        assert!(!has_git_marker_with(source, |_| Err(io::ErrorKind::NotFound.into())).unwrap());
+    }
+
     #[derive(Default)]
     struct ScriptedGitMetadataOperations {
         markers: Vec<Utf8PathBuf>,
         git_paths: std::collections::VecDeque<Utf8PathBuf>,
+        configuration: Vec<u8>,
         existing_paths: std::collections::HashSet<Utf8PathBuf>,
         split_indexes: Vec<Utf8PathBuf>,
         commands: Vec<Vec<String>>,
@@ -4859,8 +4944,8 @@ pub(super) mod tests {
     }
 
     impl GitMetadataOperations for ScriptedGitMetadataOperations {
-        fn discover(&mut self, _source: &Utf8Path) -> Vec<Utf8PathBuf> {
-            self.markers.clone()
+        fn has_git(&mut self, _source: &Utf8Path) -> Result<bool> {
+            Ok(!self.markers.is_empty())
         }
 
         fn run_git(&mut self, command: &mut Command, _operation: &str, _source: &Utf8Path) -> Result<Vec<u8>> {
@@ -4872,6 +4957,8 @@ pub(super) mod tests {
             if arguments.iter().any(|argument| argument == "rev-parse") {
                 let path = self.git_paths.pop_front().expect("scripted Git path");
                 Ok(format!("{path}\n").into_bytes())
+            } else if arguments.iter().any(|argument| argument == "--show-scope") {
+                Ok(self.configuration.clone())
             } else {
                 Ok(Vec::new())
             }
@@ -4935,6 +5022,10 @@ pub(super) mod tests {
                 git_directory.to_owned(),
                 git_directory.join("HEAD"),
                 git_directory.join("index"),
+                git_directory.join("info/attributes"),
+                git_directory.join("info/exclude"),
+                git_directory.join("info/sparse-checkout"),
+                git_directory.join("info/grafts"),
             ]
             .into(),
             split_indexes: vec![git_directory.join("sharedindex.fixture")],
@@ -4961,6 +5052,7 @@ pub(super) mod tests {
         assert_eq!(operations.published_pointer.as_deref(), Some(private_repository.as_path()));
         assert!(operations.commands.iter().any(|arguments| {
             arguments.windows(3).any(|window| window == ["clone", "--mirror", "--local"])
+                && arguments.windows(2).any(|window| window == ["--origin", "origin"])
                 && arguments.iter().any(|argument| argument == source.as_str())
         }));
         assert!(
@@ -4977,6 +5069,34 @@ pub(super) mod tests {
             scratch.join(".staging").join("repository").join("sharedindex.fixture")
         )));
         assert!(operations.removed_paths.contains(&scratch.join(".staging")));
+    }
+
+    #[test]
+    fn git_metadata_configuration_flattens_local_and_worktree_inputs_without_source_routing() {
+        let source = Utf8Path::new("source");
+        let private = Utf8Path::new("private");
+        let mut operations = ScriptedGitMetadataOperations {
+            configuration: b"global\0core.abbrev\n7\0local\0core.abbrev\n12\0local\0include.path\nsource.ini\0\
+                local\0core.worktree\nsource\0local\0remote.origin.url\nsource\0\
+                worktree\0core.abbrev\n16\0worktree\0core.autocrlf\nfalse\0"
+                .to_vec(),
+            ..ScriptedGitMetadataOperations::default()
+        };
+        preserve_git_version_configuration(source, private, &mut operations).unwrap();
+        let added: Vec<_> = operations
+            .commands
+            .iter()
+            .filter_map(|args| args.iter().position(|arg| arg == "--add").map(|index| args[index + 1..].to_vec()))
+            .collect();
+        assert_eq!(
+            added,
+            [vec!["core.abbrev", "12"], vec!["core.abbrev", "16"], vec!["core.autocrlf", "false"]]
+        );
+        operations.configuration = b"local\0".to_vec();
+        assert!(preserve_git_version_configuration(source, private, &mut operations).is_err());
+        operations.configuration = b"local\0extensions.partialclone\norigin\0".to_vec();
+        let failure = preserve_git_version_configuration(source, private, &mut operations).unwrap_err();
+        assert!(failure.message().contains("self-contained checkout"), "{failure}");
     }
 
     #[test]
@@ -5392,7 +5512,7 @@ pub(super) mod tests {
 
     #[test]
     fn preparation_observes_the_exact_adopted_lock_identity_before_copying() {
-        let directory = crate::testing::workdir("workspace-parent-lock-handoff-");
+        let directory = private_system_tempdir("workspace-parent-lock-handoff-");
         let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
         crate::testing::write_project(
             root.as_std_path(),
@@ -6980,7 +7100,9 @@ pub(super) mod tests {
                 "second",
             ],
         );
-        git_output(source, &["tag", "v2"]);
+        git_output(source, &["config", "core.abbrev", "12"]);
+        git_output(source, &["config", "core.autocrlf", "true"]);
+        fs::write(source.join(".git/info/attributes"), "version-input -text\n").unwrap();
 
         String::from_utf8(git_output(source, &["rev-parse", "HEAD"]).stdout)
             .expect("Git hashes are UTF-8")
@@ -7015,71 +7137,14 @@ pub(super) mod tests {
     }
 
     #[cfg(feature = "system-tests")]
-    fn assert_private_git_metadata_preserves_inputs(
-        source: &Utf8Path,
-        target: &Utf8Path,
-        cache_dir: Option<Utf8PathBuf>,
-        expected_head: &str,
-    ) {
-        git_output(source, &["update-index", "--split-index"]);
-        fs::write(source.join("version-input"), "staged input\n").unwrap();
-        git_output(source, &["add", "version-input"]);
-        fs::write(source.join("version-input"), "unstaged input\n").unwrap();
-
-        let expected = git_version_inputs(source);
-        let survey = crate::discover::Survey::for_build_using(
-            &crate::commands::SelectArgs {
-                dir: source.to_owned(),
-                ..crate::commands::SelectArgs::default()
-            },
-            None,
-            &crate::exec::CargoOptions::default(),
-            |command| {
-                let mut command = command.clone();
-                command.env_remove("CARGO_TARGET_DIR").exec()
-            },
-        )
-        .expect("Cargo metadata resolves the configured external target");
-        assert_eq!(survey.target, target);
-
-        let config = Config {
-            cache_dir: cache_dir.clone(),
-            ..Config::default()
-        };
-        let mut events = crate::testing::Recorder::default();
-        let mut work =
-            Workspace::prepare(&survey.root, &survey.target, &config, &mut events).expect("the production preparation path prepares");
-
-        let pointer = fs::read_to_string(work.root.join(".git")).expect("the scratch workspace has a private Git pointer");
-        let private_git = Utf8Path::new(
-            pointer
-                .trim()
-                .strip_prefix("gitdir: ")
-                .expect("the scratch marker is a Git directory pointer"),
-        );
-        assert_eq!(private_git, gamma_base(source, cache_dir.as_deref()).join(GIT_METADATA_DIR));
-        assert!(
-            !private_git.starts_with(&work.root),
-            "the mirror is outside captured workspace inputs"
-        );
-        assert!(!private_git.join("objects/info/alternates").exists());
-        assert!(!private_git.join("commondir").exists());
-        let private_config = fs::read_to_string(private_git.join("config")).unwrap();
-        assert!(
-            !private_config.contains("[remote \"origin\"]"),
-            "the mirror does not retain source remotes"
-        );
-        assert_eq!(
-            String::from_utf8(git_output(&work.root, &["rev-parse", "HEAD"]).stdout)
-                .unwrap()
-                .trim(),
-            expected_head
-        );
-
+    fn assert_git_version_build(work: &Workspace, expected: &str) {
         let output = work.cargo().arg("build").arg("--quiet").output().expect("cargo runs");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(fs::read_to_string(work.root.join("observed-version-inputs")).unwrap(), expected);
+    }
 
+    #[cfg(feature = "system-tests")]
+    fn assert_scratch_git_writes_are_private(work: &Workspace, source: &Utf8Path, expected_head: &str) {
         let source_status = git_output(source, &["status", "--porcelain"]).stdout;
         let source_state = git_source_state(source);
         fs::write(work.root.join("scratch-only"), "private index\n").unwrap();
@@ -7105,11 +7170,73 @@ pub(super) mod tests {
             source_state,
             "scratch writes cannot change source metadata"
         );
-        assert_eq!(
-            git_output(source, &["status", "--porcelain"]).stdout,
-            source_status,
-            "scratch writes cannot change source dirtiness"
+        assert_eq!(git_output(source, &["status", "--porcelain"]).stdout, source_status);
+    }
+
+    #[cfg(feature = "system-tests")]
+    fn assert_private_git_metadata_preserves_inputs(
+        source: &Utf8Path,
+        target: &Utf8Path,
+        cache_dir: Option<&Utf8Path>,
+        expected_head: &str,
+    ) {
+        git_output(source, &["update-index", "--split-index"]);
+        fs::write(source.join("version-input"), "staged input\r\n").unwrap();
+        git_output(source, &["add", "version-input"]);
+        fs::write(source.join("version-input"), "unstaged input\r\n").unwrap();
+
+        let expected = git_version_inputs(source);
+        let survey = crate::discover::Survey::for_build_using(
+            &crate::commands::SelectArgs {
+                dir: source.to_owned(),
+                ..crate::commands::SelectArgs::default()
+            },
+            None,
+            &crate::exec::CargoOptions::default(),
+            |command| {
+                let mut command = command.clone();
+                command.env_remove("CARGO_TARGET_DIR").exec()
+            },
+        )
+        .expect("Cargo metadata resolves the configured external target");
+        assert_eq!(survey.target, target);
+
+        let config = Config {
+            cache_dir: cache_dir.map(Utf8Path::to_owned),
+            ..Config::default()
+        };
+        let mut events = crate::testing::Recorder::default();
+        let mut work =
+            Workspace::prepare(&survey.root, &survey.target, &config, &mut events).expect("the production preparation path prepares");
+
+        let pointer = fs::read_to_string(work.root.join(".git")).expect("the scratch workspace has a private Git pointer");
+        let private_git = Utf8Path::new(
+            pointer
+                .trim()
+                .strip_prefix("gitdir: ")
+                .expect("the scratch marker is a Git directory pointer"),
         );
+        assert_eq!(private_git, gamma_base(source, cache_dir).join(GIT_METADATA_DIR));
+        assert!(
+            !private_git.starts_with(&work.root),
+            "the mirror is outside captured workspace inputs"
+        );
+        assert!(!private_git.join("objects/info/alternates").exists());
+        assert!(!private_git.join("commondir").exists());
+        let private_config = fs::read_to_string(private_git.join("config")).unwrap();
+        assert!(
+            !private_config.contains("[remote \"origin\"]"),
+            "the mirror does not retain source remotes"
+        );
+        assert_eq!(
+            String::from_utf8(git_output(&work.root, &["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+            expected_head
+        );
+
+        assert_git_version_build(&work, &expected);
+        assert_scratch_git_writes_are_private(&work, source, expected_head);
 
         fs::write(source.join("version-input"), "refreshed staged input\n").unwrap();
         git_output(source, &["add", "version-input"]);
@@ -7117,15 +7244,17 @@ pub(super) mod tests {
         let refreshed = git_version_inputs(source);
         let refreshed_status = git_output(source, &["status", "--porcelain"]).stdout;
         let refreshed_state = git_source_state(source);
+        let retained_root = work.root.clone();
+        work.settle();
         work.teardown().unwrap();
         drop(work);
+        assert!(retained_root.is_dir(), "settled source is retained for synchronization and resume");
+        assert_eq!(git_version_inputs(&retained_root), expected, "retained metadata remains usable");
 
         let mut events = crate::testing::Recorder::default();
         let mut work = Workspace::prepare(&survey.root, &survey.target, &config, &mut events)
             .expect("preparation refreshes reusable private Git metadata");
-        let output = work.cargo().arg("build").arg("--quiet").output().expect("cargo runs");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(fs::read_to_string(work.root.join("observed-version-inputs")).unwrap(), refreshed);
+        assert_git_version_build(&work, &refreshed);
         assert_eq!(git_source_state(source), refreshed_state, "re-preparation remains source-read-only");
         assert_eq!(
             git_output(source, &["status", "--porcelain"]).stdout,
@@ -7139,6 +7268,7 @@ pub(super) mod tests {
             .args(["show-ref", "--verify", "refs/heads/cargo-gamma-scratch"]);
         let scratch_ref = scratch_ref.output().expect("Git runs");
         assert!(!scratch_ref.status.success(), "re-preparation discards scratch-only refs");
+        assert_scratch_git_writes_are_private(&work, source, expected_head);
         work.teardown().unwrap();
     }
 
@@ -7169,7 +7299,9 @@ pub(super) mod tests {
         let output = command.output().expect("Git worktree runs");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let cache = worktree.join(".gamma-cache");
-        assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(cache), &selected_head);
+        git_output(&repository, &["config", "extensions.worktreeConfig", "true"]);
+        git_output(&worktree, &["config", "--worktree", "core.abbrev", "16"]);
+        assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(&cache), &selected_head);
     }
 
     #[test]
@@ -7201,7 +7333,7 @@ pub(super) mod tests {
     /// copying, vendoring the runtime, and anchoring manifests.
     #[test]
     fn preparing_a_fresh_workspace_produces_a_usable_scratch_tree() {
-        let directory = crate::testing::workdir("prepare-happy-");
+        let directory = private_system_tempdir("prepare-happy-");
         let source = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("the scratch path is UTF-8");
 
         crate::testing::write_project(
@@ -8772,7 +8904,7 @@ pub(super) mod tests {
     #[test]
     fn preparation_reports_exact_phase_boundaries_and_starts_with_unarmed_state_for_both_leak_policies() {
         for leak in [false, true] {
-            let directory = crate::testing::workdir("exec-preparation-state-");
+            let directory = private_system_tempdir("exec-preparation-state-");
             let source = Utf8Path::from_path(directory.path()).unwrap();
             crate::testing::write_project(
                 source.as_std_path(),
@@ -8844,7 +8976,7 @@ pub(super) mod tests {
     #[test]
     fn preparation_propagates_scratch_copy_runtime_and_manifest_failures_at_their_native_boundaries() {
         for boundary in ["scratch", "copy", "runtime", "manifest"] {
-            let directory = crate::testing::workdir("exec-preparation-errors-");
+            let directory = private_system_tempdir("exec-preparation-errors-");
             let source = Utf8Path::from_path(directory.path()).unwrap();
             crate::testing::write_project(
                 source.as_std_path(),
@@ -9929,7 +10061,7 @@ pub(super) mod tests {
 
     #[test]
     fn array_rustflags_from_workspace_config_reach_scratch_cargo_once() {
-        let directory = crate::testing::workdir("scratch-config-once");
+        let directory = private_system_tempdir("scratch-config-once");
         let cache_directory = tempfile::tempdir().expect("a cache directory");
         let source = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("utf8");
         let cache = Utf8PathBuf::from_path_buf(cache_directory.path().to_path_buf()).expect("utf8");
@@ -10130,12 +10262,12 @@ pub(super) mod tests {
     /// than letting a build script silently observe a different repository.
     #[test]
     fn relocating_a_workspace_that_exposes_vcs_metadata_is_refused_before_copying() {
-        let directory = crate::testing::workdir("scratch-vcs-relocation-");
+        let directory = private_system_tempdir("scratch-vcs-relocation-");
         let source = Utf8PathBuf::from_path_buf(directory.path().join("source")).expect("UTF-8 path");
         let scratch = Utf8PathBuf::from_path_buf(directory.path().join("external")).expect("UTF-8 path");
-        let marker = source.join(".git/HEAD");
+        let marker = source.join(".hg/requires");
 
-        fs::create_dir_all(source.join(".git").as_std_path()).expect("VCS metadata");
+        fs::create_dir_all(source.join(".hg").as_std_path()).expect("VCS metadata");
         fs::write(marker.as_std_path(), "ref: refs/heads/main\n").expect("VCS metadata");
         fs::write(source.join("Cargo.toml").as_std_path(), "[workspace]\nmembers = []\n").expect("manifest");
 

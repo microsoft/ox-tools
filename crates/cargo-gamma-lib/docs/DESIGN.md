@@ -152,10 +152,14 @@ Workspace preparation gives Git metadata its own cache-owned mirror outside
 the copied source tree. The mirror keeps refs and immutable objects available,
 but its worktree path, selected `HEAD`, index, and split-index dependencies are
 private to the scratch copy; scratch Git writes therefore do not target the
-source repository. The mirror is rebuilt under the workspace lock on every
-preparation, including cache reuse. A workspace below its Git worktree root or
-a repository whose object alternates cannot be detached is refused before a
-build. Cargo children also discard ambient Git storage-routing and configuration
+source repository. Source-local and selected-worktree version/dirtiness configuration
+is flattened into private configuration without source storage routing or remotes;
+Git attributes, exclusions and sparse-index inputs are copied into owned files.
+The mirror is rebuilt under the workspace lock on every preparation, including
+cache reuse, and retained with settled or leaked workspaces for testing resume.
+A workspace below its Git worktree root, a symbolic-link Git marker, or a repository
+requiring object alternates or a promisor store is refused before a build.
+Cargo children also discard ambient Git storage-routing and configuration
 overrides so build-script Git commands follow the private pointer. Other
 supported VCS markers retain their existing visibility and link behavior.
 
@@ -862,9 +866,10 @@ test execution, without waiting for a mutant to finish.
 
 The private campaign cache retains a versioned `testing-session.json` snapshot,
 an authoritative `testing-verdicts.jsonl` journal, and `testing-phase.json`.
-Prepared snapshot schema version 3 rejects older snapshots with different reachability or
-kill-confirmation policies. Those campaigns require a fresh run rather than mixing verdict
-policies across testing segments.
+Prepared snapshot schema version 4 rejects older snapshots, including version 3,
+whose prepared workspace may still refer to live source Git metadata. Start a fresh
+campaign without `--resume-testing` to regenerate owned metadata; published results
+remain intact. Earlier reachability and kill-confirmation policies remain incompatible.
 A fresh measured run invalidates resumability before changing its workspace;
 the testing phase becomes resumable only after the prepared snapshot and empty
 journal are durably published. The coordinator appends and syncs each completed

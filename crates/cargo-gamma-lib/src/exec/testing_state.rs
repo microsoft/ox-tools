@@ -4547,7 +4547,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "writes and reloads prepared snapshot files")]
-    fn rejects_incompatible_identity_version_platform_and_missing_snapshot() {
+    fn git_metadata_rejects_incompatible_identity_version_platform_and_missing_snapshot() {
         let (_directory, mut state) = fixture();
         for incompatible in [1, 2, 3, VERSION + 1] {
             state.version = incompatible;
