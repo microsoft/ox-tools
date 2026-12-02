@@ -2,11 +2,15 @@
 
 ## [Unreleased]
 
-## [0.29.10] - 2026-12-02
+## [0.29.11] - 2026-12-02
 
 - 🐛 Bug Fixes
 
   - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
 
 - 📚 Documentation
 
@@ -24,6 +28,7 @@
 
 - 🧩 Miscellaneous
 
+  - Merge main and preserve deny split with Loom runtime improvements
   - Merge main and preserve deny split with per-package formatting
   - Merge main and preserve deny split with source-qualified selectors
   - Merge main and regenerate cargo-anvil 0.29.7 metadata
@@ -36,6 +41,46 @@
   - Merge main and preserve deny split with disk diagnostics
   - Merge main and preserve cargo-deny advisory split
   - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
+## [0.29.7] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve 0.29.4 release notes
+  - cargo-anvil: keep delta worktrees writable
+  - cargo-anvil: require Just 1.51
+  - cargo-anvil: escape Windows binstall paths
+  - cargo-anvil: invoke configured binstall on Windows
+  - cargo-anvil: inspect imported Just settings
+  - cargo-anvil: address bootstrap review feedback
+  - cargo-anvil: validate container bootstrap contracts
+  - cargo-anvil: repair generated container setup
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
+- 📚 Documentation
+
+  - cargo-anvil: refresh 0.28.6 release notes
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.29.6 catalog
+  - cargo-anvil: synchronize 0.29.4 catalog
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: remove unstable Just requirement
+
+- 🧩 Miscellaneous
+
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
+  - Merge origin/main into fix-anvil-container-bootstrap
 
 ## [0.29.6] - 2026-12-02
 
