@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
   - cargo-anvil: recognize prebundled binary installer
   - cargo-anvil: enable list settings in image bootstrap
   - cargo-anvil: use documented list-to-string conversion
@@ -22,6 +23,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: reconcile current main formatting release
   - cargo-anvil: reconcile current main catalog
   - cargo-anvil: regenerate installer detection artifacts
   - cargo-anvil: regenerate bootstrap setting artifacts
@@ -36,6 +38,25 @@
   - cargo-anvil: regenerate bounded preparation artifacts
   - cargo-anvil: reconcile main release metadata
   - cargo-anvil: regenerate the optional preparation catalog
+
+## [0.29.6] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve the runtime-analysis CI job layout
+
+- ⚡ Performance
+
+  - shorten runtime analysis without truncating model exploration
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.29.1 runtime-analysis catalog
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate the runtime-analysis catalog as 0.29.5
+  - Align runtime-analysis tests with repository policy
 
 ## [0.29.5] - 2026-12-01
 
