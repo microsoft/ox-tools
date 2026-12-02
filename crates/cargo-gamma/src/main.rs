@@ -411,8 +411,14 @@
 //! refuses to let another workspace adopt or share it. A workspace-specific lock in cargo-gamma's
 //! default external scratch area serializes commands targeting the same original workspace, while
 //! a second lock protects redirected cache state.
-//! To move only compiler artifacts while preserving checkout-visible Git metadata for build scripts,
-//! leave `--cache-dir` unset and use Cargo's `CARGO_TARGET_DIR` or `build.target-dir`.
+//! Git metadata is private in every cache mode: build scripts retain version inputs, but scratch
+//! index/ref writes cannot change source metadata. The Cargo workspace must be the Git worktree
+//! root; run there rather than from a nested workspace. Git metadata must use a regular `.git`
+//! directory or Git-created worktree pointer, without object alternates or a promisor store.
+//! Use a self-contained checkout carrying the required local state if these layouts are refused.
+//! Relocation can still be refused for non-Git VCS metadata. To move only compiler artifacts
+//! without changing that visibility, leave `--cache-dir` unset and use Cargo's `CARGO_TARGET_DIR`
+//! or `build.target-dir`.
 //!
 //! `cargo gamma clean` deletes the workspace-specific external scratch and target-resident campaign
 //! cache after taking the same lock as a run. It leaves published reports under

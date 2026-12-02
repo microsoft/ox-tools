@@ -592,12 +592,13 @@ pub struct MeasureArgs {
     /// Put cargo-gamma's reusable workspace and Cargo artifacts in this directory.
     ///
     /// Lets a read-only checkout be mutated and moves the copy off a slow or network filesystem. It
-    /// is refused when relocating would hide VCS metadata a build script can see from the source
-    /// checkout. The path is the cache itself, must be empty on first use, and becomes owned by this
-    /// workspace; another workspace cannot share it. Build artifacts live here too, so reusing the
+    /// is refused when relocating would hide non-Git VCS metadata visible from the source checkout.
+    /// Git uses private metadata in every cache mode. The path is the cache itself, must be empty on
+    /// first use, and becomes owned by this workspace; another workspace cannot share it.
+    /// Build artifacts live here too, so reusing the
     /// directory across this workspace's runs keeps them incremental while a fresh one starts cold.
     /// To move only compiler artifacts, leave this unset and configure Cargo's `CARGO_TARGET_DIR`
-    /// or `build.target-dir`; the synchronized source then retains its Git context.
+    /// or `build.target-dir`; this also preserves non-Git metadata visibility.
     #[arg(long, value_name = "PATH", help_heading = "Cache")]
     pub cache_dir: Option<Utf8PathBuf>,
 

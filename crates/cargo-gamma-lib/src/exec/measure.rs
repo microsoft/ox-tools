@@ -2514,7 +2514,7 @@ mod tests {
     #[test]
     fn measurement_sorts_report_order_after_dependency_ordered_instrumentation() {
         for narrow in [false, true] {
-            let directory = tempfile::tempdir_in(".").unwrap();
+            let directory = crate::testing::private_system_tempdir("measurement-order-");
             let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
             fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['a', 'z']\nresolver = '3'\n").unwrap();
             for package in ["a", "z"] {
