@@ -279,15 +279,11 @@ fn set_scalar_field_from_fields(
     value.require_replaceable()?;
     let trailing = match &value.kind {
         Kind::Sequence | Kind::Mapping => {
-            let suffix = &text[value.content_end()..value.end];
+            let suffix = &text[value.offset..value.end];
             // Collection delimiters belong to the value, while only trailing
             // whitespace belongs to the surrounding mapping.
-            let trailing_start = suffix
-                .char_indices()
-                .rev()
-                .find(|(_, character)| !character.is_whitespace())
-                .map_or(0, |(index, character)| index + character.len_utf8());
-            &suffix[trailing_start..]
+            let content_end = suffix.trim_end_matches(char::is_whitespace).len();
+            &suffix[content_end..]
         }
         _ => "",
     };
@@ -458,11 +454,6 @@ impl Node {
             return Err(SharedValueError::new().into());
         }
         Ok(())
-    }
-
-    /// Returns the last semantic byte offset without following whitespace.
-    fn content_end(&self) -> usize {
-        self.children.last().map_or(self.end, Self::content_end)
     }
 }
 
