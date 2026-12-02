@@ -84,6 +84,7 @@ pub(super) struct Args {
     pub(super) dry_run: bool,
 }
 
+// #[gamma::skip(fn_value.ok, tag = "native-boundary", reason = "This wrapper only supplies real filesystem and process operations. Publishing is tested through the injected operations.")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn run(args: &Args) -> Result<(), AppError> {
     publish(args, Path::is_dir, git_output, run_gh)
@@ -218,6 +219,7 @@ fn format_release_notes(categories: BTreeMap<Category, Vec<String>>) -> Result<S
         .join("\n\n"))
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches Git and converts native process output. Tests script Git commands, output, and failures without spawning processes.")]
 #[ohno::enrich_err("failed to run Git with arguments {args:?}")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn git_output(args: &[&str]) -> Result<String, AppError> {
@@ -259,6 +261,7 @@ fn create_release(
     gh(&["release", "create", &args.tag, "--repo", repo, "--title", &title, "--notes", body])
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches gh and checks its exit status. Tests exercise release command construction and error propagation without spawning processes.")]
 #[ohno::enrich_err("failed to run `gh`")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn run_gh(args: &[&str]) -> Result<(), AppError> {
@@ -272,18 +275,63 @@ fn run_gh(args: &[&str]) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
 
     #[test]
-    fn rejects_tags_without_a_crate_and_version_separator() {
-        let error = parse_tag("sample-1.0.0").expect_err("release tags need the -v separator");
-        assert_eq!(error.to_string(), "Tag 'sample-1.0.0' does not match <crate>-v<version>");
+    fn rejects_invalid_tags_before_reading_history_or_publishing() {
+        for (tag, expected) in [
+            ("sample-1.0.0", "Tag 'sample-1.0.0' does not match <crate>-v<version>"),
+            ("-v1.0.0", "Tag '-v1.0.0' has an empty crate name"),
+        ] {
+            let args = Args {
+                tag: tag.to_owned(),
+                repo: Some("microsoft/ox-tools".to_owned()),
+                dry_run: false,
+            };
+            let error = publish(
+                &args,
+                |_| panic!("invalid tags must fail before checking the filesystem"),
+                |_| panic!("invalid tags must fail before invoking Git"),
+                |_| panic!("invalid tags must fail before publishing"),
+            )
+            .expect_err("release tags require a crate name and a -v separator");
+            let message = error.to_string();
+            assert_eq!(message.lines().next(), Some(expected));
+        }
     }
 
     #[test]
-    fn rejects_tags_without_a_crate_name() {
-        let error = parse_tag("-v1.0.0").expect_err("release tags need a crate name");
-        assert_eq!(error.to_string(), "Tag '-v1.0.0' has an empty crate name");
+    fn does_not_publish_without_relevant_history() {
+        let args = Args {
+            tag: "sample-v1.0.0".to_owned(),
+            repo: Some("microsoft/ox-tools".to_owned()),
+            dry_run: false,
+        };
+        let error = publish(
+            &args,
+            |path| path == Path::new("crates/sample"),
+            |args| match args {
+                ["tag", "--list", "sample-v*"] => Ok("sample-v1.0.0\n".to_owned()),
+                [
+                    "log",
+                    "--format=%B",
+                    "--encoding=UTF-8",
+                    "-z",
+                    "sample-v1.0.0",
+                    "--",
+                    "crates/sample",
+                ] => Ok("test: check output\0".to_owned()),
+                _ => panic!("unexpected Git call: {args:?}"),
+            },
+            |_| panic!("history containing only tests must not be published"),
+        )
+        .expect_err("a release needs at least one relevant commit");
+        assert_eq!(
+            error.to_string(),
+            "No relevant commits found; check the release tag and crate history"
+        );
     }
 
     #[test]
@@ -415,20 +463,32 @@ mod tests {
     }
 
     #[test]
-    fn propagates_commit_log_git_failures() {
-        let tag = "sample-v1.0.0";
-        let crate_path = Path::new("crates").join("sample");
-        let error = read_git_log(
-            tag,
-            "sample",
-            |path| {
-                assert_eq!(path, crate_path.as_path());
-                true
+    fn does_not_publish_when_git_log_fails() {
+        let args = Args {
+            tag: "sample-v1.0.0".to_owned(),
+            repo: Some("microsoft/ox-tools".to_owned()),
+            dry_run: false,
+        };
+        let error = publish(
+            &args,
+            |path| path == Path::new("crates/sample"),
+            |args| match args {
+                ["tag", "--list", "sample-v*"] => Ok("sample-v1.0.0\n".to_owned()),
+                [
+                    "log",
+                    "--format=%B",
+                    "--encoding=UTF-8",
+                    "-z",
+                    "sample-v1.0.0",
+                    "--",
+                    "crates/sample",
+                ] => Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+                _ => panic!("unexpected Git call: {args:?}"),
             },
-            |_| Err(app_err!("scripted Git failure")),
+            |_| panic!("a failed Git log must not be published"),
         )
-        .expect_err("a failed Git command must abort log reading");
-        assert!(error.to_string().contains("scripted Git failure"));
+        .expect_err("a failed Git command must abort publishing");
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
@@ -537,16 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_categories_during_formatting() {
-        let no_category = BTreeMap::new();
-        let error = format_release_notes(no_category).expect_err("formatting without any categories must fail");
-        assert_eq!(
-            error.to_string(),
-            "No relevant commits found; check the release tag and crate history"
-        );
-    }
-
-    #[test]
     fn dry_run_does_not_invoke_gh() -> Result<(), AppError> {
         for repo in [None, Some("microsoft/ox-tools".to_owned())] {
             let args = Args {
@@ -631,5 +681,19 @@ mod tests {
             error.to_string(),
             "--repo is required to create a release; pass --repo <owner/name> or use --dry-run to preview notes"
         );
+    }
+
+    #[test]
+    fn reports_a_failed_release_creation() {
+        let args = Args {
+            tag: "sample-v1.0.0".to_owned(),
+            repo: Some("microsoft/ox-tools".to_owned()),
+            dry_run: false,
+        };
+        let error = create_release(&args, "sample", "1.0.0", "release notes", |_| {
+            Err(io::Error::from(io::ErrorKind::NotFound).into())
+        })
+        .expect_err("a missing gh executable must not be reported as a successful release");
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotFound);
     }
 }
