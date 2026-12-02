@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-02
+
+- ✨ Features
+
+  - anvil: observe release checks in pull requests
+  - anvil: validate shipped release candidate tests
+  - cargo-anvil: add standalone release-candidate discovery
+
+- 🐛 Bug Fixes
+
+  - anvil: use the default working directory for release checks
+  - anvil: remove unused flate2 dependency
+  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+
+- ♻️ Code Refactoring
+
+  - anvil: delegate release dependency validation to Ark
+
 ## [0.29.7] - 2026-12-02
 
 - 🐛 Bug Fixes
