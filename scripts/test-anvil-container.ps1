@@ -327,8 +327,6 @@ components = ["rust-src"]
 targets = ["wasm32-unknown-unknown"]
 '@
 Write-Fixture (Join-Path $repo 'Justfile') @'
-set unstable
-
 # A repository-owned recipe, to prove that forwarded values arrive.
 e2e-show-env:
     @echo "E2E:$ANVIL_E2E_RUNTIME"
@@ -379,10 +377,6 @@ Assert-Equal 'container directory holds exactly two files' 2 $containerDir.Count
 
 $justList = Invoke-Just -Repo $repo -Arguments @('--list')
 Assert-That 'anvil-container is discoverable in just --list' ($justList.StdOut -match 'anvil-container')
-
-$dockerfileBody = Get-Content -LiteralPath $dockerfile -Raw
-Assert-That 'the generated bootstrap enables unstable Just features' `
-    ($dockerfileBody.Contains("printf `"set unstable\nimport '.anvil/anvil.just'\n`" > Justfile"))
 
 # ------------------------------------------------------------- 2. first run --
 

@@ -39,7 +39,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # step fails without build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang libclang-dev curl git libicu-dev \
+        build-essential ca-certificates clang libclang-dev curl git git-lfs libicu-dev \
         libssl-dev pkg-config tar \
     && rm -rf /var/lib/apt/lists/*
 
@@ -104,16 +104,16 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 # covers; a path that does not exist seeds as root-owned 0755, which the
 # `--user` mapping cannot write, so the first cargo fetch fails with EACCES.
 # The driver passes the declared root MSRV as ANVIL_ROOT_MSRV. Installing and
-# selecting it before setup gives Cargo a deterministic bootstrap without
-# copying workspace member manifests into the narrowed build context. A copied
-# root toolchain file then selects and installs the checkout toolchain, including
-# its declared components and targets, for the setup run. Without a toolchain
-# file, the MSRV remains selected; if neither declaration exists, stable is the
-# explicit bootstrap.
+# selecting it before setup preserves the repository toolchain for components
+# and the separate MSRV validation. Cargo tools install with current stable so
+# their source fallbacks are not constrained by an older workspace MSRV.
+# A copied root toolchain file remains responsible for selection when no MSRV
+# is declared. If neither declaration exists, stable is the explicit bootstrap.
 WORKDIR /opt/anvil
 COPY . ./
 ARG ANVIL_ROOT_MSRV
 RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+    && rustup toolchain install stable --profile minimal \
     && setup_toolchain="${ANVIL_ROOT_MSRV}" \
     && if [ "${setup_toolchain}" = "none" ] \
         && [ ! -f rust-toolchain.toml ] \
@@ -124,14 +124,9 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
         rustup toolchain install "${setup_toolchain}" --profile minimal \
         && rustup default "${setup_toolchain}"; \
     fi \
-    && printf "set unstable\nimport '.anvil/anvil.just'\n" > Justfile \
-    && if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then \
-        unset RUSTUP_TOOLCHAIN \
-        && rustup toolchain install \
-        && just anvil-setup binstall; \
-    else \
-        RUSTUP_TOOLCHAIN="${setup_toolchain}" just anvil-setup binstall; \
-    fi \
+    && printf "import '.anvil/anvil.just'\n" > Justfile \
+    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
+        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
     && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
     && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
@@ -143,6 +138,8 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
 # image runs the recipe natively instead of launching another container.
 ENV ANVIL_IN_CONTAINER=1
 
-WORKDIR /workspace
+RUN mkdir -p /workspace/repo && chmod 1777 /workspace
+
+WORKDIR /workspace/repo
 CMD ["bash"]
 # <<< anvil-managed: anvil-container-entry

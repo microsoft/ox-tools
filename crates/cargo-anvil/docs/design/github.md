@@ -95,7 +95,7 @@ and D:, even after earlier failures. It writes no files and scans no directories
 Reporting failures do not change the checks' verdict. These are final
 observations, not peak usage; runner termination can prevent reporting.
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.47.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
 or newer. Individual tools can impose higher requirements. Stable-toolchain
 selection follows the [local contract](./local.md): caller
 `RUSTUP_TOOLCHAIN`, then native rustup toolchain-file selection, then the root

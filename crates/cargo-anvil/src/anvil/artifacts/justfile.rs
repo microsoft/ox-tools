@@ -313,8 +313,7 @@ pub(crate) const JUSTFILE_REGION_ID: &str = "anvil-imports";
 /// has on disk.
 pub(crate) const JUSTFILE_PATH: &str = "Justfile";
 
-const JUSTFILE_SCAFFOLD: &str = "set unstable\n\
-set windows-shell := [\"pwsh.exe\", \"-NoLogo\", \"-NoProfile\", \"-NonInteractive\", \"-Command\"]\n\n";
+const JUSTFILE_SCAFFOLD: &str = "set windows-shell := [\"pwsh.exe\", \"-NoLogo\", \"-NoProfile\", \"-NonInteractive\", \"-Command\"]\n\n";
 
 fn section(path: &'static str, id: impl Into<String>, body: impl Into<String>) -> Artifact {
     Artifact::owned_file_section(path, id, body.into().replace("\r\n", "\n"))

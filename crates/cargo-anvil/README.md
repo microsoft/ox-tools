@@ -55,7 +55,7 @@ repository must assemble differently.
 Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
 the repository’s declared MSRV. Building this release of cargo-anvil from
 source requires **Rust 1.97 or newer**. Generated recipes require
-**Just 1.47.0 or newer**, Git, and rustup. PowerShell Core (`pwsh`) is
+**Just 1.51.0 or newer**, Git, and rustup. PowerShell Core (`pwsh`) is
 needed for container commands and as the recipe interpreter on Windows.
 They target one Cargo workspace or single-crate package at the repository root.
 Older adopter toolchains and multi-workspace orchestration are unsupported.
@@ -473,7 +473,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbRn6i_FfxHScbWyPXISddPD0bUJQKpQsMPnobvxjW-uTkGqRhZIGDa2NhcmdvLWFudmlsZjAuMjkuN2tjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbqM7h7b8DUswbUa98NiTfEY4b8rG-C3rIM5MbVbt2kQKWNY5hZIGDa2NhcmdvLWFudmlsZjAuMjkuOGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
@@ -493,14 +493,14 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
  [__link23]: https://crates.io/crates/cargo-gamma
  [__link24]: https://crates.io/crates/cargo-hack
  [__link25]: https://crates.io/crates/cargo-coverage-gate
- [__link26]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/?search=Catalog::anvil
- [__link27]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/?search=Artifact
- [__link28]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/fn.run_app.html
- [__link29]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/?search=update
+ [__link26]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/?search=Catalog::anvil
+ [__link27]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/?search=Artifact
+ [__link28]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/fn.run_app.html
+ [__link29]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/?search=update
  [__link3]: https://crates.io/crates/cargo-each
- [__link30]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/?search=UpdateOptions
- [__link31]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/?search=UpdateIo
- [__link32]: https://docs.rs/cargo-anvil/0.29.7/cargo_anvil/?search=UpdateResult
+ [__link30]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/?search=UpdateOptions
+ [__link31]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/?search=UpdateIo
+ [__link32]: https://docs.rs/cargo-anvil/0.29.8/cargo_anvil/?search=UpdateResult
  [__link4]: https://crates.io/crates/cargo-sort
  [__link5]: https://crates.io/crates/cargo-heather
  [__link6]: https://crates.io/crates/cargo-ensure-no-cyclic-deps
