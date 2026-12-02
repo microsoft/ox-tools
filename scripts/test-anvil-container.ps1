@@ -355,11 +355,11 @@ function Anvil-PrepareEnv {
         $script = $launcher
         $escapedRoot = $caseRoot.Replace("'", "''")
         $replacements = [ordered]@{
-            '{{ replace(join_list(command), "''", "''''") }}' = $Command
+            '{{ replace(command, "''", "''''") }}' = $Command
             '{{ replace(just_executable(), "''", "''''") }}' = 'Invoke-Just'
             '{{ replace(justfile_directory(), "''", "''''") }}' = $escapedRoot
             '{{ replace(invocation_directory_native(), "''", "''''") }}' = $escapedRoot
-            '{{anvil_container_workdir}}' = '/workspace'
+            '{{anvil_container_workdir}}' = '/workspace/repo'
             '{{anvil_container_name}}' = 'fixture'
         }
         foreach ($expression in $replacements.Keys) { $script = $script.Replace($expression, $replacements[$expression]) }
@@ -428,7 +428,7 @@ function Anvil-PrepareEnv {
                 ($validation -contains 'CARGO_NET_OFFLINE=true' -and
                  (($validation[($validation.Count - 4)..($validation.Count - 1)] -join '|') -ceq 'image-owned:test|cargo|test|--locked'))
             Assert-That "fresh invocation $attempt mounts preparation read-only" `
-                (@($prep | Where-Object { $_.EndsWith(':/workspace:ro') }).Count -eq 1)
+                (@($prep | Where-Object { $_.EndsWith(':/workspace/repo:ro') }).Count -eq 1)
             foreach ($value in @('synthetic.a+[credential]', 'second.synthetic.credential')) {
                 Assert-That "fresh invocation $attempt keeps a value out of all argv" `
                     (-not (($prep + $validation) -join '|').Contains($value))
@@ -773,8 +773,6 @@ Write-Fixture (Join-Path $repo 'rust-toolchain.toml') @'
 channel = "1.99.1"
 '@
 Write-Fixture (Join-Path $repo 'Justfile') @'
-set unstable
-
 # A repository-owned recipe, to prove that forwarded values arrive.
 e2e-show-env:
     @echo "E2E:$ANVIL_E2E_RUNTIME"
@@ -1180,7 +1178,7 @@ Write-Section '10. Recipes run natively inside the image'
 $nestedReference = if ($buildSecretsSupported) { $secretReference } else { Get-ImageReference -Repo $repo }
 $nested = Invoke-Engine -Arguments @(
     'run', '--rm', '-e', 'ANVIL_IN_CONTAINER=1', '-e', 'ANVIL_IMPACT=off',
-    '-v', "$(ConvertTo-EnginePath $repo):/workspace", '-w', '/workspace',
+    '-v', "$(ConvertTo-EnginePath $repo):/workspace/repo", '-w', '/workspace/repo',
     $nestedReference, 'just', 'anvil-container', 'just', 'anvil-fmt'
 ) -AllowFailure
 Assert-Equal 'anvil-container passes through inside the image' 0 $nested.ExitCode
@@ -1322,7 +1320,7 @@ version = "0.1.0"
 edition = "2021"
 [dependencies]
 private-dependency = { version = "=0.1.0", registry = "fixture" }
-git-dependency = { git = "file:///workspace/fixture-git" }
+git-dependency = { git = "file:///workspace/repo/fixture-git" }
 probe-macro = { path = "probe-macro" }
 [workspace]
 members = ["probe-macro"]
@@ -1337,15 +1335,15 @@ edition = "2021"
     Write-Fixture (Join-Path $repo 'fixture-git/src/lib.rs') 'pub fn answer() -> u8 { 7 }'
     Write-Fixture (Join-Path $repo 'setup-git-dependency.ps1') @'
 $ErrorActionPreference = 'Stop'
-& git -C /workspace/fixture-git init -q
+& git -C /workspace/repo/fixture-git init -q
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& git -C /workspace/fixture-git add Cargo.toml src/lib.rs
+& git -C /workspace/repo/fixture-git add Cargo.toml src/lib.rs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& git -C /workspace/fixture-git -c user.name=AnvilFixture -c user.email=fixture@example.invalid commit -qm fixture
+& git -C /workspace/repo/fixture-git -c user.name=AnvilFixture -c user.email=fixture@example.invalid commit -qm fixture
 exit $LASTEXITCODE
 '@
-    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace", '-w', '/workspace',
-        $preparedImage, 'pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/setup-git-dependency.ps1') | Out-Null
+    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
+        $preparedImage, 'pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/repo/setup-git-dependency.ps1') | Out-Null
     Write-Fixture (Join-Path $repo 'build.rs') @'
 fn main() {
     assert!(std::env::var_os("CARGO_REGISTRIES_FIXTURE_TOKEN").is_none());
@@ -1403,7 +1401,7 @@ foreach ($file in @("$env:CARGO_HOME/credentials", "$env:CARGO_HOME/credentials.
 }
 Write-Output 'DIRECT_COMMAND_CREDENTIAL_FREE'
 '@
-    $lockSetup = @('run', '--rm', '-v', "${engineRepo}:/workspace", '-w', '/workspace',
+    $lockSetup = @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
         '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", $preparedImage, 'cargo', 'generate-lockfile')
     # Locate by content rather than depending on the engine argument layout.
     $wrongCredential = @($lockSetup | ForEach-Object {
@@ -1427,7 +1425,7 @@ function Anvil-PrepareEnv {
     } }
 }
 '@
-    $direct = Invoke-PreparedCase 'a direct command runs without preparation credentials' @('pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/assert-prepared.ps1')
+    $direct = Invoke-PreparedCase 'a direct command runs without preparation credentials' @('pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/repo/assert-prepared.ps1')
     Assert-That 'the direct credential-absence probe actually executed' ($direct.StdOut.Contains('DIRECT_COMMAND_CREDENTIAL_FREE'))
     Assert-That 'successful locked preparation inspected an actual hard-linked Git cache' ($direct.StdOut.Contains('GIT_CACHE_HARDLINKS_VERIFIED'))
     $compiled = Invoke-PreparedCase 'fresh offline build scripts, procedural macros and tests succeed' @('cargo', 'test', '--locked', '--', '--nocapture')
@@ -1453,30 +1451,30 @@ $rustc = & rustup which rustc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $rustdoc = & rustup which rustdoc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-New-Item -ItemType Directory -Force /workspace/custom-toolchain/bin | Out-Null
-Copy-Item -LiteralPath $cargo -Destination /workspace/custom-toolchain/bin/cargo
-New-Item -ItemType SymbolicLink -Path /workspace/custom-toolchain/bin/rustdoc -Target $rustdoc | Out-Null
+New-Item -ItemType Directory -Force /workspace/repo/custom-toolchain/bin | Out-Null
+Copy-Item -LiteralPath $cargo -Destination /workspace/repo/custom-toolchain/bin/cargo
+New-Item -ItemType SymbolicLink -Path /workspace/repo/custom-toolchain/bin/rustdoc -Target $rustdoc | Out-Null
 $probe = @(
     '#!/bin/sh'
     'if [ -n "${CARGO_REGISTRIES_FIXTURE_TOKEN:-}" ]; then'
     '    echo ALIASED_COMPILER_WITH_CREDENTIAL >&2'
     '    exit 91'
     'fi'
-    'echo aliased-compiler-credential-free >> /workspace/alias-observations'
+    'echo aliased-compiler-credential-free >> /workspace/repo/alias-observations'
     ('exec "' + $rustc + '" "$@"')
 ) -join "`n"
-[IO.File]::WriteAllText('/workspace/custom-toolchain/bin/rustc', $probe.Replace("`r`n", "`n") + "`n")
-& chmod +x /workspace/custom-toolchain/bin/rustc
+[IO.File]::WriteAllText('/workspace/repo/custom-toolchain/bin/rustc', $probe.Replace("`r`n", "`n") + "`n")
+& chmod +x /workspace/repo/custom-toolchain/bin/rustc
 exit $LASTEXITCODE
 '@
-    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace", '-w', '/workspace',
-        $preparedImage, 'pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/setup-alias-toolchain.ps1') | Out-Null
+    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
+        $preparedImage, 'pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/repo/setup-alias-toolchain.ps1') | Out-Null
     $toolchainPath = Join-Path $repo 'rust-toolchain.toml'
     $originalToolchain = [IO.File]::ReadAllText($toolchainPath)
     try {
         Write-Fixture $toolchainPath "[toolchain]`npath = '/proc/self/cwd/custom-toolchain'"
         Clear-CompilerQueryCache
-        $aliasControl = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace", '-w', '/workspace',
+        $aliasControl = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
             '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", $preparedImage, 'cargo', 'fetch', '--locked') -AllowFailure
         Assert-That 'parent alias selects a live uncontrolled compiler callback' `
             ($aliasControl.ExitCode -ne 0 -and
@@ -1493,7 +1491,7 @@ exit $LASTEXITCODE
         Write-Fixture $toolchainPath $originalToolchain
     }
 
-    Invoke-PreparedCase 'a bad preparation credential fails without validation' @('pwsh', '-File', '/workspace/assert-prepared.ps1') $false `
+    Invoke-PreparedCase 'a bad preparation credential fails without validation' @('pwsh', '-File', '/workspace/repo/assert-prepared.ps1') $false `
         @{ FIXTURE_TOKEN = 'synthetic-wrong-token' } | Out-Null
     Write-Fixture (Join-Path $repo 'incomplete-cache.ps1') @'
 $ErrorActionPreference = 'Stop'
@@ -1511,12 +1509,12 @@ if ($status -eq 0) { throw 'incomplete dependency caches unexpectedly succeeded'
 Write-Output 'OFFLINE_DEPENDENCY_CACHE_REJECTED'
 exit $status
 '@
-    $incomplete = Invoke-PreparedCase 'an incomplete cache fails offline without credential reacquisition' @('pwsh', '-File', '/workspace/incomplete-cache.ps1') $false
+    $incomplete = Invoke-PreparedCase 'an incomplete cache fails offline without credential reacquisition' @('pwsh', '-File', '/workspace/repo/incomplete-cache.ps1') $false
     Assert-That 'Cargo rejects the missing dependency cache with offline enabled and no credentials' `
         ($incomplete.StdOut.Contains('OFFLINE_DEPENDENCY_CACHE_REJECTED') -and $incomplete.StdErr.Contains('failed to download')) `
         "$($incomplete.StdOut)`n$($incomplete.StdErr)"
     Write-Fixture (Join-Path $repo 'validation-failure.ps1') 'exit 23'
-    $validationFailure = Invoke-PreparedCase 'a validation failure cleans up' @('pwsh', '-File', '/workspace/validation-failure.ps1') $false
+    $validationFailure = Invoke-PreparedCase 'a validation failure cleans up' @('pwsh', '-File', '/workspace/repo/validation-failure.ps1') $false
     Assert-Equal 'validation exit status is preserved' 23 $validationFailure.ExitCode
 
     Write-Section '12. Preparation suppresses workspace compiler and native-loader callbacks'
@@ -1526,7 +1524,7 @@ if [ -n "${CARGO_REGISTRIES_FIXTURE_TOKEN:-}" ]; then
     echo CALLBACK_WITH_CREDENTIAL >&2
     exit 91
 fi
-echo compiler-credential-free >> /workspace/callback-observations
+echo compiler-credential-free >> /workspace/repo/callback-observations
 case "$1" in
     */rustc) exec "$@" ;;
     *) exec "$(rustup which rustc)" "$@" ;;
@@ -1541,54 +1539,54 @@ __attribute__((constructor)) static void observe(void) {
         fputs("CALLBACK_WITH_CREDENTIAL\n", stderr);
         _exit(91);
     }
-    FILE *out = fopen("/workspace/callback-observations", "a");
+    FILE *out = fopen("/workspace/repo/callback-observations", "a");
     if (out != NULL) { fputs("native-credential-free\n", out); fclose(out); }
 }
 '@
     Write-Fixture (Join-Path $repo 'setup-probes.ps1') @'
 $ErrorActionPreference = 'Stop'
-& chmod +x /workspace/compiler-probe.sh
+& chmod +x /workspace/repo/compiler-probe.sh
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& cc -shared -fPIC /workspace/native-probe.c -o /workspace/native-probe.so
+& cc -shared -fPIC /workspace/repo/native-probe.c -o /workspace/repo/native-probe.so
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $env:RUSTC_BOOTSTRAP = '1'
 $hostTriple = ((& rustc -vV) | Where-Object { $_.StartsWith('host: ') }).Substring(6)
 $json = (& rustc -Zunstable-options --print target-spec-json --target $hostTriple) -join "`n"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $target = $json | ConvertFrom-Json -AsHashtable
-$target['default-codegen-backend'] = '/workspace/native-probe.so'
-[IO.File]::WriteAllText('/workspace/probe-target.json', (ConvertTo-Json -InputObject $target -Depth 20))
+$target['default-codegen-backend'] = '/workspace/repo/native-probe.so'
+[IO.File]::WriteAllText('/workspace/repo/probe-target.json', (ConvertTo-Json -InputObject $target -Depth 20))
 Write-Output "IMAGE_HOST:$hostTriple"
 '@
-    $setup = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace", '-w', '/workspace',
-        $preparedImage, 'pwsh', '-NoProfile', '-File', '/workspace/setup-probes.ps1')
+    $setup = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
+        $preparedImage, 'pwsh', '-NoProfile', '-File', '/workspace/repo/setup-probes.ps1')
     $hostLine = @($setup.StdOut -split "`r?`n" | Where-Object { $_.StartsWith('IMAGE_HOST:') })
     if ($hostLine.Count -ne 1) { throw 'could not resolve the actual image compiler host' }
     $imageHost = $hostLine[0].Substring(11)
     $callbackCases = [ordered]@{
-        'build.rustc' = "[build]`nrustc = '/workspace/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
-        'build.rustc-wrapper' = "[build]`nrustc-wrapper = '/workspace/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
-        'build.rustc-workspace-wrapper' = "[build]`nrustc-workspace-wrapper = '/workspace/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
-        'build backend flags' = "[build]`nrustflags = ['-Zcodegen-backend=/workspace/native-probe.so']"
-        'target backend flags' = "[target.$imageHost]`nrustflags = ['-Zcodegen-backend=/workspace/native-probe.so']"
-        'host flags' = "[unstable]`nhost-config = true`ntarget-applies-to-host = true`n[host]`nrustflags = ['-Zcodegen-backend=/workspace/native-probe.so']"
-        'host triple flags' = "[unstable]`nhost-config = true`ntarget-applies-to-host = true`n[host.$imageHost]`nrustflags = ['-Zcodegen-backend=/workspace/native-probe.so']"
-        'scalar custom target backend' = "[unstable]`njson-target-spec = true`n[build]`ntarget = '/workspace/probe-target.json'"
-        'array custom target backend' = "[unstable]`njson-target-spec = true`n[build]`ntarget = ['/workspace/probe-target.json']"
-        'mixed custom target backend' = "[unstable]`njson-target-spec = true`n[build]`ntarget = ['$imageHost', '/workspace/probe-target.json']"
-        'forced native loader' = "[env.LD_PRELOAD]`nvalue = '/workspace/native-probe.so'`nforce = true"
+        'build.rustc' = "[build]`nrustc = '/workspace/repo/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
+        'build.rustc-wrapper' = "[build]`nrustc-wrapper = '/workspace/repo/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
+        'build.rustc-workspace-wrapper' = "[build]`nrustc-workspace-wrapper = '/workspace/repo/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
+        'build backend flags' = "[build]`nrustflags = ['-Zcodegen-backend=/workspace/repo/native-probe.so']"
+        'target backend flags' = "[target.$imageHost]`nrustflags = ['-Zcodegen-backend=/workspace/repo/native-probe.so']"
+        'host flags' = "[unstable]`nhost-config = true`ntarget-applies-to-host = true`n[host]`nrustflags = ['-Zcodegen-backend=/workspace/repo/native-probe.so']"
+        'host triple flags' = "[unstable]`nhost-config = true`ntarget-applies-to-host = true`n[host.$imageHost]`nrustflags = ['-Zcodegen-backend=/workspace/repo/native-probe.so']"
+        'scalar custom target backend' = "[unstable]`njson-target-spec = true`n[build]`ntarget = '/workspace/repo/probe-target.json'"
+        'array custom target backend' = "[unstable]`njson-target-spec = true`n[build]`ntarget = ['/workspace/repo/probe-target.json']"
+        'mixed custom target backend' = "[unstable]`njson-target-spec = true`n[build]`ntarget = ['$imageHost', '/workspace/repo/probe-target.json']"
+        'forced native loader' = "[env.LD_PRELOAD]`nvalue = '/workspace/repo/native-probe.so'`nforce = true"
         'forced relative native loader' = "[env.LD_PRELOAD]`nvalue = 'native-probe.so'`nforce = true`nrelative = true"
     }
     foreach ($case in $callbackCases.Keys) {
         Write-Fixture $configPath ($baseConfig + "`n" + $callbackCases[$case] + "`n")
         Clear-CompilerQueryCache
-        $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace", '-w', '/workspace',
+        $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
             '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
             $preparedImage, 'cargo', 'fetch', '--locked') -AllowFailure
         Assert-That "$case has a live uncontrolled callback positive control" `
             ($control.ExitCode -ne 0 -and "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL'))
         Invoke-PreparedCase "$case cannot execute with preparation credentials" `
-            @('pwsh', '-File', '/workspace/assert-prepared.ps1') | Out-Null
+            @('pwsh', '-File', '/workspace/repo/assert-prepared.ps1') | Out-Null
         if ($case.StartsWith('build.rustc')) {
             $observations = Join-Path $repo 'callback-observations'
             if (Test-Path -LiteralPath $observations) { Remove-Item -LiteralPath $observations -Force }
@@ -1597,11 +1595,11 @@ Write-Output "IMAGE_HOST:$hostTriple"
                 ((Test-Path -LiteralPath $observations) -and (Get-Content -LiteralPath $observations -Raw).Contains('compiler-credential-free'))
         }
     }
-    Write-Fixture $configPath ($baseConfig + "`n[env.LD_PRELOAD]`nvalue = '/workspace/native-probe.so'`nforce = true`n[env.RUSTC_BOOTSTRAP]`nvalue = '-1'`nforce = true`n[build]`nrustflags = ['--cfg=fixture_flag']`n")
+    Write-Fixture $configPath ($baseConfig + "`n[env.LD_PRELOAD]`nvalue = '/workspace/repo/native-probe.so'`nforce = true`n[env.RUSTC_BOOTSTRAP]`nvalue = '-1'`nforce = true`n[build]`nrustflags = ['--cfg=fixture_flag']`n")
     # Forced bootstrap is deliberately retained in validation; use a direct
     # command so the build-script bootstrap-absence assertion stays meaningful.
     Invoke-PreparedCase 'forced bootstrap cannot undo preparation controls' @('true') | Out-Null
-    Write-Fixture $configPath ($baseConfig + "`n[env.LD_PRELOAD]`nvalue = '/workspace/native-probe.so'`nforce = true`n[build]`nrustflags = ['--cfg=fixture_flag']`n")
+    Write-Fixture $configPath ($baseConfig + "`n[env.LD_PRELOAD]`nvalue = '/workspace/repo/native-probe.so'`nforce = true`n[build]`nrustflags = ['--cfg=fixture_flag']`n")
     $observations = Join-Path $repo 'callback-observations'
     if (Test-Path -LiteralPath $observations) { Remove-Item -LiteralPath $observations -Force }
     Invoke-PreparedCase 'normal flags and forced native loading remain active in validation' @('cargo', 'test', '--locked') | Out-Null
@@ -1614,7 +1612,7 @@ Write-Output "IMAGE_HOST:$hostTriple"
 $ErrorActionPreference = 'Stop'
 [Console]::Out.WriteLine('{"v":[1]}')
 $request = [Console]::In.ReadLine() | ConvertFrom-Json
-$mode = [IO.File]::ReadAllText('/workspace/fixture-leak-mode').Trim()
+$mode = [IO.File]::ReadAllText('/workspace/repo/fixture-leak-mode').Trim()
 $value = if ($mode -eq 'second') { $env:FIXTURE_SECOND_CREDENTIAL } else { $env:CARGO_REGISTRIES_FIXTURE_TOKEN }
 switch ($mode) {
     'registry' { [IO.File]::WriteAllText("$env:CARGO_HOME/registry/.fixture-leak", $value) }
@@ -1625,7 +1623,7 @@ switch ($mode) {
         [IO.File]::WriteAllBytes("$env:CARGO_HOME/registry/.fixture-leak", $bytes)
     }
     'inspection' {
-        New-Item -ItemType SymbolicLink -Path "$env:CARGO_HOME/registry/.fixture-link" -Target /workspace/src | Out-Null
+        New-Item -ItemType SymbolicLink -Path "$env:CARGO_HOME/registry/.fixture-link" -Target /workspace/repo/src | Out-Null
     }
     'stderr' { [Console]::Error.WriteLine($value) }
 }
@@ -1633,17 +1631,17 @@ switch ($mode) {
     Ok = @{ kind = 'get'; token = $env:CARGO_REGISTRIES_FIXTURE_TOKEN; 'cache' = 'session'; 'operation_independent' = $true }
 }))
 '@
-    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace",
-        $preparedImage, 'chmod', '+x', '/workspace/fixture-provider.ps1') | Out-Null
-    $providerConfig = $baseConfig.Replace('["cargo:token"]', '["/workspace/fixture-provider.ps1"]')
+    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo",
+        $preparedImage, 'chmod', '+x', '/workspace/repo/fixture-provider.ps1') | Out-Null
+    $providerConfig = $baseConfig.Replace('["cargo:token"]', '["/workspace/repo/fixture-provider.ps1"]')
     Write-Fixture $configPath $providerConfig
     Write-Fixture (Join-Path $repo 'fixture-leak-mode') 'clean'
     Invoke-PreparedCase 'the trusted authentication provider works without injecting a leak' `
-        @('pwsh', '-File', '/workspace/assert-prepared.ps1') | Out-Null
+        @('pwsh', '-File', '/workspace/repo/assert-prepared.ps1') | Out-Null
     foreach ($mode in @('registry', 'git', 'second', 'binary', 'inspection', 'stderr')) {
         Write-Fixture (Join-Path $repo 'fixture-leak-mode') $mode
         $rejected = Invoke-PreparedCase "$mode credential leak or incomplete inspection rejects preparation" `
-            @('pwsh', '-File', '/workspace/assert-prepared.ps1') $false
+            @('pwsh', '-File', '/workspace/repo/assert-prepared.ps1') $false
         Assert-That "$mode never starts requested validation" (-not $rejected.StdOut.Contains('DIRECT_COMMAND_CREDENTIAL_FREE'))
     }
 } finally {

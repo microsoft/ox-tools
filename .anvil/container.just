@@ -13,8 +13,9 @@
 # override would not reach the nested invocations that resolve the engine.
 anvil_container_engine := env_var_or_default("ANVIL_CONTAINER_ENGINE", "docker")
 
-# Where the repository is mounted inside the container.
-anvil_container_workdir := "/workspace"
+# Where the repository is mounted inside the container. The writable parent
+# lets cargo-delta create a temporary baseline worktree beside the Git root.
+anvil_container_workdir := "/workspace/repo"
 
 # Image and cache-volume prefix derived from the repository directory. Checkouts
 # with the same directory name share Cargo download caches.
@@ -692,9 +693,10 @@ _anvil-container-image:
 [script("pwsh", "-NoProfile")]
 anvil-container *command:
     $ErrorActionPreference = 'Stop'
-    # Join the variadic list before escaping it for PowerShell. Whitespace
-    # remains the separator; pass values containing spaces through the environment.
-    $argv = @('{{ replace(join_list(command), "'", "''") }}' -split '\s+' | Where-Object { $_ })
+    # `*command` joins its parts with spaces, so the string is split back into
+    # argv here. Whitespace is the only separator, so an argument containing a
+    # space does not survive; pass such a value through the environment.
+    $argv = @('{{ replace(command, "'", "''") }}' -split '\s+' | Where-Object { $_ })
     $forwardGithubToken = $argv.Count -gt 0 -and $argv[0] -ceq '--github-token'
     if ($forwardGithubToken) {
         $argv = @($argv | Select-Object -Skip 1)

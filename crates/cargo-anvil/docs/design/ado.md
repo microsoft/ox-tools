@@ -155,7 +155,7 @@ ADO's predefined pull-request target branch.
 
 ## Toolchains, setup, and caches
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.47.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
 or newer; individual tools can require newer versions. The runner or repository
 bootstrap must provide Rust/rustup, Cargo, PowerShell, and native dependencies.
 Generated command steps use `pwsh`, not Bash.
