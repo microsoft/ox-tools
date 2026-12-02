@@ -1174,11 +1174,8 @@ fn harmless_definition(mac: &Macro) -> bool {
     let mut cursor = 0;
     let mut arms = 0;
     while cursor < tokens.len() {
-        if (
-            // #[gamma::skip(logical.or_remove_left, reason = "The later let Some(TokenTree::Group(matcher))=tokens.get(cursor) else{return false} independently rejects the same non-group matcher before identifier/body validation.", tag = "equivalent")]
-            !matches!(tokens.get(cursor), Some(TokenTree::Group(_)))
-                || !matches!(tokens.get(cursor + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=')
-        ) || !matches!(tokens.get(cursor + 2), Some(TokenTree::Punct(p)) if p.as_char() == '>')
+        if !matches!(tokens.get(cursor + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=')
+            || !matches!(tokens.get(cursor + 2), Some(TokenTree::Punct(p)) if p.as_char() == '>')
         {
             return false;
         }
@@ -1186,7 +1183,7 @@ fn harmless_definition(mac: &Macro) -> bool {
             return false;
         };
         let Some(TokenTree::Group(matcher)) = tokens.get(cursor) else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "The matcher token was already required to be a Group by the preceding exact-shape guard. The changed second Group let-else fallback is unreachable. Malformed matchers fail the earlier guard.", tag = "equivalent")]
+            return false;
         };
         if !identifier_captures(matcher.stream()) || !only_modules(body.stream()) {
             return false;
@@ -2080,6 +2077,7 @@ mod tests {
         for source in [
             "macro_rules! unsafe_macro {}",
             "macro_rules! unsafe_macro { () -> {} }",
+            "macro_rules! unsafe_macro { invalid => {} }",
             "macro_rules! unsafe_macro { () => value }",
             "macro_rules! unsafe_macro { ($value:expr) => { mod generated {} } }",
             "macro_rules! unsafe_macro { () => { fn injected() {} } }",

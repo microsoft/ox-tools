@@ -2062,10 +2062,7 @@ fn physical_with(path: &Utf8Path, mut canonicalize: impl FnMut(&Utf8Path) -> io:
 
         tail.push(name);
 
-        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "the ancestor scan must stop when no further parent can be removed")]
-        if !existing.pop() {
-            return path.to_owned();
-        }
+        let _popped = existing.pop();
     }
 }
 
@@ -8932,6 +8929,33 @@ pub(super) mod tests {
         assert_eq!(
             physical_with(&requested, |_| Err(io::Error::from(io::ErrorKind::PermissionDenied))),
             requested
+        );
+    }
+
+    #[test]
+    fn physical_resolution_preserves_the_request_when_a_resolved_ancestor_is_not_unicode() {
+        #[cfg(windows)]
+        let invalid = OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = OsString::from_vec(vec![0xff]);
+        let requested = Utf8Path::new("workspace/missing/file.rs");
+        let mut visited = Vec::new();
+        let actual = physical_with(requested, |path| {
+            visited.push(path.to_owned());
+            if path == Utf8Path::new("workspace") {
+                Ok(invalid.clone().into())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(actual, requested);
+        assert_eq!(
+            visited,
+            [
+                requested.to_owned(),
+                Utf8PathBuf::from("workspace/missing"),
+                Utf8PathBuf::from("workspace"),
+            ]
         );
     }
 
