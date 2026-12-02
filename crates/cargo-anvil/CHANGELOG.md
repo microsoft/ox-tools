@@ -2,12 +2,12 @@
 
 ## [Unreleased]
 
-## [0.29.5] - 2026-12-01
+## [0.29.6] - 2026-12-02
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve 0.29.4 release notes
   - cargo-anvil: keep delta worktrees writable
-  - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
   - cargo-anvil: require Just 1.51
   - cargo-anvil: escape Windows binstall paths
   - cargo-anvil: invoke configured binstall on Windows
@@ -34,6 +34,13 @@
   - Merge origin/main into fix-anvil-container-bootstrap
   - Merge origin/main into fix-anvil-container-bootstrap
   - Merge origin/main into fix-anvil-container-bootstrap
+
+## [0.29.5] - 2026-12-01
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis
+  - cargo-anvil: adopt source-qualified Cargo Each selectors ([#410](https://github.com/microsoft/ox-tools/pull/410))
 
 ## [0.29.4] - 2026-11-30
 
