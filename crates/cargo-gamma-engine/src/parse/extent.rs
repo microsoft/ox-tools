@@ -637,6 +637,8 @@ mod tests {
             "value @ Some(_)",
             "<T as Trait>::VALUE",
             "<T as Trait>::Variant(_)",
+            "Record { value, .. }",
+            "<T as Trait>::Record { value }",
         ] {
             let pattern = syn::Pat::parse_multi_with_leading_vert.parse_str(source).unwrap();
             assert_eq!(pattern.extent().byte_range(), 0..source.len(), "{source}");
@@ -658,6 +660,8 @@ mod tests {
         }
         let source = "unsafe extern \"C\" {}";
         let item = syn::parse_str::<syn::ItemForeignMod>(source).unwrap();
+        assert_eq!(item.extent().byte_range(), 0..source.len());
+        let item = syn::parse_str::<syn::Item>(source).unwrap();
         assert_eq!(item.extent().byte_range(), 0..source.len());
     }
 

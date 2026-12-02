@@ -1186,14 +1186,13 @@ impl Types<'_> {
     }
 
     pub(super) fn supports_collection_constructor(&self, ty: &Type) -> bool {
+        let ty = self.resolve_alias(ty);
+        let Type::Path(path) = strip(ty) else {
+            return false;
+        };
         if !self.supports_collection_api(ty) {
             return false;
         }
-
-        let ty = self.resolve_alias(ty);
-        let Type::Path(path) = strip(ty) else {
-            unreachable!("supports_collection_api accepted only a resolved Type::Path");
-        };
         let segment = path
             .path
             .segments

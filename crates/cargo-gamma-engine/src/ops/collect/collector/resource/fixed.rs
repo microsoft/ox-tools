@@ -216,18 +216,18 @@ fn place_name(expression: &Expr) -> Option<String> {
 }
 
 /// Associates bounded field-projection identities with the source expressions supplying evidence.
-pub(in super::super) fn projection_sites(expression: &Expr) -> Vec<(String, Expr)> {
-    struct Fields {
-        sites: Vec<(String, Expr)>,
+pub(in super::super) fn projection_sites(expression: &Expr) -> Vec<(String, &syn::ExprField)> {
+    struct Fields<'a> {
+        sites: Vec<(String, &'a syn::ExprField)>,
     }
-    impl<'ast> Visit<'ast> for Fields {
+    impl<'ast> Visit<'ast> for Fields<'ast> {
         fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
             if self.sites.len() == 64 {
                 return;
             }
             let expression = Expr::Field(field.clone());
             if let Some(name) = place_name(&expression) {
-                self.sites.push((name, expression));
+                self.sites.push((name, field));
             }
             visit::visit_expr_field(self, field);
         }
@@ -1455,11 +1455,7 @@ mod numeric {
             return Some(value);
         }
         if left.kind() == Binding::Integer && right == Value::IntegerZero && matches!(op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_)) {
-            return match op {
-                BinOp::Add(_) | BinOp::Sub(_) => Some(left),
-                BinOp::Mul(_) => Some(Value::IntegerZero),
-                _ => None,
-            };
+            return Some(if matches!(op, BinOp::Mul(_)) { Value::IntegerZero } else { left });
         }
         if left == Value::IntegerZero && right.kind() == Binding::Integer {
             match op {

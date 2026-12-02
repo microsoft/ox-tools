@@ -177,6 +177,10 @@ fn neither_fresh_proof_progress_nor_errors_are_summarized_as_pure_cache_hits() {
         SOURCE.replace("return Ok(*cached)", "return Err(7)"),
         SOURCE.replace("return Ok(*cached)", "return Ok(Some(true))"),
         SOURCE.replace("proofs.results.get", "proofs.results.remove"),
+        SOURCE.replace(
+            "if let Some(cached) = proofs.results.get(&key) { return Ok(*cached); }",
+            "inspect(&key);",
+        ),
         SOURCE.replace("Proofs::key(active)", "unresolved(active)"),
         SOURCE.replace("candidate.ordinal", "candidate.ordinal + 1"),
         SOURCE.replace("candidate.ordinal", "unknown(candidate)"),
@@ -821,6 +825,7 @@ fn scalar_helpers_preserve_argument_types_globals_results_and_shared_work() {
     for (function, call, expected) in [
         ("fn scalar() -> usize { 0 }", "Proofs::scalar()", Some(Value::Count(0))),
         ("fn scalar() -> usize { 7 }", "Proofs::scalar()", Some(Value::Count(7))),
+        ("fn scalar() -> usize { true }", "Proofs::scalar()", None),
         ("fn scalar(n: usize) -> usize { n }", "Proofs::scalar(count)", Some(Value::Count(9))),
         (
             "fn scalar(n: usize) -> usize { n.max(LIMIT) }",

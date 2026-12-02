@@ -1502,7 +1502,10 @@ fn initializer_evidence_keeps_only_consecutive_constant_declarations_before_the_
 #[test]
 fn projection_sites_keep_named_and_tuple_fields_in_visit_order_but_reject_computed_roots() {
     let expression: Expr = parse_quote!((state.inner.count, tuple.0.1, factory().value, array[0].field));
-    let actual = projection_sites(&expression);
+    let actual = projection_sites(&expression)
+        .into_iter()
+        .map(|(name, field)| (name, Expr::Field(field.clone())))
+        .collect::<Vec<_>>();
     assert_eq!(
         actual,
         vec![

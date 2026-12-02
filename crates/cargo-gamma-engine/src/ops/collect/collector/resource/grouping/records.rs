@@ -1939,6 +1939,7 @@ mod tests {
                 "module::Atom",
                 "<Atom>::Atom",
                 "Atom<u32>",
+                "Option",
                 "Option<>",
                 "Option<u32, bool>",
                 "Vec<Atom>",

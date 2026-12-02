@@ -13,15 +13,15 @@ pub(super) fn same_invariant(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn unsigned(value: &Value) -> Option<(u128, u128, Primitive)> {
+fn unsigned(value: &Value) -> Option<(u128, u128, u8)> {
     match value {
-        Value::Int(value, ty @ Primitive::Unsigned(_)) => Some((*value, *value, *ty)),
-        Value::UnsignedRange(low, high, ty, _) => Some((*low, *high, *ty)),
-        Value::Symbol(_, Binding::Primitive(ty @ Primitive::Unsigned(_))) => Some((
+        Value::Int(value, Primitive::Unsigned(width)) => Some((*value, *value, *width)),
+        Value::UnsignedRange(low, high, Primitive::Unsigned(width), _) => Some((*low, *high, *width)),
+        Value::Symbol(_, Binding::Primitive(ty @ Primitive::Unsigned(width))) => Some((
             0,
             // #[gamma::skip(try.propagate_to_unwrap, reason = "The established named unsigned widths 8, 16, 32, 64, and 128 always have a mask.", tag = "equivalent")]
             ty.mask()?,
-            *ty,
+            *width,
         )),
         _ => None,
     }
@@ -56,7 +56,8 @@ pub(super) fn wrapping(method: &str, left: &Value, right: &Value) -> Option<Valu
     if matches!(left, Value::Int(..)) {
         return None;
     }
-    let (low, high, ty) = unsigned(left)?;
+    let (low, high, width) = unsigned(left)?;
+    let ty = Primitive::Unsigned(width);
     let Value::Int(amount, same) = right else { return None };
     if *same != ty {
         return None;
@@ -78,14 +79,17 @@ pub(super) fn binary(op: &BinOp, left: &Value, right: &Value) -> Option<Value> {
     if let BinOp::Shr(_) = op
         && !matches!(left, Value::Int(..))
     {
-        let (low, high, ty @ Primitive::Unsigned(width)) = unsigned(left)? else {
-            return None;
-        };
+        let (low, high, width) = unsigned(left)?;
         let Value::Int(shift, _) = right else { return None };
         if *shift >= u128::from(width) {
             return None;
         }
-        return unsigned_value(low >> shift, high >> shift, ty, identity(format_args!("{left:?}>>{right:?}"))?);
+        return unsigned_value(
+            low >> shift,
+            high >> shift,
+            Primitive::Unsigned(width),
+            identity(format_args!("{left:?}>>{right:?}"))?,
+        );
     }
     let (Value::Float(bits, ty), Value::FiniteRange(low, high, other, _)) = (left, right) else {
         return None;
@@ -307,7 +311,7 @@ mod tests {
         assert!(unsigned_value(2, 1, ty, "bad".into()).is_none());
         assert!(unsigned_value(0, 256, ty, "bad".into()).is_none());
         assert_eq!(unsigned_value(255, 255, ty, "singleton".into()), Some(Value::Int(255, ty)));
-        assert_eq!(unsigned(&Value::Int(7, ty)), Some((7, 7, ty)));
+        assert_eq!(unsigned(&Value::Int(7, ty)), Some((7, 7, 8)));
         assert!(cast(&Value::UnsignedRange(0, 7, ty, "input".into()), Primitive::Float(32)).is_none());
     }
 

@@ -400,22 +400,20 @@ impl Grouping {
             return None;
         };
         let (_, original_boundary) = local(before.body.stmts.get(1)?)?;
-        let (_, boundary) = local(after.body.stmts.get(1)?)?;
+        let statement = after.body.stmts.get(1)?;
+        let Stmt::Local(boundary_local) = statement else { return None };
+        let (_, boundary) = local(statement)?;
         let _progress = self.boundary(original_boundary, false)?;
         let _stationary = self.boundary(boundary, true)?;
-        let mut normalized = mutated.clone();
-        let Expr::While(normalized_loop) = &mut normalized else {
-            return None; // #[gamma::skip(option.none_to_some, return_value.default, reason = "Cloning the already-validated While and initialized second Local preserves their variants and indices. None is the Option default.", tag = "equivalent")]
-        };
-        let Stmt::Local(normalized_boundary) =
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "Cloning the already-validated While and initialized second Local preserves their variants and indices.", tag = "equivalent")]
-            normalized_loop.body.stmts.get_mut(1)? else {
-            return None; // #[gamma::skip(option.none_to_some, return_value.default, reason = "Cloning the already-validated While and initialized second Local preserves their variants and indices. None is the Option default.", tag = "equivalent")]
-        };
-        *
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "Cloning the already-validated While and initialized second Local preserves their variants and indices.", tag = "equivalent")]
-            normalized_boundary.init.as_mut()?.expr = original_boundary.clone();
-        if text(&normalized) != text(original) {
+        let mut normalized_boundary = boundary_local.clone();
+        *normalized_boundary
+            .init
+            .as_mut()
+            .expect("local accepted this initializer before the statement was cloned")
+            .expr = original_boundary.clone();
+        let mut normalized = after.clone();
+        normalized.body.stmts[1] = Stmt::Local(normalized_boundary);
+        if text(&normalized) != text(before) {
             return None;
         }
         self.recurrence(after, true)

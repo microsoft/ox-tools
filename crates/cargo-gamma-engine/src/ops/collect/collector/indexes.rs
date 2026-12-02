@@ -1456,6 +1456,8 @@ mod tests {
         found.note(&parse_quote!((ordinary)));
         found.note(&parse_quote!(<Owner>::VALUE));
         found.note_unsigned(&parse_quote!(<Owner>::INDEX));
+        found.note(&parse_quote!(module::VALUE));
+        found.note_unsigned(&parse_quote!(module::INDEX));
         assert_eq!(found.indexes.numeric_uses.names, HashSet::from_iter(["ordinary".into()]));
         assert!(found.indexes.numeric_uses.unsigned_names.is_empty());
     }

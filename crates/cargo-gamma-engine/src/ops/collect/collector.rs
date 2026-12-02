@@ -830,15 +830,11 @@ impl<'a> Collector<'a> {
             }
             let _prior = bindings.insert(name.clone(), kind);
         }
-        for (name, site) in resource::projection_sites(expression) {
+        for (name, field) in resource::projection_sites(expression) {
             let root =
             // #[gamma::skip(try.propagate_to_unwrap, reason = "str::split yields at least one component even for the empty string. A source-parsed Type::Path has at least one path segment. Neither Option can be None at these sites.", tag = "equivalent")]
             name.split('.').next()?;
             let Some(binding) = self.binding_types.get(root).filter(|binding| binding.resource_trusted) else {
-                continue;
-            };
-            let Expr::Field(field) = site else {
-                // #[gamma::skip(loop.continue_to_break, reason = "projection_sites constructs every returned site explicitly as Expr::Field and preserves source-preorder. The non-Field continue is unreachable for every producer result.", tag = "equivalent")]
                 continue;
             };
             if !matches!(&*field.base, Expr::Path(path) if path.path.is_ident(root)) {
@@ -3910,34 +3906,32 @@ impl<'a> Collector<'a> {
         let outer_resource_iterators = take(&mut self.resource_iterators);
 
         for input in &sig.inputs {
-            if let FnArg::Receiver(receiver) = input {
-                if let Some(ty) = self.impl_self_type.clone() {
-                    let ty = match &receiver.kind {
-                        syn::ReceiverKind::Reference(_, _, mutability) => {
-                            if mutability.is_some() {
-                                syn::parse_quote!(&mut #ty)
-                            } else {
-                                syn::parse_quote!(&#ty)
+            let typed = match input {
+                FnArg::Receiver(receiver) => {
+                    if let Some(ty) = self.impl_self_type.clone() {
+                        let ty = match &receiver.kind {
+                            syn::ReceiverKind::Reference(_, _, mutability) => {
+                                if mutability.is_some() {
+                                    syn::parse_quote!(&mut #ty)
+                                } else {
+                                    syn::parse_quote!(&#ty)
+                                }
                             }
-                        }
-                        syn::ReceiverKind::Value => ty,
-                        syn::ReceiverKind::Typed(_, annotated) => {
-                            types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)]))
-                        }
-                        _ =>
-                        // #[gamma::skip(loop.continue_to_break, reason = "The exact site is the wildcard arm INSIDE the ReceiverKind match, not the later outer receiver continue. The pinned syn 3.0.9 ReceiverKind has exactly Value, Reference, Typed; all are matched above. Its non_exhaustive wildcard is unreachable with this dependency. The old &self method fixture selects Reference and never exercises this site.", tag = "equivalent")]
-                        {
-                            continue;
-                        }
-                    };
-                    self.bind_type_with_trust("self".into(), ty, true);
+                            syn::ReceiverKind::Value => ty,
+                            syn::ReceiverKind::Typed(_, annotated) => {
+                                types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)]))
+                            }
+                            _ =>
+                            // #[gamma::skip(loop.continue_to_break, reason = "The exact site is the wildcard arm INSIDE the ReceiverKind match, not the later outer receiver continue. The pinned syn 3.0.9 ReceiverKind has exactly Value, Reference, Typed; all are matched above. Its non_exhaustive wildcard is unreachable with this dependency. The old &self method fixture selects Reference and never exercises this site.", tag = "equivalent")]
+                            {
+                                continue;
+                            }
+                        };
+                        self.bind_type_with_trust("self".into(), ty, true);
+                    }
+                    continue;
                 }
-                // #[gamma::skip(loop.delete_continue, reason = "The receiver arm has already recorded self before its final continue. Removing that continue merely reaches the FnArg::Typed let-else, which continues for the same receiver. With the original receiver continue intact, that let-else cannot fail for any remaining source-parsed argument, so changing its continue to break is inert.", tag = "equivalent")]
-                continue;
-            }
-            let FnArg::Typed(typed) = input else {
-                // #[gamma::skip(loop.continue_to_break, reason = "The receiver arm has already recorded self before its final continue. Removing that continue merely reaches the FnArg::Typed let-else, which continues for the same receiver. With the original receiver continue intact, that let-else cannot fail for any remaining source-parsed argument, so changing its continue to break is inert.", tag = "equivalent")]
-                continue;
+                FnArg::Typed(typed) => typed,
             };
 
             if let Pat::Ident(ident) = &*typed.pat {
