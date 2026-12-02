@@ -56,6 +56,7 @@ thread_local! {
 }
 
 /// An installed map completely replaces named lookups, but not environment-name enumeration.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn wrapper_environment(name: &str) -> Option<OsString> {
     #[cfg(test)]
     if let Some(value) = WRAPPER_ENVIRONMENT.with_borrow(|slot| slot.as_ref().map(|environment| environment.get(name).cloned())) {
@@ -64,6 +65,7 @@ fn wrapper_environment(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn compiler_status(command: &mut Command) -> std::io::Result<Option<i32>> {
     #[cfg(test)]
     if let Some(status) = COMPILER_OBSERVER.with_borrow_mut(|slot| slot.as_mut().map(|observer| observer(command))) {

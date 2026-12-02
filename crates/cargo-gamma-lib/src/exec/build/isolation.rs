@@ -4291,6 +4291,31 @@ mod tests {
         assert_eq!(prioritized[0].2, 5);
         assert_eq!(prioritized[1].0.package, "small");
         assert_eq!(prioritized[1].2, 1);
+        let contexts = [
+            ("test", vec!["test".to_owned()]),
+            ("lib", vec!["check".to_owned(), "--tests".to_owned()]),
+            ("lib", vec!["check".to_owned(), "--lib".to_owned()]),
+        ]
+        .map(|(kind, proof_verb)| FailureContext {
+            kind: kind.into(),
+            proof_verb,
+            ..context("large", "same")
+        });
+        let prioritized = prioritized_contexts(contexts.into(), &plan, &by_package);
+        assert_eq!(
+            prioritized
+                .iter()
+                .map(|(context, _, _)| (
+                    context.kind.as_str(),
+                    context.proof_verb.iter().map(String::as_str).collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("lib", vec!["check", "--lib"]),
+                ("lib", vec!["check", "--tests"]),
+                ("test", vec!["test"]),
+            ]
+        );
     }
 
     #[test]

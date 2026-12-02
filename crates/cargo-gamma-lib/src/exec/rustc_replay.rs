@@ -1667,6 +1667,23 @@ pub(in crate::exec) mod compiler_campaign_tests {
     }
 
     #[test]
+    fn dependency_outputs_from_one_record_share_the_validated_capture() {
+        with_unit(false, |_, mut unit, mut record| {
+            let metadata = unit.target.join("libsubject-unit.rmeta");
+            let archive = unit.target.join("libsubject-unit.rlib");
+            snapshot_io::write(&archive, b"!<arch>\nsubject").unwrap();
+            record.outputs.push((archive.clone(), digest(&NativeFiles, &archive).unwrap()));
+            publish_record(&unit.captures, &unit.captures.join("unit.json"), &record).unwrap();
+            make_consumer(&mut unit);
+            unit.invocation.externs = vec![metadata.clone(), archive.clone()];
+            let snapshot = unit.borrowed().snapshot(&NativeFiles, Vec::new(), Vec::new()).unwrap();
+            for artifact in [metadata, archive] {
+                assert!(snapshot.inputs.iter().any(|(path, _)| path == &artifact));
+            }
+        });
+    }
+
+    #[test]
     fn nov21_chunked_file_stamps_preserve_the_first_eight_bytes_and_the_full_length() {
         struct Chunked<'a> {
             bytes: &'a [u8],

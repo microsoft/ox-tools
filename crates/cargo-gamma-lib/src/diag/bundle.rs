@@ -1021,11 +1021,12 @@ impl<'a> BreakdownAccumulator<'a> {
             .iter()
             .filter_map(|(killer, groups)| (groups.len() == 1 && self.killer_forms.get(killer.test()) != Some(&MIXED)).then_some(groups))
         {
-            if let Some(group) = groups.iter().next()
-                && let Some(entry) = self.buckets.get_mut(group)
-            {
-                entry.unique_killers += 1;
-            }
+            let group = groups.iter().next().expect("the filter admits only singleton killer groups");
+            let entry = self
+                .buckets
+                .get_mut(group)
+                .expect("add creates a bucket for every recorded killer group");
+            entry.unique_killers += 1;
         }
 
         let mut rows: Vec<(&str, Breakdown)> = self.buckets.into_iter().collect();

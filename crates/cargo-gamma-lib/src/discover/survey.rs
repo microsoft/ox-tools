@@ -1189,15 +1189,12 @@ fn validate_trait_exclusions(exclusions: &[String], files: &[TargetFile], cfgs: 
         }
     }
 
-    if let Some((index, exclusion)) = exclusions
+    let (index, exclusion) = exclusions
         .iter()
         .enumerate()
         .find(|(_index, exclusion)| !implementations.contains(exclusion.as_str()))
-    {
-        return Err(unmatched_exclusion(index, exclusion));
-    }
-
-    Ok(())
+        .expect("nonempty exclusions return early once every exclusion has an implementation");
+    Err(unmatched_exclusion(index, exclusion))
 }
 
 impl<'ast> Visit<'ast> for TraitImplementations<'_> {
