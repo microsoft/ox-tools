@@ -22,3 +22,8 @@ steps:
     # target/anvil/impact/. This is the only job that needs cargo-delta; the
     # group stages just download the artifact it produces.
     displayName: anvil impact (cargo-delta)
+  - pwsh: |
+      $unsafeTouched = (Get-Content -LiteralPath 'target/anvil/impact/unsafe-rs-touched' -Raw).Trim()
+      Write-Host "##vso[task.setvariable variable=unsafe_touched;isOutput=true]$unsafeTouched"
+    name: impact_detect
+    displayName: anvil impact (publish unsafe-rs flag)

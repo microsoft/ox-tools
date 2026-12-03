@@ -74,6 +74,10 @@ name = "fixtures"
 required-features = ["test-util"]
 
 [[test]]
+name = "pr_miri"
+required-features = ["test-util"]
+
+[[test]]
 name = "pr_title"
 required-features = ["test-util"]
 

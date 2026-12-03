@@ -67,8 +67,10 @@ path is eligible for upload.
 
 Most PR groups depend on both preparation jobs; fuzzing depends only on Linux
 impact. A failed preparation blocks its dependent groups. Successful impact
-does not skip whole jobs: scoped recipes can no-op while unscoped checks still
-run, including on documentation-only PRs.
+does not skip most jobs: scoped recipes can no-op while unscoped checks still
+run, including on documentation-only PRs. The exception is `pr-miri`, which
+runs only when `impact-linux` reports `unsafe_touched == 'true'` (non-comment
+`unsafe` in changed `.rs` files).
 
 PR groups consume the downloaded cache without recomputing it. Scheduled groups
 disable impact and check the full workspace. Both local and cloud impact load
@@ -78,9 +80,10 @@ duplicated in the managed region. See [local impact scoping](./local.md).
 
 Configure branch protection or rulesets to require **`PR Job / Required Anvil
 checks`**. This aggregate runs after both impact jobs and all PR groups and
-fails if any dependency fails, is cancelled, or is skipped. It has the same
-name for pull requests and merge groups, so matrix changes do not require
-enumerating new required checks.
+fails if any dependency fails, is cancelled, or is skipped (except `pr-miri`,
+which is allowed to skip when `impact-linux` reports `unsafe_touched == 'false'`).
+It has the same name for pull requests and merge groups, so matrix changes do
+not require enumerating new required checks.
 
 `pr-fast` retrieves the current PR title from GitHub immediately before running
 each matrix leg. Reruns therefore validate title edits, not the original event

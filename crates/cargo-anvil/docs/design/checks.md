@@ -16,6 +16,7 @@ that floor universally.
 | `pr-msrv` | msrv-test |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
+| `pr-miri` | miri (conditional on non-comment `unsafe` in changed `.rs` files) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
 | `scheduled-advisories` | deny, audit, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
@@ -157,6 +158,17 @@ including working-tree edits. It requires a locally available base ref.
 Both mutation recipes require a 100% assertion-killed score and zero unresolved
 flaky outcomes, then merge learned hints even after a failed campaign.
 See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-gamma).
+
+### `pr-miri`
+
+`pr-miri` runs the standard `miri` check on affected packages when impact
+analysis detects non-comment `unsafe` in any changed `.rs` file. During
+`anvil-impact`, Anvil inspects `git diff -U99999` against the merge base for
+`*.rs` files, strips diff headers and `//...` comments, and records
+`unsafe-rs-touched` (`true` or `false`) in the impact directory. When no
+changed `.rs` file contains non-comment `unsafe`, `anvil-pr-miri` skips Miri
+locally and CI skips the `pr-miri` job/stage entirely. Direct `just anvil-miri`
+invocations and unscoped runs (`ANVIL_IMPACT=off`) always execute Miri.
 
 ### `scheduled-test`
 
