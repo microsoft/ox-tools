@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## [0.29.11] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
+- 📚 Documentation
+
+  - cargo-anvil: name cargo-audit execution groups
+
+- ✔️ Tasks
+
+  - cargo-anvil: regenerate split deny check artifacts
+  - cargo-anvil: release 0.28.0 and regenerate scheduled deny routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: retain advisory-independent deny checks in PRs
+  - cargo-anvil: move cargo-deny to scheduled checks
+
+- 🧩 Miscellaneous
+
+  - Merge main and preserve deny split with Loom runtime improvements
+  - Merge main and preserve deny split with per-package formatting
+  - Merge main and preserve deny split with source-qualified selectors
+  - Merge main and regenerate cargo-anvil 0.29.7 metadata
+  - Merge main and preserve deny split with coverage-gate 0.7.6
+  - Merge main and preserve deny split with workspace-wide checks
+  - Merge main and preserve deny split with test-feature checks
+  - Merge main and preserve deny split with gamma 0.8.0
+  - Merge main and preserve deny split with portable recipes
+  - Merge main and preserve deny split with unused-deps checks
+  - Merge main and preserve deny split with disk diagnostics
+  - Merge main and preserve cargo-deny advisory split
+  - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
 ## [0.29.7] - 2026-12-02
 
 - 🐛 Bug Fixes
