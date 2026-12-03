@@ -108,6 +108,12 @@ toolchains remain the runner owner's responsibility. GitHub-hosted Linux setup
 installs `libclang-dev` for spellcheck groups; self-hosted runners must provision
 system dependencies themselves.
 
+The cargo-binstall action receives up to three outer attempts with bounded
+delays. Any action failure is retryable, including HTTP responses that the
+action's internal curl policy omits and failures from its platform-specific
+installer. Exhausting the attempts fails setup; a missing bootstrap never
+silently degrades later checks.
+
 ## Caching
 
 Cargo binaries, install ledgers, and registry downloads are cached by OS,

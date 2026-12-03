@@ -1,0 +1,337 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: Spellotron action
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+  merge_group:
+
+# Exercise the composite action against the current binary before a release is available.
+jobs:
+  action:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+
+      - name: Build the binary the action will run
+        run: cargo build --locked --release -p cargo-spellotron --bin spellotron --color always
+      - name: Locate it
+        id: binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            echo "path=target/release/spellotron.exe" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=target/release/spellotron" >> "$GITHUB_OUTPUT"
+          fi
+
+      # execute
+      #
+      # The fixtures are written here rather than taken from the repository so that the test does
+      # not depend on which word list the runner's dictionary was built from. Every en_US Hunspell
+      # dictionary knows the words in the clean fixture, and offers exactly one correction for each
+      # of the two in the dirty one.
+      - name: Write the fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p action-test/clean action-test/dirty action-test/diff
+          echo '// A comment with nothing wrong in it.' > action-test/clean/sample.rs
+          echo '// Another clean comment.' > ./--spellotron-option.rs
+          echo '// A paramter in an enviroment.' > action-test/dirty/sample.rs
+          printf '%s\n' '// A paramter in a comment.' '// An enviroment in a comment.' \
+            > action-test/diff/sample.rs
+          cat > action-test/change.patch <<'PATCH'
+          diff --git a/action-test/diff/sample.rs b/action-test/diff/sample.rs
+          --- a/action-test/diff/sample.rs
+          +++ b/action-test/diff/sample.rs
+          @@ -1,2 +1,2 @@
+          -// A parameter in a comment.
+          +// A paramter in a comment.
+           // An enviroment in a comment.
+          PATCH
+
+      - name: A clean tree passes
+        uses: ./spellotron/action
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/clean
+          isolated: true
+
+      - name: A path beginning with dashes is not parsed as an option
+        uses: ./spellotron/action
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: --spellotron-option.rs
+          isolated: true
+
+      - name: An invalid release version is refused before download
+        id: invalid-version
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          version: ../../latest
+          files: action-test/clean
+          isolated: true
+
+      - name: The invalid version failed
+        if: steps.invalid-version.outcome != 'failure'
+        shell: bash
+        run: exit 1
+
+      - name: A misspelling fails the step
+        id: dirty
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/dirty
+          isolated: true
+
+      - name: The failure was the one that was wanted
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.dirty.outcome }}
+          FINDINGS: ${{ steps.dirty.outputs.findings }}
+        run: |
+          set -euo pipefail
+          if [[ "$OUTCOME" != "failure" ]]; then
+            echo "the action reported success on two misspellings" >&2
+            exit 1
+          fi
+          if [[ "$FINDINGS" != "2" ]]; then
+            echo "expected two warnings, the action counted '${FINDINGS}'" >&2
+            exit 1
+          fi
+
+      - name: A supplied diff selects only its changed line
+        id: diff
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/diff
+          in_diff: action-test/change.patch
+          isolated: true
+
+      - name: The diff selected exactly one finding
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.diff.outcome }}
+          FINDINGS: ${{ steps.diff.outputs.findings }}
+        run: |
+          set -euo pipefail
+          if [[ "$OUTCOME" != "failure" || "$FINDINGS" != "1" ]]; then
+            echo "the diff-selected action outcome was '$OUTCOME' with '$FINDINGS' findings" >&2
+            exit 1
+          fi
+
+      - name: A SARIF log is written when one is asked for
+        id: sarif
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/dirty
+          isolated: true
+          annotate: false
+          sarif: action-test/spellotron.sarif
+
+      - name: The SARIF log says what it should
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Parsing it is the point: a log that upload-sarif rejects is worse than no log at all,
+          # because the job that produced it went green.
+          jq -e '
+            .version == "2.1.0"
+            and (.runs[0].results | length) == 2
+            and .runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri
+                == "action-test/dirty/sample.rs"
+          ' action-test/spellotron.sarif > /dev/null
+
+      - name: Writing changes corrects the file
+        uses: ./spellotron/action
+        with:
+          binary: ${{ steps.binary.outputs.path }}
+          files: action-test/dirty
+          isolated: true
+          write_changes: true
+
+      - name: The corrections landed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat action-test/dirty/sample.rs
+          if grep -qE 'paramter|enviroment' action-test/dirty/sample.rs; then
+            echo "the file still holds the misspellings the fix was supposed to correct" >&2
+            exit 1
+          fi
+
+      # The release path. The binary built above is packaged the way the release workflow packages
+      # it and served from a local release URL, so the action's download, checksum, provenance,
+      # archive validation, and unpack code runs before any release exists. Attestation
+      # verification needs a signed release, so a stub `gh` stands in for it and records the
+      # arguments it receives, which keeps the provenance policy itself under test.
+      - name: Stage a release-shaped asset
+        id: release
+        shell: bash
+        env:
+          BINARY: ${{ steps.binary.outputs.path }}
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}/${RUNNER_ARCH}" in
+            Linux/X64)     target=x86_64-unknown-linux-musl;  ext=tar.gz ;;
+            Linux/ARM64)   target=aarch64-unknown-linux-musl; ext=tar.gz ;;
+            macOS/X64)     target=x86_64-apple-darwin;        ext=tar.gz ;;
+            macOS/ARM64)   target=aarch64-apple-darwin;       ext=tar.gz ;;
+            Windows/X64)   target=x86_64-pc-windows-msvc;     ext=zip ;;
+            Windows/ARM64) target=aarch64-pc-windows-msvc;    ext=zip ;;
+            *) echo "no release target for ${RUNNER_OS}/${RUNNER_ARCH}" >&2; exit 1 ;;
+          esac
+          archive="spellotron-${target}.${ext}"
+          assets="${RUNNER_TEMP}/release-assets"
+          rm -rf "$assets"
+          mkdir -p "$assets"
+
+          python=
+          for candidate in python3 python; do
+            if "$candidate" -c '' >/dev/null 2>&1; then
+              python=$candidate
+              break
+            fi
+          done
+          "$python" - "$BINARY" "$assets/$archive" <<'PY'
+          import os, sys, tarfile, zipfile
+          binary, out = sys.argv[1], sys.argv[2]
+          name = os.path.basename(binary)
+          if out.endswith(".zip"):
+              with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+                  archive.write(binary, name)
+          else:
+              with tarfile.open(out, "w:gz") as archive:
+                  archive.add(binary, name)
+          PY
+          (
+            cd "$assets"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$archive" > "$archive.sha256"
+            else
+              shasum --algorithm 256 "$archive" > "$archive.sha256"
+            fi
+          )
+          echo '{}' > "$assets/$archive.sigstore.json"
+
+          stub="${RUNNER_TEMP}/gh-stub"
+          mkdir -p "$stub"
+          printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$GH_STUB_LOG"' > "$stub/gh"
+          chmod +x "$stub/gh"
+          echo "$stub" >> "$GITHUB_PATH"
+          echo "GH_STUB_LOG=${RUNNER_TEMP}/gh-args.txt" >> "$GITHUB_ENV"
+          rm -f "${RUNNER_TEMP}/gh-args.txt"
+
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            url="file:///$(cygpath -m "$assets")"
+          else
+            url="file://$assets"
+          fi
+          mkdir -p action-test/release-dirty
+          echo '// A paramter in an enviroment.' > action-test/release-dirty/sample.rs
+          {
+            echo "archive=$archive"
+            echo "assets=$assets"
+            echo "url=$url"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: A release asset is downloaded, verified, and unpacked
+        uses: ./spellotron/action
+        with:
+          version: 1.2.3
+          release_url: ${{ steps.release.outputs.url }}
+          files: action-test/clean
+          isolated: true
+
+      - name: The downloaded binary finds misspellings
+        id: release-dirty
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          version: 1.2.3
+          release_url: ${{ steps.release.outputs.url }}
+          files: action-test/release-dirty
+          isolated: true
+
+      - name: Provenance was verified against the release workflow and tag
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.release.outputs.archive }}
+          OUTCOME: ${{ steps.release-dirty.outcome }}
+          FINDINGS: ${{ steps.release-dirty.outputs.findings }}
+        run: |
+          set -euo pipefail
+          if [[ "$OUTCOME" != "failure" || "$FINDINGS" != "2" ]]; then
+            echo "the downloaded binary's outcome was '$OUTCOME' with '$FINDINGS' findings" >&2
+            exit 1
+          fi
+          expected="attestation verify $ARCHIVE --bundle $ARCHIVE.sigstore.json --repo microsoft/ox-tools --signer-workflow microsoft/ox-tools/.github/workflows/spellotron-release.yml --source-ref refs/tags/cargo-spellotron-v1.2.3 --deny-self-hosted-runners"
+          printf '%s\n' "$expected" "$expected" | diff - "$GH_STUB_LOG"
+
+      - name: Corrupt the published checksum
+        shell: bash
+        env:
+          ASSETS: ${{ steps.release.outputs.assets }}
+          ARCHIVE: ${{ steps.release.outputs.archive }}
+        run: |
+          set -euo pipefail
+          printf '%064d  %s\n' 0 "$ARCHIVE" > "$ASSETS/$ARCHIVE.sha256"
+
+      - name: A checksum mismatch is refused before provenance or unpacking
+        id: tampered
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          version: 1.2.3
+          release_url: ${{ steps.release.outputs.url }}
+          files: action-test/clean
+          isolated: true
+
+      - name: A release URL without a version is refused
+        id: no-version
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          release_url: ${{ steps.release.outputs.url }}
+          files: action-test/clean
+          isolated: true
+
+      - name: Both were refused, and the tampered asset never reached verification
+        shell: bash
+        env:
+          TAMPERED: ${{ steps.tampered.outcome }}
+          NO_VERSION: ${{ steps.no-version.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAMPERED" != "failure" || "$NO_VERSION" != "failure" ]]; then
+            echo "tampered checksum: '$TAMPERED'; release URL without version: '$NO_VERSION'" >&2
+            exit 1
+          fi
+          test "$(wc -l < "$GH_STUB_LOG")" -eq 2
