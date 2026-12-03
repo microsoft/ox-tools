@@ -1,0 +1,229 @@
+# Configuration for spellotron.
+#
+# Every setting below is shown with the value spellotron uses when it is not set, so uncommenting a
+# line changes nothing until you change its value. Run `spellotron config explain` at any time to
+# see the value in force for each setting and which file decided it.
+#
+# Precedence, lowest to highest:
+#
+#     built-in defaults
+#     your own configuration     (the path `spellotron config explain` reports)
+#     this file
+#     an [[overrides]] block whose `paths` match the file being checked
+#     command line arguments
+
+[dictionary]
+# The dictionary to check against, named the way its Hunspell files are.
+#language = "en_US"
+
+# Several languages may be given instead, in which case a word any of them knows is accepted and
+# suggestions are offered in the order written. A project with German comments and English
+# identifiers wants this rather than a choice between two pages of false positives.
+#language = ["de_DE", "en_US"]
+
+# Extra directories to search for `<language>.aff` and `<language>.dic`. These are always
+# consulted, whatever `use-system-dictionaries` is set to, and every matching pair in them is
+# loaded rather than only the first. Relative paths are resolved against this file.
+#
+# This setting accumulates across layers rather than replacing: your own search paths and the
+# project's are both used.
+#search-paths = []
+
+# Whether the English dictionary that ships inside spellotron is loaded for `en_US`. An unconfigured
+# `en_US` run therefore reads exactly this one dictionary and produces the same verdict on every
+# host. Turn it off to check only against the dictionaries you name yourself.
+#use-builtin-english-dictionary = true
+
+# Whether spellotron discovers user and operating-system dictionaries automatically, for every
+# language. Off by default so that a run does not depend on what a host happens to have installed;
+# turn it on to add those dictionaries to the ones already loaded.
+#use-system-dictionaries = false
+
+[vocabulary]
+# Extra files of known misspellings, one entry per line as `typo,correction[,correction]`. A file
+# listed here is loaded after the bundled corpus, so naming a word it already holds replaces the
+# correction rather than adding to it.
+#
+# This setting accumulates across layers.
+#correction-files = []
+
+# Known misspellings written directly in this file. A typo may name one correction or an ordered
+# list of plausible corrections. These entries are loaded after correction files.
+#
+# This setting accumulates across layers; a higher layer replaces the same typo.
+#corrections = { recieve = "receive", aache = ["ache", "cache"] }
+
+# Domain vocabularies that ship inside spellotron. The available names are "code", "csharp", "go",
+# "javascript", "ops", "python", "rust", "typescript", and "web". This setting accumulates across
+# layers.
+#domain-vocabularies = []
+
+# Plain word lists may also be installed from pinned upstream sources with `spellotron vocab
+# install ID`; add the path printed by that command to `word-files` above.
+#
+# CSV files of policy replacements, one `word,replacement` entry per line. A word listed here is
+# reported even though it is spelled correctly, and `spellotron fix` rewrites it.
+#
+# This setting accumulates across layers. Files are loaded in order, and a later entry may change
+# the replacement for a word an earlier file listed.
+#replacement-files = []
+
+# Policy replacements written directly in this file. They are applied after replacement files.
+#
+# This setting accumulates across layers; a higher layer replaces the same word.
+#replacements = { whitelist = "allowlist" }
+
+# Files of terms the project forbids outright, one term per line. Blank lines are ignored and `#`
+# starts a comment. A forbidden term is reported before the dictionary is consulted, carries no
+# suggestion, and is never rewritten by unattended fixing, because a term is forbidden precisely
+# when no single replacement is right. Matching uses the same casing rule as replacements.
+#
+# This setting accumulates across layers.
+#forbidden-files = []
+
+# Terms the project forbids, written directly in this file. They are applied after forbidden files.
+#
+# This setting accumulates across layers.
+#forbidden = ["master", "slave"]
+
+# Whether to use the English corrections that ship inside spellotron. A word in this corpus is
+# reported with the word it is a misspelling of rather than with the dictionary's guesses, and
+# `spellotron fix --certain` will write that correction unattended.
+#use-builtin-english-corrections = true
+
+# Files listing words to accept, one per line. Blank lines are ignored and `#` starts a comment.
+#
+# A lowercase entry matches the word in any casing, so `serde` accepts `Serde` and `SERDE` too. An
+# entry containing a capital must match exactly, so `MacOS` does not accept `macos`.
+#
+# This setting accumulates across layers.
+#word-files = []
+
+# Words to accept directly in this file, for the handful that do not justify a separate word list.
+#
+# This setting accumulates across layers.
+#words = []
+
+[files]
+# Globs a file must match to be checked. Empty means every file whose language spellotron knows.
+#include = []
+
+# Globs that withdraw a file from checking, applied after `include`.
+#exclude = []
+
+# Whether to honor `.gitignore`, `.ignore`, and their relatives.
+#respect-gitignore = true
+
+# Whether to descend into hidden directories.
+#visit-hidden = false
+
+# Which source syntax to use for a file when its extension does not say or says the wrong thing.
+# The key is a glob and the value is a syntax as `spellotron syntaxes` names it.
+#
+# This setting accumulates across layers, and the first matching glob wins.
+#
+#[files.syntax]
+#"**/*.inc" = "C"
+#"**/Jenkinsfile" = "Groovy"
+
+[options]
+# Which scopes to check. The choices are:
+#
+#     "comment"      an ordinary comment
+#     "doc-comment"  a documentation comment, and Python's docstrings
+#     "string"       the contents of a string literal
+#     "prose"        a file that is prose throughout, such as Markdown
+#     "identifier"   the name a declaration gives, checked where it is declared
+#     "filename"     the final component of a file's path
+#
+# String literals are left out by default because most of them are not prose. If your strings are
+# user-facing text, adding "string" is worth doing. Identifiers are left out for the same reason a
+# name is abbreviated on purpose — but a typo in one outlives every review it passes, so adding
+# "identifier" is worth doing once a project's word list has settled. File names are also left out
+# because repositories often contain generated or vendored names, and name findings cannot be
+# fixed automatically.
+#scope = ["comment", "doc-comment", "prose"]
+
+# The shortest word worth checking. Fragments shorter than this come from splitting identifiers far
+# more often than from prose.
+#min-length = 3
+
+# Whether to skip words written entirely in capitals. Acronyms are not misspellings of anything.
+#skip-acronyms = true
+
+# Whether to skip words containing a digit, such as `utf8` and `sha256`.
+#skip-words-with-digits = true
+
+# Whether to break identifiers into their component words, so that `getUserId` is checked as
+# `get`, `User`, and `Id`. Turn this off for prose containing deliberate mixed case.
+#split-identifiers = true
+
+# The most suggestions to offer for one misspelling. Suggestions are the expensive part of
+# checking, so this is a speed control as much as a display one.
+#max-suggestions = 5
+
+# Regular expressions describing text that is not checked at all. A word list says "this word is
+# fine"; a pattern says "this shape of text is not prose" — a license header, a hash, a base64
+# blob, an `@author` line — which no list of words can ever finish saying.
+#
+# This setting accumulates across layers.
+#skip-patterns = []
+
+# Whether to resolve the relative links a Markdown file makes: does the file it points at exist,
+# and does the anchor it asks for exist in that file. Absolute URLs are never fetched, so this asks
+# nothing of the network and gives the same answer on every machine.
+#markdown-links = true
+
+# Whether to report a word the project spells two different ways -- `normalise` beside
+# `normalize`, `cancelled` beside `canceled`. Both are in the dictionary, so nothing is misspelled
+# and nothing is otherwise reported, and the codebase drifts until searching for one of them finds
+# half the occurrences. The minority spelling is the one reported. Enabling this performs the
+# whole-tree count needed to decide which spelling the project has settled on.
+#report-english-variants = false
+
+# Whether an editorial `[sic]` suppresses the one misspelling immediately before it, the way it
+# does in quoted or historical text. The default depends on the language: it is on when the first
+# configured dictionary is English and off otherwise, because `[sic]` is an English convention.
+# Only a genuine spelling verdict is suppressed -- never a configured replacement or a forbidden
+# term, which are project policy.
+#sic-suppression = true
+
+# Per-path adjustments. Each block names the files it applies to and the settings to change for
+# them; a block whose `paths` match beats this file but loses to the command line.
+#
+# `paths` is matched against the file's path relative to the directory holding this file, so
+# `docs/**` means this project's `docs`. An override can change `[dictionary]`, `[vocabulary]`, and
+# `[options]` settings, but not `[files]`: which files to look at cannot depend on which file is being
+# looked at.
+#
+#[[overrides]]
+#paths = ["tests/**", "benches/**"]
+#options.scope = ["doc-comment"]
+#
+#[[overrides]]
+#paths = ["docs/**/*.md"]
+#options.min-length = 2
+
+# Typed extraction views. A view teaches spellotron where the prose lives inside a structured data
+# file — JSON, YAML, TOML, or XML — so that a `description` is checked as prose, an `operationId` as
+# an identifier, and everything else in the file is left alone. Each block names the files it reads
+# with `paths` globs, optionally the `format` to read them as (inferred for json/yaml/toml, required
+# for xml), and one `[[views.select]]` per value to check.
+#
+# A select's `path` is a small, data-only selector; `kind` is one of "prose", "string",
+# "identifier", or "doc-comment" and governs both scope selection and how the finding is reported;
+# `markdown` optionally reads the value as Markdown. Views accumulate across layers, and the first
+# matching block wins for a file. See CONFIG.md for the selector grammars.
+#
+# This setting accumulates across layers.
+#
+#[[views]]
+#paths = ["**/openapi.yaml"]
+#format = "yaml"
+#[[views.select]]
+#path = "paths.*.*.description"
+#kind = "prose"
+#markdown = true
+#[[views.select]]
+#path = "paths.*.*.operationId"
+#kind = "identifier"

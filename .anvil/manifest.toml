@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.29.12"
-catalog_checksum = "sha256:fc79d199eed6c34fbc11b5cbdcb2b410ff1e45837e5d0efd708452cdf6abc879"
+tool_version = "0.29.13"
+catalog_checksum = "sha256:d0ef37f7d66a0ca579e8eca6ebe95e3adcae21bf0aa951438a189e86eca52e26"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -33,7 +33,7 @@ checksum = "sha256:0bd5ed7e03c40f662b798ddb3d6772f94e1aa46ffda0fc8c86771cb4246e2
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
-checksum = "sha256:a991fc2212e2d779b9610dd0e90cebe6ae76a3f31660d40505d812ebb58faf47"
+checksum = "sha256:6bdedb45bee1471991551bbca406d06177232b7af4da7e3e2b02c1bb4a161b56"
 
 [[file]]
 path = ".anvil/github/actions/setup/just-problem-matcher.json"
@@ -45,7 +45,7 @@ checksum = "sha256:2ed0dc2f8f9e4fdf6e80034c4ed2bfb15a3f9c9d586547675a2432fa0662b
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:d812d39d322afed403de8891af19e679fcd1295d430d414a398318f469c8246c"
+checksum = "sha256:bca60522a8270479baaec4479d9edd55f4c7ea25aab6983def772b2456490388"
 
 [[file]]
 path = ".anvil/setup.just"
@@ -106,7 +106,7 @@ checksum = "sha256:ca8525b428792d61f89754ceebb71bf59a9b8a89adb317e7e9c1062094b9e
 [[region]]
 host = ".anvil/container/Dockerfile"
 id = "anvil-container-tools"
-checksum = "sha256:e8098c44e85ed9f2c4632ea13779bee52ab677c1805722f909684cbbe567e268"
+checksum = "sha256:853ec71d70d5e4e76594f2bb31c823c6829fd89cf8d2775feb49c49dd9309ce6"
 
 [[region]]
 host = ".delta.toml"
@@ -235,6 +235,41 @@ checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103a
 
 [[region]]
 host = "crates/cargo-spellcheck-helper/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-engine/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-extract/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-fuzz/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-lib/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-lsp/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-text/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron/Cargo.toml"
 id = "anvil-lints"
 checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
 

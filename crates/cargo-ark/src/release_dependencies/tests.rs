@@ -1,7 +1,154 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::cell::RefCell;
+
+use toml_edit::Item;
+
 use super::*;
+
+fn unlaunched(_: &mut Command) -> io::Result<ExitStatus> {
+    unreachable!("this test fails or finishes before launching Cargo")
+}
+
+const SIMULATED_FAILURE: &str = "SIMULATED_CARGO_FAILURE";
+
+thread_local! {
+    static SIMULATED_TEST_RUNS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Stands in for Cargo: `package` writes one archive per selected package, and `test` checks the
+/// extracted manifest and its crates-io patch, then records `<stem> <feature mode>`.
+///
+/// The `SIMULATED_CARGO_FAILURE` child variable names the operation that exits unsuccessfully:
+/// `package`, a test's feature flag, or `default` for the test without one.
+#[cfg(any(unix, windows))]
+fn simulated_cargo(command: &mut Command) -> io::Result<ExitStatus> {
+    let args: Vec<&str> = command
+        .get_args()
+        .map(|arg| arg.to_str().expect("the simulated commands use only UTF-8 scratch paths"))
+        .collect();
+    let failure = command
+        .get_envs()
+        .find(|(key, _)| *key == SIMULATED_FAILURE)
+        .and_then(|(_, value)| value?.to_str());
+    let operation = if args[0] == "package" {
+        let archives = Path::new(args[3]).join("package");
+        fs::create_dir_all(&archives)?;
+        for selected in args[4..].iter().filter(|arg| **arg != "--package") {
+            let stem = selected.replace('@', "-");
+            write_crate_archive(&archives.join(format!("{stem}.crate")), &stem)?;
+        }
+        String::from("package")
+    } else {
+        let manifest = Path::new(args[args.len() - 1]);
+        assert_eq!(manifest.file_name(), Some(OsStr::new("Cargo.toml")), "{args:?}");
+        assert!(manifest.is_file(), "{args:?}");
+        let source = manifest.parent().expect("the manifest was checked to be a file in a directory");
+        let patch: DocumentMut = fs::read_to_string(args[1])?.parse().expect("the check writes its patch as TOML");
+        let patched = patch
+            .get("patch")
+            .and_then(|patch| patch.get("crates-io"))
+            .and_then(Item::as_table_like)
+            .is_some_and(|crates| {
+                crates
+                    .iter()
+                    .any(|(_, entry)| entry.get("path").and_then(Item::as_str) == source.to_str())
+            });
+        assert!(patched, "{patch}");
+        let mode = if args[3] == "--manifest-path" { "default" } else { args[3] };
+        let stem = source.file_name().and_then(OsStr::to_str).expect("archive stems are UTF-8");
+        SIMULATED_TEST_RUNS.with_borrow_mut(|runs| runs.push(format!("{stem} {mode}")));
+        mode.to_owned()
+    };
+    Ok(exit_status(failure == Some(operation.as_str())))
+}
+
+#[cfg(any(unix, windows))]
+fn write_crate_archive(path: &Path, stem: &str) -> io::Result<()> {
+    const MANIFEST: &[u8] = b"[package]\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(MANIFEST.len().try_into().expect("a ten-byte manifest fits in u64"));
+    header.set_mode(0o644);
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(File::create(path)?, flate2::Compression::fast()));
+    archive.append_data(&mut header, format!("{stem}/Cargo.toml"), MANIFEST)?;
+    archive.into_inner()?.finish()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn exit_status(failed: bool) -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    ExitStatus::from_raw(i32::from(failed) << 8)
+}
+
+#[cfg(windows)]
+fn exit_status(failed: bool) -> ExitStatus {
+    use std::os::windows::process::ExitStatusExt;
+    ExitStatus::from_raw(u32::from(failed))
+}
+
+#[cfg(any(unix, windows))]
+fn simulated_check(failure: Option<&str>) -> Result<()> {
+    let report = r#"[{"name":"peer","new_version":"1.2.0"},{"name":"consumer","new_version":"0.3.0"}]"#;
+    let cargo = CargoInvoker {
+        root: PathBuf::from("workspace"),
+        child_env: failure
+            .map(|failure| (SIMULATED_FAILURE.into(), failure.into()))
+            .into_iter()
+            .collect(),
+        scratch: tempfile::tempdir()?,
+        run_status: simulated_cargo,
+    };
+    check(Candidates::from_report(report)?, cargo)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[cfg_attr(miri, ignore = "uses the host filesystem")]
+fn check_tests_every_packaged_candidate_in_each_feature_mode() -> Result<()> {
+    simulated_check(None)?;
+    assert_eq!(
+        SIMULATED_TEST_RUNS.take(),
+        [
+            "consumer-0.3.0 --all-features",
+            "consumer-0.3.0 --no-default-features",
+            "consumer-0.3.0 default",
+            "peer-1.2.0 --all-features",
+            "peer-1.2.0 --no-default-features",
+            "peer-1.2.0 default",
+        ]
+    );
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[cfg_attr(miri, ignore = "uses the host filesystem")]
+fn check_stops_when_packaging_fails() {
+    let error = simulated_check(Some("package")).unwrap_err().to_string();
+    assert!(error.starts_with("cargo package for release candidates failed ("), "{error}");
+    assert_eq!(SIMULATED_TEST_RUNS.take(), Vec::<String>::new());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[cfg_attr(miri, ignore = "uses the host filesystem")]
+fn check_names_the_candidate_and_feature_mode_of_a_failing_test() {
+    let error = simulated_check(Some("default")).unwrap_err().to_string();
+    assert!(
+        error.starts_with("consumer: cargo test (default features) from package archive failed ("),
+        "{error}"
+    );
+    assert_eq!(
+        SIMULATED_TEST_RUNS.take(),
+        [
+            "consumer-0.3.0 --all-features",
+            "consumer-0.3.0 --no-default-features",
+            "consumer-0.3.0 default"
+        ]
+    );
+}
 
 #[test]
 fn preserves_the_selected_cargo_home_for_shipped_tests() -> Result<()> {
@@ -66,6 +213,7 @@ fn an_empty_report_needs_no_workspace_and_releases_scratch() -> Result<()> {
         root: path.join("missing-workspace"),
         child_env: BTreeMap::new(),
         scratch,
+        run_status: unlaunched,
     };
     check(Candidates::from_report("[]")?, cargo)?;
     assert!(!path.try_exists()?);
@@ -113,6 +261,7 @@ fn validate_packages_reports_the_missing_candidate_archive() -> Result<()> {
         root: PathBuf::from("workspace"),
         child_env: BTreeMap::new(),
         scratch,
+        run_status: unlaunched,
     };
     let error =
         validate_packages(&cargo, archives.path(), candidates).expect_err("peer was reported as packaged, but its archive is missing");
@@ -182,6 +331,7 @@ fn reports_when_the_candidate_patch_cannot_be_written() -> Result<()> {
         root: temp.path().to_path_buf(),
         child_env: BTreeMap::new(),
         scratch,
+        run_status: unlaunched,
     };
     let error = test_archives(&cargo, &BTreeMap::new()).unwrap_err();
     assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotFound);
@@ -208,6 +358,7 @@ fn reports_paths_cargo_cannot_represent_in_patch_toml() {
         root: PathBuf::from("workspace"),
         child_env: BTreeMap::new(),
         scratch: temp.unwrap(),
+        run_status: unlaunched,
     };
     assert_eq!(
         test_archives(&cargo, &sources).unwrap_err().to_string(),
@@ -236,8 +387,10 @@ fn commands_use_workspace_config_and_keep_builds_in_scratch() -> Result<()> {
             ("CARGO_BUILD_BUILD_DIR".into(), "caller-build".into()),
         ]),
         scratch,
+        run_status: unlaunched,
     };
     let command = archive_test_command(&cargo, &patch, &manifest, Some("--no-default-features"));
+    assert_eq!(command.get_program(), "cargo");
     assert_eq!(command.get_current_dir(), Some(root.path()));
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
@@ -296,6 +449,7 @@ fn archive_commands_cover_all_three_feature_modes() -> Result<()> {
         root: PathBuf::from("workspace"),
         child_env: BTreeMap::new(),
         scratch: tempfile::tempdir()?,
+        run_status: unlaunched,
     };
     let patch = cargo.scratch.path().join("candidates.toml");
     let manifest = cargo.scratch.path().join("candidate/Cargo.toml");

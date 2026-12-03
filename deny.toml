@@ -10,8 +10,10 @@ unmaintained = "all"
 # <<< anvil-managed: anvil-deny-advisories
 
 ignore = [
+    { crate = "pin-project-lite@0.2.17", reason = "Temporary publishing unblock during the seven-day feed ingestion delay; restore 0.2.19 and remove this exception once available, revisiting by 2026-12-10." },
     { id = "RUSTSEC-2026-0543", reason = "Temporary for CEL 0.15's chrono timestamp feature, now the remaining APRZ Chrono boundary; tracked in ADO Bug 8213726 and revisit by 2026-12-31." },
     { id = "RUSTSEC-2026-0555", reason = "Temporary for CEL 0.15's chrono feature, which pulls chrono-tz; tracked in ADO Bug 8213726 and revisit by 2026-12-31." },
+    { crate = "pin-project-lite@0.2.17", reason = "Temporary: 0.2.17 and 0.2.18 are yanked, and the internal crates.io feed does not yet carry 0.2.19; upgrade and remove once it does." },
 ]
 
 # >>> anvil-managed: anvil-deny-bans

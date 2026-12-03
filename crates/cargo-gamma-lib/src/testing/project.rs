@@ -2,8 +2,6 @@
 // Licensed under the MIT License.
 
 //! Materializes embedded test assets without using the repository as a sample project.
-//!
-//! Kept under `tests/` so `cargo-llvm-cov`'s default report exclusions apply.
 
 use std::fs;
 use std::path::Path;

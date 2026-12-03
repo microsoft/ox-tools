@@ -23,6 +23,9 @@ tar.workspace = true
 tempfile.workspace = true
 toml_edit = { workspace = true, features = ["display"] }
 
+[dev-dependencies]
+toml_edit = { workspace = true, features = ["parse"] }
+
 # >>> anvil-managed: anvil-lints
 [lints]
 workspace = true

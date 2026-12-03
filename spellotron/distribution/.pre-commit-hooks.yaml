@@ -1,0 +1,47 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The hooks use `language: system`, so they run the `spellotron` already on the PATH rather than
+# building one. `language: rust` would have pre-commit run `cargo install --path .` in this
+# repository, which is a virtual workspace manifest and cannot be installed, and it would also make
+# every contributor without a Rust toolchain unable to commit — which is the audience the
+# standalone binary exists for. Install it once, any way you like:
+#
+#     cargo install cargo-spellotron --locked
+#     npm install --global spellotron
+#     pipx install spellotron
+#     gh release download cargo-spellotron-v<version> --repo microsoft/ox-tools \
+#       --pattern 'spellotron-<target>.*'
+#     gh attestation verify spellotron-<target>.tar.gz \
+#       --bundle spellotron-<target>.tar.gz.sigstore.json --repo microsoft/ox-tools \
+#       --signer-workflow microsoft/ox-tools/.github/workflows/spellotron-release.yml \
+#       --source-ref refs/tags/cargo-spellotron-v<version> --deny-self-hosted-runners
+#
+# `spellotron/ci/pre-commit-hook.test.py` runs each hook's entry the way pre-commit does.
+- id: spellotron
+  name: spellotron
+  description: Check the spelling of comments, documentation comments, and prose.
+  language: system
+  entry: spellotron check
+  # pre-commit appends the staged file names after `args`, so ending `args` with `--` keeps a file
+  # named like an option (`--help`, `-v`) from being parsed as one. Keep `--` last when overriding.
+  args: ["--"]
+  # The file names staged for commit are appended to the command, and a path named on the command
+  # line is checked whether or not the configured globs would have selected it. That is the right
+  # behavior here: pre-commit has already decided which files are in scope.
+  pass_filenames: true
+  types: [text]
+  stages: [pre-commit, pre-merge-commit, pre-push, manual]
+
+- id: spellotron-fix
+  name: spellotron (write corrections)
+  description: Correct the misspellings that have exactly one plausible correction.
+  language: system
+  entry: spellotron fix
+  args: ["--"]
+  pass_filenames: true
+  types: [text]
+  # The hook rewrites the files it is given, so running two copies of it at once would have them
+  # writing to the same tree from two processes.
+  require_serial: true
+  stages: [pre-commit, pre-merge-commit, pre-push, manual]
