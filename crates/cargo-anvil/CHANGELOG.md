@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.29.12] - 2026-12-03
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+  - cargo-anvil: repair container bootstrap and preserve unscoped impact
+
+- 📚 Documentation
+
+  - cargo-anvil: remove obsolete unstable Just requirement
+
+- ✔️ Tasks
+
+  - cargo-anvil: regenerate bootstrap fixes for 0.29.7
+
+- 🧩 Miscellaneous
+
+  - Merge main's container setup repair and regenerate cargo-anvil 0.29.8
+
 ## [0.29.11] - 2026-12-02
 
 - 🐛 Bug Fixes
