@@ -11,6 +11,7 @@ use std::path::Path;
 use std::{env, fs, io};
 
 use cargo_ark::release_dependencies::{Candidates, CargoInvoker, check};
+use toml_edit::DocumentMut;
 
 const BOTH_BUMPED: &str = r#"[
     {"name":"ark-fixture-consumer","old_version":"0.1.0","new_version":"0.1.1"},
@@ -30,11 +31,17 @@ fn validates_candidate_input() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn validates_shipped_tests_with_both_candidates() -> Result<(), Box<dyn std::error::Error>> {
+    if crates_io_is_redirected() {
+        return Ok(());
+    }
     run_check(BOTH_BUMPED, false)
 }
 
 #[test]
 fn rejects_a_stale_candidate_version() {
+    if crates_io_is_redirected() {
+        return;
+    }
     let stale_report = r#"[{"name":"ark-fixture-peer","new_version":"0.1.0"}]"#;
     let stale = run_check(stale_report, false).expect_err("the stale candidate must not package");
     assert_error(stale.as_ref(), "cargo package for release candidates failed");
@@ -42,6 +49,9 @@ fn rejects_a_stale_candidate_version() {
 
 #[test]
 fn reports_a_failing_default_feature_test() {
+    if crates_io_is_redirected() {
+        return;
+    }
     let failure = run_check(BOTH_BUMPED, true).expect_err("the default-mode test must fail");
     assert_error(
         failure.as_ref(),
@@ -51,8 +61,50 @@ fn reports_a_failing_default_feature_test() {
 
 #[test]
 fn fails_to_package_without_the_unpublished_peer() {
+    if crates_io_is_redirected() {
+        return;
+    }
     let missing = run_check(ONLY_CONSUMER_BUMPED, false).expect_err("the unpublished peer must not resolve");
     assert_error(missing.as_ref(), "cargo package for release candidates failed");
+}
+
+/// Whether the Cargo configuration these tests inherit redirects crates-io, reporting why.
+///
+/// Cargo reads `.cargo/config.toml` from every ancestor of the workspace it runs in, not only
+/// from `CARGO_HOME`, so the private `CARGO_HOME` cannot hide a developer's own redirect when the
+/// temporary directory sits under their home directory, as it does on Windows. `cargo package`
+/// cannot combine a redirected crates-io with unpublished workspace dependencies, so packaging
+/// fails for that reason alone and neither outcome would say anything about Ark.
+fn crates_io_is_redirected() -> bool {
+    let variable = "CARGO_SOURCE_CRATES_IO_REPLACE_WITH";
+    let source = if env::var_os(variable).is_some() {
+        Some(variable.to_owned())
+    } else {
+        env::temp_dir()
+            .ancestors()
+            .flat_map(|directory| ["config.toml", "config"].map(|name| directory.join(".cargo").join(name)))
+            .find(|path| {
+                fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| text.parse::<DocumentMut>().ok())
+                    .is_some_and(|config| {
+                        config
+                            .get("source")
+                            .and_then(|source| source.get("crates-io"))
+                            .and_then(|registry| registry.get("replace-with"))
+                            .is_some()
+                    })
+            })
+            .map(|path| path.display().to_string())
+    };
+
+    source
+        .inspect(|source| {
+            eprintln!(
+                "skipped: {source} redirects crates-io, which `cargo package` cannot combine with unpublished workspace dependencies"
+            );
+        })
+        .is_some()
 }
 
 fn run_check(report: &str, fail_shipped_test: bool) -> Result<(), Box<dyn std::error::Error>> {
