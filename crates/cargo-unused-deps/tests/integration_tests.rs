@@ -343,7 +343,10 @@ fn fix_removes_the_entries_and_keeps_the_rest_intact() {
         "[workspace.dependencies]\n",
         "# --- kept ---\n",
         "serde = { version = \"1\", default-features = false }\n",
-        "once_cell = \"1\"\n",
+        // Cargo resolves this to the member without opening the cancelled directory.
+        "member_alias = { package = \"member\", path = \"missing/../member\", version = \"0.1.0\" }\n",
+        // A registry dependency named exactly like a member is still external.
+        "member = \"1\"\n",
     );
     let dir = workspace(root, &[("member", "[dependencies]\nserde = { workspace = true }\n")]);
     let manifest = dir.path().join("Cargo.toml");
@@ -357,12 +360,7 @@ fn fix_removes_the_entries_and_keeps_the_rest_intact() {
     );
 
     let fixed = fs::read_to_string(&manifest).expect("failed to read the fixed manifest");
-    assert!(!fixed.contains("once_cell"), "the unused entry should be gone: {fixed}");
-    assert!(
-        fixed.contains("serde = { version = \"1\", default-features = false }"),
-        "the survivor keeps its formatting: {fixed}"
-    );
-    assert!(fixed.contains("# --- kept ---"), "comments on survivors are preserved: {fixed}");
+    assert_eq!(fixed, root.strip_suffix("member = \"1\"\n").unwrap());
 
     // A fixed manifest is clean on the next run.
     let (success, _, _) = outcome(&run(&manifest, &[]));
@@ -507,6 +505,8 @@ fn member_globs_and_exclusions_follow_cargo() {
         concat!(
             "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/excluded\"]\n\n",
             "[workspace.dependencies]\nboth_use = \"1\"\nonly_excluded_uses = \"1\"\n",
+            "[workspace.dependencies.included]\npath = \"crates/excluded/../included\"\n",
+            "[workspace.dependencies.excluded]\npath = \"crates/excluded\"\n",
         ),
     )
     .expect("failed to write workspace manifest");
@@ -528,6 +528,8 @@ fn member_globs_and_exclusions_follow_cargo() {
 
     assert!(!success, "the entry only the excluded package inherits is unused");
     assert!(stderr.contains("- only_excluded_uses"), "unexpected stderr: {stderr}");
+    assert!(stderr.lines().any(|line| line.trim() == "- excluded"));
+    assert!(!stderr.lines().any(|line| line.trim() == "- included"));
     assert!(
         !stderr.contains("- both_use"),
         "the glob-expanded member's entry is inherited: {stderr}"

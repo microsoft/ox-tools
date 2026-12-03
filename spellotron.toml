@@ -1,0 +1,32 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Configuration for checking spellotron's own source and documentation.
+#
+# This file is the project dogfooding its own tool: every change to the tokenizer or the scanners
+# is measured against a real codebase before it reaches anyone else.
+
+[vocabulary]
+word-files = ["spellotron/words.txt"]
+
+[files]
+# The domain vocabulary sources are vocabulary, not prose: every line in them is a word a
+# dictionary does not know, which is the whole reason they exist.
+exclude = [
+    "target/**",
+    "mutants.out/**",
+    "mutants.out.old/**",
+    "crates/cargo-spellotron-lib/src/domain-vocabularies/*.txt",
+    "crates/cargo-spellotron-lib/dictionaries/**",
+    # The corpus of known misspellings is 95,000 misspellings on purpose.
+    "crates/cargo-spellotron-lib/corrections/**",
+]
+
+
+# The configuration template documents replacements with words the dictionary does not know, and
+# the SARIF reporter's own name is not a word. Both are about spelling rather than misspelled.
+[[overrides]]
+paths = ["crates/cargo-spellotron-lib/src/config/template.toml"]
+
+[overrides.vocabulary]
+words = ["whitelist", "behaviour"]

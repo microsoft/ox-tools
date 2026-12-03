@@ -16,4 +16,13 @@ Licensed under the MIT License.
 exclude = [
     "crates/cargo-anvil/templates/regions",
     "crates/cargo-anvil/tests/fixtures",
+    # Imported test inputs and corpora retain byte-exact contents and source locations.
+    "crates/cargo-spellotron/tests/fixtures",
+    # Every word in this spell-checking input is a finding; header words would change its counts.
+    "crates/cargo-spellotron-lib/tests/fixtures/fix/several.rs",
+    "crates/cargo-spellotron-fuzz/tests/extract/corpus",
+    "crates/cargo-spellotron-fuzz/tests/suppressions/corpus",
+    "crates/cargo-spellotron-fuzz/tests/tokenize/corpus",
+    "crates/cargo-spellotron-lib/src/config/template.toml",
+    "spellotron/editors/tests/fixtures",
 ]

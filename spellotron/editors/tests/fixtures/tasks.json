@@ -1,0 +1,28 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "spellotron",
+      "type": "shell",
+      "command": "spellotron check",
+      "problemMatcher": {
+        "owner": "spellotron",
+        "fileLocation": ["autoDetect", "${workspaceFolder}"],
+        "severity": "info",
+        "pattern": [
+          {
+            "regexp": "^(?:spelling|typo|capitalization|replace|forbidden|variant|link|anchor): (.*)$",
+            "message": 1
+          },
+          {
+            "regexp": "^\\s*--> (.+):(\\d+):(\\d+)$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ]
+      },
+      "presentation": { "reveal": "never" }
+    }
+  ]
+}

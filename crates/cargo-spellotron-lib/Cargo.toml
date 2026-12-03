@@ -1,0 +1,114 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-spellotron-lib"
+description = "Internal library for cargo-spellotron"
+version = "0.1.0"
+readme = "README.md"
+keywords = ["cargo", "spellcheck", "spelling"]
+categories = ["development-tools"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-spellotron-lib"
+# Test targets are declared explicitly with crate-prefixed names so they stay unique across
+# the workspace.
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+# Initial Windows baseline across both feature configurations: 8341/8881 lines.
+[package.metadata.coverage-gate]
+min-lines-percent = 93.0
+
+# HARD CONSTRAINT: no C and no `build.rs` anywhere in this graph. That constraint is the reason
+# this project exists. CI does not currently check it; spellotron/DISTRIBUTION.md describes the
+# manual wasm32 check.
+# The application binary (cargo-spellotron crate) is the single documented exception: it installs
+# mimalloc, which compiles C. That dependency is confined to the binary and excluded from this
+# library graph.
+
+# Every Spellotron crate forbids unsafe code, and the suite's dictionary-backed and
+# filesystem tests more than double the Miri job's duration.
+# Standard, coverage, fuzz, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
+
+[features]
+# Selects Loom's synchronization primitives for the profile's build flights when built with `--cfg loom`.
+loom = []
+
+[dependencies]
+camino = { workspace = true, features = ["serde1"] }
+cargo-spellotron-engine = { workspace = true, features = ["serde"] }
+cargo-spellotron-extract = { workspace = true }
+cargo-spellotron-lsp = { workspace = true }
+clap = { workspace = true, features = ["color", "derive", "env", "error-context", "help", "std", "suggestions", "usage", "wrap_help"] }
+clap_complete = { workspace = true }
+compact_str = { workspace = true, features = ["std"] }
+crossbeam-channel = { workspace = true, features = ["std"] }
+dirs = { workspace = true }
+globset = { workspace = true }
+ignore = { workspace = true }
+lsp-server = { workspace = true }
+memchr = { workspace = true, features = ["std"] }
+owo-colors = { workspace = true }
+regex = { workspace = true, features = ["perf", "std", "unicode-case", "unicode-perl"] }
+rustc-hash = { workspace = true, features = ["std"] }
+saphyr-parser = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true, features = ["display", "parse", "serde", "std"] }
+toml_edit = { workspace = true, features = ["display", "parse"] }
+unicode-width = { workspace = true }
+xmlparser = { workspace = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+atomicwrites = { workspace = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process", "std"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+url = { workspace = true, features = ["std"] }
+
+[[test]]
+name = "cargo-spellotron-lib-cli"
+path = "tests/cli.rs"
+
+[[test]]
+name = "cargo-spellotron-lib-commands"
+path = "tests/commands.rs"
+
+[[test]]
+name = "cargo-spellotron-lib-configuration"
+path = "tests/configuration.rs"
+
+[[test]]
+name = "cargo-spellotron-lib-internals"
+path = "tests/internals.rs"
+
+[[test]]
+name = "cargo-spellotron-lib-loom"
+path = "tests/loom.rs"
+required-features = ["loom"]
+
+[[test]]
+name = "cargo-spellotron-lib-reporting"
+path = "tests/reporting.rs"
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

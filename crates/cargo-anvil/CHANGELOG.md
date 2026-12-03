@@ -2,19 +2,24 @@
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-12-03
-
-- ⚠️ Breaking
-
-  - cargo-anvil: move runtime analysis checks to scheduled builds
+## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
 
   - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+  - cargo-anvil: repair container bootstrap and preserve unscoped impact
 
-- 🔄 Continuous Integration
+- 📚 Documentation
 
-  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+  - cargo-anvil: remove obsolete unstable Just requirement
+
+- ✔️ Tasks
+
+  - cargo-anvil: regenerate bootstrap fixes for 0.29.7
+
+- 🧩 Miscellaneous
+
+  - Merge main's container setup repair and regenerate cargo-anvil 0.29.8
 
 ## [0.29.11] - 2026-12-02
 

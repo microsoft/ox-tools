@@ -680,6 +680,7 @@ fn evaluate_reports_with_metadata(
     let ws = workspace::Workspace::from_metadata(metadata, target)?;
     let filtered = filter_reports_with_policy(reports, metadata, &ws)?;
     let filtered_refs = filtered.iter().map(String::as_str).collect::<Vec<_>>();
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "filter_reports_with_policy already validated its input with CoverageReport::from_strs and returns serialize_report of lcov::Report values that the same LCOV parser produced, keeping only a subset of their sections. The lcov record Display output parses back to the same records, and dropping sections cannot introduce a checksum conflict, so this parse cannot fail.")]
     let report = lcov_cov::CoverageReport::from_strs(&filtered_refs)?;
     let inner = verdict::evaluate(&report, &ws, gated_packages)?;
     Ok(EvaluatedReport { inner })
