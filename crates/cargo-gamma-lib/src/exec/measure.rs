@@ -2638,7 +2638,15 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn gamma_executable_measurement_starts_the_shared_capture_generation() {
-        let survey = Survey::from_checked_fixture();
+        let mut survey = Survey::from_checked_fixture();
+        // Narrow the copy root to the dedicated immutable fixture directory so parallel tests
+        // creating temporary directories under CARGO_MANIFEST_DIR cannot race with the copy walk.
+        let fixture_root = survey.root.join("tests/fixtures/completed-recovery");
+        let fixture_file = fixture_root.join("lib.rs");
+        survey.root = fixture_root.clone();
+        survey.target = fixture_root.join("target");
+        survey.files[0].path = "lib.rs".into();
+        survey.files[0].absolute = fixture_file;
         let selection = Selection::parse("relational.lt_to_le").unwrap();
         let output_dir = crate::testing::private_system_tempdir("measure-capture-output-");
         let cache_dir = Utf8PathBuf::from_path_buf(output_dir.path().join("cache")).unwrap();
