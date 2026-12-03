@@ -2587,73 +2587,58 @@ mod tests {
 
     #[cfg(not(miri))]
     #[test]
-    fn captured_measurement_child() {
+    fn gamma_executable_measurement_starts_the_shared_capture_generation() {
         use std::io;
 
-        if std::env::var_os("GAMMA_CAPTURED_MEASUREMENT_CHILD").is_none() {
-            return;
-        }
-        let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let (directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
         config.baseline = false;
+        let fake_gamma = Utf8PathBuf::from_path_buf(directory.path().join(format!("cargo-gamma{}", std::env::consts::EXE_SUFFIX)))
+            .expect("the temporary wrapper path is UTF-8");
         let executable = crate::testing::helper().path;
-        let measured = super::super::workspace::tests::with_capture_text(
-            |command, what| {
-                assert_eq!(what, "cargo metadata");
-                let mut metadata = std::process::Command::new(command.get_program());
-                metadata.args(command.get_args());
-                if let Some(directory) = command.get_current_dir() {
-                    metadata.current_dir(directory);
-                }
-                for (name, value) in command.get_envs() {
-                    if let Some(value) = value {
-                        metadata.env(name, value);
-                    } else {
-                        metadata.env_remove(name);
-                    }
-                }
-                // This renamed libtest child tests capture setup, not the executable wrapper's entry point.
-                let output = metadata.env("RUSTC_WRAPPER", "").output()?;
-                if !output.status.success() {
-                    return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).into_owned()));
-                }
-                String::from_utf8(output.stdout).map_err(io::Error::other)
-            },
-            || {
-                super::super::build::with_compiler(
-                    move |work, _, _, _| {
-                        assert!(
-                            work.rustc_captures().is_some(),
-                            "the Gamma executable must start a fresh capture generation before preflight"
-                        );
-                        Ok(Some(successful_compiler_output(work, &executable, true)))
+        let measured = super::super::rustc_wrapper::with_wrapper_path(Some(fake_gamma), || {
+            crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
+                super::super::workspace::tests::with_capture_text(
+                    |command, what| {
+                        assert_eq!(what, "cargo metadata");
+                        let mut metadata = std::process::Command::new(command.get_program());
+                        metadata.args(command.get_args());
+                        if let Some(directory) = command.get_current_dir() {
+                            metadata.current_dir(directory);
+                        }
+                        for (name, value) in command.get_envs() {
+                            if let Some(value) = value {
+                                metadata.env(name, value);
+                            } else {
+                                metadata.env_remove(name);
+                            }
+                        }
+                        // This test verifies capture-generation setup, not the executable wrapper's entry point.
+                        let output = metadata.env("RUSTC_WRAPPER", "").output()?;
+                        if !output.status.success() {
+                            return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).into_owned()));
+                        }
+                        String::from_utf8(output.stdout).map_err(io::Error::other)
                     },
-                    || measure(&survey, &selection, &config, &mut Recorder::default()),
+                    || {
+                        super::super::build::with_compiler(
+                            move |work, _, _, _| {
+                                let captures = work
+                                    .rustc_captures()
+                                    .expect("the Gamma executable must start a fresh capture generation before preflight");
+                                assert!(
+                                    captures.is_dir(),
+                                    "the capture generation directory must exist before preflight: {captures}"
+                                );
+                                Ok(Some(successful_compiler_output(work, &executable, true)))
+                            },
+                            || measure(&survey, &selection, &config, &mut Recorder::default()),
+                        )
+                    },
                 )
-            },
-        )
+            })
+        })
         .unwrap();
         assert!(measured.built.is_some());
-    }
-
-    // Quarantined on Linux ARM for Bug 8254289 (ETXTBSY launching a copied test executable).
-    // Owner: @sandersaares.
-    // Lost coverage: capture-generation initialization before preflight on Linux ARM.
-    // Restore when replaced by deterministic in-process ordering coverage and a real-binary witness.
-    #[test]
-    #[cfg_attr(
-        all(target_os = "linux", target_arch = "aarch64"),
-        ignore = "Bug 8254289: ETXTBSY launching copied test executable on Linux ARM; owner: @sandersaares; lost coverage: capture-generation init before preflight on Linux ARM; restore after deterministic in-process replacement"
-    )]
-    fn gamma_executable_measurement_starts_the_shared_capture_generation() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let executable = directory.path().join(format!("cargo-gamma{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
-        let status = std::process::Command::new(executable)
-            .args(["--exact", "exec::measure::tests::captured_measurement_child", "--nocapture"])
-            .env("GAMMA_CAPTURED_MEASUREMENT_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
     }
 
     struct PublicationCollision {

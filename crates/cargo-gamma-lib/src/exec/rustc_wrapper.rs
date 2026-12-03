@@ -350,7 +350,47 @@ fn utf8(value: &OsStr) -> Option<Utf8PathBuf> {
     value.to_str().map(Utf8PathBuf::from)
 }
 
+/// Thread-local override for [`wrapper_path`] in unit tests.
+#[cfg(test)]
+#[derive(Clone, Default)]
+enum WrapperPathOverride {
+    /// Read the real running executable path via `std::env::current_exe`.
+    #[default]
+    Ambient,
+    /// Return a test-supplied wrapper path (or `None` to simulate a non-wrapper binary).
+    Fixed(Option<Utf8PathBuf>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WRAPPER_PATH: std::cell::RefCell<WrapperPathOverride> = const { std::cell::RefCell::new(WrapperPathOverride::Ambient) };
+}
+
+/// Overrides [`wrapper_path`] on the current thread for deterministic unit tests.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn with_wrapper_path<T>(wrapper: Option<Utf8PathBuf>, body: impl FnOnce() -> T) -> T {
+    struct Reset(WrapperPathOverride);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WRAPPER_PATH.with_borrow_mut(|slot| {
+                *slot = std::mem::take(&mut self.0);
+            });
+        }
+    }
+
+    let previous = TEST_WRAPPER_PATH.with_borrow_mut(|slot| std::mem::replace(slot, WrapperPathOverride::Fixed(wrapper)));
+    let _reset = Reset(previous);
+    body()
+}
+
 pub(crate) fn wrapper_path() -> Option<Utf8PathBuf> {
+    #[cfg(test)]
+    if let WrapperPathOverride::Fixed(override_path) = TEST_WRAPPER_PATH.with_borrow(Clone::clone) {
+        return override_path;
+    }
+
     wrapper_path_with(std::env::current_exe)
 }
 

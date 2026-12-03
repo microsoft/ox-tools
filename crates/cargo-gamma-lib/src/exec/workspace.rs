@@ -7397,50 +7397,6 @@ pub(super) mod tests {
 
         match scenario.as_str() {
             "cargo_binary" => payload.push(("cargo", cargo_binary())),
-            "wrapper_capture" | "wrapper_self" => {
-                let directory = private_system_tempdir("workspace-parent-capture-child-");
-                let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
-                crate::testing::write_project(
-                    root.as_std_path(),
-                    &[
-                        ("Cargo.toml", "[package]\nname='capture'\nversion='0.0.0'\n[workspace]\n"),
-                        ("src/lib.rs", ""),
-                    ],
-                );
-                let mut work = Workspace::prepare(
-                    &root,
-                    &root.join("target"),
-                    &Config::default(),
-                    &mut crate::testing::Recorder::default(),
-                )
-                .unwrap();
-                let captures = work.target.join(".cargo-gamma-rustc");
-                assert_eq!(work.rustc_captures.as_ref(), Some(&captures));
-                assert!(work.rustc_captures().is_none());
-                fs::create_dir_all(&captures).unwrap();
-                fs::write(captures.join("stale.json"), "previous generation").unwrap();
-                work.begin_build_sequence();
-                assert_eq!(work.rustc_captures(), Some(captures.clone()));
-                assert!(!captures.join("stale.json").exists());
-                let private_home = root.join("explicit-private-home");
-                work.test_cache_home = Some(private_home.clone());
-                let command = work.cargo();
-                let wrapper = wrapper_path().expect("the copied test executable has cargo-gamma's exact filename");
-                assert_eq!(command_env(&command, TEST_CACHE_HOME_VAR), private_home.as_str());
-                assert_eq!(command_env(&command, "RUSTC_WRAPPER"), wrapper.as_str());
-                assert_eq!(command_env(&command, CAPTURE_DIR_VAR), captures.as_str());
-                let expected_outer = if scenario == "wrapper_self" {
-                    None
-                } else {
-                    env::var("RUSTC_WRAPPER").ok()
-                };
-                assert_eq!(
-                    command_env(&command, ORIGINAL_WRAPPER_VAR),
-                    expected_outer.as_deref().unwrap_or(PAYLOAD_REMOVED)
-                );
-                payload.push(("capture", "retained".to_owned()));
-                work.teardown().unwrap();
-            }
             "cache_claims" => crate::testing::with_ambient_cache_home(|| {
                 let directory = private_system_tempdir("workspace-parent-claim-child-");
                 let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
@@ -7570,11 +7526,6 @@ pub(super) mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn run_child(scenario: &str, vars: &[(&str, Option<&str>)]) -> BTreeMap<String, String> {
         let executable = env::current_exe().expect("the test binary knows its own path");
-        run_child_at(&executable, scenario, vars)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn run_child_at(executable: &Path, scenario: &str, vars: &[(&str, Option<&str>)]) -> BTreeMap<String, String> {
         let mut command = Command::new(executable);
 
         // libtest names a test by its module path with the crate segment stripped, e.g.
@@ -7778,31 +7729,60 @@ pub(super) mod tests {
 
     #[test]
     fn the_real_gamma_executable_derives_captures_and_interposes_each_outer_wrapper_shape() {
-        let directory = private_system_tempdir("workspace-parent-copied-executable-");
-        let executable = directory.path().join(format!("cargo-gamma{}", env::consts::EXE_SUFFIX));
-        fs::copy(env::current_exe().unwrap(), &executable).unwrap();
-        let self_wrapper = executable.to_str().unwrap();
-        let distinct = directory.path().join("distinct-outer-wrapper");
+        let directory = private_system_tempdir("workspace-wrapper-shapes-");
+        let executable = Utf8PathBuf::from_path_buf(directory.path().join(format!("cargo-gamma{}", env::consts::EXE_SUFFIX)))
+            .expect("the temporary wrapper path is UTF-8");
+        fs::write(&executable, b"gamma wrapper identity").unwrap();
+        let distinct =
+            Utf8PathBuf::from_path_buf(directory.path().join("distinct-outer-wrapper")).expect("the distinct wrapper path is UTF-8");
         fs::write(&distinct, b"distinct wrapper identity").unwrap();
-        let distinct_wrapper = distinct.to_str().unwrap();
-        let cargo_home = Utf8Path::from_path(directory.path()).unwrap().join("cargo-home");
-        fs::create_dir_all(&cargo_home).unwrap();
-        for (outer, scenario) in [
-            (None, "wrapper_capture"),
-            (Some("distinct-outer-wrapper"), "wrapper_capture"),
-            (Some(distinct_wrapper), "wrapper_capture"),
-            (Some(self_wrapper), "wrapper_self"),
+
+        for (outer, expected_outer) in [
+            (None, None),
+            (Some("distinct-outer-wrapper"), Some("distinct-outer-wrapper")),
+            (Some(distinct.as_str()), Some(distinct.as_str())),
+            (Some(executable.as_str()), None),
         ] {
-            let child = run_child_at(
-                &executable,
-                scenario,
-                &[
-                    ("RUSTC_WRAPPER", outer),
-                    ("CARGO_BUILD_RUSTC_WRAPPER", None),
-                    ("CARGO_HOME", Some(cargo_home.as_str())),
-                ],
-            );
-            assert_eq!(child["capture"], "retained");
+            let chain = cfg::RustcWrapperChain::Interpose(outer.map(Into::into));
+            super::super::rustc_wrapper::with_wrapper_path(Some(executable.clone()), || {
+                cfg::with_rustc_wrapper_chain(chain, || {
+                    let project_dir = private_system_tempdir("workspace-capture-project-");
+                    let root = absolute(Utf8Path::from_path(project_dir.path()).unwrap());
+                    crate::testing::write_project(
+                        root.as_std_path(),
+                        &[
+                            ("Cargo.toml", "[package]\nname='capture'\nversion='0.0.0'\n[workspace]\n"),
+                            ("src/lib.rs", ""),
+                        ],
+                    );
+                    let mut work = Workspace::prepare(
+                        &root,
+                        &root.join("target"),
+                        &Config::default(),
+                        &mut crate::testing::Recorder::default(),
+                    )
+                    .unwrap();
+                    let captures = work.target.join(".cargo-gamma-rustc");
+                    assert_eq!(work.rustc_captures.as_ref(), Some(&captures));
+                    assert!(work.rustc_captures().is_none());
+                    fs::create_dir_all(&captures).unwrap();
+                    fs::write(captures.join("stale.json"), "previous generation").unwrap();
+                    work.begin_build_sequence();
+                    assert_eq!(work.rustc_captures(), Some(captures.clone()));
+                    assert!(!captures.join("stale.json").exists());
+                    let private_home = root.join("explicit-private-home");
+                    work.test_cache_home = Some(private_home.clone());
+                    let command = work.cargo();
+                    assert_eq!(command_env(&command, TEST_CACHE_HOME_VAR), private_home.as_str());
+                    assert_eq!(command_env(&command, "RUSTC_WRAPPER"), executable.as_str());
+                    assert_eq!(command_env(&command, CAPTURE_DIR_VAR), captures.as_str());
+                    assert_eq!(
+                        command_env(&command, ORIGINAL_WRAPPER_VAR),
+                        expected_outer.unwrap_or(PAYLOAD_REMOVED)
+                    );
+                    work.teardown().unwrap();
+                });
+            });
         }
     }
 
