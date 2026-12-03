@@ -2585,56 +2585,134 @@ mod tests {
         }
     }
 
+    /// Minimal `cargo metadata` JSON for the checked-in `alpha` fixture, avoiding a Cargo subprocess.
+    fn synthetic_alpha_metadata(root: &Utf8Path, package_id: &str) -> String {
+        json!({
+            "packages": [{
+                "name": "alpha",
+                "version": "0.1.0",
+                "id": package_id,
+                "license": null,
+                "license_file": null,
+                "description": null,
+                "source": null,
+                "dependencies": [],
+                "targets": [{
+                    "kind": ["lib"],
+                    "crate_types": ["lib"],
+                    "name": "alpha",
+                    "src_path": root.join("src/lib.rs"),
+                    "edition": "2024",
+                    "doc": true,
+                    "doctest": true,
+                    "test": true
+                }],
+                "features": {},
+                "manifest_path": root.join("Cargo.toml"),
+                "metadata": null,
+                "publish": null,
+                "authors": [],
+                "categories": [],
+                "keywords": [],
+                "readme": null,
+                "repository": null,
+                "homepage": null,
+                "documentation": null,
+                "edition": "2024",
+                "links": null,
+                "default_run": null,
+                "rust_version": null
+            }],
+            "workspace_members": [package_id],
+            "workspace_default_members": [package_id],
+            "resolve": null,
+            "target_directory": root.join("target"),
+            "build_directory": root.join("target"),
+            "version": 1,
+            "workspace_root": root,
+            "metadata": null
+        })
+        .to_string()
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn gamma_executable_measurement_starts_the_shared_capture_generation() {
-        use std::io;
-
-        let (directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
-        config.baseline = false;
-        let fake_gamma = Utf8PathBuf::from_path_buf(directory.path().join(format!("cargo-gamma{}", std::env::consts::EXE_SUFFIX)))
-            .expect("the temporary wrapper path is UTF-8");
-        let executable = crate::testing::helper().path;
-        let measured = super::super::rustc_wrapper::with_wrapper_path(Some(fake_gamma), || {
-            crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
-                super::super::workspace::tests::with_capture_text(
-                    |command, what| {
-                        assert_eq!(what, "cargo metadata");
-                        let mut metadata = std::process::Command::new(command.get_program());
-                        metadata.args(command.get_args());
-                        if let Some(directory) = command.get_current_dir() {
-                            metadata.current_dir(directory);
-                        }
-                        for (name, value) in command.get_envs() {
-                            if let Some(value) = value {
-                                metadata.env(name, value);
-                            } else {
-                                metadata.env_remove(name);
-                            }
-                        }
-                        // This test verifies capture-generation setup, not the executable wrapper's entry point.
-                        let output = metadata.env("RUSTC_WRAPPER", "").output()?;
-                        if !output.status.success() {
-                            return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).into_owned()));
-                        }
-                        String::from_utf8(output.stdout).map_err(io::Error::other)
-                    },
-                    || {
-                        super::super::build::with_compiler(
-                            move |work, _, _, _| {
-                                let captures = work
-                                    .rustc_captures()
-                                    .expect("the Gamma executable must start a fresh capture generation before preflight");
-                                assert!(
-                                    captures.is_dir(),
-                                    "the capture generation directory must exist before preflight: {captures}"
-                                );
-                                Ok(Some(successful_compiler_output(work, &executable, true)))
+        let survey = Survey::from_checked_fixture();
+        let selection = Selection::parse("relational.lt_to_le").unwrap();
+        let output_dir = crate::testing::private_system_tempdir("measure-capture-output-");
+        let cache_dir = Utf8PathBuf::from_path_buf(output_dir.path().join("cache")).unwrap();
+        let config = Config {
+            jobs: 3,
+            test_lib: false,
+            nextest: false,
+            baseline: false,
+            memory: MemoryPolicy {
+                control: MemoryControl::Off,
+                ..MemoryPolicy::default()
+            },
+            ..Config::default()
+        };
+        let fake_gamma = std::path::PathBuf::from(if cfg!(windows) {
+            format!(r"C:\synthetic\bin\cargo-gamma{}", std::env::consts::EXE_SUFFIX)
+        } else {
+            format!("/synthetic/bin/cargo-gamma{}", std::env::consts::EXE_SUFFIX)
+        });
+        let synthetic_test_bin = Utf8PathBuf::from("/synthetic/alpha-test-bin");
+        let package_id = "path+file:///synthetic#alpha@0.1.0";
+        let measured = crate::testing::with_cache_home_at(cache_dir, || {
+            super::super::rustc_wrapper::with_current_exe(fake_gamma, || {
+                crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
+                    super::super::loader::with_toolchain_libraries(Vec::new(), || {
+                        super::super::workspace::tests::with_capture_text(
+                            move |command, what| {
+                                assert_eq!(what, "cargo metadata");
+                                let root = Utf8Path::from_path(command.get_current_dir().expect("cargo metadata runs in workspace root"))
+                                    .expect("UTF-8 workspace root");
+                                Ok(synthetic_alpha_metadata(root, package_id))
                             },
-                            || measure(&survey, &selection, &config, &mut Recorder::default()),
+                            || {
+                                super::super::build::with_compiler(
+                                    move |work, _, _, _| {
+                                        let captures = work
+                                            .rustc_captures()
+                                            .expect("the Gamma executable must start a fresh capture generation before preflight");
+                                        assert!(
+                                            captures.is_dir(),
+                                            "the capture generation directory must exist before preflight: {captures}"
+                                        );
+                                        let stdout = json!({
+                                            "reason": "compiler-artifact",
+                                            "profile": {"test": true},
+                                            "package_id": package_id,
+                                            "manifest_path": work.root.join("Cargo.toml"),
+                                            "target": {"name": "alpha", "kind": ["lib"], "test": true},
+                                            "executable": synthetic_test_bin,
+                                            "filenames": [synthetic_test_bin],
+                                        })
+                                        .to_string()
+                                        .into_bytes();
+                                        #[cfg(unix)]
+                                        let status = std::process::ExitStatus::from_raw(0);
+                                        #[cfg(windows)]
+                                        let status = std::process::ExitStatus::from_raw(0);
+                                        Ok(Some(std::process::Output {
+                                            status,
+                                            stdout,
+                                            stderr: Vec::new(),
+                                        }))
+                                    },
+                                    || {
+                                        super::super::test_listing::with_listing_runner(
+                                            |_, _, _| Some(Vec::new()),
+                                            || measure(&survey, &selection, &config, &mut Recorder::default()),
+                                        )
+                                    },
+                                )
+                            },
                         )
-                    },
-                )
+                    })
+                })
             })
         })
         .unwrap();

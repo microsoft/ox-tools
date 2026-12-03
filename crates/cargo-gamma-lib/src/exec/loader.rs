@@ -153,6 +153,30 @@ fn joined(libraries: &[Utf8PathBuf], existing: Option<OsString>) -> Option<OsStr
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TOOLCHAIN_LIBRARIES: std::cell::RefCell<Option<Vec<Utf8PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Overrides [`toolchain_libraries`] on the current thread so unit tests do not probe ambient `rustc`.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn with_toolchain_libraries<T>(libraries: Vec<Utf8PathBuf>, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Vec<Utf8PathBuf>>);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TOOLCHAIN_LIBRARIES.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
+        }
+    }
+
+    let previous = TEST_TOOLCHAIN_LIBRARIES.with_borrow_mut(|slot| slot.replace(libraries));
+    let _reset = Reset(previous);
+    body()
+}
+
 /// Finds the directories holding the toolchain's shared libraries.
 ///
 /// A toolchain that links `std` dynamically needs the loader to find it, and the library lives
@@ -160,6 +184,11 @@ fn joined(libraries: &[Utf8PathBuf], existing: Option<OsString>) -> Option<OsStr
 /// tree so a `rust-toolchain.toml` there picks the same toolchain that built the binaries. A
 /// missing or unparseable answer is not fatal: a statically linked toolchain needs none of this.
 pub(super) fn toolchain_libraries(root: &Utf8Path, target: &Utf8Path) -> Vec<Utf8PathBuf> {
+    #[cfg(test)]
+    if let Some(libraries) = TEST_TOOLCHAIN_LIBRARIES.with_borrow(Clone::clone) {
+        return libraries;
+    }
+
     let mut libraries = vec![target.join("debug").join("deps")];
 
     // #[gamma::skip(all, reason = "the process-wide compiler override cannot be mutated safely by parallel tests; output parsing is exercised through append_toolchain_libraries")]

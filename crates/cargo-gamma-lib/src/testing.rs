@@ -1099,8 +1099,7 @@ pub fn fails_at_every_line<E: fmt::Display>(lines: usize, run: impl Fn(&mut Flak
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
-mod tests {
+mod resolver_tests {
     use super::*;
 
     #[test]
@@ -1145,6 +1144,12 @@ mod tests {
             || panic!("a configured helper must skip compilation"),
         );
     }
+}
+
+#[cfg(test)]
+#[cfg(not(miri))]
+mod tests {
+    use super::*;
 
     #[test]
     #[cfg(windows)]

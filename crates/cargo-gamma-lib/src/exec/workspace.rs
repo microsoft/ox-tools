@@ -1387,11 +1387,40 @@ fn rustc_capture_directory(root: &Utf8Path, target: &Utf8Path) -> Option<Utf8Pat
     Some(target.join(".cargo-gamma-rustc"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WRAPPER_CANONICALIZE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_lexical_wrapper_canonicalize<T>(body: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WRAPPER_CANONICALIZE.set(self.0);
+        }
+    }
+
+    let _reset = Reset(TEST_WRAPPER_CANONICALIZE.replace(true));
+    body()
+}
+
+fn canonicalize_wrapper_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if TEST_WRAPPER_CANONICALIZE.get() {
+        return Ok(path.to_path_buf());
+    }
+
+    fs::canonicalize(path)
+}
+
 fn wrapper_is_self(candidate: &OsStr, wrapper: &Utf8Path, root: &Utf8Path) -> bool {
     Path::new(candidate).components().count() > 1
-        && fs::canonicalize(root.as_std_path().join(candidate))
+        && canonicalize_wrapper_path(&root.as_std_path().join(candidate))
             .ok()
-            .zip(fs::canonicalize(wrapper.as_std_path()).ok())
+            .zip(canonicalize_wrapper_path(wrapper.as_std_path()).ok())
             .is_some_and(|(candidate, wrapper)| candidate == wrapper)
 }
 
@@ -7729,13 +7758,17 @@ pub(super) mod tests {
 
     #[test]
     fn the_real_gamma_executable_derives_captures_and_interposes_each_outer_wrapper_shape() {
-        let directory = private_system_tempdir("workspace-wrapper-shapes-");
-        let executable = Utf8PathBuf::from_path_buf(directory.path().join(format!("cargo-gamma{}", env::consts::EXE_SUFFIX)))
-            .expect("the temporary wrapper path is UTF-8");
-        fs::write(&executable, b"gamma wrapper identity").unwrap();
-        let distinct =
-            Utf8PathBuf::from_path_buf(directory.path().join("distinct-outer-wrapper")).expect("the distinct wrapper path is UTF-8");
-        fs::write(&distinct, b"distinct wrapper identity").unwrap();
+        let fixture = crate::discover::Survey::from_checked_fixture();
+        let executable = if cfg!(windows) {
+            Utf8PathBuf::from(format!(r"C:\synthetic\bin\cargo-gamma{}", env::consts::EXE_SUFFIX))
+        } else {
+            Utf8PathBuf::from(format!("/synthetic/bin/cargo-gamma{}", env::consts::EXE_SUFFIX))
+        };
+        let distinct = if cfg!(windows) {
+            Utf8PathBuf::from(r"C:\synthetic\bin\distinct-outer-wrapper")
+        } else {
+            Utf8PathBuf::from("/synthetic/bin/distinct-outer-wrapper")
+        };
 
         for (outer, expected_outer) in [
             (None, None),
@@ -7744,43 +7777,33 @@ pub(super) mod tests {
             (Some(executable.as_str()), None),
         ] {
             let chain = cfg::RustcWrapperChain::Interpose(outer.map(Into::into));
-            super::super::rustc_wrapper::with_wrapper_path(Some(executable.clone()), || {
+            super::super::rustc_wrapper::with_current_exe(executable.as_std_path().to_path_buf(), || {
                 cfg::with_rustc_wrapper_chain(chain, || {
-                    let project_dir = private_system_tempdir("workspace-capture-project-");
-                    let root = absolute(Utf8Path::from_path(project_dir.path()).unwrap());
-                    crate::testing::write_project(
-                        root.as_std_path(),
-                        &[
-                            ("Cargo.toml", "[package]\nname='capture'\nversion='0.0.0'\n[workspace]\n"),
-                            ("src/lib.rs", ""),
-                        ],
-                    );
-                    let mut work = Workspace::prepare(
-                        &root,
-                        &root.join("target"),
-                        &Config::default(),
-                        &mut crate::testing::Recorder::default(),
-                    )
-                    .unwrap();
-                    let captures = work.target.join(".cargo-gamma-rustc");
-                    assert_eq!(work.rustc_captures.as_ref(), Some(&captures));
-                    assert!(work.rustc_captures().is_none());
-                    fs::create_dir_all(&captures).unwrap();
-                    fs::write(captures.join("stale.json"), "previous generation").unwrap();
-                    work.begin_build_sequence();
-                    assert_eq!(work.rustc_captures(), Some(captures.clone()));
-                    assert!(!captures.join("stale.json").exists());
-                    let private_home = root.join("explicit-private-home");
-                    work.test_cache_home = Some(private_home.clone());
-                    let command = work.cargo();
-                    assert_eq!(command_env(&command, TEST_CACHE_HOME_VAR), private_home.as_str());
-                    assert_eq!(command_env(&command, "RUSTC_WRAPPER"), executable.as_str());
-                    assert_eq!(command_env(&command, CAPTURE_DIR_VAR), captures.as_str());
-                    assert_eq!(
-                        command_env(&command, ORIGINAL_WRAPPER_VAR),
-                        expected_outer.unwrap_or(PAYLOAD_REMOVED)
-                    );
-                    work.teardown().unwrap();
+                    with_lexical_wrapper_canonicalize(|| {
+                        let output_dir = private_system_tempdir("workspace-capture-output-");
+                        let target = Utf8PathBuf::from_path_buf(output_dir.path().join("target")).unwrap();
+                        let mut work = unsettled_at(fixture.root.clone(), fixture.root.join("runtime"));
+                        work.target = target;
+                        work.rustc_captures = rustc_capture_directory(&work.root, &work.target);
+                        let captures = work.target.join(".cargo-gamma-rustc");
+                        assert_eq!(work.rustc_captures.as_ref(), Some(&captures));
+                        assert!(work.rustc_captures().is_none());
+                        fs::create_dir_all(&captures).unwrap();
+                        fs::write(captures.join("stale.json"), "previous generation").unwrap();
+                        work.begin_build_sequence();
+                        assert_eq!(work.rustc_captures(), Some(captures.clone()));
+                        assert!(!captures.join("stale.json").exists());
+                        let private_home = Utf8PathBuf::from_path_buf(output_dir.path().join("explicit-private-home")).unwrap();
+                        work.test_cache_home = Some(private_home.clone());
+                        let command = work.cargo();
+                        assert_eq!(command_env(&command, TEST_CACHE_HOME_VAR), private_home.as_str());
+                        assert_eq!(command_env(&command, "RUSTC_WRAPPER"), executable.as_str());
+                        assert_eq!(command_env(&command, CAPTURE_DIR_VAR), captures.as_str());
+                        assert_eq!(
+                            command_env(&command, ORIGINAL_WRAPPER_VAR),
+                            expected_outer.unwrap_or(PAYLOAD_REMOVED)
+                        );
+                    });
                 });
             });
         }
