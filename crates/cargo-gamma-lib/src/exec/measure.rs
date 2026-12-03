@@ -2635,7 +2635,15 @@ mod tests {
         assert!(measured.built.is_some());
     }
 
+    // Quarantined on Linux ARM for Bug 8254289 (ETXTBSY launching a copied test executable).
+    // Owner: @sandersaares.
+    // Lost coverage: capture-generation initialization before preflight on Linux ARM.
+    // Restore when replaced by deterministic in-process ordering coverage and a real-binary witness.
     #[test]
+    #[cfg_attr(
+        all(target_os = "linux", target_arch = "aarch64"),
+        ignore = "Bug 8254289: ETXTBSY launching copied test executable on Linux ARM; owner: @sandersaares; lost coverage: capture-generation init before preflight on Linux ARM; restore after deterministic in-process replacement"
+    )]
     fn gamma_executable_measurement_starts_the_shared_capture_generation() {
         let directory = tempfile::tempdir_in(".").unwrap();
         let executable = directory.path().join(format!("cargo-gamma{}", std::env::consts::EXE_SUFFIX));
