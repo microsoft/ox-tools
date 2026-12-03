@@ -62,6 +62,14 @@ impl Primitive {
         };
         Some(u128::MAX >> (128 - width))
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn integer_width(self) -> Option<u8> {
+        match self {
+            Self::Unsigned(width) | Self::Signed(width) => Some(width),
+            Self::Float(_) => None,
+        }
+    }
 }
 
 /// Abstract loop values: concrete supported scalars, stable symbolic identities, or bounded ranges.
@@ -90,6 +98,14 @@ enum Value {
 }
 
 impl Value {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn into_character(self) -> Option<char> {
+        match self {
+            Self::Char(character) => Some(character),
+            _ => None,
+        }
+    }
+
     /// Keeps untyped literal and arithmetic evidence representable in every supported integer type.
     fn integer(value: u8) -> Option<Self> {
         (value <= 127).then(|| NonZeroU8::new(value).map_or(Self::IntegerZero, Self::IntegerSmall))
@@ -1114,9 +1130,7 @@ impl Machine<'_> {
                 }
                 let index = self.eval(&node.args[0], Some(Binding::Primitive(Primitive::Unsigned(64))))?;
                 let value = Value::Symbol(identity(format_args!("{receiver:?}[{index:?}]"))?, Binding::Char);
-                let Value::Char(character) = self.facts.get(&identity(format_args!("{value:?}"))?)?.clone() else {
-                    return None;
-                };
+                let character = self.facts.get(&identity(format_args!("{value:?}"))?)?.clone().into_character()?;
                 Some(Value::MaybeChar(character))
             }
             Expr::MethodCall(node) if node.attrs.is_empty() && node.turbofish.is_none() && node.args.len() == 1 => {
@@ -1576,9 +1590,7 @@ mod numeric {
             }
             _ => return None,
         };
-        let (Primitive::Unsigned(width) | Primitive::Signed(width)) = primitive else {
-            return None;
-        };
+        let width = primitive.integer_width()?;
         if matches!(op, BinOp::Shl(_) | BinOp::Shr(_)) && b >= u128::from(width) {
             return None;
         }

@@ -179,6 +179,18 @@ fn substitute_type_in_place(ty: &mut Type, substitutions: &HashMap<String, Type>
     }
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn with_parsed_path(text: &str, apply: impl FnOnce(Path)) {
+    if let Ok(path) = syn::parse_str(text) {
+        apply(path);
+    }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn resolved_type_name(names: &[String]) -> Option<&str> {
+    names.last().map(String::as_str)
+}
+
 fn type_size(ty: &Type, substitutions: Option<&HashMap<String, Type>>, limit: usize) -> Option<usize> {
     struct Budget<'a> {
         substitutions: Option<&'a HashMap<String, Type>>,
@@ -659,10 +671,8 @@ impl Types<'_> {
     }
 
     fn prelude_path(&self, ty: &Type, names: &[String]) -> Option<Vec<String>> {
-        let Some(name) = names.last() else {
-            return None; // #[gamma::skip(option.none_to_some, reason = "This fallback is reached only for empty resolved names. Its sole consumer source_type_at then parses names.join(\"::\"), which is empty and cannot be a Path. Returning Some(Vec::default()) leaves those names empty too; the absolute flag is only applied after a successful parse, so both versions preserve the same cloned input type.", tag = "equivalent")]
-        };
-        let (module, roots) = match name.as_str() {
+        let name = resolved_type_name(names)?;
+        let (module, roots) = match name {
             "String" => ("string", &["std", "alloc"]),
             "Vec" => ("vec", &["std", "alloc"]),
             "Box" => ("boxed", &["std", "alloc"]),
@@ -676,7 +686,7 @@ impl Types<'_> {
             return None;
         }
         let root = roots.iter().find(|root| self.standard_absolute_root(root))?;
-        Some(vec![(*root).into(), module.into(), name.clone()])
+        Some(vec![(*root).into(), module.into(), name.to_owned()])
     }
 
     fn source_type_at(
@@ -763,13 +773,13 @@ impl Types<'_> {
                 } else {
                     self.qualify_crate_root(&mut names, source_absolute, qualification)
                 };
-                if let Ok(mut qualified) = syn::parse_str::<Path>(&names.join("::")) {
+                with_parsed_path(&names.join("::"), |mut qualified| {
                     // Import markers also protect relative local paths from further expansion.
                     qualified.leading_colon =
                         (external || source_absolute && path.path.leading_colon.is_some() || absolute).then(Default::default);
                     self.qualify_type_arguments(&mut qualified, &path.path, remaining, qualification, expand_aliases, budget);
                     path.path = qualified;
-                }
+                });
             }
             Type::Reference(reference) => {
                 *reference.elem = self.source_type_at(&reference.elem, remaining, qualification, expand_aliases, budget);

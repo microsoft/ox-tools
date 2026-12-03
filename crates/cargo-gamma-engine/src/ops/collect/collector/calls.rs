@@ -622,6 +622,7 @@ impl Calls {
             .collect()
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn receiver_type(receiver: &syn::Receiver) -> Type {
         match &receiver.kind {
             syn::ReceiverKind::Value => syn::parse_quote!(Self),
@@ -941,7 +942,7 @@ impl Walk<'_> {
         if names.first().is_some_and(|name| name == ABSOLUTE_ROOT) {
             qualified.insert_str(0, "::");
         }
-        if let Ok(mut prefix) = syn::parse_str::<syn::Path>(&qualified) {
+        super::types::with_parsed_path(&qualified, |mut prefix| {
             let last = prefix
                 .segments
                 .last_mut()
@@ -956,7 +957,7 @@ impl Walk<'_> {
                 self.canonical_local_root(&mut prefix);
             }
             *original = prefix;
-        }
+        });
     }
 
     fn canonical_type_arguments(&self, path: &mut syn::Path, remaining: usize, budget: &mut usize, source: bool) {

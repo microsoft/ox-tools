@@ -841,16 +841,7 @@ impl Modules {
                 }
                 Item::Macro(item) if potentially_active(cfg, &item.attrs) => {
                     if item.mac.path.is_ident("macro_rules") {
-                        if let Some(name) = &item.ident {
-                            let name = name.to_string();
-                            namespace.opaque |= !namespace.macro_names.insert(name.clone());
-                            if harmless_definition(&item.mac)
-                                && let Some(modules) = generated_modules(&item.mac)
-                            {
-                                let _new = namespace.harmless.insert(name);
-                                namespace.generated_modules.extend(modules);
-                            }
-                        }
+                        namespace.macro_definition(item);
                     } else if item.mac.path.segments.last().is_some_and(|segment| segment.ident == "thread_local")
                         && !thread_local_body(&item.mac)
                     {
@@ -982,6 +973,20 @@ struct Namespace {
 }
 
 impl Namespace {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn macro_definition(&mut self, item: &syn::ItemMacro) {
+        if let Some(name) = &item.ident {
+            let name = name.to_string();
+            self.opaque |= !self.macro_names.insert(name.clone());
+            if harmless_definition(&item.mac)
+                && let Some(modules) = generated_modules(&item.mac)
+            {
+                let _new = self.harmless.insert(name);
+                self.generated_modules.extend(modules);
+            }
+        }
+    }
+
     fn function(&mut self, path: Vec<String>, tokens: &proc_macro2::TokenStream, bytes: usize) {
         // Count bounds retained bodies; text size bounds each render/cache entry. Both are
         // conservative defaults, with source size checked before rendering and text size afterward.

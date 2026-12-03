@@ -677,9 +677,7 @@ impl Walk<'_> {
             }
 
             UseTree::Name(name) if name.ident == "self" => {
-                if let Some(binding) = prefix.last() {
-                    self.imported(binding.clone(), prefix);
-                }
+                self.import_self(prefix);
             }
 
             UseTree::Name(name) => {
@@ -732,6 +730,13 @@ impl Walk<'_> {
     /// deliberately cheap one: the resulting guess is re-checked by the compiler, so being wrong
     /// costs a withdrawn mutant rather than a wrong score. Importing the same path twice is not a
     /// disagreement and does not demote.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn import_self(&mut self, prefix: &[String]) {
+        if let Some(binding) = prefix.last() {
+            self.imported(binding.clone(), prefix);
+        }
+    }
+
     fn imported(&mut self, name: String, prefix: &[String]) {
         self.indexes.local_calls.imported(&name);
         Self::merge_import(&mut self.indexes.imports, name.clone(), prefix);

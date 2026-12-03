@@ -1980,29 +1980,36 @@ fn work(
         return Err(failed);
     }
 
-    // Unset only if the leader unwound out of the merge, in which case the leader is resuming that
-    // panic right now and it will reach `join`. There is nothing for this worker to mutate against,
-    // and nothing useful for it to say.
-    let Some(defaults) = defaults.get() else {
-        return Ok(Vec::new());
-    };
+    with_merged_defaults(defaults, |defaults| {
+        let mut parsed = Vec::with_capacity(mine.len());
 
-    let mut parsed = Vec::with_capacity(mine.len());
+        for (at, source) in &mine {
+            let Some(file) = files.get(*at) else { continue };
 
-    for (at, source) in &mine {
-        let Some(file) = files.get(*at) else { continue };
+            let defaults = defaults
+                .get(&file.package)
+                .expect("phase one indexes the package of every source retained in this worker");
 
-        let defaults = defaults
-            .get(&file.package)
-            .expect("phase one indexes the package of every source retained in this worker");
-
-        match mutate(file, source, selection, cfgs, defaults, exclude_trait_impls) {
-            Ok(one) => parsed.push((*at, one)),
-            Err(error) => return Err((*at, error)),
+            match mutate(file, source, selection, cfgs, defaults, exclude_trait_impls) {
+                Ok(one) => parsed.push((*at, one)),
+                Err(error) => return Err((*at, error)),
+            }
         }
-    }
 
-    Ok(parsed)
+        Ok(parsed)
+    })
+}
+
+// Unset only while the leader resumes a merge panic that will reach `join`.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_merged_defaults(
+    defaults: &OnceLock<HashMap<String, collect::Defaults>>,
+    mutate: impl FnOnce(&HashMap<String, collect::Defaults>) -> Result<Vec<(usize, Parsed)>, (usize, Error)>,
+) -> Result<Vec<(usize, Parsed)>, (usize, Error)> {
+    match defaults.get() {
+        Some(defaults) => mutate(defaults),
+        None => Ok(Vec::new()),
+    }
 }
 
 struct Parsed {

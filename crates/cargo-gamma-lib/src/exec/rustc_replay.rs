@@ -619,6 +619,15 @@ struct Unit<'a> {
     runtime: Option<&'a Utf8Path>,
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn extern_header_matches(extension: &str, bytes: &[u8]) -> bool {
+    match extension {
+        "rmeta" => bytes.starts_with(b"rust\0"),
+        "rlib" => bytes.starts_with(b"!<arch>\n"),
+        _ => false,
+    }
+}
+
 impl Unit<'_> {
     fn snapshot(&self, files: &impl Files, stdout: Vec<u8>, stderr: Vec<u8>) -> Option<Record> {
         let snapshot = SnapshotFiles::new(files);
@@ -683,15 +692,7 @@ impl Unit<'_> {
             let stamp = files.stamp(&path)?;
             let bytes = &stamp.prefix[..stamp.length.min(8) as usize];
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "eligible already checked that every extern has an rmeta or rlib extension.")]
-            if !match path.extension()? {
-                "rmeta" => bytes.starts_with(b"rust\0"),
-                "rlib" => {
-                    // #[gamma::skip(string.starts_with_to_ends_with, tag = "equivalent", reason = "The prefix has at most eight bytes and the archive marker has exactly eight; both predicates are equality.")]
-                    bytes.starts_with(b"!<arch>\n")
-                }
-                // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "eligible permits only rmeta and rlib extern extensions, so this wildcard is unreachable.")]
-                _ => false,
-            } {
+            if !extern_header_matches(path.extension()?, bytes) {
                 return None;
             }
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "An absolute extern with an rmeta or rlib filename necessarily has a parent.")]

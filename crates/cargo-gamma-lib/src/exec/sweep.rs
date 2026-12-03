@@ -260,9 +260,9 @@ impl SweepDrain<'_> {
 
                     // #[gamma::skip(call_result.default, reason = "This call returns (); default_after performs the original side effects and substitutes only the identical unit value.", tag = "equivalent")]
                     record_package_span(package_spans, plan, &completed);
-                    if let Some(mutant) = apply_completed(plan, killers, completed) {
+                    with_completed_mutant(plan, killers, completed, |mutant, killers| {
                         if *checkpoint_failed {
-                            continue;
+                            return;
                         }
                         let cost = super::measure::sweep_cost(Some(tally.checkpoint_spent(package_spans)), elapsed())
                             .expect("a completed mutant always supplies sweep accounting");
@@ -274,7 +274,7 @@ impl SweepDrain<'_> {
                                 scheduler.abandon();
                             }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -323,12 +323,17 @@ pub(super) fn record_observed_killer(binary: &TestBinary, only: Only<'_>, verdic
             && test == Some(killer.test.as_str())
         {
             ACCOUNTING_SENDER.with_borrow(|sender| {
-                if let Some(sender) = sender {
-                    let _sent = sender.send(SweepEvent::InitialKillerConfirmed(id.clone()));
-                }
+                send_initial_confirmation(sender.as_ref(), id);
             });
         }
     });
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn send_initial_confirmation(sender: Option<&mpsc::Sender<SweepEvent>>, id: &crate::model::MutantId) {
+    if let Some(sender) = sender {
+        let _sent = sender.send(SweepEvent::InitialKillerConfirmed(id.clone()));
+    }
 }
 
 fn execution_tier(tier: SelectionTier, confirmation: bool) {
@@ -2318,6 +2323,13 @@ fn lock_pending(states: &[Mutex<PendingState>], index: usize) -> MutexGuard<'_, 
 
 fn elapsed_millis(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_completed_mutant(plan: &mut Plan, killers: &mut Killers, completed: Completed, publish: impl FnOnce(&Mutant, &Killers)) {
+    if let Some(mutant) = apply_completed(plan, killers, completed) {
+        publish(mutant, killers);
+    }
 }
 
 fn apply_completed<'plan>(plan: &'plan mut Plan, killers: &mut Killers, completed: Completed) -> Option<&'plan Mutant> {

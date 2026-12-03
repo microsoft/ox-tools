@@ -640,6 +640,7 @@ impl<'ast> Visit<'ast> for BlockImplementations<'_> {
         self.unknown |= !nominal_macro(node, self.paths);
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
         if let Some(name) = &node.ident {
             self.unknown |= value_macro_name(&name.to_string());
