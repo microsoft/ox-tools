@@ -240,9 +240,11 @@ impl Indexes {
                     (local_names.clone(), HashSet::default())
                 };
                 for name in unresolved {
-                    if let Some(Some(alias)) = visible.get_mut(&name) {
-                        alias.target = syn::parse_quote!(_);
-                    }
+                    let alias = visible
+                        .get_mut(&name)
+                        .and_then(Option::as_mut)
+                        .expect("alias_order retains only names with a definition in the unchanged visible map");
+                    alias.target = syn::parse_quote!(_);
                 }
                 for name in &names {
                     let Some(mut alias) = visible.get(name).cloned().flatten() else {

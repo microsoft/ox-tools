@@ -148,8 +148,8 @@ fn key_projection_does_not_resolve_receivers_or_unit_returning_helpers() {
 fn resolved_population_hit_preserves_verdicts_and_repeats_without_using_the_miss_suffix() {
     let prefix = resolve(SOURCE).unwrap();
     assert_eq!(prefix.population(), ("active", "ordinal"));
-    assert_eq!(prefix.cache(), ["proofs", "results"]);
-    assert_eq!(prefix.empty_guard().unwrap(), ["proofs", "attributed"]);
+    assert_eq!(prefix.cache().as_slice(), ["proofs", "results"]);
+    assert_eq!(prefix.empty_guard().unwrap().as_slice(), ["proofs", "attributed"]);
     let entries = vec![(vec![2, 5], Some(true)), (vec![1, 3], Some(false)), (vec![4, 4], None)];
     let mut budget = 256;
     for (population, verdict) in [
@@ -452,6 +452,30 @@ fn machine<'a>(effects: Option<&'a Effects<'a>>) -> super::super::Machine<'a> {
         retry: effects,
         breaks: false,
     }
+}
+
+#[test]
+fn resolved_option_constructors_require_boolean_payloads_even_for_known_counts() {
+    let mut effects = empty_effects();
+    effects.some_constructor = Some("Some".into());
+    let mut machine = machine(Some(&effects));
+    let _old = machine.values.insert("count".into(), super::super::Value::Count(1));
+    assert_eq!(machine.eval(&syn::parse_quote!(Some(count)), None), None);
+    assert_eq!(
+        machine.eval(&syn::parse_quote!(Some(true)), None),
+        Some(super::super::Value::MaybeBool(Some(true)))
+    );
+}
+
+#[test]
+fn population_collection_rejects_non_path_collection_types() {
+    let effects = empty_effects();
+    let mut machine = machine(Some(&effects));
+    let _old = machine.values.insert("active".into(), super::super::Value::Population(vec![1, 2]));
+    assert_eq!(
+        super::population::eval(&mut machine, &syn::parse_quote!(active.iter().collect::<&Vec<_>>())),
+        None
+    );
 }
 
 #[test]

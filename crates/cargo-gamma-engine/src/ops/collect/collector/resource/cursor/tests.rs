@@ -119,9 +119,11 @@ fn stationary_diagonal_reuses_the_paired_scan_stopping_point() {
 
 #[test]
 fn tuple_bound_slice_aliases_preserve_diagonal_progress_evidence() {
-    let source = DIFF.replacen("let mut k = -d;", "let (old_copy, new_copy) = (old, new); let mut k = -d;", 1);
-    assert_ne!(source, DIFF);
-    assert!(!diagonal_progress_retained(&source));
+    for setup in ["let (old_copy, new_copy) = (old, new);", "let (_, new_copy) = (old, new);"] {
+        let source = DIFF.replacen("let mut k = -d;", &format!("{setup} let mut k = -d;"), 1);
+        assert_ne!(source, DIFF);
+        assert!(!diagonal_progress_retained(&source));
+    }
 }
 
 #[test]

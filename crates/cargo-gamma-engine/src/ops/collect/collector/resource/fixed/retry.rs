@@ -23,8 +23,8 @@ pub(in super::super::super) use effects::{CacheEntries, Effects};
 pub(in super::super::super) struct CachePrefix {
     population: String,
     ordinal: String,
-    cache: Vec<String>,
-    empty_guard: Option<Vec<String>>,
+    cache: [String; 2],
+    empty_guard: Option<[String; 2]>,
     parameters: Vec<String>,
 }
 
@@ -98,7 +98,10 @@ impl CachePrefix {
                 return None;
             }
             statement = statements.next()?;
-            Some(path)
+            Some(
+                path.try_into()
+                    .expect("field_type accepted exactly a parameter and its named field"),
+            )
         } else {
             None
         };
@@ -180,7 +183,9 @@ impl CachePrefix {
         Some(Self {
             population,
             ordinal,
-            cache,
+            cache: cache
+                .try_into()
+                .expect("field_type accepted exactly a parameter and its named field"),
             empty_guard,
             parameters: parameter_order,
         })
@@ -190,12 +195,12 @@ impl CachePrefix {
         (&self.population, &self.ordinal)
     }
 
-    pub(in super::super::super) fn cache(&self) -> &[String] {
+    pub(in super::super::super) fn cache(&self) -> &[String; 2] {
         &self.cache
     }
 
-    pub(in super::super::super) fn empty_guard(&self) -> Option<&[String]> {
-        self.empty_guard.as_deref()
+    pub(in super::super::super) fn empty_guard(&self) -> Option<&[String; 2]> {
+        self.empty_guard.as_ref()
     }
 
     /// Reads a bounded exact snapshot without executing the unknown miss suffix.

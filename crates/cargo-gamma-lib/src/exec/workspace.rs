@@ -856,14 +856,14 @@ impl Workspace {
         cost: &super::session::SweepCost,
     ) -> Result<()> {
         if let Some(journal) = &self.testing_journal {
-            let cumulative = self.with_sweep_diagnostics(super::session::SweepCost::combine_checkpoint(
-                journal.previous_sweep.clone(),
-                Some(cost.clone()),
-            ));
-            journal.publish_with_cost(mutant, killers, cumulative.clone())?;
-            if let Some(cumulative) = cumulative {
-                self.refresh_live_sweep(journal, cumulative)?;
-            }
+            let cumulative = self
+                .with_sweep_diagnostics(super::session::SweepCost::combine_checkpoint(
+                    journal.previous_sweep.clone(),
+                    Some(cost.clone()),
+                ))
+                .expect("a supplied mutant sweep cost always produces a combined cost");
+            journal.publish_with_cost(mutant, killers, Some(cumulative.clone()))?;
+            self.refresh_live_sweep(journal, cumulative)?;
         }
         Ok(())
     }
@@ -1065,10 +1065,11 @@ impl Workspace {
         for file in &plan.files {
             let Some(source) = file.source.as_ref() else { continue };
             let destination = root.join(&file.path);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent.as_std_path())
-                    .map_err(|cause| error!("could not create report source directory `{parent}`").caused_by(cause))?;
-            }
+            let parent = destination
+                .parent()
+                .expect("discovered source paths name files, not filesystem roots");
+            fs::create_dir_all(parent.as_std_path())
+                .map_err(|cause| error!("could not create report source directory `{parent}`").caused_by(cause))?;
             fs::write(destination.as_std_path(), source)
                 .map_err(|cause| error!("could not retain report source `{destination}`").caused_by(cause))?;
         }
@@ -1246,9 +1247,10 @@ impl Workspace {
     pub(super) fn write_scratch(&self, name: &str, contents: &str) -> Result<Utf8PathBuf> {
         let path = self.target.join(name);
 
-        if let Some(parent) = path.parent() {
-            replay_fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
-        }
+        let parent = path
+            .parent()
+            .expect("scratch callers supply filenames beneath the target directory");
+        replay_fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
 
         replay_fs::write(path.as_std_path(), contents).map_err(|cause| error!("could not write `{path}`").caused_by(cause))?;
 
@@ -3267,6 +3269,32 @@ mod testing_resume_tests {
                 .live_refresh_failures,
             0
         );
+    }
+
+    #[test]
+    fn retaining_sweep_cost_without_a_journal_does_not_create_resume_state() {
+        let mut work = with_cache_home(|| Workspace::adopt("uncreated-workspace".into(), "uncreated-target".into()));
+        work.retain_sweep_cost(Some(super::super::session::SweepCost::default()));
+        assert!(!work.has_testing_journal());
+        assert!(work.prior_initial_confirmations().is_empty());
+        work.retain_sweep_cost(None);
+        assert!(!work.has_testing_journal());
+    }
+
+    #[test]
+    fn compiler_capture_declines_an_unfingerprintable_command_without_changing_its_environment() {
+        use super::super::rustc_replay::snapshot_io::{self, Script};
+
+        let mut work = with_cache_home(|| Workspace::adopt("owned-workspace".into(), "owned-target".into()));
+        work.set_rustc_captures(Some("owned-captures".into()));
+        let mut command = Command::new("compiler-free-cargo");
+        let _command = command.env("OWNED_INPUT", "unchanged");
+        snapshot_io::with(Script::default(), || work.configure_compiler_capture(&mut command, true));
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(OsStr::new("OWNED_INPUT"), Some(OsStr::new("unchanged")))]
+        );
+        assert!(command.get_current_dir().is_none());
     }
 
     #[test]

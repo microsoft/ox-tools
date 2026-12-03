@@ -466,10 +466,12 @@ impl Survey {
             // #[gamma::skip(collection.reverse_array, reason = "These paths are used only by an any-equality directory exclusion predicate; reversing them changes no excluded directory.", tag = "equivalent")]
             diff_only_exclusions.extend([target.clone(), root.join("target"), root.join(".git")]);
             for package in metadata.workspace_packages() {
-                if let Some(directory) = package.manifest_path.parent() {
-                    // #[gamma::skip(collection.reverse_array, reason = "These paths are used only by an any-equality directory exclusion predicate; reversing them changes no excluded directory.", tag = "equivalent")]
-                    diff_only_exclusions.extend([directory.join("target"), directory.join(".git")]);
-                }
+                let directory = package
+                    .manifest_path
+                    .parent()
+                    .expect("Cargo metadata manifest paths name a Cargo.toml file");
+                // #[gamma::skip(collection.reverse_array, reason = "These paths are used only by an any-equality directory exclusion predicate; reversing them changes no excluded directory.", tag = "equivalent")]
+                diff_only_exclusions.extend([directory.join("target"), directory.join(".git")]);
             }
             // #[gamma::skip(iter.remove_sort, reason = "The directory walker tests exclusion membership with any equality, independent of order. Adjacent duplicates left by dedup without sorting repeat a pure predicate only.", tag = "equivalent")]
             diff_only_exclusions.sort();
@@ -497,13 +499,15 @@ impl Survey {
                 .iter()
                 .any(|target| resource_roots.contains(target.src_path.as_str()));
 
-            if let Some(directory) = Utf8Path::new(package.manifest_path.as_str()).parent() {
-                let relative = directory
-                    .strip_prefix(&root)
-                    .unwrap_or_else(|_outside| Utf8Path::new(""))
-                    .to_owned();
-                let _replaced = specs.insert(package.name.to_string(), (relative, package.version.to_string()));
-            }
+            let directory = package
+                .manifest_path
+                .parent()
+                .expect("Cargo metadata manifest paths name a Cargo.toml file");
+            let relative = directory
+                .strip_prefix(&root)
+                .unwrap_or_else(|_outside| Utf8Path::new(""))
+                .to_owned();
+            let _replaced = specs.insert(package.name.to_string(), (relative, package.version.to_string()));
 
             // A package this run does not mutate is still walked when patterns need checking. The
             // patterns usually live in `gamma.toml` and are written once for the whole workspace,
@@ -4179,7 +4183,7 @@ mod tests {
             let defaults = collect::Defaults::of(&source);
             assert!(defaults.lacks_error_default("Error"));
             let incomplete: HashSet<String> = if declaration_skip {
-                once("alpha".into()).collect()
+                ["alpha".into(), "unindexed".into()].into_iter().collect()
             } else {
                 HashSet::default()
             };
@@ -4202,6 +4206,10 @@ mod tests {
                 source: None,
             };
             let merged = shared.merged_defaults(&[&target]);
+            assert!(
+                !merged.contains_key("unindexed"),
+                "an unindexed skipped package must not acquire declaration evidence"
+            );
             assert!(
                 !merged["alpha"].lacks_error_default("Error"),
                 "declaration skip: {declaration_skip}"

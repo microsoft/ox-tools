@@ -462,6 +462,7 @@ mod tests {
             ("let rows = std::collections::HashMap::new();", None),
             ("let rows = String::new();", None),
             ("let rows = custom::Vec::new();", None),
+            ("let rows = <T as Factory>::new();", None),
         ] {
             let prefix = if source.contains("custom::") {
                 "mod custom {pub struct Vec;}"

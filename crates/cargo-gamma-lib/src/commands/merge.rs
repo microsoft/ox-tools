@@ -78,16 +78,18 @@ fn merge_reports_at<H: Host>(
 
     report_merge(host, args, &merged, styler)?;
 
-    if let Some(report) = merged.report.as_ref() {
-        if let Some(path) = args.json_report.as_ref() {
-            crate::elements::write_json(report, path)?;
-            writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
-        }
+    let report = merged
+        .report
+        .as_ref()
+        .expect("nonempty inputs select a report, and publication validation rejected unpresentable filtered verdicts");
+    if let Some(path) = args.json_report.as_ref() {
+        crate::elements::write_json(report, path)?;
+        writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
+    }
 
-        if let Some(path) = args.html_report.as_ref() {
-            crate::html::write_page(report, path)?;
-            writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
-        }
+    if let Some(path) = args.html_report.as_ref() {
+        crate::html::write_page(report, path)?;
+        writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
     }
 
     let completeness_gate = if args.min_score.is_some() && args.max_flaky.is_some() {
