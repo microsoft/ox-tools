@@ -108,9 +108,10 @@
 //! coverage), while Anvil's coverage gate continues to determine the verdict.
 //! Existing unrelated Codecov settings remain repository-owned.
 //!
-//! Policy generation requires the selected PR implementation workflow to match
-//! the catalog now or be writable to match it. Repositories with incompatible
-//! workflow changes can manage their Codecov policy independently.
+//! Policy generation requires every active PR and scheduled implementation
+//! workflow in the catalog to match the built-in template and be writable or
+//! already in sync. Repositories with incompatible workflow changes can manage
+//! their Codecov policy independently.
 //!
 //! ## Running checks
 //!

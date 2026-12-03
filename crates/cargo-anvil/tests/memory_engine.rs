@@ -16,7 +16,7 @@ use std::path::Path;
 
 use cargo_anvil::{
     Artifact, Backend, Catalog, CliMeta, CommentSyntax, HostSelector, RegionId, RegionSpec, RepositoryEntry, UpdateIo, UpdateOptions,
-    update,
+    artifacts, update,
 };
 use memory::MemoryRepository;
 use ohno::{AppError, app_err};
@@ -124,18 +124,43 @@ fn github_backend_patches_existing_codecov_policy_without_owning_it() {
 
 #[test]
 fn customized_workflows_defer_unsynchronized_codecov_policy() {
+    for workflow_path in [".github/workflows/anvil-pr-impl.yml", ".github/workflows/anvil-scheduled-impl.yml"] {
+        let mut io = repository();
+        io.insert(workflow_path, "# repository-owned workflow\n");
+        let mut options = UpdateOptions::default();
+        options.backends = vec![Backend::GitHub];
+
+        let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+        assert!(
+            result
+                .refusals
+                .iter()
+                .any(|refusal| refusal.contains(workflow_path) && refusal.contains("manual Codecov notifications")),
+            "{workflow_path}: {:?}",
+            result.refusals
+        );
+        assert!(!io.files.contains_key("codecov.yml"), "{workflow_path}");
+    }
+}
+
+#[test]
+fn custom_catalog_workflow_body_defers_codecov_policy() {
+    let catalog = Catalog::anvil()
+        .into_builder()
+        .replace_artifact(artifacts::github::pr_impl_workflow().with_body("name: custom\njobs: {}\n"))
+        .build()
+        .unwrap();
     let mut io = repository();
-    io.insert(".github/workflows/anvil-pr-impl.yml", "# repository-owned workflow\n");
     let mut options = UpdateOptions::default();
     options.backends = vec![Backend::GitHub];
 
-    let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
+    let result = update(&catalog, &options, &mut io).unwrap();
 
     assert!(
-        result
-            .refusals
-            .iter()
-            .any(|refusal| refusal.contains("manual Codecov notifications"))
+        result.refusals.iter().any(|refusal| refusal.contains("custom catalog body")),
+        "{:?}",
+        result.refusals
     );
     assert!(!io.files.contains_key("codecov.yml"));
 }

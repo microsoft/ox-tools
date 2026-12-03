@@ -201,10 +201,11 @@ hardcoding an upload count in `codecov.yml`. `Required Anvil checks` and
 notification errors remain non-blocking; the local coverage gate still
 determines the verdict.
 
-Anvil enables this policy only while the selected PR implementation workflow
-already matches the catalog or can be updated to match in the same run.
-Repository customizations are preserved; an incompatible customized workflow
-can manage its Codecov policy independently.
+Anvil enables this policy only while every active PR and scheduled
+implementation workflow in the catalog matches the built-in template and is
+already in sync or writable in the same run. Repository customizations are
+preserved; an incompatible customized workflow can manage its Codecov policy
+independently.
 
 ### Gamma reports and code scanning
 

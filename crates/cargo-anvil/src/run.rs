@@ -14,7 +14,7 @@ use ohno::{AppError, IntoAppError as _, app_err, bail};
 use tracing::info;
 
 use crate::anvil::artifacts;
-use crate::anvil::artifacts::github::PR_IMPL_WORKFLOW_PATH;
+use crate::anvil::artifacts::github::{PR_IMPL_WORKFLOW, PR_IMPL_WORKFLOW_PATH, SCHEDULED_IMPL_WORKFLOW, SCHEDULED_IMPL_WORKFLOW_PATH};
 use crate::anvil::artifacts::region::DELTA_REGION_ID;
 use crate::backend::{self, Backend};
 use crate::catalog::Catalog;
@@ -414,11 +414,11 @@ fn build_plan_with_hosts(
     Ok(plan)
 }
 
-/// Plans the repository-owned Codecov patch when the PR workflow is compatible.
+/// Plans the repository-owned Codecov patch when the coverage workflows are compatible.
 ///
-/// Enabling `codecov.notify.manual_trigger` requires the workflow's publish
-/// job, so policy changes are safe only when that workflow is in sync or can
-/// be written to the catalog body.
+/// Enabling `codecov.notify.manual_trigger` requires every active upload
+/// workflow to publish notifications, so policy changes are safe only when
+/// those workflows match the built-in templates and are in sync or writable.
 fn plan_codecov_policy(
     repo_root: &Path,
     backends: &[Backend],
@@ -430,29 +430,7 @@ fn plan_codecov_policy(
     if !backends.contains(&Backend::GitHub) {
         return Ok(());
     }
-
-    // Manual notification triggering is valid only when this workflow is
-    // writable or already matches the catalog body that publishes notifications.
-    let workflow_path = PR_IMPL_WORKFLOW_PATH;
-    // #[gamma::skip(logical.and_remove_right, reason = "A workflow artifact outside the selected backend cannot be emitted or reconciled by this update.", tag = "equivalent")]
-    let has_workflow = catalog.artifacts().iter().any(|artifact| {
-        matches!(
-            artifact,
-            Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate))
-        )
-    });
-    if !has_workflow {
-        return Ok(());
-    }
-    let compatible = plan.items().iter().any(|item| {
-        matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow_path))
-            && matches!(item.decision, Decision::Write | Decision::InSync)
-    });
-    if !compatible {
-        plan.refusal(format!(
-            "Refused to configure Codecov because {workflow_path} retains repository customizations. \
-             Reconcile its cargo-anvil proposal and rerun cargo anvil so manual Codecov notifications stay coordinated."
-        ));
+    if !codecov_workflows_compatible(backends, catalog, plan) {
         return Ok(());
     }
 
@@ -536,6 +514,49 @@ fn plan_codecov_policy(
         plan.push(PlanItem::patch_file("codecov.yml", policy));
     }
     Ok(())
+}
+
+/// Verifies that every active coverage workflow in the catalog matches the
+/// built-in publisher body and is writable or already in sync.
+fn codecov_workflows_compatible(backends: &[Backend], catalog: &Catalog, plan: &mut Plan) -> bool {
+    // Manual notification triggering is repository-wide, so every active
+    // coverage workflow in the catalog must match the built-in publisher body
+    // and be writable or already in sync.
+    // #[gamma::skip(collection.reverse_array, reason = "Every active coverage workflow must pass before enabling manual notifications; inspection order does not change whether Codecov is patched.", tag = "equivalent")]
+    let workflows = [
+        (PR_IMPL_WORKFLOW_PATH, PR_IMPL_WORKFLOW),
+        (SCHEDULED_IMPL_WORKFLOW_PATH, SCHEDULED_IMPL_WORKFLOW),
+    ];
+    let mut managed_workflow = false;
+    for (workflow_path, expected_body) in workflows {
+        // #[gamma::skip(logical.and_remove_right, reason = "A workflow artifact outside the selected backend cannot be emitted or reconciled by this update.", tag = "equivalent")]
+        let Some(workflow) = catalog.artifacts().iter().find_map(|artifact| match artifact {
+            Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec),
+            _ => None,
+        }) else {
+            continue;
+        };
+        managed_workflow = true;
+        if workflow.body != expected_body {
+            plan.refusal(format!(
+                "Refused to configure Codecov because {workflow_path} uses a custom catalog body. \
+                 Restore the built-in workflow or manage Codecov configuration in the downstream catalog."
+            ));
+            return false;
+        }
+        let compatible = plan.items().iter().any(|item| {
+            matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow_path))
+                && matches!(item.decision, Decision::Write | Decision::InSync)
+        });
+        if !compatible {
+            plan.refusal(format!(
+                "Refused to configure Codecov because {workflow_path} retains repository customizations. \
+                 Reconcile its cargo-anvil proposal and rerun cargo anvil so manual Codecov notifications stay coordinated."
+            ));
+            return false;
+        }
+    }
+    managed_workflow
 }
 
 fn catalog_manages_path(catalog: &Catalog, backends: &[Backend], path: &str) -> bool {

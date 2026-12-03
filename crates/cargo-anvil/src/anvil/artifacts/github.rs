@@ -25,13 +25,16 @@ const REPORT_STATUS_ACTION: &str = include_str!("../../../templates/github/repor
 const IMPACT_ACTION: &str = include_str!("../../../templates/github/impact-action.yml");
 
 /// Embedded body of the PR reusable workflow.
-const PR_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/pr-impl-workflow.yml");
+pub(crate) const PR_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/pr-impl-workflow.yml");
 
 /// Repository path of the PR implementation workflow.
 pub(crate) const PR_IMPL_WORKFLOW_PATH: &str = ".github/workflows/anvil-pr-impl.yml";
 
 /// Embedded body of the scheduled reusable workflow.
-const SCHEDULED_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-impl-workflow.yml");
+pub(crate) const SCHEDULED_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-impl-workflow.yml");
+
+/// Repository path of the scheduled implementation workflow.
+pub(crate) const SCHEDULED_IMPL_WORKFLOW_PATH: &str = ".github/workflows/anvil-scheduled-impl.yml";
 
 /// Embedded body of the PR root workflow.
 const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-workflow.yml");
@@ -96,11 +99,7 @@ pub fn pr_impl_workflow() -> Artifact {
 /// `.github/workflows/anvil-scheduled-impl.yml` — the scheduled reusable workflow.
 #[must_use]
 pub fn scheduled_impl_workflow() -> Artifact {
-    Artifact::backend_file(
-        Backend::GitHub,
-        ".github/workflows/anvil-scheduled-impl.yml",
-        SCHEDULED_IMPL_WORKFLOW,
-    )
+    Artifact::backend_file(Backend::GitHub, SCHEDULED_IMPL_WORKFLOW_PATH, SCHEDULED_IMPL_WORKFLOW)
 }
 
 /// `.github/workflows/anvil-pr.yml` — the PR root workflow.

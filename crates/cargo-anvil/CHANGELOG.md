@@ -6,6 +6,7 @@
 
 - ✨ Features
 
+  - cargo-anvil: use Codecov manual notification trigger
   - cargo-anvil: coordinate Codecov notifications
 
 - 🐛 Bug Fixes

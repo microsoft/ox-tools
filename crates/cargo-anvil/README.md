@@ -108,9 +108,10 @@ and adds a non-blocking `Publish Codecov` job that calls
 coverage), while Anvil’s coverage gate continues to determine the verdict.
 Existing unrelated Codecov settings remain repository-owned.
 
-Policy generation requires the selected PR implementation workflow to match
-the catalog now or be writable to match it. Repositories with incompatible
-workflow changes can manage their Codecov policy independently.
+Policy generation requires every active PR and scheduled implementation
+workflow in the catalog to match the built-in template and be writable or
+already in sync. Repositories with incompatible workflow changes can manage
+their Codecov policy independently.
 
 ### Running checks
 
@@ -487,7 +488,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbp45mS75LHYkbLJ7oRn2Z-28bQVF4uCAv4iIb66LyIG5s8_dhZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbki-z0Rz3Mg8bvLi5tcLgb_MbJSQS_dIcZCcb_loKe9Voch1hZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
