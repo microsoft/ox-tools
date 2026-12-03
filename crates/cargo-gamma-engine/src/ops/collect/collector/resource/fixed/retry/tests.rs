@@ -55,6 +55,20 @@ fn standard_map_does_not_confuse_a_local_generic_record_with_a_standard_cache() 
 }
 
 #[test]
+fn cache_field_resolution_requires_a_reference_to_the_declared_record() {
+    let file: File = parse_str(SOURCE).unwrap();
+    let scope = Scope::new(&file).unwrap();
+    let path = ["proofs".to_owned(), "local".to_owned()];
+    for ty in [syn::parse_quote!(Proofs), syn::parse_quote!(&(u32,))] {
+        let parameters = HashMap::from_iter([("proofs".to_owned(), &ty)]);
+        assert!(scope.field_type(&parameters, &path).is_none());
+    }
+    let ty = syn::parse_quote!(&mut Proofs);
+    let parameters = HashMap::from_iter([("proofs".to_owned(), &ty)]);
+    assert_eq!(scope.field_type(&parameters, &path).unwrap(), &syn::parse_quote!(u32));
+}
+
+#[test]
 fn nominal_arguments_do_not_resolve_other_owners_aliases_or_associated_collections() {
     let standard: Type = parse_str("std::vec::Vec<u32>").unwrap();
     assert_eq!(arguments(&standard, "Vec", "std::vec::Vec"), Some(vec![&syn::parse_quote!(u32)]));

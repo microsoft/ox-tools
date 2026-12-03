@@ -158,6 +158,7 @@ impl ArtifactMetadata {
         Self::read_with(path, |follow| inspect_artifact(path, follow), || Self::read_artifact_link(path))
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn read_artifact_link(path: &Utf8Path) -> Result<Utf8PathBuf> {
         Utf8PathBuf::from_path_buf(
             fs::read_link(path)

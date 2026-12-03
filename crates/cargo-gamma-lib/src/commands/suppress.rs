@@ -31,10 +31,7 @@ pub(super) fn suppress<H: Host>(host: &mut H, args: &SuppressArgs, _progress_whe
     }
     let selected = crate::paths::physical(&args.dir)?;
     let (root, base, _lock) = crate::exec::claim_campaign_state(&selected, args.cache_dir.as_deref())?;
-    let record = match crate::exec::partial_testing_record(&base)? {
-        Some(record) => record,
-        None => RunRecord::load_required(&base)?,
-    };
+    let record = suppression_record(|| crate::exec::partial_testing_record(&base), || RunRecord::load_required(&base))?;
     let (plan, stale) = plan_from_record(&root, &record, &eligible)?;
 
     for entry in &stale {
@@ -42,6 +39,16 @@ pub(super) fn suppress<H: Host>(host: &mut H, args: &SuppressArgs, _progress_whe
     }
 
     suppress_plan(host, args, &plan, &eligible, &record, styler)
+}
+
+fn suppression_record(
+    partial: impl FnOnce() -> crate::Result<Option<RunRecord>>,
+    completed: impl FnOnce() -> crate::Result<RunRecord>,
+) -> crate::Result<RunRecord> {
+    match partial()? {
+        Some(record) => Ok(record),
+        None => completed(),
+    }
 }
 
 fn suppress_plan<H: Host>(
@@ -889,6 +896,40 @@ mod tests {
     #[cfg(unix)]
     use crate::testing::workdir;
     use crate::testing::{Sink, fails_at_every_line};
+
+    #[test]
+    fn suppression_prefers_partial_evidence_and_only_loads_completed_evidence_when_absent() {
+        let partial = suppression_record(
+            || Ok(Some(RunRecord::default())),
+            || panic!("partial evidence must not consult the older completed ledger"),
+        )
+        .unwrap();
+        assert_eq!(to_value(partial).unwrap(), to_value(RunRecord::default()).unwrap());
+
+        let mut completed = to_value(RunRecord::default()).unwrap();
+        completed["version"] = json!(12);
+        let expected = completed.clone();
+        let record = suppression_record(|| Ok(None), || Ok(from_value(completed).unwrap())).unwrap();
+        assert_eq!(to_value(record).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_partial_evidence_read_failure_is_not_replaced_with_older_completed_evidence() {
+        let failure = suppression_record(
+            || Err(error!("partial ledger refused").caused_by(std::io::Error::from(std::io::ErrorKind::PermissionDenied))),
+            || panic!("a failed partial read must not fall back to completed evidence"),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "partial ledger refused");
+        assert_eq!(
+            core::error::Error::source(&failure)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 
     fn crate_dir(name: &str) -> tempfile::TempDir {
         crate::fixtures::crate_dir(name, "pub fn answer() -> i32 { 42 }\n").0

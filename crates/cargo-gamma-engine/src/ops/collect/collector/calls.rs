@@ -783,9 +783,9 @@ impl Walk<'_> {
             let names = core::iter::once("crate".to_owned())
                 .chain(owner.iter().cloned())
                 .collect::<Vec<_>>();
-            if let Ok(owner) = syn::parse_str::<Type>(&names.join("::")) {
-                let _old = substitutions.insert("Self".into(), owner);
-            }
+            let owner = syn::parse_str::<Type>(&names.join("::"))
+                .expect("nominal owners contain parsed path identifiers preceded by the crate root");
+            let _old = substitutions.insert("Self".into(), owner);
         }
         for input in &mut signature.inputs {
             match input {

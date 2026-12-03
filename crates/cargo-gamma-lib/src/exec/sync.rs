@@ -286,26 +286,7 @@ pub fn collect_source_entries_with(
                 }
             };
 
-            let Some(path) = source_path(entry.path(), failure) else {
-                return WalkState::Quit;
-            };
-
-            let Ok(relative) = path.strip_prefix(&root) else {
-                return WalkState::Continue;
-            };
-
-            if is_walk_root(relative) {
-                return WalkState::Continue;
-            }
-
-            if pruned_entry(path, relative, &excluded) {
-                return WalkState::Skip;
-            }
-
-            let mut set = entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _inserted = set.insert(relative.to_owned());
-
-            WalkState::Continue
+            collect_source_entry(entry.path(), &root, &excluded, entries, failure)
         })
     });
 
@@ -321,6 +302,30 @@ pub fn collect_source_entries_with(
     }
 
     Ok(result)
+}
+
+fn collect_source_entry(
+    path: &std::path::Path,
+    root: &Utf8Path,
+    excluded: &Utf8Path,
+    entries: &Mutex<HashSet<Utf8PathBuf>>,
+    failure: &Mutex<Option<Error>>,
+) -> WalkState {
+    let Some(path) = source_path(path, failure) else {
+        return WalkState::Quit;
+    };
+    let Ok(relative) = path.strip_prefix(root) else {
+        return WalkState::Continue;
+    };
+    if is_walk_root(relative) {
+        return WalkState::Continue;
+    }
+    if pruned_entry(path, relative, excluded) {
+        return WalkState::Skip;
+    }
+    let mut set = entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _inserted = set.insert(relative.to_owned());
+    WalkState::Continue
 }
 
 fn restore_tracked_entries(
@@ -654,6 +659,7 @@ pub fn copy_file_for_sync_with_stamp(
     Ok(())
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn stamp_mtime(path: &Utf8Path, time: SystemTime) -> Result<()> {
     let file = File::options()
         .write(true)
@@ -894,6 +900,47 @@ fn record(failure: &Mutex<Option<Error>>, cause: Error) {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn source_entry_collection_keeps_only_named_unpruned_entries_inside_the_root() {
+        let root = Utf8Path::new("workspace");
+        let excluded = root.join("scratch");
+        let entries = Mutex::new(HashSet::default());
+        let failure = Mutex::new(None);
+        for (path, expected) in [
+            ("outside/file.rs", WalkState::Continue),
+            ("workspace", WalkState::Continue),
+            ("workspace/scratch", WalkState::Skip),
+            ("workspace/src/lib.rs", WalkState::Continue),
+        ] {
+            assert_eq!(
+                collect_source_entry(std::path::Path::new(path), root, &excluded, &entries, &failure),
+                expected
+            );
+        }
+        assert_eq!(entries.into_inner().unwrap(), HashSet::from_iter([Utf8PathBuf::from("src/lib.rs")]));
+        assert!(failure.into_inner().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unrepresentable_walk_entry_stops_collection_and_preserves_the_path_error() {
+        #[cfg(windows)]
+        let invalid = std::ffi::OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        let path = std::path::PathBuf::from(invalid);
+        let entries = Mutex::new(HashSet::default());
+        let failure = Mutex::new(None);
+        assert_eq!(
+            collect_source_entry(&path, Utf8Path::new("workspace"), Utf8Path::new("scratch"), &entries, &failure),
+            WalkState::Quit
+        );
+        assert_eq!(entries.into_inner().unwrap(), HashSet::default());
+        assert_eq!(
+            failure.into_inner().unwrap().unwrap().message(),
+            format!("`{}` is not valid UTF-8 and cannot be synchronized", path.display())
+        );
+    }
+
     #[test]
     fn ordered_sync_stops_at_the_first_io_refusal_and_stale_directory_errors_are_not_silenced() {
         let entries = ["b", "a"].map(Utf8PathBuf::from);

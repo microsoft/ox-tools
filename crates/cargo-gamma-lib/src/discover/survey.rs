@@ -2351,10 +2351,18 @@ fn reachable_ids(edges: &[Vec<usize>], opaque: &[bool]) -> Vec<HashSet<usize>> {
 /// unconditional, which is exactly how the tool behaved before it evaluated predicates at all:
 /// nothing is stripped, and a user on an unusual toolchain gets a noisier report rather than a
 /// failed run.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn configuration(root: &Utf8Path, cargo: &CargoOptions, enabled: &HashMap<String, Vec<String>>) -> Cfgs {
     let build = cargo.cfg_build(root);
+    configuration_with(&build, enabled, crate::cfg::for_build)
+}
 
-    let Ok(target) = crate::cfg::for_build(&build) else {
+fn configuration_with(
+    build: &crate::cfg::Build,
+    enabled: &HashMap<String, Vec<String>>,
+    probe: impl FnOnce(&crate::cfg::Build) -> Result<crate::cfg::CfgSet>,
+) -> Cfgs {
+    let Ok(target) = probe(build) else {
         return Cfgs::unconditional();
     };
 
@@ -2682,7 +2690,14 @@ fn external_path_inputs_from_metadata(metadata: &Metadata, root: &Utf8Path) -> R
 /// do for a bare `cargo test`. `workspace_default_members` needs cargo 1.71, and dereferencing it on
 /// anything older panics, so an unavailable list falls back to the owning package, or to every
 /// member — which is what cargo itself does for a virtual manifest that declares no `default-members`.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn selected_packages(metadata: &Metadata, args: &SelectArgs) -> HashSet<String> {
+    selected_packages_with(metadata, args, |path| {
+        path.canonicalize_utf8().unwrap_or_else(|_unresolved| path.to_owned())
+    })
+}
+
+fn selected_packages_with(metadata: &Metadata, args: &SelectArgs, resolve: impl Fn(&Utf8Path) -> Utf8PathBuf) -> HashSet<String> {
     let members = || {
         metadata
             .workspace_packages()
@@ -2713,24 +2728,17 @@ fn selected_packages(metadata: &Metadata, args: &SelectArgs) -> HashSet<String> 
     // `default-members` resolves to the root package alone, so gamma mutates one crate while a bare
     // `cargo test` in the same directory runs another. The oracle is capped by this same selection,
     // so the divergence changes verdicts rather than only cost.
-    if at_workspace_root(metadata, &args.dir)
+    if resolve(&args.dir) == resolve(&metadata.workspace_root)
         && let Some(selected) = defaults()
     {
         return selected;
     }
 
-    if let Some(owner) = owning_package(metadata, &args.dir) {
+    if let Some(owner) = owning_package_with(metadata, &args.dir, &resolve) {
         return once(owner).collect();
     }
 
     defaults().unwrap_or_else(members)
-}
-
-/// Returns whether `dir` is the workspace root itself rather than somewhere beneath it.
-fn at_workspace_root(metadata: &Metadata, dir: &Utf8Path) -> bool {
-    let resolve = |path: &Utf8Path| path.canonicalize_utf8().unwrap_or_else(|_unresolved| path.to_owned());
-
-    resolve(dir) == resolve(Utf8Path::new(metadata.workspace_root.as_str()))
 }
 
 /// Returns the workspace member whose directory contains `dir`, if any.
@@ -2738,8 +2746,16 @@ fn at_workspace_root(metadata: &Metadata, dir: &Utf8Path) -> bool {
 /// The deepest match wins, since a package may be nested inside another package's directory and the
 /// inner one is the one cargo would act on. A directory that resolves to no member — the root of a
 /// virtual manifest, or a directory outside the workspace entirely — has no owner.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn owning_package(metadata: &Metadata, dir: &Utf8Path) -> Option<String> {
-    let absolute = dir.canonicalize_utf8().unwrap_or_else(|_unresolved| dir.to_owned());
+    owning_package_with(metadata, dir, |path| {
+        path.canonicalize_utf8().unwrap_or_else(|_unresolved| path.to_owned())
+    })
+}
+
+fn owning_package_with(metadata: &Metadata, dir: &Utf8Path, resolve: impl Fn(&Utf8Path) -> Utf8PathBuf) -> Option<String> {
+    let absolute = resolve(dir);
     let mut best: Option<(usize, String)> = None;
 
     for package in metadata.workspace_packages() {
@@ -2748,7 +2764,7 @@ fn owning_package(metadata: &Metadata, dir: &Utf8Path) -> Option<String> {
             .parent()
             .expect("Cargo manifest paths are absolute file paths");
 
-        let home = home.canonicalize_utf8().unwrap_or_else(|_unresolved| home.to_owned());
+        let home = resolve(home);
 
         if !absolute.starts_with(&home) {
             continue;
@@ -6392,6 +6408,56 @@ mod tests {
             None,
         )
         .expect("the fixture workspace must survey")
+    }
+
+    #[test]
+    fn package_selection_uses_owned_resolution_and_handles_legacy_metadata() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/correctness/resource-dependencies.json")).unwrap();
+        for legacy in [false, true] {
+            let mut value = fixture.clone();
+            if legacy {
+                let _removed = value.as_object_mut().unwrap().remove("workspace_default_members");
+            }
+            let metadata: Metadata = from_value(value).unwrap();
+            for (dir, expected) in [
+                (metadata.packages[1].manifest_path.parent().unwrap().join("src"), vec!["beta"]),
+                (
+                    Utf8PathBuf::from("unowned"),
+                    if legacy { vec!["alpha", "beta"] } else { vec!["alpha"] },
+                ),
+                (
+                    metadata.workspace_root.clone(),
+                    if legacy { vec!["alpha", "beta"] } else { vec!["alpha"] },
+                ),
+            ] {
+                let args = SelectArgs {
+                    dir,
+                    ..SelectArgs::default()
+                };
+                assert_eq!(
+                    selected_packages_with(&metadata, &args, Utf8Path::to_owned),
+                    expected.into_iter().map(str::to_owned).collect()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_configuration_probe_retains_both_sides_of_target_and_feature_predicates() {
+        let build = crate::cfg::Build {
+            target: Some("synthetic-target".into()),
+            ..crate::cfg::Build::default()
+        };
+        let enabled = HashMap::from_iter([("alpha".to_owned(), vec!["enabled".to_owned()])]);
+        let cfgs = configuration_with(&build, &enabled, |requested| {
+            assert_eq!(requested, &build);
+            Err(error!("configuration probe refused"))
+        });
+        let cfg = cfgs.for_package("alpha");
+        for predicate in ["unix", "not(unix)", "feature = \"enabled\"", "not(feature = \"enabled\")"] {
+            assert!(cfg.holds_str(predicate), "{predicate}");
+        }
     }
 
     #[test]

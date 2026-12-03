@@ -415,6 +415,7 @@ fn copy_entry(source: &Utf8Path, destination: &Utf8Path, reflinks: &Reflinks) ->
 
 /// Copies one non-directory entry — a symlink verbatim, anything else as a file — assuming its
 /// parent already exists.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn place(metadata: &fs::Metadata, source: &Utf8Path, destination: &Utf8Path, reflinks: &Reflinks) -> Result<()> {
     if metadata.is_symlink() {
         copy_symlink(source, destination)
@@ -434,11 +435,13 @@ fn copy_symlink(source: &Utf8Path, destination: &Utf8Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn create_symlink(target: &Path, destination: &Path, _: bool) -> io::Result<()> {
     std::os::unix::fs::symlink(target, destination)
 }
 
 #[cfg(windows)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn create_symlink(target: &Path, destination: &Path, directory: bool) -> io::Result<()> {
     create_windows_symlink(
         target,

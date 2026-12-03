@@ -137,9 +137,10 @@ impl Namespaces {
         let Some(Some((root, prefix))) = self.contexts.get(&source.replace('\\', "/")) else {
             return false;
         };
-        let Some(modules) = self.roots.get(root) else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "A bound context is installed only after its root is inserted, and external_target returns a root borrowed from roots.get_key_value. Roots are not removed without exhaustion, which prevents reaching these lookups. Successful import_path similarly requires modules(root) to have just succeeded. The later immutable root/module lookup cannot be absent.", tag = "equivalent")]
-        };
+        let modules = self
+            .roots
+            .get(root)
+            .expect("bind installs each context's root first; exhaustion returns above before roots can be cleared");
         let module = prefix.iter().chain(inline).cloned().collect::<Vec<_>>();
         modules.transparent(&module, |namespace| self.opaque(root, namespace))
     }
@@ -477,9 +478,9 @@ impl Namespaces {
         } else {
             return false;
         };
-        let Some(mut modules) = self.modules(root) else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "A bound context is installed only after its root is inserted, and external_target returns a root borrowed from roots.get_key_value. Roots are not removed without exhaustion, which prevents reaching these lookups. Successful import_path similarly requires modules(root) to have just succeeded. The later immutable root/module lookup cannot be absent.", tag = "equivalent")]
-        };
+        let mut modules = self
+            .modules(root)
+            .expect("import_path used these immutable modules or external_target returned an existing root");
         let mut visited = HashSet::default();
         for _ in 0..32 {
             if let Some(namespace) = modules.scopes.get(&path) {
@@ -530,10 +531,9 @@ impl Namespaces {
                         path
                     } else if let Some((external_root, path)) = self.external_target(root, &path[..length], import) {
                         root = external_root;
-                        let Some(external_modules) = self.modules(root) else {
-                            return false; // #[gamma::skip(literal.bool_flip, reason = "A bound context is installed only after its root is inserted, and external_target returns a root borrowed from roots.get_key_value. Roots are not removed without exhaustion, which prevents reaching these lookups. Successful import_path similarly requires modules(root) to have just succeeded. The later immutable root/module lookup cannot be absent.", tag = "equivalent")]
-                        };
-                        modules = external_modules;
+                        modules = self
+                            .modules(root)
+                            .expect("external_target returned a root borrowed from this unchanged roots map");
                         path
                     } else {
                         return false;
