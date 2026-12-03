@@ -146,9 +146,10 @@ fn customized_workflows_defer_unsynchronized_codecov_policy() {
 
 #[test]
 fn custom_catalog_workflow_body_defers_codecov_policy() {
+    let custom_workflow = artifacts::github::pr_impl_workflow().with_body("name: custom\njobs: {}\n");
     let catalog = Catalog::anvil()
         .into_builder()
-        .replace_artifact(artifacts::github::pr_impl_workflow().with_body("name: custom\njobs: {}\n"))
+        .replace_artifact(custom_workflow.clone())
         .build()
         .unwrap();
     let mut io = repository();
@@ -163,6 +164,21 @@ fn custom_catalog_workflow_body_defers_codecov_policy() {
         result.refusals
     );
     assert!(!io.files.contains_key("codecov.yml"));
+
+    let policy = "comment: false\n";
+    let owned_catalog = Catalog::anvil()
+        .into_builder()
+        .replace_artifact(custom_workflow)
+        .with_artifact(Artifact::backend_file(Backend::GitHub, "codecov.yml", policy))
+        .build()
+        .unwrap();
+    let mut owned_io = repository();
+
+    let owned_result = update(&owned_catalog, &options, &mut owned_io).unwrap();
+
+    assert!(owned_result.refusals.is_empty(), "{}", owned_result.summary);
+    assert_eq!(owned_io.files["codecov.yml"], policy);
+    assert!(manifest_owns_file(&owned_io, "codecov.yml"));
 }
 
 #[test]

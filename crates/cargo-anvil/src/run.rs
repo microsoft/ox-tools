@@ -430,9 +430,6 @@ fn plan_codecov_policy(
     if !backends.contains(&Backend::GitHub) {
         return Ok(());
     }
-    if !codecov_workflows_compatible(backends, catalog, plan) {
-        return Ok(());
-    }
 
     // #[gamma::skip(collection.reverse_array, reason = "All candidate spellings are checked before ambiguity is decided; their search order does not alter the selected result.", tag = "equivalent")]
     let candidates = [
@@ -447,6 +444,9 @@ fn plan_codecov_policy(
         .iter()
         .any(|candidate| catalog_manages_path(catalog, backends, candidate))
     {
+        return Ok(());
+    }
+    if !codecov_workflows_compatible(backends, catalog, plan) {
         return Ok(());
     }
 
