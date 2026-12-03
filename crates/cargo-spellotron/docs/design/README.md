@@ -360,7 +360,7 @@ validated configuration edit, and the server turns the domain description into p
 keeps protocol vocabulary in `cargo-spellotron-lsp` and every dictionary, directive, and
 configuration decision in `cargo-spellotron-lib`.
 
-Hover reuses the `why` verdict explanation rather than modelling decisions a second time. The
+Hover reuses the `why` verdict explanation rather than modeling decisions a second time. The
 server asks the `Analyzer` to explain the checked word at a position; the workspace finds that word
 with the same extraction and tokenizer a diagnostic uses, renders the shared explanation, and
 redacts any path outside the project so a hover leaks nothing about the host. The capability is
