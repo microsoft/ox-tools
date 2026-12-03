@@ -243,13 +243,15 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled Miri profiles.
+# Used by anvil-scheduled-runtime-analysis to run all scheduled runtime analysis checks.
 [private]
 _anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
-    anvil-miri-race-coverage
+    anvil-miri-race-coverage \
+    anvil-careful \
+    anvil-loom
 
 # Used by anvil-scheduled-exhaustive to run exhaustive workspace checks.
 [private]

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-03
+
+- ⚠️ Breaking
+
+  - cargo-anvil: move runtime analysis checks to scheduled builds
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+
 ## [0.29.11] - 2026-12-02
 
 - 🐛 Bug Fixes
