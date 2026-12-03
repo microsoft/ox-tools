@@ -1,0 +1,34 @@
+{
+  "properties": {
+    "helpUri": "https://eng.ms/docs/microsoft-security/security/azure-security/cloudai-security-fundamentals-engineering/security-integration/guardian-wiki/microsoft-guardian/general/baselines"
+  },
+  "version": "1.0.0",
+  "baselines": {
+    "guardian-baseline": {
+      "name": "guardian-baseline",
+      "createdDate": "2026-12-03 14:31:30Z",
+      "lastUpdatedDate": "2026-12-03 14:31:30Z"
+    }
+  },
+  "results": {
+    "9d216734f35b47dd64276f4ae9b93c1b1286eb2099ba6a097a3be57696bda6e4": {
+      "signature": "9d216734f35b47dd64276f4ae9b93c1b1286eb2099ba6a097a3be57696bda6e4",
+      "alternativeSignatures": [
+        "88b220d54f17e793eed6c200f859e95df54a76dc540f55ec1f3e66a990a9b0da",
+        "03b7bf5a6bed65a4f558b95d4cf53ecb95a397f502fbe34ff48ca13cfb98fbdb",
+        "bd3a18f5d872d9b8072deef78538198b606a77da95295997fcdabc01000dfa03"
+      ],
+      "target": "spellotron/ci/release-checksums.test.py",
+      "line": 77,
+      "uriBaseId": "file:///C:/a/_work/1/s/",
+      "memberOf": [
+        "guardian-baseline"
+      ],
+      "tool": "bandit",
+      "ruleId": "B102",
+      "createdDate": "2026-12-03 14:31:30Z",
+      "expirationDate": "2027-05-22 15:31:38Z",
+      "justification": "This error is baselined with an expiration date of 180 days from 2026-12-03 15:31:38Z"
+    }
+  }
+}

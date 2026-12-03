@@ -5,13 +5,13 @@ pipelines:
     retail:
       source:
         eslint:
-          lastModifiedDate: 2026-05-15
+          lastModifiedDate: 2026-12-03
         bandit:
-          lastModifiedDate: 2026-05-15
+          lastModifiedDate: 2026-12-03
         psscriptanalyzer:
-          lastModifiedDate: 2026-05-15
+          lastModifiedDate: 2026-12-03
         armory:
-          lastModifiedDate: 2026-05-15
+          lastModifiedDate: 2026-12-03
   54484:
     retail:
       source:
