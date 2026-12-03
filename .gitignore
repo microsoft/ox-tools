@@ -38,3 +38,15 @@ ARROW
 .claude
 CLAUDE.md.cm.txt
 *.snap.new
+
+# Spellotron editor and distribution build outputs
+spellotron/**/node_modules/
+spellotron/**/__pycache__/
+spellotron/editors/vscode/out/
+spellotron/editors/vscode/out-test/
+spellotron/**/*.vsix
+spellotron/packaging/pypi/dist/
+crates/cargo-spellotron-fuzz/tests/*/crashes/
+/.editor-tools/
+/dist/
+/zed-extensions-entry.toml

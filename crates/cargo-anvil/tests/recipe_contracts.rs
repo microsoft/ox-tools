@@ -102,7 +102,7 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(!generated.groups.lines().any(|line| line.starts_with("_anvil-unscoped ")));
     assert!(!generated.helpers.lines().any(|line| line.starts_with("anvil-impact:")));
     assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-readme ")));
-    assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-unscoped ")));
+    assert!(generated.helpers.contains("[env(\"ANVIL_IMPACT\", \"off\")]\n_anvil-unscoped "));
     assert!(!generated.checks.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("cargo_delta_version"));

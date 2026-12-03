@@ -1,0 +1,71 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-spellotron"
+description = "A fast spell checker for source code, with automatic fixes and a language server"
+version = "0.1.0"
+readme = "README.md"
+keywords = ["cargo", "cargo-plugin", "spellcheck", "spelling", "language-server"]
+categories = [
+    "command-line-utilities",
+    "development-tools::cargo-plugins",
+    "text-processing",
+]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-spellotron"
+# Test targets are declared explicitly with crate-prefixed names so they stay unique across
+# the workspace.
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+# Initial native terminal-adapter baseline: 27/116 lines on Windows.
+[package.metadata.coverage-gate]
+min-lines-percent = 23.0
+
+# Every Spellotron crate forbids unsafe code, and the suite's dictionary-backed and
+# filesystem tests more than double the Miri job's duration.
+# Standard, coverage, fuzz, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
+
+[[bin]]
+name = "cargo-spellotron"
+path = "src/cargo-spellotron.rs"
+
+[[bin]]
+name = "spellotron"
+path = "src/main.rs"
+
+[dependencies]
+cargo-spellotron-lib = { workspace = true }
+crossterm = { workspace = true, features = ["events", "windows"] }
+terminal_size = { workspace = true }
+
+# The Spellotron library crates forbid C code and `build.rs`: that constraint is
+# why this project exists. CI does not currently check it; spellotron/DISTRIBUTION.md describes the
+# manual wasm32 check, which builds those crates where a C toolchain is absent.
+#
+# This *application* crate is the single, documented exception. It installs mimalloc as the global
+# allocator; mimalloc compiles C via `libmimalloc-sys` and a `build.rs`. That dependency lives
+# only in this binary's graph, never in the library crates, and the portability check does not
+# cover this crate. It is gated to non-WASM targets because mimalloc's C code cannot target
+# WebAssembly; the binary is never built for WASM, but the gate makes the boundary explicit.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { workspace = true }
+
+[[test]]
+name = "cargo-spellotron-terminal"
+path = "tests/terminal.rs"
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

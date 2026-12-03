@@ -1,0 +1,85 @@
+# Regional spellings of word families whose correct form varies by English locale.
+#
+# The bundled correction corpus beside this file recognizes typos without regard to region. This
+# table adds what it cannot know on its own: which spelling of a word that varies between American,
+# British, Canadian, and Australian English a project prefers, decided by the dictionary language
+# the project checks against.
+#
+# Format: one family per line, `us,gb,ca,au`. An empty column repeats the American spelling, since
+# Canadian English shares American `organize` but British `colour` and most families differ in only
+# one or two columns. A line beginning with `#` is a comment and a blank line is ignored.
+#
+# Each entry must be a genuine word: a spelling valid in at least one English locale, so that it is
+# only ever consulted for a word the configured dictionary has already rejected. The corpus recases
+# a correction to match how the word was written, so lowercase entries are sufficient.
+#
+# us,gb,ca,au
+color,colour,colour,colour
+colored,coloured,coloured,coloured
+coloring,colouring,colouring,colouring
+colorful,colourful,colourful,colourful
+favor,favour,favour,favour
+favorite,favourite,favourite,favourite
+favorable,favourable,favourable,favourable
+honor,honour,honour,honour
+honorable,honourable,honourable,honourable
+labor,labour,labour,labour
+neighbor,neighbour,neighbour,neighbour
+neighborhood,neighbourhood,neighbourhood,neighbourhood
+behavior,behaviour,behaviour,behaviour
+flavor,flavour,flavour,flavour
+humor,humour,humour,humour
+rumor,rumour,rumour,rumour
+harbor,harbour,harbour,harbour
+odor,odour,odour,odour
+savior,saviour,saviour,saviour
+vigor,vigour,vigour,vigour
+armor,armour,armour,armour
+organize,organise,,organise
+organized,organised,,organised
+organization,organisation,,organisation
+realize,realise,,realise
+realized,realised,,realised
+recognize,recognise,,recognise
+apologize,apologise,,apologise
+emphasize,emphasise,,emphasise
+categorize,categorise,,categorise
+prioritize,prioritise,,prioritise
+customize,customise,,customise
+minimize,minimise,,minimise
+maximize,maximise,,maximise
+optimize,optimise,,optimise
+initialize,initialise,,initialise
+synchronize,synchronise,,synchronise
+analyze,analyse,,analyse
+paralyze,paralyse,,paralyse
+center,centre,centre,centre
+centered,centred,centred,centred
+theater,theatre,theatre,theatre
+liter,litre,litre,litre
+meter,metre,metre,metre
+fiber,fibre,fibre,fibre
+caliber,calibre,calibre,calibre
+catalog,catalogue,catalogue,catalogue
+dialog,dialogue,dialogue,dialogue
+analog,analogue,analogue,analogue
+defense,defence,defence,defence
+offense,offence,offence,offence
+pretense,pretence,pretence,pretence
+gray,grey,grey,grey
+grayish,greyish,greyish,greyish
+traveled,travelled,travelled,travelled
+traveler,traveller,traveller,traveller
+traveling,travelling,travelling,travelling
+canceled,cancelled,cancelled,cancelled
+canceling,cancelling,cancelling,cancelling
+modeling,modelling,modelling,modelling
+labeled,labelled,labelled,labelled
+labeling,labelling,labelling,labelling
+signaled,signalled,signalled,signalled
+jewelry,jewellery,jewellery,jewellery
+aluminum,aluminium,,aluminium
+mustache,moustache,moustache,moustache
+mold,mould,mould,mould
+smolder,smoulder,smoulder,smoulder
+plow,plough,plough,plough

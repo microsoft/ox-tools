@@ -1,0 +1,316 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: spellotron
+description: Spell check source code and prose with spellotron, and annotate the findings.
+author: Martin Taillefer
+
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  version:
+    description: The semantic version or cargo-spellotron version tag to run. Empty selects the latest stable Spellotron release.
+    required: false
+    default: ''
+  files:
+    description: Paths to check, separated by spaces or newlines.
+    required: false
+    default: '.'
+  in_diff:
+    description: >
+      Check only lines added or changed by this unified diff file. Generate it before invoking the
+      action, for example with `git diff origin/main...HEAD > spellotron.patch`. Empty checks
+      everything.
+    required: false
+    default: ''
+  config:
+    description: A configuration file to use instead of searching for `spellotron.toml`.
+    required: false
+    default: ''
+  isolated:
+    description: Ignore the runner user's own configuration file.
+    required: false
+    default: 'false'
+  write_changes:
+    description: Correct what can be corrected, rather than only reporting it.
+    required: false
+    default: 'false'
+  annotate:
+    description: Turn each finding into a workflow annotation on the diff.
+    required: false
+    default: 'true'
+  sarif:
+    description: >
+      A path to write a SARIF 2.1.0 log to, for a later `github/codeql-action/upload-sarif` step.
+      Empty writes none. Setting this while `annotate` is on checks the files twice, once for each
+      form of output.
+    required: false
+    default: ''
+  install_dictionary:
+    description: >
+      Install the distribution's en_US Hunspell dictionary. The binary carries a dictionary of its
+      own, so a run cannot fail for want of one, and the default is therefore off. What the
+      installed dictionary buys is a better answer: the packaged word list is SCOWL 2020.12.07,
+      about 79,000 entries, against about 49,500 in the bundled SCOWL one, and it knows words
+      the bundled one does not. A repository that wants the same verdict from the action as from a
+      developer's machine should turn this on.
+    required: false
+    default: 'false'
+  search_path:
+    description: A directory to search for dictionaries, in addition to the usual ones.
+    required: false
+    default: ''
+  binary:
+    description: A `spellotron` binary to run instead of downloading a release. Meant for testing this action.
+    required: false
+    default: ''
+  release_url:
+    description: >
+      A location holding the release assets, used instead of the GitHub release download URL, such
+      as a `file://` directory of assets that are not yet published. Requires `version`; the
+      archive's provenance is still verified against that release tag. Meant for testing this
+      action and release candidates.
+    required: false
+    default: ''
+
+outputs:
+  findings:
+    description: >
+      How many finding annotations were reported. Empty when `write_changes` is set, or when
+      `annotate` is off, since neither of those produces a count to read.
+    value: ${{ steps.run.outputs.findings }}
+
+runs:
+  using: composite
+  steps:
+    # Every step is `bash`, including on Windows, where the runner provides it. One implementation
+    # that behaves the same everywhere is worth more than three that drift apart.
+    - name: Work out which archive this runner wants
+      id: target
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        case "${RUNNER_OS}/${RUNNER_ARCH}" in
+          # The musl builds are static, so they run on any Linux image, however old its C library.
+          Linux/X64)     target=x86_64-unknown-linux-musl;   ext=tar.gz ;;
+          Linux/ARM64)   target=aarch64-unknown-linux-musl;  ext=tar.gz ;;
+          macOS/X64)     target=x86_64-apple-darwin;         ext=tar.gz ;;
+          macOS/ARM64)   target=aarch64-apple-darwin;        ext=tar.gz ;;
+          Windows/X64)   target=x86_64-pc-windows-msvc;      ext=zip ;;
+          Windows/ARM64) target=aarch64-pc-windows-msvc;     ext=zip ;;
+          *)
+            echo "spellotron publishes no binary for ${RUNNER_OS}/${RUNNER_ARCH}" >&2
+            exit 1
+            ;;
+        esac
+
+        {
+          echo "target=$target"
+          echo "ext=$ext"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Install spellotron
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BINARY: ${{ inputs.binary }}
+        INPUT_RELEASE_URL: ${{ inputs.release_url }}
+        TARGET: ${{ steps.target.outputs.target }}
+        EXT: ${{ steps.target.outputs.ext }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        dir="${RUNNER_TEMP}/spellotron-bin"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+
+        # A locally built binary is how this repository tests the action against the commit under
+        # review, before any release exists that could be downloaded.
+        if [[ -n "$INPUT_BINARY" ]]; then
+          cp "$INPUT_BINARY" "$dir/"
+          chmod +x "$dir"/spellotron*
+          echo "$dir" >> "$GITHUB_PATH"
+          exit 0
+        fi
+
+        version="$INPUT_VERSION"
+        if [[ -n "$INPUT_RELEASE_URL" && -z "$version" ]]; then
+          echo "release_url requires version, which names the release tag whose provenance is verified" >&2
+          exit 1
+        fi
+        if [[ -z "$version" ]]; then
+          version=$(gh api --paginate repos/microsoft/ox-tools/releases \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(startswith("cargo-spellotron-v"))' \
+            | sed -n '1p')
+          if [[ -z "$version" ]]; then
+            echo "no stable Spellotron release exists; select an available version or supply the binary input" >&2
+            exit 1
+          fi
+        fi
+        version="${version#cargo-spellotron-v}"
+        version="${version#v}"
+        if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+          echo "version must be a complete semantic version" >&2
+          exit 1
+        fi
+
+        base="https://github.com/microsoft/ox-tools/releases/download/cargo-spellotron-v${version}"
+        [[ -n "$INPUT_RELEASE_URL" ]] && base="${INPUT_RELEASE_URL%/}"
+        archive="spellotron-${TARGET}.${EXT}"
+        executable=spellotron
+        [[ "$RUNNER_OS" == "Windows" ]] && executable=spellotron.exe
+
+        python=
+        for candidate in python3 python; do
+          if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+            python=$candidate
+            break
+          fi
+        done
+        [[ -n "$python" ]] || {
+          echo "Python 3.8 or newer is required to validate the release archive" >&2
+          exit 1
+        }
+
+        cd "$dir"
+        fetch() {
+          curl -fsSL --max-time 120 --retry 3 --retry-max-time 300 \
+            --proto '=https,file' --proto-redir '=https' -O "$1"
+        }
+        fetch "${base}/${archive}"
+        fetch "${base}/${archive}.sha256"
+        fetch "${base}/${archive}.sigstore.json"
+
+        # This same-origin checksum detects transfer damage. The GitHub artifact attestation below
+        # establishes the repository, release workflow, and tag that produced the archive.
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum --check "${archive}.sha256"
+        else
+          shasum --algorithm 256 --check "${archive}.sha256"
+        fi
+
+        command -v gh >/dev/null 2>&1 || {
+          echo "GitHub CLI is required to verify release provenance" >&2
+          exit 1
+        }
+        bash "$GITHUB_ACTION_PATH/../ci/verify-release.sh" \
+          "$archive" "$version" "${archive}.sigstore.json"
+
+        "$python" "$GITHUB_ACTION_PATH/../ci/validate-archive.py" \
+          "$archive" --require "$executable"
+
+        # The Windows `bash` puts Git's GNU tar first on the path, and GNU tar cannot read zip, so
+        # zip archives go to the system `bsdtar`. macOS `tar` is `bsdtar`, and GNU tar on Linux only
+        # ever sees a `.tar.gz` here.
+        tar=tar
+        if [[ "$EXT" == "zip" && -n "${SYSTEMROOT:-}" ]]; then
+          tar="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
+        fi
+        "$tar" -xf "$archive"
+        chmod +x "$executable"
+
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: Install a dictionary
+      if: inputs.install_dictionary == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        # A `.aff` and a `.dic` are text files, so this installs data rather than a library, and
+        # brings no build step with it. Debian's `hunspell-en-us` is the word list this project's
+        # own README tells people to install, and an action whose answers differ from the ones on a
+        # developer's machine is worse than useless.
+        if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y hunspell-en-us
+
+          # An installed dictionary the tool cannot see is a silent downgrade to the bundled one,
+          # so the paths are printed here, where the reason is still in front of you. Automatic
+          # discovery is off by default, so this asks for it explicitly, exactly as the check step
+          # will.
+          spellotron dict --paths --use-system-dictionaries
+          exit 0
+        fi
+
+        # macOS and Windows runners have no packaged en_US dictionary to install, so those runs
+        # fall back to the dictionary inside the binary. That is a difference in results rather
+        # than a failure, and a repository that cannot live with it should commit a dictionary and
+        # name its directory in `search_path`.
+        echo "::notice::no packaged en_US dictionary is available on ${RUNNER_OS}; spellotron will use its own"
+
+    - name: Check spelling
+      id: run
+      shell: bash
+      env:
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_IN_DIFF: ${{ inputs.in_diff }}
+        INPUT_ISOLATED: ${{ inputs.isolated }}
+        INPUT_WRITE_CHANGES: ${{ inputs.write_changes }}
+        INPUT_ANNOTATE: ${{ inputs.annotate }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_SEARCH_PATH: ${{ inputs.search_path }}
+        INPUT_INSTALL_DICTIONARY: ${{ inputs.install_dictionary }}
+      run: |
+        set -euo pipefail
+
+        # `${args[@]+...}` rather than `${args[@]}` throughout: under `set -u`, expanding an
+        # empty array is an error in Bash before 4.4, which is still what `/bin/bash` is on macOS.
+        args=()
+        [[ -n "$INPUT_CONFIG" ]] && args+=(--config "$INPUT_CONFIG")
+        [[ "$INPUT_ISOLATED" == "true" ]] && args+=(--no-user-config)
+        [[ -n "$INPUT_SEARCH_PATH" ]] && args+=(--search-path "$INPUT_SEARCH_PATH")
+        [[ -n "$INPUT_IN_DIFF" ]] && args+=(--in-diff "$INPUT_IN_DIFF")
+
+        # Installing a package no longer changes results on its own: automatic discovery is off by
+        # default, so the run only consults an installed dictionary when it is asked to. Turning
+        # `install_dictionary` on both installs the package and opts this run into finding it.
+        [[ "$INPUT_INSTALL_DICTIONARY" == "true" ]] && args+=(--use-system-dictionaries)
+
+        # The input is a list of paths separated by spaces or newlines, and the default value of
+        # IFS covers both, so splitting it is a matter of letting `read` do what it already does.
+        read -ra paths <<< "$(printf '%s' "$INPUT_FILES" | tr '\n' ' ')"
+
+        if [[ "$INPUT_WRITE_CHANGES" == "true" ]]; then
+          spellotron fix ${args[@]+"${args[@]}"} -- ${paths[@]+"${paths[@]}"}
+          exit $?
+        fi
+
+        reports=()
+        if [[ -n "$INPUT_SARIF" ]]; then
+          mkdir -p "$(dirname "$INPUT_SARIF")"
+          reports+=(--sarif "$INPUT_SARIF")
+        fi
+
+        if [[ "$INPUT_ANNOTATE" != "true" ]]; then
+          # Explicitly retain console output when a file report was also requested.
+          reports+=(--console)
+          spellotron check ${reports[@]+"${reports[@]}"} ${args[@]+"${args[@]}"} -- ${paths[@]+"${paths[@]}"}
+          exit $?
+        fi
+
+        # `--github` writes the annotations itself, already relative to the repository and
+        # already escaped, so this step's only job is to let them through. The copy `tee` keeps is
+        # where the finding count comes from. Any requested SARIF report is produced by this same
+        # check rather than by reading the repository twice.
+        annotations="${RUNNER_TEMP}/spellotron-annotations.txt"
+        reports+=(--github)
+
+        status=0
+        spellotron check ${reports[@]+"${reports[@]}"} ${args[@]+"${args[@]}"} -- ${paths[@]+"${paths[@]}"} \
+          | tee "$annotations" || status=$?
+
+        if (( status >= 2 )); then
+          exit "$status"
+        fi
+
+        # Finding annotations carry a line; file failures deliberately do not.
+        findings=$(grep -Ec '^::warning file=.*line=' "$annotations" || true)
+        echo "findings=$findings" >> "$GITHUB_OUTPUT"
+
+        exit "$status"

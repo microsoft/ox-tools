@@ -18,11 +18,37 @@
 
   - anvil: use the default working directory for release checks
   - anvil: remove unused flate2 dependency
-  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
 
 - ♻️ Code Refactoring
 
   - anvil: delegate release dependency validation to Ark
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+
+- 🧩 Miscellaneous
+
+  - Merge main and address Anvil release recipe review
+
+## [0.29.12] - 2026-12-03
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+  - cargo-anvil: repair container bootstrap and preserve unscoped impact
+
+- 📚 Documentation
+
+  - cargo-anvil: remove obsolete unstable Just requirement
+
+- ✔️ Tasks
+
+  - cargo-anvil: regenerate bootstrap fixes for 0.29.7
+
+- 🧩 Miscellaneous
+
+  - Merge main's container setup repair and regenerate cargo-anvil 0.29.8
 
 ## [0.29.11] - 2026-12-02
 

@@ -412,7 +412,10 @@ RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init \
     && /tmp/rustup-init -y --profile minimal --default-toolchain none --no-modify-path \
     && rm /tmp/rustup-init
 
-RUN curl -fsSLo /tmp/cargo-binstall.tgz \
+# Retry all transport and HTTP failures because curl's default HTTP retry set
+# can omit transient release download responses. The retry window limits when
+# another attempt can start; it does not interrupt a download in progress.
+RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-binstall.tgz \
         "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL_VERSION}/cargo-binstall-x86_64-unknown-linux-musl.tgz" \
     && echo "${CARGO_BINSTALL_SHA256}  /tmp/cargo-binstall.tgz" | sha256sum -c - \
     && mkdir -p "${CARGO_HOME}/bin" \
@@ -1696,9 +1699,11 @@ anvil-scheduled-exhaustive: (_anvil-unscoped "scheduled-exhaustive")
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Used by scheduled and full wrappers to disable impact scoping before dependencies run.
+# Scheduled and full wrappers pass impact mode through both Just configuration
+# and the process environment before the child evaluates its dependencies.
 [private]
 [no-exit-message]
+[env("ANVIL_IMPACT", "off")]
 _anvil-unscoped name:
     {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-{{ name }}
 

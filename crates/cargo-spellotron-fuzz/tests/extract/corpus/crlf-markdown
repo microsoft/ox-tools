@@ -1,0 +1,7 @@
+# Heading
+
+Some `code` prose
+
+```rust
+let x = 1;
+```
