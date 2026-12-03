@@ -430,10 +430,9 @@ impl Workspace {
             },
         )?;
 
-        if config.cache_dir.is_none() {
-            expose_non_git_vcs_metadata(source, &root)?;
+        if let Err(failure) = prepare_workspace_git_metadata(source, &scratch, &root, config.cache_dir.is_none()) {
+            return Err(failure);
         }
-        prepare_git_metadata(source, &scratch, &root)?;
         vendor_runtime(&runtime)?;
         anchor_manifests(source, &root, &runtime)?;
 
@@ -2191,6 +2190,32 @@ fn expose_non_git_vcs_metadata(source: &Utf8Path, scratch: &Utf8Path) -> Result<
     })
 }
 
+fn prepare_workspace_git_metadata(source: &Utf8Path, scratch: &Utf8Path, workspace: &Utf8Path, expose_non_git: bool) -> Result<()> {
+    prepare_workspace_git_metadata_with(
+        source,
+        scratch,
+        workspace,
+        expose_non_git,
+        expose_non_git_vcs_metadata,
+        prepare_git_metadata,
+    )
+}
+
+fn prepare_workspace_git_metadata_with(
+    source: &Utf8Path,
+    scratch: &Utf8Path,
+    workspace: &Utf8Path,
+    expose_non_git: bool,
+    mut expose: impl FnMut(&Utf8Path, &Utf8Path) -> Result<()>,
+    mut prepare_git: impl FnMut(&Utf8Path, &Utf8Path, &Utf8Path) -> Result<()>,
+) -> Result<()> {
+    if expose_non_git {
+        expose(source, workspace)?;
+    }
+    prepare_git(source, scratch, workspace)?;
+    Ok(())
+}
+
 fn expose_non_git_vcs_metadata_with(
     source: &Utf8Path,
     scratch: &Utf8Path,
@@ -2362,18 +2387,15 @@ fn prepare_git_metadata_with(
         set_private_git_config(&staged_repository, "core.worktree", workspace.as_str(), source, operations)?;
         remove_private_git_config_section(&staged_repository, "remote.origin", source, operations)?;
         preserve_git_version_configuration(source, &staged_repository, operations)?;
-        for name in ["attributes", "exclude", "sparse-checkout", "grafts"] {
+        let version_input_names =
+            // #[gamma::skip(collection.reverse_array, reason = "The four paths are copied into an unpublished staging mirror, and any copy failure discards that stage. Their traversal order does not change successful contents or publish a partial mirror.", tag = "equivalent")]
+            ["attributes", "exclude", "sparse-checkout", "grafts"];
+        for name in version_input_names {
             let path = git_path_with(source, &["rev-parse", "--git-path", &format!("info/{name}")], operations)?;
-            operations.copy_file(
-                &path,
-                &staged_repository.join("info").join(name),
-                source,
-                "Git version inputs",
-                true,
-            )?;
+            operations.copy_file(&path, &staged_repository.join("info").join(name), source, "version inputs", true)?;
         }
-        operations.copy_file(&head_path, &staged_repository.join("HEAD"), source, "selected Git HEAD", false)?;
-        operations.copy_file(&index_path, &staged_repository.join("index"), source, "selected Git index", true)?;
+        operations.copy_file(&head_path, &staged_repository.join("HEAD"), source, "selected HEAD", false)?;
+        operations.copy_file(&index_path, &staged_repository.join("index"), source, "selected index", true)?;
         for source_file in operations.split_indexes(&git_directory)? {
             let destination = staged_repository.join(source_file.file_name().unwrap_or_default());
             operations.copy_file(&source_file, &destination, source, "split-index dependency", false)?;
@@ -2489,8 +2511,12 @@ fn git_metadata_path_exists_with<T>(
 
 fn clean_git_command() -> Command {
     let mut command = Command::new("git");
-    clear_inherited_git_environment(&mut command, env::vars_os().map(|(name, _)| name));
+    clean_git_command_with(&mut command, env::vars_os().map(|(name, _)| name));
     command
+}
+
+fn clean_git_command_with(command: &mut Command, inherited_names: impl IntoIterator<Item = std::ffi::OsString>) {
+    clear_inherited_git_environment(command, inherited_names);
 }
 
 fn clear_inherited_git_environment(command: &mut Command, names: impl IntoIterator<Item = std::ffi::OsString>) {
@@ -2500,6 +2526,7 @@ fn clear_inherited_git_environment(command: &mut Command, names: impl IntoIterat
 }
 
 fn clear_git_storage_overrides(command: &mut Command) {
+    // #[gamma::skip(call_result.default, reason = "clear_git_storage_overrides_from returns unit; default_after preserves every environment removal.")]
     clear_git_storage_overrides_from(command, env::vars_os().map(|(name, _)| name));
 }
 
@@ -2557,11 +2584,11 @@ fn run_git_command(command: &mut Command, operation: &str, source: &Utf8Path) ->
 }
 
 fn create_git_metadata_stage(scratch: &Utf8Path) -> Result<Utf8PathBuf> {
-    create_git_metadata_stage_with(
-        scratch,
-        || NEXT_GIT_METADATA_STAGE.fetch_add(1, Ordering::Relaxed),
-        |path| fs::create_dir(path.as_std_path()),
-    )
+    create_git_metadata_stage_with(scratch, next_git_metadata_stage_sequence, |path| fs::create_dir(path.as_std_path()))
+}
+
+fn next_git_metadata_stage_sequence() -> usize {
+    NEXT_GIT_METADATA_STAGE.fetch_add(1, Ordering::Relaxed)
 }
 
 fn create_git_metadata_stage_with(
@@ -2612,8 +2639,28 @@ fn remove_private_git_config_section(
 }
 
 fn copy_git_file(source_file: &Utf8Path, destination: &Utf8Path, source: &Utf8Path, description: &str, missing_ok: bool) -> Result<()> {
-    match fs::symlink_metadata(source_file.as_std_path()) {
-        Ok(metadata) if metadata.is_file() => fs::copy(source_file.as_std_path(), destination.as_std_path())
+    copy_git_file_with(
+        source_file,
+        destination,
+        source,
+        description,
+        missing_ok,
+        |path| fs::symlink_metadata(path),
+        |source_file, destination| fs::copy(source_file, destination).map(|_copied| ()),
+    )
+}
+
+fn copy_git_file_with(
+    source_file: &Utf8Path,
+    destination: &Utf8Path,
+    source: &Utf8Path,
+    description: &str,
+    missing_ok: bool,
+    inspect: impl FnOnce(&Path) -> io::Result<fs::Metadata>,
+    copy: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    match inspect(source_file.as_std_path()) {
+        Ok(metadata) if metadata.is_file() => copy(source_file.as_std_path(), destination.as_std_path())
             .map(|_copied| ())
             .map_err(|cause| error!("could not copy {description} from `{source_file}` for `{source}`").caused_by(cause)),
         Ok(_metadata) => Err(error!(
@@ -2627,23 +2674,46 @@ fn copy_git_file(source_file: &Utf8Path, destination: &Utf8Path, source: &Utf8Pa
 fn split_index_files(git_directory: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let entries = fs::read_dir(git_directory.as_std_path())
         .map_err(|cause| error!("could not inspect split-index files in `{git_directory}`").caused_by(cause))?;
+    split_index_files_with(git_directory, entries.map(|entry| entry.map(|entry| entry.path())))
+}
+
+fn split_index_files_with(
+    git_directory: &Utf8Path,
+    entries: impl IntoIterator<Item = io::Result<std::path::PathBuf>>,
+) -> Result<Vec<Utf8PathBuf>> {
     let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|cause| error!("could not inspect split-index files in `{git_directory}`").caused_by(cause))?;
-        if !entry.file_name().to_string_lossy().starts_with("sharedindex.") {
+        if !entry.file_name().unwrap_or_default().to_string_lossy().starts_with("sharedindex.") {
             continue;
         }
         let source_file =
-            Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| error!("split-index path `{}` is not valid UTF-8", path.display()))?;
+            Utf8PathBuf::from_path_buf(entry).map_err(|path| error!("split-index path `{}` is not valid UTF-8", path.display()))?;
         files.push(source_file);
     }
     Ok(files)
 }
 
 fn replace_git_metadata_directory(staged: &Utf8Path, destination: &Utf8Path) -> Result<()> {
-    match fs::symlink_metadata(destination.as_std_path()) {
+    replace_git_metadata_directory_with(
+        staged,
+        destination,
+        |path| fs::symlink_metadata(path),
+        |path| fs::remove_dir_all(path),
+        |source, destination| fs::rename(source, destination),
+    )
+}
+
+fn replace_git_metadata_directory_with(
+    staged: &Utf8Path,
+    destination: &Utf8Path,
+    inspect: impl FnOnce(&Path) -> io::Result<fs::Metadata>,
+    remove_directory: impl FnOnce(&Path) -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    match inspect(destination.as_std_path()) {
         Ok(metadata) if metadata.is_dir() => {
-            fs::remove_dir_all(destination.as_std_path())
+            remove_directory(destination.as_std_path())
                 .map_err(|cause| error!("could not replace private Git metadata at `{destination}`").caused_by(cause))?;
         }
         Ok(_metadata) => {
@@ -2652,16 +2722,24 @@ fn replace_git_metadata_directory(staged: &Utf8Path, destination: &Utf8Path) -> 
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
         Err(cause) => return Err(error!("could not inspect private Git metadata at `{destination}`").caused_by(cause)),
     }
-    fs::rename(staged.as_std_path(), destination.as_std_path())
+    rename(staged.as_std_path(), destination.as_std_path())
         .map_err(|cause| error!("could not publish private Git metadata at `{destination}`").caused_by(cause))
 }
 
 fn remove_git_marker(marker: &Utf8Path) -> Result<()> {
-    match fs::symlink_metadata(marker.as_std_path()) {
+    remove_git_marker_with(marker, |path| fs::symlink_metadata(path), |path| fs::remove_file(path))
+}
+
+fn remove_git_marker_with(
+    marker: &Utf8Path,
+    inspect: impl FnOnce(&Path) -> io::Result<fs::Metadata>,
+    remove_file: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<()> {
+    match inspect(marker.as_std_path()) {
         Ok(metadata) if metadata.is_dir() => {
             Err(error!("scratch Git metadata marker `{marker}` is a directory; remove it before running cargo-gamma again").usage())
         }
-        Ok(_metadata) => fs::remove_file(marker.as_std_path())
+        Ok(_metadata) => remove_file(marker.as_std_path())
             .map_err(|cause| error!("could not replace scratch Git metadata marker `{marker}`").caused_by(cause)),
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(cause) => Err(error!("could not inspect scratch Git metadata marker `{marker}`").caused_by(cause)),
@@ -4889,6 +4967,54 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn git_metadata_workspace_preparation_propagates_each_adapter_error() {
+        let source = Utf8Path::new("source");
+        let scratch = Utf8Path::new("scratch");
+        let workspace = scratch.join("workspace");
+        let expose_calls = std::cell::Cell::new(0);
+        let git_calls = std::cell::Cell::new(0);
+        let failure = prepare_workspace_git_metadata_with(
+            source,
+            scratch,
+            &workspace,
+            true,
+            |_, _| {
+                expose_calls.set(expose_calls.get() + 1);
+                Err(error!("non-Git metadata exposure failed"))
+            },
+            |_, _, _| {
+                git_calls.set(git_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .expect_err("non-Git exposure failures must abort workspace preparation");
+        assert_eq!(failure.message(), "non-Git metadata exposure failed");
+        assert_eq!(expose_calls.get(), 1);
+        assert_eq!(git_calls.get(), 0);
+
+        expose_calls.set(0);
+        git_calls.set(0);
+        let failure = prepare_workspace_git_metadata_with(
+            source,
+            scratch,
+            &workspace,
+            false,
+            |_, _| {
+                expose_calls.set(expose_calls.get() + 1);
+                Ok(())
+            },
+            |_, _, _| {
+                git_calls.set(git_calls.get() + 1);
+                Err(error!("private Git metadata preparation failed"))
+            },
+        )
+        .expect_err("private Git metadata failures must abort workspace preparation");
+        assert_eq!(failure.message(), "private Git metadata preparation failed");
+        assert_eq!(expose_calls.get(), 0);
+        assert_eq!(git_calls.get(), 1);
+    }
+
+    #[test]
     fn git_metadata_visibility_ignores_git_and_preserves_non_git_refusals() {
         let directory = private_system_tempdir("workspace-private-git-visibility-");
         let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
@@ -4907,6 +5033,23 @@ pub(super) mod tests {
             .expect("non-Git exposure ignores Git");
         assert!(!scratch.join(".git").exists());
         assert!(scratch.join(".hg").exists());
+    }
+
+    #[test]
+    fn git_metadata_native_exposure_publishes_non_git_link_targets() {
+        let directory = private_system_tempdir("workspace-private-git-native-vcs-link-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("source");
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(source.join(".hg"), "Mercurial metadata").unwrap();
+
+        expose_non_git_vcs_metadata(&source, &scratch).expect("native non-Git metadata exposure succeeds");
+
+        let metadata = fs::symlink_metadata(scratch.join(".hg")).unwrap();
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(fs::read_to_string(scratch.join(".hg")).unwrap(), "Mercurial metadata");
     }
 
     #[test]
@@ -4934,6 +5077,15 @@ pub(super) mod tests {
         })
         .expect_err("metadata read failures must not be treated as absence");
         assert_eq!(failure.message(), format!("could not inspect Git object alternates at `{path}`"));
+
+        let directory = private_system_tempdir("workspace-private-git-native-path-exists-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let existing = root.join("commondir");
+        fs::write(&existing, "linked metadata").unwrap();
+        let missing = root.join("missing");
+        let mut operations = NativeGitMetadataOperations;
+        assert!(operations.path_exists(&existing, "private Git common metadata").unwrap());
+        assert!(!operations.path_exists(&missing, "private Git common metadata").unwrap());
     }
 
     #[test]
@@ -4957,9 +5109,11 @@ pub(super) mod tests {
         existing_paths: std::collections::HashSet<Utf8PathBuf>,
         split_indexes: Vec<Utf8PathBuf>,
         fail_at: Option<usize>,
+        fail_cleanup: bool,
         steps: Vec<String>,
         commands: Vec<Vec<String>>,
         copied_files: Vec<(Utf8PathBuf, Utf8PathBuf)>,
+        copied_file_options: Vec<(Utf8PathBuf, Utf8PathBuf, bool)>,
         removed_paths: Vec<Utf8PathBuf>,
         published_repository: Option<Utf8PathBuf>,
         published_pointer: Option<Utf8PathBuf>,
@@ -5019,7 +5173,11 @@ pub(super) mod tests {
         fn remove_tree(&mut self, path: &Utf8Path) -> Result<()> {
             self.record("remove_tree")?;
             self.removed_paths.push(path.to_owned());
-            Ok(())
+            if self.fail_cleanup {
+                Err(error!("scripted staging cleanup failure"))
+            } else {
+                Ok(())
+            }
         }
 
         fn copy_file(
@@ -5032,6 +5190,8 @@ pub(super) mod tests {
         ) -> Result<()> {
             self.record(format!("copy:{description}"))?;
             self.copied_files.push((source_file.to_owned(), destination.to_owned()));
+            self.copied_file_options
+                .push((source_file.to_owned(), destination.to_owned(), _missing_ok));
             Ok(())
         }
 
@@ -5109,15 +5269,15 @@ pub(super) mod tests {
             "git:preserve version-input configuration",
             "git:preserve version-input configuration",
             "git:resolve repository metadata",
-            "copy:Git version inputs",
+            "copy:version inputs",
             "git:resolve repository metadata",
-            "copy:Git version inputs",
+            "copy:version inputs",
             "git:resolve repository metadata",
-            "copy:Git version inputs",
+            "copy:version inputs",
             "git:resolve repository metadata",
-            "copy:Git version inputs",
-            "copy:selected Git HEAD",
-            "copy:selected Git index",
+            "copy:version inputs",
+            "copy:selected HEAD",
+            "copy:selected index",
             "split_indexes",
             "copy:split-index dependency",
             "git:validate its private index",
@@ -5161,6 +5321,21 @@ pub(super) mod tests {
                 );
             }
         }
+
+        let mut operations = scripted_git_metadata_operations(&source, &git_directory);
+        operations.configuration = configuration;
+        operations.fail_at = Some(7);
+        operations.fail_cleanup = true;
+        let failure = prepare_git_metadata_with(&source, &scratch, &workspace, &mut operations)
+            .expect_err("the original failure and staging-cleanup failure must both be reported");
+        assert!(failure.message().contains("create a private mirror"), "{failure}");
+        assert!(
+            failure
+                .message()
+                .contains("additionally, could not remove Git metadata staging directory"),
+            "{failure}"
+        );
+        assert!(failure.message().contains("scripted staging cleanup failure"), "{failure}");
     }
 
     #[test]
@@ -5208,33 +5383,34 @@ pub(super) mod tests {
     fn git_metadata_staging_retries_only_name_collisions() {
         let directory = private_system_tempdir("workspace-private-git-stage-");
         let scratch = Utf8Path::from_path(directory.path()).unwrap();
-        let mut sequence = 0;
         let mut attempts = Vec::new();
-        let stage = create_git_metadata_stage_with(
-            scratch,
-            || {
-                sequence += 1;
-                sequence
-            },
-            |path| {
-                attempts.push(path.to_owned());
-                if attempts.len() == 1 {
-                    Err(io::ErrorKind::AlreadyExists.into())
-                } else {
-                    fs::create_dir(path.as_std_path())
-                }
-            },
-        )
+        let stage = create_git_metadata_stage_with(scratch, next_git_metadata_stage_sequence, |path| {
+            attempts.push(path.to_owned());
+            if attempts.len() == 1 {
+                Err(io::ErrorKind::AlreadyExists.into())
+            } else {
+                fs::create_dir(path.as_std_path())
+            }
+        })
         .unwrap();
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].parent(), Some(scratch));
         assert_eq!(attempts[1].parent(), Some(scratch));
-        assert!(attempts[0].file_name().unwrap().ends_with("-1"));
-        assert!(attempts[1].file_name().unwrap().ends_with("-2"));
+        assert_ne!(attempts[0], attempts[1], "each collision retry needs a fresh staging name");
         assert_eq!(stage, attempts[1]);
 
-        let failure = create_git_metadata_stage_with(scratch, || 3, |_| Err(io::ErrorKind::PermissionDenied.into()))
-            .expect_err("non-collision staging failures must be returned");
+        let mut attempts = 0;
+        let failure = create_git_metadata_stage_with(
+            scratch,
+            || 3,
+            |_| {
+                attempts += 1;
+                assert_eq!(attempts, 1, "non-collision failures must not retry");
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+        )
+        .expect_err("non-collision staging failures must be returned");
+        assert_eq!(attempts, 1);
         assert!(
             failure.message().contains("could not create Git metadata staging directory"),
             "{failure}"
@@ -5276,7 +5452,56 @@ pub(super) mod tests {
             selected_git.join("sharedindex.fixture"),
             scratch.join(".staging").join("repository").join("sharedindex.fixture")
         )));
+        let staged_repository = scratch.join(".staging").join("repository");
+        for name in ["attributes", "exclude", "sparse-checkout", "grafts"] {
+            assert!(
+                operations
+                    .copied_files
+                    .contains(&(selected_git.join("info").join(name), staged_repository.join("info").join(name)))
+            );
+        }
+        assert!(operations.copied_file_options.contains(&(
+            selected_git.join("info").join("attributes"),
+            staged_repository.join("info").join("attributes"),
+            true,
+        )));
+        assert!(
+            operations
+                .copied_file_options
+                .contains(&(selected_git.join("HEAD"), staged_repository.join("HEAD"), false,))
+        );
+        assert!(
+            operations
+                .copied_file_options
+                .contains(&(selected_git.join("index"), staged_repository.join("index"), true,))
+        );
+        assert!(operations.copied_file_options.contains(&(
+            selected_git.join("sharedindex.fixture"),
+            staged_repository.join("sharedindex.fixture"),
+            false,
+        )));
+        assert!(
+            operations
+                .commands
+                .iter()
+                .any(|arguments| { arguments.windows(3).any(|window| window == ["--replace-all", "core.bare", "false"]) })
+        );
+        assert!(
+            operations
+                .commands
+                .iter()
+                .any(|arguments| { arguments.windows(2).any(|window| window == ["status", "--porcelain"]) })
+        );
         assert!(operations.removed_paths.contains(&scratch.join(".staging")));
+
+        let mut operations = scripted_git_metadata_operations(&source, &selected_git);
+        operations
+            .existing_paths
+            .insert(scratch.join(".staging").join("repository").join("commondir"));
+        let failure = prepare_git_metadata_with(&source, &scratch, &workspace, &mut operations)
+            .expect_err("a mirror with common metadata cannot be privately owned");
+        assert!(failure.message().contains("linked common metadata"), "{failure}");
+        assert!(operations.published_pointer.is_none());
     }
 
     #[test]
@@ -5284,7 +5509,8 @@ pub(super) mod tests {
         let source = Utf8Path::new("source");
         let private = Utf8Path::new("private");
         let mut operations = ScriptedGitMetadataOperations {
-            configuration: b"global\0core.abbrev\n7\0local\0core.abbrev\n12\0local\0include.path\nsource.ini\0\
+            configuration: b"global\0core.abbrev\n7\0local\0core.abbrev\n12\0local\0core.filemode\0\
+                local\0custom.promisor\ntrue\0local\0include.path\nsource.ini\0\
                 local\0core.worktree\nsource\0local\0remote.origin.url\nsource\0\
                 worktree\0core.abbrev\n16\0worktree\0core.autocrlf\nfalse\0"
                 .to_vec(),
@@ -5298,7 +5524,13 @@ pub(super) mod tests {
             .collect();
         assert_eq!(
             added,
-            [vec!["core.abbrev", "12"], vec!["core.abbrev", "16"], vec!["core.autocrlf", "false"]]
+            [
+                vec!["core.abbrev", "12"],
+                vec!["core.filemode", "true"],
+                vec!["custom.promisor", "true"],
+                vec!["core.abbrev", "16"],
+                vec!["core.autocrlf", "false"],
+            ]
         );
         operations.configuration = b"local\0".to_vec();
         assert!(preserve_git_version_configuration(source, private, &mut operations).is_err());
@@ -5345,13 +5577,27 @@ pub(super) mod tests {
         let source = root.join("source");
         let destination = root.join("destination");
         fs::write(&source, "selected Git input").unwrap();
-        copy_git_file(&source, &destination, root, "selected Git HEAD", false).unwrap();
+        copy_git_file(&source, &destination, root, "selected HEAD", false).unwrap();
         assert_eq!(fs::read_to_string(&destination).unwrap(), "selected Git input");
 
         let optional = root.join("optional");
-        copy_git_file(&optional, &destination, root, "Git version inputs", true).unwrap();
-        let missing = copy_git_file(&optional, &destination, root, "selected Git HEAD", false).unwrap_err();
-        assert!(missing.message().contains("could not inspect Git selected Git HEAD"), "{missing}");
+        copy_git_file(&optional, &destination, root, "version inputs", true).unwrap();
+        let missing = copy_git_file(&optional, &destination, root, "selected HEAD", false).unwrap_err();
+        assert!(missing.message().contains("could not inspect Git selected HEAD"), "{missing}");
+        let inspection_failure = copy_git_file_with(
+            &optional,
+            &destination,
+            root,
+            "version inputs",
+            true,
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+            |_, _| panic!("a failed metadata inspection must not copy a file"),
+        )
+        .expect_err("optional copies may ignore absence, not access failures");
+        assert!(
+            inspection_failure.message().contains("could not inspect Git version inputs"),
+            "{inspection_failure}"
+        );
 
         let directory_input = root.join("directory-input");
         fs::create_dir(&directory_input).unwrap();
@@ -5360,11 +5606,8 @@ pub(super) mod tests {
         assert_eq!(fs::read_to_string(&destination).unwrap(), "selected Git input");
 
         let bad_destination = root.join("missing-parent").join("input");
-        let copy_failure = copy_git_file(&source, &bad_destination, root, "Git version inputs", false).unwrap_err();
-        assert!(
-            copy_failure.message().contains("could not copy Git version inputs"),
-            "{copy_failure}"
-        );
+        let copy_failure = copy_git_file(&source, &bad_destination, root, "version inputs", false).unwrap_err();
+        assert!(copy_failure.message().contains("could not copy version inputs"), "{copy_failure}");
 
         let git_directory = root.join("git-directory");
         fs::create_dir(&git_directory).unwrap();
@@ -5379,6 +5622,30 @@ pub(super) mod tests {
             not_directory.message().contains("could not inspect split-index files"),
             "{not_directory}"
         );
+
+        let iteration_failure =
+            split_index_files_with(root, [Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture read failure"))])
+                .expect_err("a directory-entry failure must not be treated as an empty split index");
+        assert!(
+            iteration_failure.message().contains("could not inspect split-index files"),
+            "{iteration_failure}"
+        );
+
+        #[cfg(unix)]
+        let invalid_path = {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(b"sharedindex.\xff".to_vec()))
+        };
+        #[cfg(windows)]
+        let invalid_path = {
+            use std::os::windows::ffi::OsStringExt as _;
+            let mut name: Vec<u16> = "sharedindex.".encode_utf16().collect();
+            name.push(0xd800);
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&name))
+        };
+        let invalid_utf8 =
+            split_index_files_with(root, [Ok(invalid_path)]).expect_err("split-index paths must be representable as UTF-8 before use");
+        assert!(invalid_utf8.message().contains("is not valid UTF-8"), "{invalid_utf8}");
     }
 
     #[test]
@@ -5408,6 +5675,31 @@ pub(super) mod tests {
             publish_failure.message().contains("could not publish private Git metadata"),
             "{publish_failure}"
         );
+        let inspection_failure = replace_git_metadata_directory_with(
+            &absent_stage,
+            &destination,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture inspection failure")),
+            |_| panic!("failed inspection must not remove metadata"),
+            |_, _| panic!("failed inspection must not publish metadata"),
+        )
+        .expect_err("non-NotFound inspection failures must not be treated as an absent destination");
+        assert!(
+            inspection_failure.message().contains("could not inspect private Git metadata"),
+            "{inspection_failure}"
+        );
+
+        let removal_failure = replace_git_metadata_directory_with(
+            &absent_stage,
+            &destination,
+            |path| fs::symlink_metadata(path),
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture removal failure")),
+            |_, _| panic!("failed removal must not publish over the existing metadata"),
+        )
+        .expect_err("an existing metadata directory that cannot be removed must prevent publication");
+        assert!(
+            removal_failure.message().contains("could not replace private Git metadata"),
+            "{removal_failure}"
+        );
 
         let marker = root.join("workspace").join(".git");
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
@@ -5420,6 +5712,32 @@ pub(super) mod tests {
         let directory_marker = remove_git_marker(&marker).unwrap_err();
         assert!(directory_marker.message().contains("is a directory"), "{directory_marker}");
         assert!(marker.is_dir());
+
+        let inspection_failure = remove_git_marker_with(
+            &marker,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture marker inspection failure")),
+            |_| panic!("failed marker inspection must not remove a file"),
+        )
+        .expect_err("non-NotFound marker inspection failures must be returned");
+        assert!(
+            inspection_failure
+                .message()
+                .contains("could not inspect scratch Git metadata marker"),
+            "{inspection_failure}"
+        );
+
+        fs::remove_dir(&marker).unwrap();
+        fs::write(&marker, "legacy pointer").unwrap();
+        let removal_failure = remove_git_marker_with(
+            &marker,
+            |path| fs::symlink_metadata(path),
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture marker removal failure")),
+        )
+        .expect_err("marker removal failures must not be reported as success");
+        assert!(
+            removal_failure.message().contains("could not replace scratch Git metadata marker"),
+            "{removal_failure}"
+        );
     }
 
     #[test]
@@ -6846,7 +7164,8 @@ pub(super) mod tests {
         routed_config
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "core.worktree")
-            .env("GIT_CONFIG_VALUE_0", "source");
+            .env("GIT_CONFIG_VALUE_0", "source")
+            .env("CARGO_HOME", "cargo-home");
         clear_git_storage_overrides_from(
             &mut routed_config,
             ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS"].into_iter().map(OsString::from),
@@ -6869,13 +7188,14 @@ pub(super) mod tests {
         ] {
             assert_eq!(routed_env.get(name), Some(&None), "{name}");
         }
+        assert_eq!(routed_env.get("CARGO_HOME").map(Option::as_deref), Some(Some("cargo-home")));
 
         let mut inherited = Command::new("git");
         inherited
             .env("GIT_CONFIG_SYSTEM", "system-config")
             .env("GIT_TRACE", "trace")
             .env("CARGO_HOME", "cargo-home");
-        clear_inherited_git_environment(
+        clean_git_command_with(
             &mut inherited,
             ["GIT_CONFIG_SYSTEM", "GIT_TRACE", "CARGO_HOME"].into_iter().map(OsString::from),
         );
@@ -7514,7 +7834,7 @@ pub(super) mod tests {
     fn assert_scratch_git_writes_are_private(work: &Workspace, source: &Utf8Path, expected_head: &str) {
         let source_status = git_output(source, &["status", "--porcelain"]).stdout;
         let source_state = git_source_state(source);
-        fs::write(work.root.join("scratch-only"), "private index\n").unwrap();
+        fs::write(work.root.join("scratch-only"), "private index\r\n").unwrap();
         git_output(&work.root, &["add", "scratch-only"]);
         git_output(&work.root, &["update-ref", "refs/heads/cargo-gamma-scratch", "HEAD"]);
         let scratch_index = String::from_utf8(git_output(&work.root, &["diff", "--cached", "--name-only"]).stdout).unwrap();
