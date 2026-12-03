@@ -84,13 +84,7 @@ fn detect_unsafe(root: &Path) -> bool {
     std::fs::create_dir_all(&impact_dir).unwrap();
 
     let output = Command::new("just")
-        .args([
-            "--justfile",
-            "Justfile",
-            "--color",
-            "never",
-            "_anvil-impact-detect-unsafe",
-        ])
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-impact-detect-unsafe"])
         .current_dir(root)
         .env("BASE_REF", "HEAD")
         .env("ANVIL_IMPACT_INVOCATION_ID", "42")

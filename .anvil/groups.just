@@ -42,7 +42,7 @@ anvil-pr-msrv: anvil-pr-msrv-validate-prereqs anvil-msrv-test
 
 # Run all slow pull-request groups sequentially.
 [group("anvil")]
-anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants
+anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants anvil-pr-miri
 
 # Run pull-request tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -59,6 +59,10 @@ anvil-pr-fuzzing: anvil-pr-fuzzing-validate-prereqs \
 # Run pull-request mutation testing for changed code.
 [group("anvil")]
 anvil-pr-mutants: anvil-pr-mutants-validate-prereqs anvil-mutants-diff
+
+# Run pull-request Miri checks when changed Rust files contain `unsafe`.
+[group("anvil")]
+anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact _anvil-pr-miri-run
 
 # Run full-workspace tests, coverage, doctests, and examples.
 [group("anvil")]

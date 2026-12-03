@@ -128,6 +128,7 @@ its failures first. Examples:
 - `just anvil-pr-msrv`
 - `just anvil-pr-fuzzing`
 - `just anvil-pr-mutants`
+- `just anvil-pr-miri`
 
 When a check fails, fix the root cause and rerun that specific recipe instead of
 repeating the entire tier. Install missing prerequisites with the matching
