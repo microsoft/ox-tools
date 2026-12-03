@@ -430,9 +430,7 @@ impl Workspace {
             },
         )?;
 
-        if let Err(failure) = prepare_workspace_git_metadata(source, &scratch, &root, config.cache_dir.is_none()) {
-            return Err(failure);
-        }
+        prepare_workspace_git_metadata(source, &scratch, &root, config.cache_dir.is_none())?;
         vendor_runtime(&runtime)?;
         anchor_manifests(source, &root, &runtime)?;
 
@@ -5100,6 +5098,13 @@ pub(super) mod tests {
         assert!(!has_git_marker_with(source, |_| Err(io::ErrorKind::NotFound.into())).unwrap());
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum ScriptedGitMetadataFailure {
+        Discovery,
+        RepositoryPublication,
+        PointerPublication,
+    }
+
     #[derive(Default)]
     struct ScriptedGitMetadataOperations {
         markers: Vec<Utf8PathBuf>,
@@ -5117,9 +5122,7 @@ pub(super) mod tests {
         removed_paths: Vec<Utf8PathBuf>,
         published_repository: Option<Utf8PathBuf>,
         published_pointer: Option<Utf8PathBuf>,
-        fail_discovery: bool,
-        fail_repository_publication: bool,
-        fail_pointer_publication: bool,
+        failure: Option<ScriptedGitMetadataFailure>,
     }
 
     impl ScriptedGitMetadataOperations {
@@ -5143,7 +5146,7 @@ pub(super) mod tests {
         fn run_git(&mut self, command: &mut Command, operation: &str, _source: &Utf8Path) -> Result<Vec<u8>> {
             self.record(format!("git:{operation}"))?;
             let arguments: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
-            if self.fail_discovery && arguments.iter().any(|argument| argument == "rev-parse") {
+            if self.failure == Some(ScriptedGitMetadataFailure::Discovery) && arguments.iter().any(|argument| argument == "rev-parse") {
                 return Err(error!("scripted Git metadata discovery failure"));
             }
             self.commands.push(arguments.clone());
@@ -5186,12 +5189,12 @@ pub(super) mod tests {
             destination: &Utf8Path,
             _source: &Utf8Path,
             description: &str,
-            _missing_ok: bool,
+            missing_ok: bool,
         ) -> Result<()> {
             self.record(format!("copy:{description}"))?;
             self.copied_files.push((source_file.to_owned(), destination.to_owned()));
             self.copied_file_options
-                .push((source_file.to_owned(), destination.to_owned(), _missing_ok));
+                .push((source_file.to_owned(), destination.to_owned(), missing_ok));
             Ok(())
         }
 
@@ -5202,7 +5205,7 @@ pub(super) mod tests {
 
         fn publish_repository(&mut self, _staged: &Utf8Path, destination: &Utf8Path) -> Result<()> {
             self.record("publish_repository")?;
-            if self.fail_repository_publication {
+            if self.failure == Some(ScriptedGitMetadataFailure::RepositoryPublication) {
                 return Err(error!("scripted private repository publication failure"));
             }
             self.published_repository = Some(destination.to_owned());
@@ -5216,7 +5219,7 @@ pub(super) mod tests {
 
         fn write_pointer(&mut self, _marker: &Utf8Path, repository: &Utf8Path) -> Result<()> {
             self.record("write_pointer")?;
-            if self.fail_pointer_publication {
+            if self.failure == Some(ScriptedGitMetadataFailure::PointerPublication) {
                 return Err(error!("scripted private pointer publication failure"));
             }
             self.published_pointer = Some(repository.to_owned());
@@ -5777,7 +5780,7 @@ pub(super) mod tests {
         fs::create_dir_all(&workspace).unwrap();
 
         let mut operations = scripted_git_metadata_operations(&source, &git_directory);
-        operations.fail_discovery = true;
+        operations.failure = Some(ScriptedGitMetadataFailure::Discovery);
         let failure = prepare_git_metadata_with(&source, &scratch, &workspace, &mut operations).unwrap_err();
         assert!(failure.message().contains("scripted Git metadata discovery failure"));
         assert!(operations.published_pointer.is_none());
@@ -5798,14 +5801,14 @@ pub(super) mod tests {
         assert!(operations.published_repository.is_none());
 
         let mut operations = scripted_git_metadata_operations(&source, &git_directory);
-        operations.fail_repository_publication = true;
+        operations.failure = Some(ScriptedGitMetadataFailure::RepositoryPublication);
         let failure = prepare_git_metadata_with(&source, &scratch, &workspace, &mut operations).unwrap_err();
         assert!(failure.message().contains("private repository publication failure"));
         assert!(operations.published_pointer.is_none());
         assert!(operations.published_repository.is_none());
 
         let mut operations = scripted_git_metadata_operations(&source, &git_directory);
-        operations.fail_pointer_publication = true;
+        operations.failure = Some(ScriptedGitMetadataFailure::PointerPublication);
         let failure = prepare_git_metadata_with(&source, &scratch, &workspace, &mut operations).unwrap_err();
         assert!(failure.message().contains("private pointer publication failure"));
         assert!(operations.published_pointer.is_none());
