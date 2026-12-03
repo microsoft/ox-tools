@@ -10,7 +10,6 @@
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
   - cargo-anvil: simplify Codecov suffix preservation
   - cargo-anvil: replace Codecov flow mappings safely
   - cargo-anvil: resolve Codecov parent casing
@@ -28,6 +27,7 @@
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: record refusal coverage fix
   - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
@@ -36,6 +36,10 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: inline Codecov suffix boundary
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
 
 ## [0.29.11] - 2026-12-02
 

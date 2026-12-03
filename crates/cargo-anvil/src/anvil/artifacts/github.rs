@@ -188,21 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn codecov_policy_matches_coverage_upload_matrix() {
-        for artifact in [pr_impl_workflow(), scheduled_impl_workflow()] {
-            let Artifact::OwnedFile(spec) = artifact else {
-                panic!("workflow must be an owned file");
-            };
-            let uploads = spec.body.matches("uses: codecov/codecov-action@").count();
-            assert_eq!(uploads, 1, "{} must retain its matrix upload action", spec.path);
-        }
-        let Artifact::OwnedFile(spec) = pr_impl_workflow() else {
-            panic!("workflow must be an owned file");
-        };
-        assert_eq!(crate::codecov::pull_request_upload_count(&spec.body), Some(3));
-    }
-
-    #[test]
     fn setup_installs_the_checkout_toolchain_before_cargo_backed_steps() {
         let toolchain = SETUP_ACTION
             .find("    - name: Install checkout Rust toolchain\n")

@@ -4073,6 +4073,28 @@ jobs:
         shell: pwsh -NoProfile -Command ". '{0}'"
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
+  publish-codecov:
+    name: "Publish Codecov"
+    needs: [pr-test]
+    # Trigger Codecov notifications once all coverage uploads finish, including
+    # partial test failures, without blocking required-checks or running after
+    # cancellation.
+    if: ${{ always() && !cancelled() && (needs.pr-test.result == 'success' || needs.pr-test.result == 'failure') }}
+    runs-on: ${{ inputs.linux_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Publish coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          run_command: send-notifications
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        shell: pwsh -NoProfile -Command ". '{0}'"
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
   pr-msrv:
     name: "Check Group: MSRV Tests (${{ matrix.os }})"
     permissions:
@@ -4411,6 +4433,25 @@ jobs:
         shell: pwsh -NoProfile -Command ". '{0}'"
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
+  publish-codecov:
+    name: "Publish Codecov"
+    needs: [scheduled-test]
+    if: ${{ always() && !cancelled() && (needs.scheduled-test.result == 'success' || needs.scheduled-test.result == 'failure') }}
+    runs-on: ${{ inputs.linux_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Publish coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          run_command: send-notifications
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        shell: pwsh -NoProfile -Command ". '{0}'"
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
   scheduled-advisories:
     # Clippy and udeps compile host-specific cfg-gated code.
     strategy:
@@ -4722,9 +4763,10 @@ warn-on-all-wildcard-imports = true
 # <<< anvil-managed: anvil-clippy
 
 === codecov.yml ===
-# Wait for every generated coverage upload before posting the comment.
-comment:
-  after_n_builds: 3
+# Wait for the workflow's publish step after all coverage uploads finish.
+codecov:
+  notify:
+    manual_trigger: true
 
 # cargo-anvil is the merge gate; Codecov remains a coverage display.
 coverage:

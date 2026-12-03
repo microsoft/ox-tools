@@ -8,7 +8,7 @@
 //! display, ignore, and other repository settings in their original form.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::iter::once;
 
 use ohno::{AppError, IntoAppError as _};
@@ -16,139 +16,8 @@ use saphyr_parser::{Event, Parser};
 
 use crate::region::text_newline;
 
-/// Counts upload-producing platform legs in the generated PR coverage job.
-#[expect(
-    clippy::question_mark,
-    reason = "Explicit returns keep malformed workflow parsing from becoming a propagation site that mutation testing can turn into a panic."
-)]
-pub(crate) fn pull_request_upload_count(workflow: &str) -> Option<usize> {
-    let Ok(root) = parse(workflow) else {
-        return None;
-    };
-    let Ok(root_fields) = root.fields() else {
-        return None;
-    };
-    // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot pass the immediately following jobs-mapping validation.", tag = "equivalent")]
-    let Some((_, jobs)) = root_fields.get("jobs") else {
-        return None;
-    };
-    let Ok(jobs) = jobs.fields() else {
-        return None;
-    };
-    let Some((_, job)) = jobs.get("pr-test") else {
-        return None;
-    };
-    let Ok(job_fields) = job.fields() else {
-        return None;
-    };
-    let Some((_, strategy)) = job_fields.get("strategy") else {
-        return None;
-    };
-    let Ok(strategy) = strategy.fields() else {
-        return None;
-    };
-    let Some((_, matrix)) = strategy.get("matrix") else {
-        return None;
-    };
-    let Ok(matrix_fields) = matrix.fields() else {
-        return None;
-    };
-    if matrix_fields.len() != 1 {
-        return None;
-    }
-    // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot be a scalar platform sequence, so the next kind check still returns None.", tag = "equivalent")]
-    let Some((_, os)) = matrix_fields.get("os") else {
-        return None;
-    };
-    let platforms = match &os.kind {
-        Kind::Sequence => &os.children,
-        _ => return None,
-    };
-    let platforms: Option<Vec<_>> = platforms
-        .iter()
-        .map(|platform| match &platform.kind {
-            Kind::Scalar(value) if !platform.shared => Some(value.as_str()),
-            _ => None,
-        })
-        .collect();
-    let platforms = platforms?;
-    // #[gamma::skip(cond.always_false, reason = "The count and nonempty postcondition are equivalent because an empty list always produces zero.", tag = "equivalent")]
-    if platforms.is_empty() {
-        return None;
-    }
-
-    let Some((_, steps)) = job_fields.get("steps") else {
-        return None;
-    };
-    let steps = match &steps.kind {
-        Kind::Sequence => &steps.children,
-        _ => return None,
-    };
-    let uploads: Vec<_> = steps
-        .iter()
-        .filter(|step| {
-            step.fields().is_ok_and(|fields| {
-                fields
-                    .get("uses")
-                    .is_some_and(|(_, action)| matches!(&action.kind, Kind::Scalar(value) if value.starts_with("codecov/codecov-action@")))
-            })
-        })
-        .collect();
-    if uploads.len() != 1 {
-        return None;
-    }
-    let upload = uploads[0]
-        .fields()
-        .expect("the upload step was selected after successful field parsing");
-    // #[gamma::skip(option.none_to_some, reason = "A synthetic default lookup value cannot be the required scalar predicate, so the next kind check still returns None.", tag = "equivalent")]
-    let Some((_, condition)) = upload.get("if") else {
-        return None;
-    };
-    let Kind::Scalar(condition) = &condition.kind else {
-        return None;
-    };
-    upload_count_from_condition(&platforms, condition)
-}
-
-/// Computes the upload count from the supported coverage-step predicate.
-fn upload_count_from_condition(platforms: &[&str], condition: &str) -> Option<usize> {
-    let mut always = false;
-    let mut reports = BTreeSet::new();
-    let mut excluded = BTreeSet::new();
-    for clause in condition.split("&&").map(str::trim) {
-        if clause == "always()" {
-            if !always {
-                always = true;
-                continue;
-            }
-            return None;
-        }
-        if let Some(platform) = clause.strip_prefix("matrix.os != '").and_then(|value| value.strip_suffix('\'')) {
-            if !platforms.contains(&platform) || !excluded.insert(platform) {
-                return None;
-            }
-            continue;
-        }
-        if let Some(report) = clause.strip_prefix("hashFiles('").and_then(|value| value.strip_suffix("') != ''"))
-            && matches!(
-                report,
-                "target/coverage/lcov-all-features.info" | "target/coverage/lcov-no-default.info"
-            )
-            && reports.insert(report)
-        {
-            continue;
-        }
-        return None;
-    }
-    if !always || reports.len() != 2 {
-        return None;
-    }
-    let count = platforms.iter().filter(|platform| !excluded.contains(*platform)).count();
-    (count != 0).then_some(count)
-}
-
 /// Applies Anvil's Codecov policy without serializing unrelated YAML.
-pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, AppError> {
+pub(crate) fn update(text: &str) -> Result<Option<String>, AppError> {
     let newline = text_newline(text);
     let root = parse(text)?;
     let append_offset = root.append_offset;
@@ -156,27 +25,32 @@ pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, 
     let mut edits = Vec::new();
     let mut appended = String::new();
 
-    if let Some((_, value)) = fields.get("comment") {
-        if value.kind != Kind::Scalar("false".to_owned()) {
-            // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "The path is diagnostic context for an already typed mapping refusal, not an API contract.")]
-            let comment = value.block_mapping(text, "comment")?;
-            set_scalar_field(text, comment, "after_n_builds", &upload_count.to_string(), &mut edits)?;
+    if let Some((_, value)) = fields.get("codecov") {
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "The path is diagnostic context for an already typed mapping refusal, not an API contract.")]
+        let codecov = value.block_mapping(text, "codecov")?;
+        let fields = codecov.fields().expect("block_mapping guarantees a mapping");
+        match fields.get("notify") {
+            Some((_, value)) => {
+                // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "The path is diagnostic context for an already typed mapping refusal, not an API contract.")]
+                let notify = value.block_mapping(text, "codecov.notify")?;
+                set_scalar_field(text, notify, "manual_trigger", "true", &mut edits)?;
+            }
+            None => {
+                insert_fields(text, codecov, &format!("notify:{newline}  manual_trigger: true"), &mut edits)?;
+            }
         }
     } else {
-        let delay = format!("  after_n_builds: {upload_count}");
         append_policy_section(
             &mut appended,
             newline,
-            "# Wait for every generated coverage upload before posting the comment.",
-            "comment:",
-            &[&delay],
+            "# Wait for the workflow's publish step after all coverage uploads finish.",
+            "codecov:",
+            &["  notify:", "    manual_trigger: true"],
         );
     }
 
     if let Some((_, value)) = fields.get("coverage") {
         // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "The path is diagnostic context for an already typed mapping refusal, not an API contract.")]
-        // The mapping validation above makes this field lookup infallible.
-
         let coverage = value.block_mapping(text, "coverage")?;
         let fields = coverage.fields().expect("block_mapping guarantees a mapping");
         match fields.get("status") {
@@ -229,14 +103,14 @@ pub(crate) fn update(text: &str, upload_count: usize) -> Result<Option<String>, 
 }
 
 /// Renders a complete repository policy when no Codecov file exists.
-pub(crate) fn default_policy(upload_count: usize) -> String {
+pub(crate) fn default_policy() -> String {
     let mut output = String::new();
     append_policy_section(
         &mut output,
         "\n",
-        "# Wait for every generated coverage upload before posting the comment.",
-        "comment:",
-        &[&format!("  after_n_builds: {upload_count}")],
+        "# Wait for the workflow's publish step after all coverage uploads finish.",
+        "codecov:",
+        &["  notify:", "    manual_trigger: true"],
     );
     append_policy_section(
         &mut output,
@@ -633,176 +507,34 @@ mod tests {
         error.find_source::<T>().expect("the refusal must retain the expected typed cause")
     }
 
-    fn synthetic_workflow(matrix: &str, steps: &str) -> String {
-        let steps = steps.replace(
-            "      - name: Upload coverage to Codecov\n",
-            "      - name: Upload coverage to Codecov\n        uses: codecov/codecov-action@pin\n",
-        );
-        format!("jobs:\n  pr-test:\n    strategy:\n      matrix:\n{matrix}    steps:\n{steps}")
-    }
-
     #[test]
     fn creates_complete_default_policy() {
-        let policy = default_policy(3);
-        assert_eq!(update(&policy, 3).unwrap(), None);
-        assert!(policy.contains("after_n_builds: 3"));
-        assert!(policy.contains("project: false"));
-        assert!(policy.contains("patch: false"));
-    }
-
-    #[test]
-    fn derives_upload_count_from_the_generated_matrix() {
-        let workflow = include_str!("../templates/github/pr-impl-workflow.yml");
-        assert_eq!(pull_request_upload_count(workflow), Some(3));
-        assert_eq!(pull_request_upload_count("jobs:\n  pr-fast:\n"), None);
-
-        let quoted = workflow.replace(
-            "os: [linux, windows, linux-arm, windows-arm]",
-            "os: ['linux', 'windows', 'linux-arm', 'windows-arm']",
-        );
-        assert_eq!(pull_request_upload_count(&quoted), Some(3));
-
-        let excluded = workflow.replace(
-            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]",
-            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]\n        exclude: [{os: linux-arm}]",
-        );
-        assert_eq!(pull_request_upload_count(&excluded), None);
-
-        let extra_axis = workflow.replace(
-            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]",
-            "      matrix:\n        os: [linux, windows, linux-arm, windows-arm]\n        flavor: [standard]",
-        );
-        assert_eq!(pull_request_upload_count(&extra_axis), None);
+        let policy = default_policy();
+        assert_eq!(update(&policy).unwrap(), None);
         assert_eq!(
-            pull_request_upload_count(&workflow.replace(
-                "always() && matrix.os != 'windows-arm'",
-                "always() && matrix.os == 'linux' && matrix.os != 'windows-arm'"
-            )),
-            None
+            policy,
+            concat!(
+                "# Wait for the workflow's publish step after all coverage uploads finish.\n",
+                "codecov:\n",
+                "  notify:\n",
+                "    manual_trigger: true\n",
+                "\n",
+                "# cargo-anvil is the merge gate; Codecov remains a coverage display.\n",
+                "coverage:\n",
+                "  status:\n",
+                "    project: false\n",
+                "    patch: false\n",
+            )
         );
-
-        for invalid in [
-            synthetic_workflow(
-                "        os: linux\n",
-                "      - name: Upload coverage to Codecov\n        if: always()\n",
-            ),
-            synthetic_workflow("        os: [linux]\n", "      - name: Upload coverage to Codecov\n"),
-            synthetic_workflow(
-                "        os: []\n",
-                "      - name: Upload coverage to Codecov\n        if: always()\n",
-            ),
-            synthetic_workflow(
-                "        os: [&platform linux]\n",
-                "      - name: Upload coverage to Codecov\n        if: always()\n",
-            ),
-            synthetic_workflow("        os: [linux]\n", "      - name: Other step\n"),
-            synthetic_workflow(
-                "        os: [linux]\n",
-                "      - name: Upload coverage to Codecov\n        if: [always()]\n",
-            ),
-            synthetic_workflow(
-                "        os: [linux]\n",
-                "      - name: Upload coverage to Codecov\n        if: always() && matrix.os != 'macos'\n",
-            ),
-            synthetic_workflow(
-                "        os: [windows-arm]\n",
-                "      - name: Upload coverage to Codecov\n        if: always() && matrix.os != 'windows-arm'\n",
-            ),
-        ] {
-            assert_eq!(pull_request_upload_count(&invalid), None, "{invalid}");
-        }
-        assert_eq!(
-            pull_request_upload_count(&synthetic_workflow(
-                "        os: [linux]\n",
-                "      - name: Upload coverage to Codecov\n        if: always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''\n"
-            )),
-            Some(1)
-        );
-        assert_eq!(
-            pull_request_upload_count(&synthetic_workflow("        os: [linux]\n", "      coverage")),
-            None
-        );
-    }
-
-    #[test]
-    fn malformed_workflow_shapes_return_no_upload_count() {
-        for workflow in [
-            "",
-            "not a workflow",
-            "- item\n",
-            "other: true\n",
-            "jobs: []\n",
-            "jobs: {}\n",
-            "jobs:\n  pr-test: []\n",
-            "jobs:\n  pr-test: {}\n",
-            "jobs:\n  pr-test:\n    strategy: []\n",
-            "jobs:\n  pr-test:\n    strategy: {}\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix: []\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix: {}\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        flavor: standard\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n    steps: not-a-list\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n    steps:\n      - name: Upload coverage to Codecov\n",
-            "jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: [linux]\n    steps:\n      - name: Upload coverage to Codecov\n        if: [always()]\n",
-        ] {
-            assert_eq!(pull_request_upload_count(workflow), None, "{workflow}");
-        }
-    }
-
-    #[test]
-    fn upload_condition_requires_exact_supported_predicates() {
-        let platforms = ["linux", "windows", "linux-arm", "windows-arm"];
-        let supported = "always() && matrix.os != 'windows-arm' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''";
-        assert_eq!(upload_count_from_condition(&platforms, supported), Some(3));
-
-        for unsupported in [
-            "",
-            "hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
-            "always() && matrix.os != 'windows-arm'",
-            "always() && hashFiles('target/coverage/lcov-all-features.info') != ''",
-            "always() && always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
-            "always() && matrix.os != 'macos' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
-            "always() && matrix.os != 'linux' && matrix.os != 'linux' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
-            "always() && matrix.os == 'linux' && matrix.os != 'windows-arm' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
-            "always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-all-features.info') != ''",
-            "always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != '' || true",
-        ] {
-            assert_eq!(upload_count_from_condition(&platforms, unsupported), None, "{unsupported}");
-        }
-
-        assert_eq!(
-            upload_count_from_condition(
-                &["windows-arm"],
-                "always() && matrix.os != 'windows-arm' && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''",
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn upload_detection_uses_the_action_not_the_display_name() {
-        let source = synthetic_workflow(
-            "        os: [linux]\n",
-            "      - name: Renamed upload display\n        uses: codecov/codecov-action@pin\n        if: always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''\n",
-        );
-        assert_eq!(pull_request_upload_count(&source), Some(1));
-
-        let not_upload = source.replace("codecov/codecov-action@pin", "example/not-codecov@pin");
-        assert_eq!(pull_request_upload_count(&not_upload), None);
-    }
-
-    #[test]
-    fn anchored_platform_scalars_are_refused() {
-        let workflow = synthetic_workflow(
-            "        os: [&platform linux]\n",
-            "      - name: Upload coverage to Codecov\n        if: always() && hashFiles('target/coverage/lcov-all-features.info') != '' && hashFiles('target/coverage/lcov-no-default.info') != ''\n",
-        );
-        assert_eq!(pull_request_upload_count(&workflow), None);
     }
 
     #[test]
     fn patches_existing_policy_and_preserves_other_settings() {
         let source = concat!(
+            "codecov:\n",
+            "  require_ci_to_pass: false\n",
+            "  notify:\n",
+            "    manual_trigger: false\n",
             "comment:\n",
             "  layout: condensed_header, condensed_files\n",
             "coverage:\n",
@@ -816,8 +548,11 @@ mod tests {
             "  - fixtures\n",
         );
         let expected = concat!(
+            "codecov:\n",
+            "  require_ci_to_pass: false\n",
+            "  notify:\n",
+            "    manual_trigger: true\n",
             "comment:\n",
-            "  after_n_builds: 3\n",
             "  layout: condensed_header, condensed_files\n",
             "coverage:\n",
             "  precision: 1\n",
@@ -827,61 +562,74 @@ mod tests {
             "ignore:\n",
             "  - fixtures\n",
         );
-        let output = update(source, 3).unwrap().unwrap();
+        let output = update(source).unwrap().unwrap();
         assert_eq!(output, expected);
-        assert_eq!(update(&output, 3).unwrap(), None);
+        assert_eq!(update(&output).unwrap(), None);
     }
 
     #[test]
     fn replaces_nested_flow_collection_without_retaining_delimiters() {
         for (collection, expected_collection) in [("{default: {target: 98.7}}", "false"), ("[{target: 98.7}]", "false")] {
-            let source = format!("comment: false\ncoverage:\n  status:\n    project: {collection}\n    patch: true\n");
-            let expected = format!("comment: false\ncoverage:\n  status:\n    project: {expected_collection}\n    patch: false\n");
+            let source = format!(
+                "codecov:\n  notify:\n    manual_trigger: true\ncoverage:\n  status:\n    project: {collection}\n    patch: true\n"
+            );
+            let expected = format!(
+                "codecov:\n  notify:\n    manual_trigger: true\ncoverage:\n  status:\n    project: {expected_collection}\n    patch: false\n"
+            );
 
-            assert_eq!(update(&source, 3).unwrap().unwrap(), expected);
-            assert_eq!(update(&expected, 3).unwrap(), None);
+            assert_eq!(update(&source).unwrap().unwrap(), expected);
+            assert_eq!(update(&expected).unwrap(), None);
         }
     }
 
     #[test]
     fn adds_missing_nested_mappings_without_reordering_existing_settings() {
-        let source = "comment:\n  layout: diff\n  behavior: once\ncoverage:\n  precision: 2\n  range: 80..100\n";
-        let output = update(source, 3).unwrap().unwrap();
-        assert!(output.contains("after_n_builds: 3"));
-        assert!(output.contains("project: false"));
-        assert!(output.contains("patch: false"));
-        assert!(output.find("layout: diff").unwrap() < output.find("behavior: once").unwrap());
-        assert!(output.find("precision: 2").unwrap() < output.find("range: 80..100").unwrap());
-        assert_eq!(update(&output, 3).unwrap(), None);
+        let source = "codecov:\n  require_ci_to_pass: false\n  max_report_age: 24\ncoverage:\n  precision: 2\n  range: 80..100\n";
+        let expected = concat!(
+            "codecov:\n",
+            "  notify:\n",
+            "    manual_trigger: true\n",
+            "  require_ci_to_pass: false\n",
+            "  max_report_age: 24\n",
+            "coverage:\n",
+            "  status:\n",
+            "    project: false\n",
+            "    patch: false\n",
+            "  precision: 2\n",
+            "  range: 80..100\n",
+        );
+        let output = update(source).unwrap().unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(update(&output).unwrap(), None);
     }
 
     #[test]
     fn preserves_crlf_and_unicode_offsets() {
-        let source = "comment:\r\n  layout: diff # café\r\ncoverage:\r\n  status:\r\n    project: true\r\n    patch: false\r\n";
-        let output = update(source, 3).unwrap().unwrap();
+        let source =
+            "codecov:\r\n  notify:\r\n    wait_for_ci: true # café\r\ncoverage:\r\n  status:\r\n    project: true\r\n    patch: false\r\n";
+        let output = update(source).unwrap().unwrap();
         assert!(!output.replace("\r\n", "").contains('\n'));
         assert!(output.contains("# café\r\n"));
-        assert_eq!(output.matches("after_n_builds").count(), 1);
-        assert_eq!(update(&output, 3).unwrap(), None);
+        assert_eq!(output.matches("manual_trigger: true").count(), 1);
+        assert_eq!(update(&output).unwrap(), None);
     }
 
     #[test]
     fn refuses_ambiguous_yaml_features() {
-        let shared = update("coverage: &shared\n  status:\n    project: false\n    patch: false\n", 3).unwrap_err();
+        let shared = update("coverage: &shared\n  status:\n    project: false\n    patch: false\n").unwrap_err();
         assert_eq!(error_cause::<SharedContainerError>(&shared).path, "coverage");
         assert!(shared.to_string().contains("coverage"));
 
-        let flow = update("coverage:\n  status: {project: true, patch: true}\n", 3).unwrap_err();
+        let flow = update("coverage:\n  status: {project: true, patch: true}\n").unwrap_err();
         error_cause::<FlowMappingError>(&flow);
         assert!(flow.to_string().contains("flow-style mapping"));
 
-        let duplicate = update("coverage:\n  status:\n    project: false\n    project: true\n    patch: false\n", 3).unwrap_err();
+        let duplicate = update("coverage:\n  status:\n    project: false\n    project: true\n    patch: false\n").unwrap_err();
         assert_eq!(error_cause::<DuplicateKeyError>(&duplicate).key, "project");
         assert!(duplicate.to_string().contains("duplicate"));
 
         let merged = update(
-            "defaults: &defaults\n  layout: diff\ncomment:\n  <<: *defaults\ncoverage:\n  status:\n    project: false\n    patch: false\n",
-            3,
+            "defaults: &defaults\n  wait_for_ci: true\ncodecov:\n  notify:\n    <<: *defaults\ncoverage:\n  status:\n    project: false\n    patch: false\n",
         )
         .unwrap_err();
         error_cause::<MergedMappingError>(&merged);
@@ -889,36 +637,45 @@ mod tests {
     }
 
     #[test]
-    fn preserves_comment_opt_out() {
-        let source = "comment: false\ncoverage:\n  status:\n    project: false\n    patch: false\n";
-        assert_eq!(update(source, 3).unwrap(), None);
+    fn preserves_comment_settings_untouched() {
+        let source = concat!(
+            "codecov:\n",
+            "  notify:\n",
+            "    manual_trigger: true\n",
+            "comment: false\n",
+            "coverage:\n",
+            "  status:\n",
+            "    project: false\n",
+            "    patch: false\n",
+        );
+        assert_eq!(update(source).unwrap(), None);
     }
 
     #[test]
     fn adds_both_root_sections_to_an_existing_document() {
         let source = "ignore:\n  - fixtures";
-        let output = update(source, 3).unwrap().unwrap();
+        let output = update(source).unwrap().unwrap();
         assert_eq!(
             output,
             "ignore:\n  - fixtures\n\n\
-             # Wait for every generated coverage upload before posting the comment.\n\
-             comment:\n  after_n_builds: 3\n\n\
+             # Wait for the workflow's publish step after all coverage uploads finish.\n\
+             codecov:\n  notify:\n    manual_trigger: true\n\n\
              # cargo-anvil is the merge gate; Codecov remains a coverage display.\n\
              coverage:\n  status:\n    project: false\n    patch: false\n"
         );
-        assert_eq!(update(&output, 3).unwrap(), None);
+        assert_eq!(update(&output).unwrap(), None);
     }
 
     #[test]
     fn appends_missing_roots_with_consistent_crlf() {
         let source = "ignore:\r\n  - fixtures\r\n";
-        let output = update(source, 3).unwrap().unwrap();
+        let output = update(source).unwrap().unwrap();
         assert!(output.replace("\r\n", "").chars().all(|character| character != '\n'), "{output}");
         assert_eq!(output.lines().next(), Some("ignore:"));
         assert!(output.contains("ignore:\r\n  - fixtures\r\n"));
-        assert!(output.contains("\r\ncomment:\r\n  after_n_builds: 3\r\n"));
+        assert!(output.contains("\r\ncodecov:\r\n  notify:\r\n    manual_trigger: true\r\n"));
         assert!(output.contains("\r\ncoverage:\r\n  status:\r\n"));
-        assert_eq!(update(&output, 3).unwrap(), None);
+        assert_eq!(update(&output).unwrap(), None);
     }
 
     #[test]
@@ -944,9 +701,15 @@ mod tests {
         assert_eq!(append_prefix("", "\n"), "");
         assert_eq!(append_prefix("value", "\n"), "\n\n");
 
-        let explicit = parse("comment:\n  ? layout\n  : diff\n").unwrap();
-        let comment = explicit.fields().unwrap()["comment"].1;
-        let explicit = insert_fields("comment:\n  ? layout\n  : diff\n", comment, "after_n_builds: 3", &mut Vec::new()).unwrap_err();
+        let explicit = parse("codecov:\n  ? require_ci_to_pass\n  : false\n").unwrap();
+        let codecov = explicit.fields().unwrap()["codecov"].1;
+        let explicit = insert_fields(
+            "codecov:\n  ? require_ci_to_pass\n  : false\n",
+            codecov,
+            "notify:\n  manual_trigger: true",
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         error_cause::<ExplicitKeyError>(&explicit);
         assert!(explicit.to_string().contains("explicit YAML key"));
 
@@ -966,11 +729,9 @@ mod tests {
         error_cause::<SharedValueError>(&copy);
         assert!(copy.to_string().contains("alias, anchor, or tag"));
 
-        let key = update(
-            "comment: false\ncoverage:\n  status:\n    ? project\n    : true\n    patch: false\n",
-            3,
-        )
-        .unwrap_err();
+        let key =
+            update("codecov:\n  notify:\n    manual_trigger: true\ncoverage:\n  status:\n    ? project\n    : true\n    patch: false\n")
+                .unwrap_err();
         error_cause::<ExplicitKeyError>(&key);
 
         assert_eq!(line_start("field: 1", 5), 0);
@@ -981,7 +742,7 @@ mod tests {
     #[test]
     fn explicit_key_detection_does_not_scan_earlier_lines() {
         let source = "? unrelated\n: value\ncoverage:\n  status:\n    project: true\n    patch: false\n";
-        let output = update(source, 3).unwrap().unwrap();
+        let output = update(source).unwrap().unwrap();
         assert!(output.contains("project: false"));
     }
 
@@ -990,18 +751,17 @@ mod tests {
         error_cause::<EmptyConfigurationError>(&parse("").unwrap_err());
         error_cause::<MultipleDocumentsError>(&parse("---\na: b\n---\nc: d\n").unwrap_err());
         error_cause::<MultipleDocumentsError>(&parse("---\nfirst\n---\nsecond\n").unwrap_err());
-        error_cause::<ExpectedMappingError>(&update("- item\n", 3).unwrap_err());
-        error_cause::<SharedContainerError>(&update("coverage: !tagged {status: {project: false}}\n", 3).unwrap_err());
-        error_cause::<SharedContainerError>(&update("comment: &shared\n  layout: diff\n", 3).unwrap_err());
-        error_cause::<ExplicitKeyError>(&update("comment:\n  ? layout\n  : diff\n", 3).unwrap_err());
-        error_cause::<ExplicitKeyError>(&update("comment: false\ncoverage:\n  ? precision\n  : 1\n", 3).unwrap_err());
-        error_cause::<SharedValueError>(&update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n", 3).unwrap_err());
+        error_cause::<ExpectedMappingError>(&update("- item\n").unwrap_err());
+        error_cause::<SharedContainerError>(&update("coverage: !tagged {status: {project: false}}\n").unwrap_err());
+        error_cause::<SharedContainerError>(&update("codecov: &shared\n  require_ci_to_pass: false\n").unwrap_err());
+        error_cause::<ExplicitKeyError>(&update("codecov:\n  ? require_ci_to_pass\n  : false\n").unwrap_err());
+        error_cause::<ExplicitKeyError>(
+            &update("codecov:\n  notify:\n    manual_trigger: true\ncoverage:\n  ? precision\n  : 1\n").unwrap_err(),
+        );
+        error_cause::<SharedValueError>(&update("coverage:\n  status:\n    project: !tagged true\n    patch: false\n").unwrap_err());
         error_cause::<SharedValueError>(
-            &update(
-                "comment:\n  after_n_builds: &shared 3\ncoverage:\n  status:\n    project: false\n    patch: false\n",
-                3,
-            )
-            .unwrap_err(),
+            &update("codecov:\n  notify:\n    manual_trigger: &shared false\ncoverage:\n  status:\n    project: false\n    patch: false\n")
+                .unwrap_err(),
         );
         let marker = marker_offset(&[0, 4], 2).unwrap_err();
         let marker = error_cause::<InvalidMarkerError>(&marker);
@@ -1014,14 +774,16 @@ mod tests {
     #[test]
     fn inserts_fields_before_an_explicit_document_end() {
         let source = "comment: false\n...\n# trailing\n";
-        let output = update(source, 3).unwrap().unwrap();
+        let output = update(source).unwrap().unwrap();
         assert_eq!(
             output,
             "comment: false\n\n\
+             # Wait for the workflow's publish step after all coverage uploads finish.\n\
+             codecov:\n  notify:\n    manual_trigger: true\n\n\
              # cargo-anvil is the merge gate; Codecov remains a coverage display.\n\
              coverage:\n  status:\n    project: false\n    patch: false\n\
              ...\n# trailing\n"
         );
-        assert_eq!(update(&output, 3).unwrap(), None);
+        assert_eq!(update(&output).unwrap(), None);
     }
 }

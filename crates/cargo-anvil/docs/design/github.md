@@ -187,24 +187,24 @@ file. It recognizes supported root, `dev/`, and `.github/` spellings of
 `codecov.yml` and `.codecov.yml`; a fresh repository receives `codecov.yml` at
 the root. The file remains repository-owned. Anvil preserves unrelated comment,
 display, ignore, flag, and upload settings while enforcing
-`comment.after_n_builds`, `coverage.status.project: false`, and
-`coverage.status.patch: false`. A repository that sets `comment: false` keeps
-that opt-out. Multiple files, unsupported YAML structures on the edited
-paths, and invalid YAML are refused without changing them.
+`codecov.notify.manual_trigger: true`, `coverage.status.project: false`, and
+`coverage.status.patch: false`. Multiple files, unsupported YAML structures on
+the edited paths, and invalid YAML are refused without changing them.
 
 The coverage matrices continue to make one upload per supported native
-platform. Anvil derives `comment.after_n_builds` from the effective PR coverage
-matrix, so Codecov waits for all expected uploads before posting or updating the
-PR comment. A leg that produces no report prevents a complete comment rather
-than presenting partial coverage. Upload errors remain non-blocking; the local
-coverage gate still determines the verdict.
+platform. After all `pr-test` (or `scheduled-test`) matrix legs finish —
+including partial test failures, but not after cancellation or skip — a
+non-blocking `Publish Codecov` job runs `codecov/codecov-action` with
+`run_command: send-notifications` to publish the combined report without
+hardcoding an upload count in `codecov.yml`. `Required Anvil checks` and
+`Publish scheduled failure` do not depend on `Publish Codecov`. Upload and
+notification errors remain non-blocking; the local coverage gate still
+determines the verdict.
 
 Anvil enables this policy only while the selected PR implementation workflow
-already matches the catalog or can be updated to match in the same run, and its
-upload matrix is analyzable. Repository customizations are preserved; an
-incompatible customized workflow can manage its Codecov policy independently.
-Consumers with additional, independent Codecov uploads must account for those
-uploads when choosing their repository-owned comment settings.
+already matches the catalog or can be updated to match in the same run.
+Repository customizations are preserved; an incompatible customized workflow
+can manage its Codecov policy independently.
 
 ### Gamma reports and code scanning
 

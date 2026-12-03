@@ -100,16 +100,17 @@
 //!
 //! The GitHub backend also creates a root `codecov.yml` on first adoption or
 //! updates an existing repository-owned Codecov configuration in a supported
-//! location. Anvil retains per-platform coverage uploads and configures PR
-//! comments to wait for every upload in the generated PR matrix. It disables
+//! location. Anvil retains per-platform coverage uploads, enables manual
+//! Codecov notification triggering (`codecov.notify.manual_trigger: true`),
+//! and adds a non-blocking `Publish Codecov` job that calls
+//! `send-notifications` after all test legs finish. It disables
 //! `codecov/project` (overall coverage) and `codecov/patch` (changed-line
 //! coverage), while Anvil's coverage gate continues to determine the verdict.
 //! Existing unrelated Codecov settings remain repository-owned.
 //!
 //! Policy generation requires the selected PR implementation workflow to match
-//! the catalog now or be writable to match it, and its upload matrix must be
-//! analyzable. Repositories with incompatible workflow changes can manage
-//! their Codecov policy independently.
+//! the catalog now or be writable to match it. Repositories with incompatible
+//! workflow changes can manage their Codecov policy independently.
 //!
 //! ## Running checks
 //!

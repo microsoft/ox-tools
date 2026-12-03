@@ -16,7 +16,7 @@ use std::path::Path;
 
 use cargo_anvil::{
     Artifact, Backend, Catalog, CliMeta, CommentSyntax, HostSelector, RegionId, RegionSpec, RepositoryEntry, UpdateIo, UpdateOptions,
-    artifacts, update,
+    update,
 };
 use memory::MemoryRepository;
 use ohno::{AppError, app_err};
@@ -118,7 +118,7 @@ fn github_backend_patches_existing_codecov_policy_without_owning_it() {
     let output = &io.files["codecov.yml"];
     assert!(output.contains("layout: condensed_header, condensed_files"));
     assert!(output.contains("ignore:\n  - fixtures"));
-    assert!(output.contains("after_n_builds: 3"));
+    assert!(output.contains("manual_trigger: true"));
     assert!(!manifest_owns_file(&io, "codecov.yml"));
 }
 
@@ -135,7 +135,7 @@ fn customized_workflows_defer_unsynchronized_codecov_policy() {
         result
             .refusals
             .iter()
-            .any(|refusal| refusal.contains("upload count and comment delay"))
+            .any(|refusal| refusal.contains("manual Codecov notifications"))
     );
     assert!(!io.files.contains_key("codecov.yml"));
 }
@@ -174,7 +174,7 @@ fn retired_catalog_codecov_configuration_becomes_repository_owned_default() {
     let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
 
     assert!(result.refusals.is_empty(), "{}", result.summary);
-    assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
+    assert!(io.files["codecov.yml"].contains("manual_trigger: true"));
     assert!(!manifest_owns_file(&io, "codecov.yml"));
 }
 
@@ -270,7 +270,7 @@ fn files_at_optional_codecov_parent_paths_do_not_block_generation() {
         let result = update(&Catalog::anvil(), &options, &mut io).unwrap();
 
         assert!(result.refusals.is_empty(), "{parent}: {}", result.summary);
-        assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
+        assert!(io.files["codecov.yml"].contains("manual_trigger: true"));
     }
 }
 
@@ -302,32 +302,7 @@ fn inactive_backend_does_not_own_codecov_configuration() {
 
     update(&catalog, &options, &mut io).unwrap();
 
-    assert!(io.files["codecov.yml"].contains("after_n_builds: 3"));
-}
-
-#[test]
-fn unanalysable_workflow_matrix_defers_codecov_policy() {
-    let mut catalog = Catalog::anvil().into_builder();
-    catalog = catalog.replace_artifact(
-        artifacts::github::pr_impl_workflow()
-            .with_body("jobs:\n  pr-test:\n    strategy:\n      matrix:\n        os: linux\n    steps: []\n"),
-    );
-    let catalog = catalog.build().unwrap();
-    let mut io = repository();
-    let mut options = UpdateOptions::default();
-    options.backends = vec![Backend::GitHub];
-
-    let result = update(&catalog, &options, &mut io).unwrap();
-
-    assert!(
-        result
-            .refusals
-            .iter()
-            .any(|refusal| refusal.contains("single analyzable upload-producing matrix")),
-        "{:?}",
-        result.refusals
-    );
-    assert!(!io.files.contains_key("codecov.yml"));
+    assert!(io.files["codecov.yml"].contains("manual_trigger: true"));
 }
 
 #[test]

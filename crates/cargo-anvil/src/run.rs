@@ -21,7 +21,7 @@ use crate::catalog::Catalog;
 use crate::catalog::artifact::{Artifact, ComposedHost, HostSelector, RegionSpec};
 use crate::checksum::{checksum_str, normalize_line_endings};
 use crate::cli::Cli;
-use crate::codecov::{default_policy as default_codecov_policy, pull_request_upload_count, update as update_codecov_policy};
+use crate::codecov::{default_policy as default_codecov_policy, update as update_codecov_policy};
 use crate::decision::{Decision, RemovalDecision, decide_removal};
 use crate::emit::managed_region::plan_managed_region_with_scanner;
 use crate::emit::{ManagedRegionRequest, RefusalRemedy, plan_owned_file, toml_introduction_refusal};
@@ -414,10 +414,11 @@ fn build_plan_with_hosts(
     Ok(plan)
 }
 
-/// Plans the repository-owned Codecov patch from a compatible PR workflow.
+/// Plans the repository-owned Codecov patch when the PR workflow is compatible.
 ///
-/// The workflow supplies the upload count, so policy changes are safe only
-/// when that workflow is in sync or can be written to the analyzed body.
+/// Enabling `codecov.notify.manual_trigger` requires the workflow's publish
+/// job, so policy changes are safe only when that workflow is in sync or can
+/// be written to the catalog body.
 fn plan_codecov_policy(
     repo_root: &Path,
     backends: &[Backend],
@@ -425,21 +426,24 @@ fn plan_codecov_policy(
     plan: &mut Plan,
     hosts: &mut HostTextCache,
 ) -> Result<(), AppError> {
-    // #[gamma::skip(cond.always_false, reason = "Without the GitHub backend, no gated GitHub workflow is available for the upload-count analysis and the function still exits below.", tag = "equivalent")]
+    // #[gamma::skip(cond.always_false, reason = "Without the GitHub backend, no gated GitHub workflow is available and the function still exits below.", tag = "equivalent")]
     if !backends.contains(&Backend::GitHub) {
         return Ok(());
     }
 
-    // The delay is valid only when this workflow is writable or already matches
-    // the same catalog body from which its upload count is parsed.
+    // Manual notification triggering is valid only when this workflow is
+    // writable or already matches the catalog body that publishes notifications.
     let workflow_path = PR_IMPL_WORKFLOW_PATH;
     // #[gamma::skip(logical.and_remove_right, reason = "A workflow artifact outside the selected backend cannot be emitted or reconciled by this update.", tag = "equivalent")]
-    let Some(workflow) = catalog.artifacts().iter().find_map(|artifact| match artifact {
-        Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec),
-        _ => None,
-    }) else {
+    let has_workflow = catalog.artifacts().iter().any(|artifact| {
+        matches!(
+            artifact,
+            Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate))
+        )
+    });
+    if !has_workflow {
         return Ok(());
-    };
+    }
     let compatible = plan.items().iter().any(|item| {
         matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow_path))
             && matches!(item.decision, Decision::Write | Decision::InSync)
@@ -447,17 +451,10 @@ fn plan_codecov_policy(
     if !compatible {
         plan.refusal(format!(
             "Refused to configure Codecov because {workflow_path} retains repository customizations. \
-             Reconcile its cargo-anvil proposal and rerun cargo anvil so the upload count and comment delay stay coordinated."
+             Reconcile its cargo-anvil proposal and rerun cargo anvil so manual Codecov notifications stay coordinated."
         ));
         return Ok(());
     }
-    let Some(upload_count) = pull_request_upload_count(&workflow.body) else {
-        plan.refusal(format!(
-            "Refused to configure Codecov because {workflow_path} does not declare a single analyzable upload-producing matrix. \
-             Restore the generated coverage matrix or update the downstream catalog and rerun cargo anvil."
-        ));
-        return Ok(());
-    };
 
     // #[gamma::skip(collection.reverse_array, reason = "All candidate spellings are checked before ambiguity is decided; their search order does not alter the selected result.", tag = "equivalent")]
     let candidates = [
@@ -524,7 +521,7 @@ fn plan_codecov_policy(
     }
 
     if let Some((path, text)) = configurations.pop() {
-        match update_codecov_policy(&text, upload_count) {
+        match update_codecov_policy(&text) {
             Ok(Some(updated)) => {
                 plan.push(PlanItem::patch_file(path, updated));
             }
@@ -535,7 +532,7 @@ fn plan_codecov_policy(
             )),
         }
     } else {
-        let policy = default_codecov_policy(upload_count);
+        let policy = default_codecov_policy();
         plan.push(PlanItem::patch_file("codecov.yml", policy));
     }
     Ok(())
