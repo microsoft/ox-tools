@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ohno::{AppError, IntoAppError};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
@@ -399,7 +399,7 @@ pub fn partition(
             continue;
         }
         if let Some(path) = path {
-            let manifest = root.join(path).join("Cargo.toml");
+            let manifest = catalog_dependency_manifest(root, path);
             if points_to_member(&manifest, &members, &mut resolve)? {
                 continue;
             }
@@ -427,6 +427,20 @@ pub fn partition(
     Ok((unused, stale))
 }
 
+/// Cargo cancels `dir/..` before consulting the filesystem, even if `dir`
+/// is missing or is a symlink. Keep leading `..` in a relative root.
+fn catalog_dependency_manifest(root: &Path, path: &str) -> PathBuf {
+    let mut directory = PathBuf::new();
+    for component in root.join(path).components() {
+        if component == Component::ParentDir && directory.file_name().is_some() {
+            directory.pop();
+        } else {
+            directory.push(component);
+        }
+    }
+    directory.join("Cargo.toml")
+}
+
 /// Compare manifest identities, not dependency keys or directory spellings.
 fn points_to_member(manifest: &Path, members: &BTreeSet<&Path>, resolve: impl FnOnce(&Path) -> io::Result<PathBuf>) -> Result<bool> {
     match resolve(manifest) {
@@ -449,13 +463,13 @@ mod tests {
 
     #[test]
     fn a_fix_requires_the_path_to_still_be_an_unused_nonmember() {
-        let doc = "[workspace.dependencies]\nalias = { path = 'link', package = 'member' }\n"
+        let doc = "[workspace.dependencies]\nalias = { path = 'missing/../link', package = 'member' }\n"
             .parse()
             .unwrap();
         let Catalog::Workspace(catalog) = catalog(&doc).unwrap() else {
             panic!("fixture declares a workspace")
         };
-        let member = Path::new("workspace/member/Cargo.toml");
+        let member = Path::new("../../workspace/member/Cargo.toml");
         let inheritance = Inheritance {
             keys: BTreeSet::new(),
             declarations: BTreeSet::new(),
@@ -466,8 +480,8 @@ mod tests {
         };
         let inspect = |first, second| {
             let mut resolutions = [first, second].into_iter();
-            partition(&catalog, &inheritance, Path::new("workspace"), Some(|| Ok(())), |path| {
-                assert_eq!(path, Path::new("workspace/link/Cargo.toml"));
+            partition(&catalog, &inheritance, Path::new("../../workspace"), Some(|| Ok(())), |path| {
+                assert_eq!(path, Path::new("../../workspace/link/Cargo.toml"));
                 resolutions.next().unwrap()
             })
         };

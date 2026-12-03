@@ -258,8 +258,10 @@ by every member (`workspace = true`). A workspace may also list its own packages
 centrally, including their versions, before any member inherits them. An entry
 with an explicit `path` relative to the workspace root or an absolute path
 that resolves to a member package directory is therefore kept, even under
-`--fix`. When `--manifest-path` links to another workspace's `Cargo.toml`,
-both member enumeration and relative catalog paths use that target workspace.
+`--fix`. As Cargo does, the checker cancels `directory/..` in a dependency
+path before following symlinks. When `--manifest-path` links to another
+workspace's `Cargo.toml`, both member enumeration and relative catalog paths
+use that target workspace.
 The dependency key can be an alias. A matching name alone does not
 exempt a registry entry, and a path to a nonmember does not qualify.
 

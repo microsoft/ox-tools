@@ -343,7 +343,8 @@ fn fix_removes_the_entries_and_keeps_the_rest_intact() {
         "[workspace.dependencies]\n",
         "# --- kept ---\n",
         "serde = { version = \"1\", default-features = false }\n",
-        "member_alias = { package = \"member\", path = \"./member\", version = \"0.1.0\" }\n",
+        // Cargo resolves this to the member without opening the cancelled directory.
+        "member_alias = { package = \"member\", path = \"missing/../member\", version = \"0.1.0\" }\n",
         // A registry dependency named exactly like a member is still external.
         "member = \"1\"\n",
     );

@@ -190,8 +190,7 @@ struct Cli {
 /// options from that level rather than from the top-level parser.
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Find unused dependencies: uninherited catalog entries, dead declarations
-    /// and misplaced ones
+    /// Find unused catalog entries and unused or misplaced package dependencies
     #[command(version, display_name = "cargo-unused-deps")]
     UnusedDeps {
         /// Path to the workspace root Cargo.toml
@@ -218,7 +217,7 @@ enum Commands {
         #[arg(long = "check", value_name = "NAME", value_enum)]
         checks: Vec<Check>,
 
-        /// Remove the unused entries instead of only reporting them
+        /// Remove unused catalog entries, preserving paths to workspace members
         #[arg(long)]
         fix: bool,
 
