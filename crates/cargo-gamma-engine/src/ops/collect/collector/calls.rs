@@ -942,9 +942,15 @@ impl Walk<'_> {
             qualified.insert_str(0, "::");
         }
         if let Ok(mut prefix) = syn::parse_str::<syn::Path>(&qualified) {
-            if let (Some(last), Some(first)) = (prefix.segments.last_mut(), original.segments.first()) {
-                last.arguments = first.arguments.clone();
-            }
+            let last = prefix
+                .segments
+                .last_mut()
+                .expect("a successfully parsed import path contains a segment");
+            let first = original
+                .segments
+                .first()
+                .expect("the caller found the original first segment before looking up its import");
+            last.arguments = first.arguments.clone();
             prefix.segments.extend(original.segments.iter().skip(1).cloned());
             if !names.iter().any(|name| name == EXTERNAL_ROOT) {
                 self.canonical_local_root(&mut prefix);

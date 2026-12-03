@@ -798,14 +798,20 @@ impl Types<'_> {
         expand_aliases: bool,
         budget: &mut usize,
     ) {
-        if let (Some(last), Some(original)) = (qualified.segments.last_mut(), original.segments.last()) {
-            last.arguments = original.arguments.clone();
-            if let PathArguments::AngleBracketed(arguments) = &mut last.arguments {
-                arguments.colon2_token = arguments.colon2_token.filter(|_| qualification != TypeQualification::Identity);
-                for argument in &mut arguments.args {
-                    if let GenericArgument::Type(inner) = argument {
-                        *inner = self.source_type_at(inner, remaining, qualification, expand_aliases, budget);
-                    }
+        let last = qualified
+            .segments
+            .last_mut()
+            .expect("the caller successfully parsed the qualified path");
+        let original = original
+            .segments
+            .last()
+            .expect("source_type_at rejected an empty original path before qualification");
+        last.arguments = original.arguments.clone();
+        if let PathArguments::AngleBracketed(arguments) = &mut last.arguments {
+            arguments.colon2_token = arguments.colon2_token.filter(|_| qualification != TypeQualification::Identity);
+            for argument in &mut arguments.args {
+                if let GenericArgument::Type(inner) = argument {
+                    *inner = self.source_type_at(inner, remaining, qualification, expand_aliases, budget);
                 }
             }
         }
@@ -4180,6 +4186,16 @@ mod tests {
         let array: Type = parse_quote!([u8; 1 + 2]);
         assert!(type_size(&array, None, 5).is_none());
         assert_eq!(type_size(&array, None, 6), Some(6));
+    }
+
+    #[test]
+    fn type_work_reservation_counts_parameter_attributes_and_preserves_a_declined_budget() {
+        let ty: Type = parse_quote!(fn(#[allow(unused)] u8));
+        let mut budget = 1;
+        assert!(!reserve_type(&ty, &mut budget));
+        assert_eq!(budget, 1);
+        assert_eq!(type_size(&ty, None, 4), None);
+        assert_eq!(type_size(&ty, None, 5), Some(5));
     }
 
     #[test]

@@ -207,9 +207,12 @@ pub fn failure_contexts(stdout: &str, plan: &Plan, root: &Utf8Path, failed_verb:
         let Some(message) = cargo_message(line) else {
             continue;
         };
-        if message.reason != "compiler-message" || message.message.as_ref().is_none_or(|diagnostic| diagnostic.level != "error") {
+        if message.reason != "compiler-message" {
             continue;
         }
+        let Some(diagnostic) = message.message.filter(|diagnostic| diagnostic.level == "error") else {
+            continue;
+        };
         let Some(target) = message.target.as_ref() else {
             continue;
         };
@@ -220,21 +223,19 @@ pub fn failure_contexts(stdout: &str, plan: &Plan, root: &Utf8Path, failed_verb:
         let mut files = HashSet::default();
         let mut codes = HashSet::default();
         let mut locations: HashMap<Utf8PathBuf, Vec<u32>> = HashMap::default();
-        if let Some(diagnostic) = message.message {
-            if let Some(code) = diagnostic.code.as_ref() {
-                let _ = codes.insert(code.code.to_string());
-            }
-            for span in diagnostic.spans {
-                let Some(file) = span.file_name else {
-                    continue;
-                };
-                let path = Utf8Path::new(file.as_ref())
-                    .strip_prefix(root)
-                    .unwrap_or_else(|_outside| Utf8Path::new(file.as_ref()));
-                let _ = files.insert(path.to_owned());
-                if let Some(line) = span.line_start.and_then(|line| u32::try_from(line).ok()) {
-                    locations.entry(path.to_owned()).or_default().push(line);
-                }
+        if let Some(code) = diagnostic.code.as_ref() {
+            let _ = codes.insert(code.code.to_string());
+        }
+        for span in diagnostic.spans {
+            let Some(file) = span.file_name else {
+                continue;
+            };
+            let path = Utf8Path::new(file.as_ref())
+                .strip_prefix(root)
+                .unwrap_or_else(|_outside| Utf8Path::new(file.as_ref()));
+            let _ = files.insert(path.to_owned());
+            if let Some(line) = span.line_start.and_then(|line| u32::try_from(line).ok()) {
+                locations.entry(path.to_owned()).or_default().push(line);
             }
         }
 

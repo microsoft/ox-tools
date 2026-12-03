@@ -255,6 +255,29 @@ mod tests {
     use crate::parse::SourceFile;
 
     #[test]
+    fn enclosing_pattern_exhaustion_withholds_otherwise_resolvable_stable_calls() {
+        for count in [2, 256] {
+            let pattern = (0..count).map(|at| format!("binding_{at}")).collect::<Vec<_>>().join(",");
+            with_loop(
+                &format!(
+                    "fn helper(value: char) -> bool {{ true }}
+                     fn run() {{ match input {{ ({pattern}) => {{ while ready {{ helper('x'); }} }} }} }}"
+                ),
+                |collector, expression| {
+                    assert_eq!(
+                        calls(collector, expression),
+                        if count == 2 {
+                            HashMap::from_iter([("helper".into(), (vec![Binding::Char], Binding::Bool, false))])
+                        } else {
+                            HashMap::default()
+                        }
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
     fn qualified_self_cannot_reuse_a_resolvable_module_helper() {
         with_loop(
             "mod implementation { pub fn inspect(value:char)->bool{true} }

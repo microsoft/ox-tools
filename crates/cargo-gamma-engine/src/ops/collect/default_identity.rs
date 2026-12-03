@@ -1331,6 +1331,8 @@ mod tests {
             ("vec![::println!(\"inert\")]", true),
             ("vec![::external::expand!()]", false),
             ("vec![!{}]", true),
+            ("vec![false, !(true)]", true),
+            ("vec![false, !(external::expand!())]", false),
             ("vec![unknown {}]", true),
             ("vec![!unknown]", true),
             ("vec![value & { 0 }]", true),

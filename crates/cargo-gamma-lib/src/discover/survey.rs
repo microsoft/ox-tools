@@ -3019,6 +3019,12 @@ fn walk_rust_files_excluding(directory: &Utf8Path, excluded: &[Utf8PathBuf]) -> 
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn opaque_macro_items_do_not_invent_item_attributes() {
+        let item: syn::Item = syn::parse_str("macro opaque() {}").unwrap();
+        assert_eq!(super::item_attributes(&item), &[]);
+    }
+
     use core::error::Error as _;
     use std::ffi::OsString;
     #[cfg(unix)]
