@@ -369,9 +369,12 @@ mod tests {
     #[test]
     fn propagates_tag_range_git_failures() {
         let tag = "sample-v1.0.0";
-        let error = determine_range(tag, |_| Err(app_err!("scripted Git failure")))
-            .expect_err("a failed Git command must abort tag-range selection");
-        assert!(error.to_string().contains("scripted Git failure"));
+        let error = determine_range(tag, |args| {
+            assert_eq!(args, ["tag", "--list", "sample-v*"]);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+        })
+        .expect_err("a failed Git command must abort tag-range selection");
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
