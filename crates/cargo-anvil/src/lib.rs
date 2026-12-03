@@ -148,14 +148,14 @@
 //!   example compilation, and execution of selected examples;
 //! - **MSRV tests** execute affected tests with the repository's declared
 //!   minimum supported Rust version;
-//! - **runtime analysis** runs Miri, cargo-careful, and Loom;
 //! - **fuzzing** runs a short Bolero fuzzing pass on Linux;
 //! - **mutation testing** tests mutants in the pull-request diff.
 //!
 //! The scheduled tier runs full-workspace backstops and expensive checks that
-//! do not belong on every pull request, including extended Miri profiles, full
-//! mutation testing, feature-powerset checks, and benchmark compilation.
-//! GitHub scheduled failures can be published to a durable issue.
+//! do not belong on every pull request, including runtime analysis (Miri
+//! profiles, cargo-careful, and Loom), full mutation testing, feature-powerset
+//! checks, and benchmark compilation. GitHub scheduled failures can be
+//! published to a durable issue.
 //!
 //! Local and cloud runs call the same generated recipes with the same check
 //! arguments. Cloud workflows add orchestration for matrices, permissions,

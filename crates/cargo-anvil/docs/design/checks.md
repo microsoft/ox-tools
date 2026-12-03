@@ -14,12 +14,11 @@ that floor universally.
 | `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), audit, unused-deps, udeps, external-types |
 | `pr-test` | llvm-cov, doc-test, examples |
 | `pr-msrv` | msrv-test |
-| `pr-runtime-analysis` | miri, careful, loom |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
 | `scheduled-advisories` | deny, audit, aprz, clippy |
-| `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage |
+| `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
 | `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
 `anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs every
@@ -129,63 +128,6 @@ belong to other checks. A root toolchain file does not suppress MSRV testing.
 Without a root MSRV, the check skips. Setup installs the declared compiler when
 needed; see [toolchain selection](./local.md#the-stable-rust-toolchain).
 
-### `pr-runtime-analysis`
-
-| Check | Contract |
-|-------|----------|
-| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. |
-| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. |
-| `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. |
-
-See [Miri configuration](./local.md#5-miri-execution-customization) for supported
-overrides. Loom harnesses must declare `loom` in `required-features`:
-
-```toml
-[[test]]
-name = "concurrency"
-required-features = ["loom"]
-```
-
-Loom tests run per package; ordinary tests are excluded. The Loom cfg is added
-through Cargo's matching target flags so target-triple rustflags cannot hide it.
-Matching target flags suppress Cargo's fallback to `build.rustflags`. Workspaces
-using build-level flags must move flags needed by Loom tests into matching
-target configuration, such as `target.'cfg(all())'.rustflags`.
-An overriding `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` must also enable `cfg(loom)`;
-compiling every test out is an error, not a successful check. A package declaring
-Loom support without a matching test target fails. No Loom targets means a
-successful skip. Anvil supplies no global exploration bound; each model must
-bound its own search.
-
-#### Miri workload scope
-
-For Anvil itself, repeated substring scans of embedded pipeline and recipe text are
-native/`cargo careful` contracts, not execution of the generated scripts. Expensive
-instances have individual Miri ignores; artifact construction, rendering, and focused
-recipe checks remain interpreted. Parser byte boundaries, Unicode handling, region
-splicing, and in-memory update planning retain Miri coverage in every profile.
-These exclusions do not disable native tests, mutation testing, or any unsafe/concurrency
-tests in the workspace.
-
-The planner's exhaustive resolver-failure, multi-deletion adoption, neighbor-order,
-ownership-migration and cross-host policy scenarios run natively and under
-`cargo careful`, rather than repeating complete parse/plan/settle cycles in every
-Miri profile. Focused cache/error, lexical, adoption, TOML/JSON splicing and
-in-memory planning tests remain interpreted. The TOML planner lifecycle remains
-complete; the JSON lifecycle uses CRLF under Miri and all three newline forms
-natively. Dedicated lexical and byte-boundary tests still interpret LF, CRLF,
-bare CR and Unicode inputs.
-
-Dependabot's large merge-policy and formatting matrices also remain native/
-`cargo careful` contracts. Small block and flow patching round trips, including
-BOM/Unicode/CRLF preservation, malformed input, alias cycles and completed-lookup
-cache cleanup stay in Miri. Catalog-builder tests use a small nonempty catalog
-instead of repeatedly cloning and hashing every embedded workflow; native tests
-still verify the full built-in catalog. No Miri profile or workspace unsafe/
-concurrency test is removed. The scheduled job target is under two hours on each
-supported platform, measured across the complete job rather than interpreter-
-reported per-test time.
-
 ### `pr-fuzzing`
 
 Bolero runs discovered libfuzzer targets on Linux with the catalog nightly and
@@ -245,21 +187,72 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 ### `scheduled-runtime-analysis`
 
-All Miri profiles cover the full workspace. Profiles run sequentially within
-each platform job; executables within a profile run concurrently.
+All runtime analysis checks cover the full workspace. Checks run sequentially
+within each platform job; executables within a Miri profile run concurrently.
 
-| Check | Additional behavior | Per-test exclusion cfg |
-|-------|---------------------|------------------------|
-| `miri` | Standard interpreter checks. | `miri` |
+| Check | Contract | Per-test exclusion cfg |
+|-------|----------|------------------------|
+| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. | `miri` |
 | `miri-tree-borrows` | Tree Borrows aliasing checks. | `miri_tree_borrows` |
 | `miri-strict-provenance` | Strict-provenance checks. | `miri_strict_provenance` |
 | `miri-race-coverage` | Two seeds per day, rotated by day of month. | `miri_race_coverage` |
+| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. | — |
+| `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. | — |
 
 For example:
 
 ```rust
 #[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
 ```
+
+See [Miri configuration](./local.md#5-miri-execution-customization) for supported
+overrides. Loom harnesses must declare `loom` in `required-features`:
+
+```toml
+[[test]]
+name = "concurrency"
+required-features = ["loom"]
+```
+
+Loom tests run per package; ordinary tests are excluded. The Loom cfg is added
+through Cargo's matching target flags so target-triple rustflags cannot hide it.
+Matching target flags suppress Cargo's fallback to `build.rustflags`. Workspaces
+using build-level flags must move flags needed by Loom tests into matching
+target configuration, such as `target.'cfg(all())'.rustflags`.
+An overriding `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` must also enable `cfg(loom)`;
+compiling every test out is an error, not a successful check. A package declaring
+Loom support without a matching test target fails. No Loom targets means a
+successful skip. Anvil supplies no global exploration bound; each model must
+bound its own search.
+
+#### Miri workload scope
+
+For Anvil itself, repeated substring scans of embedded pipeline and recipe text are
+native/`cargo careful` contracts, not execution of the generated scripts. Expensive
+instances have individual Miri ignores; artifact construction, rendering, and focused
+recipe checks remain interpreted. Parser byte boundaries, Unicode handling, region
+splicing, and in-memory update planning retain Miri coverage in every profile.
+These exclusions do not disable native tests, mutation testing, or any unsafe/concurrency
+tests in the workspace.
+
+The planner's exhaustive resolver-failure, multi-deletion adoption, neighbor-order,
+ownership-migration and cross-host policy scenarios run natively and under
+`cargo careful`, rather than repeating complete parse/plan/settle cycles in every
+Miri profile. Focused cache/error, lexical, adoption, TOML/JSON splicing and
+in-memory planning tests remain interpreted. The TOML planner lifecycle remains
+complete; the JSON lifecycle uses CRLF under Miri and all three newline forms
+natively. Dedicated lexical and byte-boundary tests still interpret LF, CRLF,
+bare CR and Unicode inputs.
+
+Dependabot's large merge-policy and formatting matrices also remain native/
+`cargo careful` contracts. Small block and flow patching round trips, including
+BOM/Unicode/CRLF preservation, malformed input, alias cycles and completed-lookup
+cache cleanup stay in Miri. Catalog-builder tests use a small nonempty catalog
+instead of repeatedly cloning and hashing every embedded workflow; native tests
+still verify the full built-in catalog. No Miri profile or workspace unsafe/
+concurrency test is removed. The scheduled job target is under two hours on each
+supported platform, measured across the complete job rather than interpreter-
+reported per-test time.
 
 ### `scheduled-exhaustive`
 

@@ -77,7 +77,7 @@ settings. Existing top-level `trip_wire_patterns` are preserved rather than
 duplicated in the managed region. See [local impact scoping](./local.md).
 
 Configure branch protection or rulesets to require **`PR Job / Required Anvil
-checks`**. This aggregate runs after both impact jobs and all six PR groups and
+checks`**. This aggregate runs after both impact jobs and all PR groups and
 fails if any dependency fails, is cancelled, or is skipped. It has the same
 name for pull requests and merge groups, so matrix changes do not require
 enumerating new required checks.
