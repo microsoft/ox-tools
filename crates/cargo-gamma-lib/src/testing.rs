@@ -35,7 +35,6 @@ use crate::HashMap;
 use crate::commands::Host;
 use crate::exec::Workspace;
 
-#[path = "../tests/support/project.rs"]
 mod project;
 
 #[doc(inline)]

@@ -1,0 +1,1 @@
+let q = '"'; let e = '\''; let b = '\\'; fn f<'a>(x: &'a str) {} 'outer: loop {}
