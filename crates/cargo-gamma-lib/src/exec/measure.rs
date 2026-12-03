@@ -2703,10 +2703,12 @@ mod tests {
                                         }))
                                     },
                                     || {
-                                        super::super::test_listing::with_listing_runner(
-                                            |_, _, _| Some(Vec::new()),
-                                            || measure(&survey, &selection, &config, &mut Recorder::default()),
-                                        )
+                                        super::super::sync::native_test_util::with_untracked_source(&survey.root, || {
+                                            super::super::test_listing::with_listing_runner(
+                                                |_, _, _| Some(Vec::new()),
+                                                || measure(&survey, &selection, &config, &mut Recorder::default()),
+                                            )
+                                        })
                                     },
                                 )
                             },
