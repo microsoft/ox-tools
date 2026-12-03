@@ -1,0 +1,107 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-spellotron-engine"
+description = "Internal spell-checking engine for cargo-spellotron"
+version = "0.1.0"
+readme = "README.md"
+keywords = ["cargo", "spellcheck", "spelling"]
+categories = ["development-tools"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-spellotron-engine"
+# Test targets are declared explicitly with crate-prefixed names so they stay unique across
+# the workspace.
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+# Initial Windows baseline across both feature configurations: 1434/1511 lines.
+[package.metadata.coverage-gate]
+min-lines-percent = 94.0
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "cargo_spellotron_extract::extraction::extract_into",
+    "cargo_spellotron_extract::language::Language",
+    "cargo_spellotron_extract::segment::Segment",
+    "cargo_spellotron_extract::segment::SegmentKind",
+    "cargo_spellotron_extract::suppressions::Suppressions",
+    "cargo_spellotron_text::distance::edits",
+    "cargo_spellotron_text::span::Span",
+    "serde_core::de::Deserialize",
+    "serde_core::ser::Serialize",
+]
+
+# Every Spellotron crate forbids unsafe code, and the suite's dictionary-backed and
+# filesystem tests more than double the Miri job's duration.
+# Standard, coverage, fuzz, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "cargo-spellotron-text/serde", "compact_str/serde"]
+# Selects Loom's synchronization primitives for the suggestion cache when built with `--cfg loom`.
+loom = []
+
+[dependencies]
+cargo-spellotron-extract = { workspace = true }
+cargo-spellotron-text = { workspace = true }
+caseless = { workspace = true }
+compact_str = { workspace = true, features = ["std"] }
+foldhash = { workspace = true }
+memchr = { workspace = true, features = ["std"] }
+rustc-hash = { workspace = true, features = ["std"] }
+serde = { workspace = true, optional = true, features = ["derive", "rc", "std"] }
+spellbook = { workspace = true }
+unicode-segmentation = { workspace = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+proptest = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+
+[[bench]]
+name = "cargo-spellotron-engine-checking-bench"
+path = "benches/checking.rs"
+harness = false
+
+[[test]]
+name = "cargo-spellotron-engine-api"
+path = "tests/api.rs"
+
+[[test]]
+name = "cargo-spellotron-engine-checking"
+path = "tests/checking.rs"
+
+[[test]]
+name = "cargo-spellotron-engine-dictionaries"
+path = "tests/dictionaries.rs"
+
+[[test]]
+name = "cargo-spellotron-engine-loom"
+path = "tests/loom.rs"
+required-features = ["loom"]
+
+[[test]]
+name = "cargo-spellotron-engine-text"
+path = "tests/text.rs"
+
+[[test]]
+name = "cargo-spellotron-engine-tokenizer_properties"
+path = "tests/tokenizer_properties.rs"
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

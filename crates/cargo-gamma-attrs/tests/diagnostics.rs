@@ -21,7 +21,7 @@ use tempfile::TempDir;
 
 #[path = "../../cargo-gamma-lib/tests/support/macros.rs"]
 mod macros;
-#[path = "../../cargo-gamma-lib/tests/support/project.rs"]
+#[path = "../../cargo-gamma-lib/src/testing/project.rs"]
 mod project;
 
 fn cargo() -> OsString {

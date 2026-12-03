@@ -1,0 +1,4 @@
+# The fixture project shared by every editor client test. The built-in en_US dictionary and the
+# built-in correction list are enough to turn `wrold` into a `typo` finding whose known correction
+# is `world`, so nothing here has to ship a dictionary of its own.
+[dictionary]

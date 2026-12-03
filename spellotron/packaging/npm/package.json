@@ -1,0 +1,48 @@
+{
+  "name": "spellotron",
+  "version": "0.1.0",
+  "description": "Spell checking for source code and prose. Pure Rust, no C toolchain.",
+  "keywords": [
+    "spell check",
+    "spelling",
+    "typos",
+    "linter",
+    "rust"
+  ],
+  "homepage": "https://github.com/microsoft/ox-tools",
+  "bugs": {
+    "url": "https://github.com/microsoft/ox-tools/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/microsoft/ox-tools.git",
+    "directory": "spellotron/packaging/npm"
+  },
+  "license": "MIT",
+  "author": "Martin Taillefer",
+  "type": "commonjs",
+  "bin": {
+    "spellotron": "bin/spellotron.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ]
+}

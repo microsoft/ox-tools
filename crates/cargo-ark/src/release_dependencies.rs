@@ -80,7 +80,7 @@ fn package_candidates(cargo: &CargoInvoker, candidates: &BTreeMap<String, String
     // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "Both Cargo and archive lookup use this private directory under fresh scratch; neither replacement collides with other scratch paths.")]
     let artifacts = cargo.scratch.path().join("artifacts");
     let mut package = cargo.package_command(candidates);
-    run(&mut package, "cargo package for release candidates", Command::status)?;
+    run(&mut package, "cargo package for release candidates", cargo.run_status)?;
     Ok(artifacts.join("package"))
 }
 
@@ -116,7 +116,7 @@ fn test_archives(cargo: &CargoInvoker, sources: &BTreeMap<String, PathBuf>) -> R
             run(
                 &mut archive_test_command(cargo, &patch, &manifest, feature_flag),
                 &format!("{name}: cargo test {mode} from package archive"),
-                Command::status,
+                cargo.run_status,
             )?;
         }
     }
@@ -150,7 +150,10 @@ pub struct CargoInvoker {
     root: PathBuf,
     child_env: BTreeMap<OsString, OsString>,
     scratch: tempfile::TempDir,
+    run_status: RunStatus,
 }
+
+type RunStatus = fn(&mut Command) -> io::Result<ExitStatus>;
 
 const CARGO_HOME: &str = "CARGO_HOME";
 
@@ -180,7 +183,12 @@ impl CargoInvoker {
             return Err("select a temporary directory outside the source workspace".into());
         }
         let scratch = tempfile::tempdir_in(parent).map_err(scratch_error)?;
-        Ok(Self { root, child_env, scratch })
+        Ok(Self {
+            root,
+            child_env,
+            scratch,
+            run_status: Command::status,
+        })
     }
 
     fn command(&self) -> Command {
