@@ -10,6 +10,26 @@ The spell checker dictionary is in the `.spelling` file, one word per line in ar
 
 Do not manually edit `CHANGELOG.md` files. Changelogs are automatically updated on release.
 
+## Validating Unsafe Code with Miri
+
+Whenever a change touches `unsafe` code, run Miri locally via Anvil at least
+once before pushing. This requirement applies both when modifying the contents
+of `unsafe` code (such as `unsafe fn`, `unsafe impl`, `unsafe trait`, or the
+body of an `unsafe` block) and when adding or changing calls to `unsafe` code
+inside Rust `unsafe` blocks.
+
+Run the workspace Miri recipe for affected packages:
+
+```sh
+just anvil-miri
+```
+
+To iterate on a specific crate, test, or example before running the full
+affected-package check, pass `--package <crate>`, `--test <filter>`, or
+`--package <crate> --example <name>` to `just anvil-miri`. If Miri
+prerequisites are missing, run `just anvil-miri-setup` (or `just anvil-setup`)
+and retry.
+
 ## Tool Versioning
 
 When creating a PR that changes a tool's externally observable behavior,
