@@ -22,6 +22,7 @@ pub(super) const ABSOLUTE_ROOT: &str = "<absolute>";
 pub(super) const EXTERNAL_ROOT: &str = "<external>";
 pub(super) const EXTERN_ROOT_PREFIX: &str = "<gamma-extern-root>";
 pub(super) const ROOT_EXTERN_PREFIX: &str = "<gamma-extern-root><crate-root>";
+pub(super) const ABSOLUTE_IMPORT_PREFIX: &str = "<gamma-extern-root><absolute-import>";
 pub(super) type ScopePath = Vec<(usize, usize)>;
 
 pub(super) fn import_target(path: &[String]) -> &[String] {
@@ -97,6 +98,9 @@ pub(in crate::ops::collect) struct Indexes {
     /// Imports and shadows visible in each nested lexical scope.
     pub(super) scope_imports: HashMap<ScopePath, HashMap<String, Option<Vec<String>>>>,
 
+    /// Source-written absolute imports, classified before inheritance also adds root markers.
+    source_absolute_imports: HashSet<(ScopePath, String)>,
+
     /// Value items that can shadow imported names, visible even before their declaration.
     pub(super) scope_value_items: HashMap<ScopePath, HashSet<String>>,
 
@@ -125,25 +129,23 @@ pub(in crate::ops::collect) struct Indexes {
 
 impl Indexes {
     fn canonicalize_imports(&mut self) {
+        for (scope, name) in core::mem::take(&mut self.source_absolute_imports) {
+            let scoped = if scope.is_empty() {
+                Some(&mut self.root_imports)
+            } else {
+                self.scope_imports.get_mut(&scope)
+            };
+            for imports in core::iter::once(&mut self.imports).chain(scoped) {
+                let _old = imports.insert(format!("{ABSOLUTE_IMPORT_PREFIX}{name}"), None);
+            }
+        }
         for items in self.scope_value_items.values_mut() {
             items.retain(|name| self.imports.contains_key(name));
         }
         let imports = self.imports.clone();
-        for (name, path) in &mut self.imports {
-            if
-            // #[gamma::skip(cond.always_true, reason = "When the current import entry is None, the immutable import snapshot (or visible map overlaid with that local None) also contains None for the same name. canonical_import then immediately returns None; calling it instead of skipping changes nothing.", tag = "equivalent")]
-            path.is_some() {
-                *path = canonical_import(name, &imports);
-            }
-        }
+        canonicalize_import_map(&mut self.imports, &imports);
         let root_imports = self.root_imports.clone();
-        for (name, path) in &mut self.root_imports {
-            if
-            // #[gamma::skip(cond.always_true, reason = "When the current import entry is None, the immutable import snapshot (or visible map overlaid with that local None) also contains None for the same name. canonical_import then immediately returns None; calling it instead of skipping changes nothing.", tag = "equivalent")]
-            path.is_some() {
-                *path = canonical_import(name, &root_imports);
-            }
-        }
+        canonicalize_import_map(&mut self.root_imports, &root_imports);
 
         let mut scopes = self.scope_imports.keys().cloned().collect::<Vec<_>>();
         scopes.sort_by_key(Vec::len);
@@ -172,19 +174,17 @@ impl Indexes {
                 imports
                     .iter()
                     .filter(|(name, _)| self.block_scopes.contains(&scope) || name.starts_with(EXTERN_ROOT_PREFIX))
+                    .filter(|(name, _)| {
+                        name.strip_prefix(ABSOLUTE_IMPORT_PREFIX)
+                            .is_none_or(|import| self.block_scopes.contains(&scope) && !local.contains_key(import))
+                    })
                     .filter(|(name, _)| !self.scope_aliases.get(&scope).is_some_and(|aliases| aliases.contains_key(*name)))
                     .map(|(name, path)| (name.clone(), path.clone().map(protect_import)))
                     .collect::<HashMap<_, _>>()
             };
             let mut visible = parent.clone();
             visible.extend(local.clone());
-            for (name, path) in &mut local {
-                if
-                // #[gamma::skip(cond.always_true, reason = "When the current import entry is None, the immutable import snapshot (or visible map overlaid with that local None) also contains None for the same name. canonical_import then immediately returns None; calling it instead of skipping changes nothing.", tag = "equivalent")]
-                path.is_some() {
-                    *path = canonical_import(name, &visible);
-                }
-            }
+            canonicalize_import_map(&mut local, &visible);
             for (name, path) in parent {
                 let _inherited = local.entry(name).or_insert(path);
             }
@@ -385,8 +385,28 @@ fn protect_import(mut path: Vec<String>) -> Vec<String> {
     path
 }
 
-fn canonical_import(name: &str, imports: &HashMap<String, Option<Vec<String>>>) -> Option<Vec<String>> {
+fn canonicalize_import_map(imports: &mut HashMap<String, Option<Vec<String>>>, visible: &HashMap<String, Option<Vec<String>>>) {
+    let mut absolute_imports = Vec::new();
+    for (name, path) in &mut *imports {
+        if
+        // #[gamma::skip(cond.always_true, reason = "When the current import entry is None, the immutable import snapshot (or visible map overlaid with that local None) also contains None for the same name. canonical_import then immediately returns None; calling it instead of skipping changes nothing.", tag = "equivalent")]
+        path.is_some() {
+            *path = canonical_import(name, visible).map(|(path, absolute)| {
+                if absolute {
+                    absolute_imports.push(name.clone());
+                }
+                path
+            });
+        }
+    }
+    for name in absolute_imports {
+        let _old = imports.insert(format!("{ABSOLUTE_IMPORT_PREFIX}{name}"), None);
+    }
+}
+
+fn canonical_import(name: &str, imports: &HashMap<String, Option<Vec<String>>>) -> Option<(Vec<String>, bool)> {
     let mut path = imports.get(name)?.clone()?;
+    let mut absolute = imports.contains_key(&format!("{ABSOLUTE_IMPORT_PREFIX}{name}"));
     let mut expanded = HashSet::default();
 
     loop {
@@ -394,15 +414,16 @@ fn canonical_import(name: &str, imports: &HashMap<String, Option<Vec<String>>>) 
         if
         // #[gamma::skip(cond.always_false, reason = "ABSOLUTE_ROOT is the synthetic string <absolute>, which cannot be a Rust imported identifier or the wildcard key *. If its early return is skipped, imports.get(first) is necessarily None and the immediately following branch returns the same protected path.", tag = "equivalent")]
         first == ABSOLUTE_ROOT {
-            return Some(path);
+            return Some((path, absolute));
         }
         let Some(imported) = imports.get(first) else {
-            return Some(path);
+            return Some((path, absolute));
         };
+        absolute |= imports.contains_key(&format!("{ABSOLUTE_IMPORT_PREFIX}{first}"));
         let prefix = imported.as_ref()?;
         // #[gamma::skip(iter.first_to_last, reason = "this comparison is evaluated only when prefix contains exactly one element, so first and last select the identical element")]
         if prefix.len() == 1 && prefix.first() == Some(first) {
-            return Some(path);
+            return Some((path, absolute));
         }
         // #[gamma::skip(cond.always_false, reason = "disabling cycle detection makes cyclic import aliases alternate forever")]
         if !expanded.insert(first.clone()) {
@@ -676,14 +697,14 @@ impl Walk<'_> {
 
             UseTree::Name(name) if name.ident == "self" => {
                 if let Some(binding) = prefix.last() {
-                    self.imported(binding.clone(), prefix);
+                    self.source_imported(binding.clone(), prefix);
                 }
             }
 
             UseTree::Name(name) => {
                 let mut source = prefix.clone();
                 source.push(name.ident.to_string());
-                self.imported(name.ident.to_string(), &source);
+                self.source_imported(name.ident.to_string(), &source);
             }
 
             UseTree::Rename(rename) => {
@@ -691,7 +712,7 @@ impl Walk<'_> {
                 if rename.ident != "self" {
                     source.push(rename.ident.to_string());
                 }
-                self.imported(rename.rename.to_string(), &source);
+                self.source_imported(rename.rename.to_string(), &source);
             }
 
             UseTree::Group(group) => {
@@ -714,6 +735,13 @@ impl Walk<'_> {
                 }
             }
         }
+    }
+
+    fn source_imported(&mut self, name: String, prefix: &[String]) {
+        if prefix.first().is_some_and(|root| root == ABSOLUTE_ROOT) {
+            let _inserted = self.indexes.source_absolute_imports.insert((self.scope_path.clone(), name.clone()));
+        }
+        self.imported(name, prefix);
     }
 
     /// Records the complete source path of one imported name, demoting a name two `use` items
@@ -1168,6 +1196,7 @@ impl<'cfg> Walk<'cfg> {
                 imports: HashMap::default(),
                 root_imports: HashMap::default(),
                 scope_imports: HashMap::default(),
+                source_absolute_imports: HashSet::default(),
                 scope_value_items: HashMap::default(),
                 block_scopes: HashSet::default(),
                 numeric_uses: NumericUses::default(),
@@ -1722,7 +1751,7 @@ mod tests {
             ("Absolute", Some(vec![ABSOLUTE_ROOT, "Vec"])),
         ] {
             assert_eq!(
-                canonical_import(name, &imports),
+                canonical_import(name, &imports).map(|(path, _absolute)| path),
                 expected.map(|path| path.into_iter().map(str::to_owned).collect()),
                 "{name}"
             );
@@ -1912,6 +1941,7 @@ mod tests {
                 imports: HashMap::default(),
                 root_imports: HashMap::default(),
                 scope_imports: HashMap::default(),
+                source_absolute_imports: HashSet::default(),
                 scope_value_items: HashMap::default(),
                 block_scopes: HashSet::default(),
                 numeric_uses: NumericUses::default(),

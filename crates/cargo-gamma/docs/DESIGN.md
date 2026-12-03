@@ -147,8 +147,20 @@ bodies. Borrowed constant aggregates, including resolved enum constructors,
 their imported, renamed, or reexported variants, and `Self::Variant` inside enum
 implementations, remain uninstrumented internally when guards would prevent
 static promotion. Local bindings, function items, and generic parameters that
-shadow a constructor name remain runtime calls. `Self` retains its enclosing
-implementation's owner when a method parameter shadows that owner's name.
+shadow a constructor name remain runtime calls.
+An inner variant import shadows an outer binding, but a binding declared in
+the import's own block still takes precedence.
+Type parameters do not shadow bare constructor names in the value namespace.
+An inner import can shadow a type parameter in a qualified constructor path.
+That lookup uses the matching type parameter's declaration scope, including
+when the constructor appears inside a nested function.
+Absolute self-crate aliases with local declaration evidence resolve enums in
+other source files. Direct and imported absolute external-crate paths remain
+outside the source inventory, including import chains and explicit external-crate
+aliases. Source-written absolute imports retain their origin before lexical
+inheritance protects relative local imports.
+`Self` retains its enclosing implementation's owner when a method parameter
+shadows that owner's name.
 Constructor lookup resolves that owner in the implementation's declaration
 scope, not through method-local imports with the same name.
 Calls through `Self` in an implementation for a type parameter remain runtime

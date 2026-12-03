@@ -105,6 +105,11 @@ struct ReceiverFacts<'a> {
     imports: &'a HashMap<String, Option<Vec<String>>>,
 }
 
+struct LocalBinding {
+    numeric: bool,
+    scope: ScopePath,
+}
+
 /// One reversible change to the block-scoped binding evidence.
 ///
 /// Remembered so a lexical block can undo exactly what it wrote — its own insertions and shadows —
@@ -121,7 +126,7 @@ struct BindingType {
 enum Undo {
     /// Restores `bindings[name]` to the value it held before the block wrote it: `Some(was)` puts
     /// the prior type evidence back, `None` removes a name the block introduced.
-    Binding(String, Option<bool>),
+    Binding(String, Option<LocalBinding>),
     BindingType(String, Option<Box<BindingType>>),
     InferredUnsigned(String, bool),
     InferredFloating(String, bool),
@@ -256,7 +261,7 @@ pub(super) struct Collector<'a> {
     /// lets the site be screened.
     foreign_error_return: bool,
 
-    /// Whether each named binding in the enclosing function holds a number.
+    /// Numeric evidence and declaration scopes for bindings in the enclosing function.
     ///
     /// The perturbation family adds one to an expression, and the commonest thing it is offered is
     /// a bare identifier — for which nothing in the syntax says whether it is an integer or a
@@ -265,10 +270,9 @@ pub(super) struct Collector<'a> {
     /// answer. A binding that is not here was never written down, and is left alone rather than
     /// assumed either way.
     ///
-    /// `true` means the source says the name holds a number. Absent and `false` both mean the
-    /// source does not say so, and are treated alike: the family is only offered on positive
-    /// evidence.
-    bindings: HashMap<String, bool>,
+    /// `numeric` means the source says the name holds a number. Absent and `false` both mean
+    /// the source does not say so: the family is only offered on positive evidence.
+    bindings: HashMap<String, LocalBinding>,
 
     /// Source-written types of in-scope parameters and locals.
     binding_types: HashMap<String, BindingType>,
@@ -352,6 +356,8 @@ pub(super) struct Collector<'a> {
     /// `E` or a trait's `Self::Value` has a `Default`, and on a serde-shaped API almost none of
     /// them do. Holding the names lets the guess be withheld exactly where it is unfounded.
     generics: Vec<String>,
+    /// Type-parameter declarations and their lexical scopes, innermost last.
+    generic_declarations: Vec<(String, ScopePath)>,
     ownership_generics: Vec<String>,
     format_macro_shadowed: bool,
 
@@ -520,6 +526,7 @@ impl<'a> Collector<'a> {
             deferred: HashSet::default(),
             undo: Vec::new(),
             generics: Vec::new(),
+            generic_declarations: Vec::new(),
             ownership_generics: Vec::new(),
             format_macro_shadowed: read_only.format_macro_shadowed,
             defaulted: Vec::new(),
@@ -3740,11 +3747,14 @@ impl<'a> Collector<'a> {
                     || path.path.get_ident().is_some_and(|ident| {
                         let name = ident.to_string();
 
-                        self.bindings.get(&name).copied().unwrap_or_else(|| {
-                            // #[gamma::skip(logical.or_remove_right, reason = "The earlier last-segment expression already includes is_primitive_constant(path). If that predicate is true it short-circuits the whole return before the later binding fallback; if false, the repeated primitive-constant disjunct in that fallback is false.", tag = "equivalent")]
-                            self.numeric_evidence.numeric.contains(&path.extent().byte_range())
-                                || path.path.get_ident().is_some_and(|_| self.is_primitive_constant(&path.path))
-                        })
+                        self.bindings.get(&name).map_or_else(
+                            || {
+                                // #[gamma::skip(logical.or_remove_right, reason = "The earlier last-segment expression already includes is_primitive_constant(path). If that predicate is true it short-circuits the whole return before the later binding fallback; if false, the repeated primitive-constant disjunct in that fallback is false.", tag = "equivalent")]
+                                self.numeric_evidence.numeric.contains(&path.extent().byte_range())
+                                    || path.path.get_ident().is_some_and(|_| self.is_primitive_constant(&path.path))
+                            },
+                            |binding| binding.numeric,
+                        )
                     })
             }
 
@@ -3823,9 +3833,10 @@ impl<'a> Collector<'a> {
         if constant { self.inert(body) } else { body(self) }
     }
 
-    /// Runs `body` with type parameters that explicitly implement standard `Default` in scope.
+    /// Runs `body` with generic bounds and declaration scopes recorded.
     fn with_defaulted_parameters<T>(&mut self, generics: &Generics, body: impl FnOnce(&mut Self) -> T) -> T {
         let depth = self.defaulted.len();
+        let declaration_depth = self.generic_declarations.len();
         let const_depth = self.const_parameters.len();
         let iterator_depth = self.iterator_bounded.len();
         let reader_depth = self.reader_bounded.len();
@@ -3833,6 +3844,11 @@ impl<'a> Collector<'a> {
         let iterators = Types::standard_iterator_bounded_parameters(generics, self.current_imports());
 
         self.defaulted.extend(names);
+        self.generic_declarations.extend(
+            generics
+                .type_params()
+                .map(|parameter| (parameter.ident.to_string(), self.scope_path.clone())),
+        );
         self.const_parameters
             .extend(generics.const_params().map(|parameter| parameter.ident.to_string()));
         self.iterator_bounded.extend(iterators);
@@ -3842,6 +3858,7 @@ impl<'a> Collector<'a> {
         let result = body(self);
 
         self.defaulted.truncate(depth);
+        self.generic_declarations.truncate(declaration_depth);
         self.const_parameters.truncate(const_depth);
         self.iterator_bounded.truncate(iterator_depth);
         self.reader_bounded.truncate(reader_depth);
@@ -4160,7 +4177,13 @@ impl<'a> Collector<'a> {
     /// number; absent and `false` are treated alike, so an overwrite of one by the other still has
     /// to be recorded to be reversible.
     fn bind(&mut self, name: String, numeric: bool) {
-        let prior = self.bindings.insert(name.clone(), numeric);
+        let prior = self.bindings.insert(
+            name.clone(),
+            LocalBinding {
+                numeric,
+                scope: self.scope_path.clone(),
+            },
+        );
         let floating = self.inferred_floating.remove(&name);
         self.undo.push(Undo::InferredFloating(name.clone(), floating));
         self.undo.push(Undo::Binding(name, prior));
@@ -5308,6 +5331,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         }
 
         let depth = self.generics.len();
+        let declaration_depth = self.generic_declarations.len();
         let defaulted_depth = self.defaulted.len();
         let const_depth = self.const_parameters.len();
         let iterator_depth = self.iterator_bounded.len();
@@ -5353,6 +5377,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.generics
             .extend(undefaulted_parameters(&node.generics, &self.declarations.paths));
+        self.generic_declarations.extend(
+            node.generics
+                .type_params()
+                .map(|parameter| (parameter.ident.to_string(), self.scope_path.clone())),
+        );
         self.defaulted
             .extend(standard_defaulted_parameters(&node.generics, &self.declarations.paths));
         self.const_parameters
@@ -5365,6 +5394,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.scoped(scope, |collector| visit::visit_item_impl(collector, node));
         self.generics.truncate(depth);
+        self.generic_declarations.truncate(declaration_depth);
         self.defaulted.truncate(defaulted_depth);
         self.const_parameters.truncate(const_depth);
         self.iterator_bounded.truncate(iterator_depth);
@@ -5583,16 +5613,22 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 return false;
             };
             if path.path.leading_colon.is_none()
+                && path.path.segments.len() > 1
                 && path.path.segments.first().is_some_and(|segment| {
                     let name = segment.ident.to_string();
-                    self.generics.contains(&name) || self.defaulted.contains(&name)
+                    self.generic_declarations
+                        .iter()
+                        .rev()
+                        .find(|(parameter, _)| parameter == &name)
+                        .is_some_and(|(_, origin)| !self.calls.has_inner_import(&name, &self.scope_path, origin))
                 })
             {
                 return false;
             }
             if path.path.get_ident().is_some_and(|name| {
                 let name = name.to_string();
-                self.bindings.contains_key(&name) || self.calls.value_item(&name, &self.scope_path)
+                self.calls
+                    .value_item_or_binding(&name, &self.scope_path, self.bindings.get(&name).map(|binding| &binding.scope))
             }) {
                 return false;
             }
