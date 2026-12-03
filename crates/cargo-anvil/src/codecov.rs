@@ -755,6 +755,7 @@ mod tests {
         error_cause::<SharedContainerError>(&update("coverage: !tagged {status: {project: false}}\n").unwrap_err());
         error_cause::<SharedContainerError>(&update("codecov: &shared\n  require_ci_to_pass: false\n").unwrap_err());
         error_cause::<ExplicitKeyError>(&update("codecov:\n  ? require_ci_to_pass\n  : false\n").unwrap_err());
+        error_cause::<ExplicitKeyError>(&update("codecov:\n  notify:\n    ? wait_for_ci\n    : true\n").unwrap_err());
         error_cause::<ExplicitKeyError>(
             &update("codecov:\n  notify:\n    manual_trigger: true\ncoverage:\n  ? precision\n  : 1\n").unwrap_err(),
         );

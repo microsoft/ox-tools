@@ -87,6 +87,7 @@ fn fresh_generation_selects_only_explicit_backends_and_deduplicates() {
         assert_eq!(io.files.contains_key(".azuredevops/test.yml"), ado);
         assert_eq!(result.backends.len(), usize::from(github) + usize::from(ado));
         assert_eq!(io.files["owned.just"], "new recipe\n");
+        assert!(!io.files.contains_key("codecov.yml"));
         assert!(io.files[".anvil/manifest.toml"].contains("tool_version = \"1.0.0\""));
         assert!(io.files[".anvil/manifest.toml"].contains("catalog_checksum = \"sha256:"));
     }
@@ -216,7 +217,25 @@ fn retired_catalog_codecov_configuration_becomes_repository_owned_default() {
 
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert!(io.files["codecov.yml"].contains("manual_trigger: true"));
+    assert!(!io.files["codecov.yml"].contains("comment: false"));
     assert!(!manifest_owns_file(&io, "codecov.yml"));
+}
+
+#[test]
+fn scheduled_only_catalog_still_configures_codecov_policy() {
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(artifacts::github::scheduled_impl_workflow())
+        .build()
+        .unwrap();
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+
+    let result = update(&catalog, &options, &mut io).unwrap();
+
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files["codecov.yml"].contains("manual_trigger: true"));
 }
 
 #[test]
