@@ -3700,6 +3700,32 @@ mod tests {
     }
 
     #[test]
+    fn an_unresolved_prepared_directory_link_is_refused_without_consulting_captured_roots() {
+        let path = Utf8Path::new("prepared/alias");
+        let metadata = ArtifactMetadata {
+            kind: ArtifactKind::DirectorySymlink,
+            executable: 0,
+            link: Some("missing".into()),
+        };
+        let failure = validate_directory_link_with(
+            path,
+            &metadata,
+            Utf8Path::new("prepared/target"),
+            &[Utf8PathBuf::from("captured")],
+            |seen, require_real| {
+                assert_eq!(seen, path);
+                assert!(!require_real, "an unresolved target must not consult the captured roots");
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.message(),
+            "prepared directory symlink `prepared/alias` points outside the captured input trees or into excluded generated output; move its target into a captured source or build-script output tree and start a new campaign"
+        );
+    }
+
+    #[test]
     fn prepared_metadata_is_published_only_after_directory_link_validation_succeeds() {
         let path = Utf8Path::new("prepared/alias");
         let output = Utf8Path::new("prepared/target");

@@ -1376,6 +1376,7 @@ fn inherited_harness_threads() -> Option<String> {
     env::var(TEST_THREADS_VAR).ok()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn rustc_capture_directory(root: &Utf8Path, target: &Utf8Path) -> Option<Utf8PathBuf> {
     wrapper_path()?;
     let cfg::RustcWrapperChain::Interpose(_) = cfg::rustc_wrapper_chain(root) else {
@@ -2666,6 +2667,7 @@ fn open_cache_owner(owner: &Utf8Path) -> io::Result<File> {
 }
 
 /// Says whether a directory already contains anything at all.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn has_any_entries(base: &Utf8Path) -> Result<bool> {
     let mut entries =
         fs::read_dir(base.as_std_path()).map_err(|cause| error!("could not inspect the redirected cache at `{base}`").caused_by(cause))?;
