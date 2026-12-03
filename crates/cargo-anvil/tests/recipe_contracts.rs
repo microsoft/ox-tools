@@ -115,9 +115,18 @@ fn generated_recipes_are_split_by_responsibility() {
 
 #[test]
 fn release_dependency_validation_uses_installed_ark() {
-    let generated = generated();
-    assert!(generated.checks.contains("$report | cargo ark release-dependencies @tempArgs"));
-    assert!(generated.setup.contains("(anvil-tool-cargo-ark-install installer)"));
+    use cargo_anvil::artifacts::justfile::{checks, setup};
+
+    assert!(
+        checks::release_dependencies()
+            .body()
+            .contains("$report | cargo ark release-dependencies @tempArgs")
+    );
+    assert!(
+        setup::groups::pr_release()
+            .body()
+            .contains("(anvil-tool-cargo-ark-install installer)")
+    );
 }
 
 #[test]

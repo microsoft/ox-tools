@@ -104,8 +104,6 @@ macro_rules! check_functions {
                 (mutants_full, "mutants-full"),
                 (pr_title, "pr-title"),
                 (readme_check, "readme-check"),
-                (release_candidates, "release-candidates"),
-                (release_dependencies, "release-dependencies"),
                 (spellcheck, "spellcheck"),
                 (udeps, "udeps"),
                 (unused_deps, "unused-deps"),
@@ -383,6 +381,13 @@ pub mod checks {
     use super::{Artifact, check_artifact};
 
     check_functions!(check_artifact);
+    artifact_functions!(
+        check_artifact,
+        [
+            (release_candidates, "release-candidates"),
+            (release_dependencies, "release-dependencies")
+        ]
+    );
 
     /// The public impact-computation section.
     #[must_use]
