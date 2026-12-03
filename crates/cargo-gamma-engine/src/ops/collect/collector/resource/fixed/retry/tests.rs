@@ -338,6 +338,15 @@ fn retry_proof(body: &str, cache: Vec<(Vec<u32>, Option<bool>)>) -> bool {
 }
 
 #[test]
+fn oversized_entry_snapshots_and_non_boolean_option_payloads_withhold_retry_proofs() {
+    assert!(!retry_proof("continue;", vec![(vec![1, 3], Some(false)); 33]));
+    assert!(!retry_proof(
+        "if Some(1) == Some(true) { continue; }",
+        vec![(vec![1, 3], Some(false))]
+    ));
+}
+
+#[test]
 fn warm_population_hits_prove_a_repeat_state_but_not_fresh_proofs_or_changed_populations() {
     let stalled = "
         let mut reduced = true;

@@ -510,21 +510,17 @@ pub(super) fn proves_with_retry_effects(
         let Some(value @ Value::Symbol(_, Binding::Char)) = machine.eval(scrutinee, None) else {
             return false;
         };
-        let Some(fact) = identity(format_args!("{value:?}")) else {
-            return false; // #[gamma::skip(literal.bool_flip, return_value.default, reason = "The Char selector was already evaluated with the same bounded identity before this check. false is the bool default.", tag = "equivalent")]
-        };
+        let fact = identity(format_args!("{value:?}")).expect("eval already checked this unchanged symbolic selector's identity bound");
         match pattern {
-            Pat::Lit(pattern) => {
-                let Lit::Char(character) = &pattern.lit else { return false }; // #[gamma::skip(literal.bool_flip, return_value.default, reason = "changed_arm already restricts patterns to Char literals, identifiers, and wildcards. false is the bool default.", tag = "equivalent")]
+            SelectorPattern::Literal(character) => {
                 let _prior = machine.facts.insert(fact, Value::Char(character.value()));
             }
-            Pat::Ident(pattern) => {
+            SelectorPattern::Ident(pattern) => {
                 let name = pattern.ident.to_string();
                 let previous = machine.values.insert(name.clone(), value.clone());
                 pattern_binding = Some((name, previous));
             }
-            Pat::Wild(_) => {}
-            _ => return false, // #[gamma::skip(literal.bool_flip, return_value.default, reason = "changed_arm already restricts patterns to Char literals, identifiers, and wildcards. false is the bool default.", tag = "equivalent")]
+            SelectorPattern::Wild => {}
         }
         selector = Some((scrutinee, value));
         (original_body, body)
@@ -631,17 +627,14 @@ pub(super) fn proves_with_retry_effects(
     {
         return false;
     }
-    machine.writes.iter().all(|name| {
-        match (invariant.get(name), machine.values.get(name)) {
-            (Some(before), Some(after)) => ranges::same_invariant(before, after),
-            (None, None) => true,
-            _ => false, // #[gamma::skip(literal.bool_flip, reason = "Successful blocks preserve outer keys and restore or remove temporary keys on both snapshots.", tag = "equivalent")]
-        }
+    machine.writes.iter().all(|name| match invariant.get(name) {
+        Some(before) => machine.values.get(name).is_some_and(|after| ranges::same_invariant(before, after)),
+        None => !machine.values.contains_key(name),
     })
 }
 
 /// Focuses a single edited character-match arm without importing facts from unsupported patterns.
-fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr, &'a Pat, &'a Block, &'a Block)> {
+fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr, SelectorPattern<'a>, &'a Block, &'a Block)> {
     let ([Stmt::Expr(Expr::Match(original), _)], [Stmt::Expr(Expr::Match(mutated), _)]) =
         (original.stmts.as_slice(), mutated.stmts.as_slice())
     else {
@@ -655,12 +648,17 @@ fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr,
         if left.pat != right.pat || !right.attrs.is_empty() {
             return None;
         }
-        if !matches!(&right.pat, Pat::Lit(pattern) if pattern.attrs.is_empty() && matches!(pattern.lit, Lit::Char(_)))
-            && !matches!(&right.pat, Pat::Ident(pattern) if pattern.attrs.is_empty() && pattern.subpat.is_none() && pattern.by_ref.is_none())
-            && !matches!(&right.pat, Pat::Wild(pattern) if pattern.attrs.is_empty())
-        {
-            return None;
-        }
+        let pattern = match &right.pat {
+            Pat::Lit(pattern) if pattern.attrs.is_empty() => {
+                let Lit::Char(character) = &pattern.lit else { return None };
+                SelectorPattern::Literal(character)
+            }
+            Pat::Ident(pattern) if pattern.attrs.is_empty() && pattern.subpat.is_none() && pattern.by_ref.is_none() => {
+                SelectorPattern::Ident(pattern)
+            }
+            Pat::Wild(pattern) if pattern.attrs.is_empty() => SelectorPattern::Wild,
+            _ => return None,
+        };
         if left.body == right.body {
             continue;
         }
@@ -672,9 +670,15 @@ fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr,
         if !body.attrs.is_empty() || body.label.is_some() {
             return None;
         }
-        changed = Some((&*mutated.expr, &right.pat, &original_body.block, &body.block));
+        changed = Some((&*mutated.expr, pattern, &original_body.block, &body.block));
     }
     changed
+}
+
+enum SelectorPattern<'a> {
+    Literal(&'a syn::LitChar),
+    Ident(&'a syn::PatIdent),
+    Wild,
 }
 
 /// One proof's mutable abstract state, with borrowed helper evidence and a shared work budget.

@@ -4,6 +4,7 @@
 //! Source extents derived from syntax boundaries rather than quoted expression subtrees.
 
 use proc_macro2::Span;
+use quote::ToTokens as _;
 use syn::spanned::Spanned;
 use syn::{Expr, PathArguments};
 
@@ -15,12 +16,6 @@ pub(crate) trait Extent {
 
 trait Edges {
     fn edge(&self, first: bool) -> Span;
-}
-
-// Only future syn variants or invisible groups, neither produced by parsing source text.
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn fallback_span(node: &impl Spanned) -> Span {
-    node.span()
 }
 
 fn token_edge(tokens: &proc_macro2::TokenStream, first: bool) -> Span {
@@ -64,8 +59,7 @@ impl Edges for Expr {
             ($($variant:ident),* $(,)?) => {
                 match self {
                     $(Self::$variant(node) => node.edge(first),)*
-                    Self::Verbatim(tokens) => token_edge(tokens, first),
-                    _ => fallback_span(self),
+                    _ => token_edge(&self.to_token_stream(), first),
                 }
             };
         }
@@ -392,8 +386,7 @@ impl Edges for syn::Type {
             Self::Slice(n) => n.edge(first),
             Self::TraitObject(n) => n.edge(first),
             Self::Tuple(n) => n.edge(first),
-            Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => fallback_span(self),
+            _ => token_edge(&self.to_token_stream(), first),
         }
     }
 }
@@ -435,8 +428,7 @@ impl Edges for syn::TypeParamBound {
             }
             // Parsed precise captures occur only in impl Trait, which requests the last edge.
             Self::PreciseCapture(capture) => capture.gt_token.span,
-            Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => fallback_span(self),
+            _ => token_edge(&self.to_token_stream(), first),
         }
     }
 }
@@ -500,8 +492,7 @@ impl Edges for syn::Pat {
             Self::TupleStruct(n) => n.edge(first),
             Self::Type(n) => n.edge(first),
             Self::Wild(n) => n.edge(first),
-            Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => fallback_span(self),
+            _ => token_edge(&self.to_token_stream(), first),
         }
     }
 }
@@ -564,8 +555,7 @@ impl Edges for syn::Item {
             Self::Type(n) => n.edge(first),
             Self::Union(n) => n.edge(first),
             Self::Use(n) => n.edge(first),
-            Self::Verbatim(tokens) => token_edge(tokens, first),
-            _ => fallback_span(self),
+            _ => token_edge(&self.to_token_stream(), first),
         }
     }
 }
