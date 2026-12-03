@@ -443,17 +443,16 @@ fn baseline_failure_error(
     baseline_failure_error_with_limit(work, binary, elapsed, budget, verdict, evidence, MAX_RECORDED_FAILED_TESTS).0
 }
 
-fn baseline_failure_error_with_limit(
-    work: &Workspace,
-    binary: &TestBinary,
-    elapsed: Duration,
-    budget: Duration,
-    verdict: &Verdict,
-    evidence: Option<&FailureEvidence>,
-    failed_test_limit: usize,
-) -> (Error, usize, usize) {
-    let runner = runner_name(work.runner().is_some());
-    let directory = working_directory(work, binary);
+struct FailureDescription<'a> {
+    kind: &'static str,
+    test: Option<&'a str>,
+    last_test: Option<&'a str>,
+    reason: Option<&'a str>,
+    limit: Option<u64>,
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn failure_description(verdict: &Verdict) -> FailureDescription<'_> {
     let (kind, test, last_test, reason, limit) = match verdict {
         Verdict::Failed(test) | Verdict::Flaky(test) => ("testFailure", test.as_deref(), None, None, None),
         Verdict::Unconfirmed(_, reason) => ("infrastructureFailure", None, None, Some(*reason), None),
@@ -482,6 +481,33 @@ fn baseline_failure_error_with_limit(
         Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => ("infrastructureFailure", None, None, Some(reason.as_str()), None),
         Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
     };
+    FailureDescription {
+        kind,
+        test,
+        last_test,
+        reason,
+        limit,
+    }
+}
+
+fn baseline_failure_error_with_limit(
+    work: &Workspace,
+    binary: &TestBinary,
+    elapsed: Duration,
+    budget: Duration,
+    verdict: &Verdict,
+    evidence: Option<&FailureEvidence>,
+    failed_test_limit: usize,
+) -> (Error, usize, usize) {
+    let runner = runner_name(work.runner().is_some());
+    let directory = working_directory(work, binary);
+    let FailureDescription {
+        kind,
+        test,
+        last_test,
+        reason,
+        limit,
+    } = failure_description(verdict);
 
     let peak = match verdict {
         Verdict::MemoryLimit { peak, .. } => *peak,

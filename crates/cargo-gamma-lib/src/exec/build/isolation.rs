@@ -17,6 +17,20 @@ use crate::exec::cargo_options::BuildLimits;
 
 pub(super) mod proof_cache;
 
+enum ResolvedIsolation<'a> {
+    Blamed(&'a [u32]),
+    Interaction(&'a u32),
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn resolved_isolation(result: &Isolation) -> ResolvedIsolation<'_> {
+    match result {
+        Isolation::Blamed(ordinals) => ResolvedIsolation::Blamed(ordinals),
+        Isolation::Interaction { excluded, .. } => ResolvedIsolation::Interaction(excluded),
+        Isolation::Unresolved { .. } => unreachable!("candidate proofs never settle an unresolved result"),
+    }
+}
+
 /// One proof search may hold at most this many candidates.
 ///
 /// Larger tiers are partitioned without treating clean partitions as proof against interactions.
@@ -756,8 +770,8 @@ impl Converger {
                     match self.isolate_candidates_indexed(work, plan, scope, &verb, limits, events, &eligible, proofs, &costs)? {
                         IsolationAttempt::Resolved(result) => {
                             let before = eligible.len();
-                            match &result {
-                                Isolation::Blamed(ordinals) => {
+                            match resolved_isolation(&result) {
+                                ResolvedIsolation::Blamed(ordinals) => {
                                     let blamed: HashMap<_, _> = ordinals
                                         .iter()
                                         .map(|ordinal| {
@@ -775,10 +789,9 @@ impl Converger {
                                     }
                                     resolved.extend(ordinals);
                                 }
-                                Isolation::Interaction { excluded, .. } => {
+                                ResolvedIsolation::Interaction(excluded) => {
                                     let _ = resolved.insert(*excluded);
                                 }
-                                Isolation::Unresolved { .. } => unreachable!("candidate proofs never settle an unresolved result"),
                             }
                             eligible.retain(|ordinal| !resolved.contains(ordinal));
                             assert!(
