@@ -11,6 +11,8 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: check catalog Codecov ownership before workflow guard
+  - cargo-anvil: require built-in PR and scheduled workflows for manual Codecov trigger
   - cargo-anvil: simplify Codecov suffix preservation
   - cargo-anvil: replace Codecov flow mappings safely
   - cargo-anvil: resolve Codecov parent casing

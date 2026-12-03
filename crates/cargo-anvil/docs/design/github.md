@@ -182,14 +182,12 @@ default roots. Configure it for repositories requiring authenticated uploads.
 The generated workflow does not enable Codecov OIDC authentication. Codecov
 upload errors are non-blocking; the local coverage gate determines the verdict.
 
-With the GitHub backend, Anvil creates or updates one repository Codecov YAML
-file. It recognizes supported root, `dev/`, and `.github/` spellings of
-`codecov.yml` and `.codecov.yml`; a fresh repository receives `codecov.yml` at
-the root. The file remains repository-owned. Anvil preserves unrelated comment,
-display, ignore, flag, and upload settings while enforcing
-`codecov.notify.manual_trigger: true`, `coverage.status.project: false`, and
-`coverage.status.patch: false`. Multiple files, unsupported YAML structures on
-the edited paths, and invalid YAML are refused without changing them.
+With the GitHub backend, Anvil generates `codecov.yml` as a standard owned
+file tracked in `.anvil/manifest.toml`. The generated policy enables
+`codecov.notify.manual_trigger: true` and disables `coverage.status.project`
+and `coverage.status.patch`. Customizing `codecov.yml` transfers ownership to
+the repository under the [owned-file update contract](./updates.md): repository
+edits are preserved, and future template changes produce `codecov.yml.anvil-proposed`.
 
 The coverage matrices continue to make one upload per supported native
 platform. After all `pr-test` (or `scheduled-test`) matrix legs finish —
@@ -200,12 +198,6 @@ hardcoding an upload count in `codecov.yml`. `Required Anvil checks` and
 `Publish scheduled failure` do not depend on `Publish Codecov`. Upload and
 notification errors remain non-blocking; the local coverage gate still
 determines the verdict.
-
-Anvil enables this policy only while every active PR and scheduled
-implementation workflow in the catalog matches the built-in template and is
-already in sync or writable in the same run. Repository customizations are
-preserved; an incompatible customized workflow can manage its Codecov policy
-independently.
 
 ### Gamma reports and code scanning
 

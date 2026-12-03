@@ -14,14 +14,12 @@ use ohno::{AppError, IntoAppError as _, app_err, bail};
 use tracing::info;
 
 use crate::anvil::artifacts;
-use crate::anvil::artifacts::github::{PR_IMPL_WORKFLOW, PR_IMPL_WORKFLOW_PATH, SCHEDULED_IMPL_WORKFLOW, SCHEDULED_IMPL_WORKFLOW_PATH};
 use crate::anvil::artifacts::region::DELTA_REGION_ID;
 use crate::backend::{self, Backend};
 use crate::catalog::Catalog;
 use crate::catalog::artifact::{Artifact, ComposedHost, HostSelector, RegionSpec};
 use crate::checksum::{checksum_str, normalize_line_endings};
 use crate::cli::Cli;
-use crate::codecov::{default_policy as default_codecov_policy, update as update_codecov_policy};
 use crate::decision::{Decision, RemovalDecision, decide_removal};
 use crate::emit::managed_region::plan_managed_region_with_scanner;
 use crate::emit::{ManagedRegionRequest, RefusalRemedy, plan_owned_file, toml_introduction_refusal};
@@ -408,171 +406,8 @@ fn build_plan_with_hosts(
     validate_array_plan(repo_root, &plan, hosts, &array_hosts, &mut original_hosts)?;
     validate_projected_json_placements(repo_root, manifest, &plan, hosts)?;
     plan_dependabot_exclusions(repo_root, backends, catalog, &mut plan, hosts)?;
-    // #[gamma::skip(try.propagate_to_unwrap, reason = "Codecov policy I/O errors follow the same propagated-failure contract as Dependabot patch planning.", tag = "equivalent")]
-    plan_codecov_policy(repo_root, backends, catalog, &mut plan, hosts)?;
 
     Ok(plan)
-}
-
-/// Plans the repository-owned Codecov patch when the coverage workflows are compatible.
-///
-/// Enabling `codecov.notify.manual_trigger` requires every active upload
-/// workflow to publish notifications, so policy changes are safe only when
-/// those workflows match the built-in templates and are in sync or writable.
-fn plan_codecov_policy(
-    repo_root: &Path,
-    backends: &[Backend],
-    catalog: &Catalog,
-    plan: &mut Plan,
-    hosts: &mut HostTextCache,
-) -> Result<(), AppError> {
-    // #[gamma::skip(cond.always_false, reason = "Without the GitHub backend, no gated GitHub workflow is available and the function still exits below.", tag = "equivalent")]
-    if !backends.contains(&Backend::GitHub) {
-        return Ok(());
-    }
-
-    // #[gamma::skip(collection.reverse_array, reason = "All candidate spellings are checked before ambiguity is decided; their search order does not alter the selected result.", tag = "equivalent")]
-    let candidates = [
-        "codecov.yml",
-        ".codecov.yml",
-        "dev/codecov.yml",
-        "dev/.codecov.yml",
-        ".github/codecov.yml",
-        ".github/.codecov.yml",
-    ];
-    if candidates
-        .iter()
-        .any(|candidate| catalog_manages_path(catalog, backends, candidate))
-    {
-        return Ok(());
-    }
-    if !codecov_workflows_compatible(backends, catalog, plan) {
-        return Ok(());
-    }
-
-    let mut configurations = Vec::new();
-    let mut retired_files = BTreeSet::new();
-    let mut refused_region_hosts = BTreeSet::new();
-    for item in plan.items() {
-        match (&item.target, item.decision) {
-            (Target::File { path }, Decision::Remove) => {
-                retired_files.insert(path.as_str());
-            }
-            (Target::Region { host, .. }, Decision::LeaveAlone) => {
-                // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution follows the same fallible repository-I/O contract already covered by the marker and manifest retirement tests.", tag = "equivalent")]
-                refused_region_hosts.insert(hosts.resolve_path(repo_root, host)?);
-            }
-            _ => {}
-        }
-    }
-    let mut refused_configuration = false;
-    for path in candidates {
-        if retired_files.iter().any(|retired| retired.eq_ignore_ascii_case(path)) {
-            // #[gamma::skip(loop.continue_to_break, reason = "Stopping after a retired candidate still reaches the same fresh-policy fallback; no remaining candidate can change the outcome.", tag = "equivalent")]
-            continue;
-        }
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "Candidate inspection propagates repository I/O failures as refusals; panic is not a supported outcome.", tag = "equivalent")]
-        if hosts.candidate_has_file_parent(repo_root, path)? {
-            continue;
-        }
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
-        let path = hosts.resolve_path(repo_root, path)?;
-        if refused_region_hosts.contains(&path) {
-            refused_configuration = true;
-            // #[gamma::skip(loop.continue_to_break, loop.delete_continue, reason = "Any refused host aborts Codecov patching after the candidate scan, so ending the scan or reading the refused host cannot change the plan.", tag = "equivalent")]
-            continue;
-        }
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "Path resolution and host reads preserve their established fallible I/O contract independently of this policy.", tag = "equivalent")]
-        if let Some(text) = hosts.get_or_read(repo_root, &path)? {
-            configurations.push((path, text));
-        }
-    }
-    if refused_configuration {
-        return Ok(());
-    }
-    if configurations.len() > 1 {
-        plan.refusal(
-            "Refused to configure Codecov: multiple repository Codecov YAML files exist. \
-             Keep one configuration file and rerun cargo anvil; all files were left unchanged.",
-        );
-        return Ok(());
-    }
-
-    if let Some((path, text)) = configurations.pop() {
-        match update_codecov_policy(&text) {
-            Ok(Some(updated)) => {
-                plan.push(PlanItem::patch_file(path, updated));
-            }
-            Ok(None) => {}
-            Err(error) => plan.refusal(format!(
-                "Refused to configure Codecov in {path}: {error}. \
-                 Repair or simplify the affected YAML structure and rerun cargo anvil. The file was left unchanged."
-            )),
-        }
-    } else {
-        let policy = default_codecov_policy();
-        plan.push(PlanItem::patch_file("codecov.yml", policy));
-    }
-    Ok(())
-}
-
-/// Verifies that every active coverage workflow in the catalog matches the
-/// built-in publisher body and is writable or already in sync.
-fn codecov_workflows_compatible(backends: &[Backend], catalog: &Catalog, plan: &mut Plan) -> bool {
-    // Manual notification triggering is repository-wide, so every active
-    // coverage workflow in the catalog must match the built-in publisher body
-    // and be writable or already in sync.
-    // #[gamma::skip(collection.reverse_array, reason = "Every active coverage workflow must pass before enabling manual notifications; inspection order does not change whether Codecov is patched.", tag = "equivalent")]
-    let workflows = [
-        (PR_IMPL_WORKFLOW_PATH, PR_IMPL_WORKFLOW),
-        (SCHEDULED_IMPL_WORKFLOW_PATH, SCHEDULED_IMPL_WORKFLOW),
-    ];
-    let mut managed_workflow = false;
-    for (workflow_path, expected_body) in workflows {
-        // #[gamma::skip(logical.and_remove_right, reason = "A workflow artifact outside the selected backend cannot be emitted or reconciled by this update.", tag = "equivalent")]
-        let Some(workflow) = catalog.artifacts().iter().find_map(|artifact| match artifact {
-            Artifact::OwnedFile(spec) if spec.path == workflow_path && spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec),
-            _ => None,
-        }) else {
-            continue;
-        };
-        managed_workflow = true;
-        if workflow.body != expected_body {
-            plan.refusal(format!(
-                "Refused to configure Codecov because {workflow_path} uses a custom catalog body. \
-                 Restore the built-in workflow or manage Codecov configuration in the downstream catalog."
-            ));
-            return false;
-        }
-        let compatible = plan.items().iter().any(|item| {
-            matches!(&item.target, Target::File { path } if path.eq_ignore_ascii_case(workflow_path))
-                && matches!(item.decision, Decision::Write | Decision::InSync)
-        });
-        if !compatible {
-            plan.refusal(format!(
-                "Refused to configure Codecov because {workflow_path} retains repository customizations. \
-                 Reconcile its cargo-anvil proposal and rerun cargo anvil so manual Codecov notifications stay coordinated."
-            ));
-            return false;
-        }
-    }
-    managed_workflow
-}
-
-fn catalog_manages_path(catalog: &Catalog, backends: &[Backend], path: &str) -> bool {
-    catalog.artifacts().iter().any(|artifact| match artifact {
-        Artifact::OwnedFile(spec) => {
-            // #[gamma::skip(logical.and_remove_right, reason = "Artifacts outside the selected backend cannot own a file in this update.", tag = "equivalent")]
-            spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate))
-        }
-        Artifact::OwnedFileSection(spec) => {
-            // #[gamma::skip(logical.and_remove_right, reason = "Sections outside the selected backend cannot own a file in this update.", tag = "equivalent")]
-            spec.path.eq_ignore_ascii_case(path) && spec.gate.is_none_or(|gate| backends.contains(&gate))
-        }
-        Artifact::Region(spec) => {
-            matches!(&spec.host, HostSelector::Path(host) if host.eq_ignore_ascii_case(path))
-        }
-    })
 }
 
 fn plan_dependabot_exclusions(
@@ -1251,37 +1086,6 @@ impl HostTextCache<'_> {
             .get(host)
             .expect("the host was read and cached by marker repair before reuse")
             .clone()
-    }
-
-    /// Whether an optional candidate is nested below a regular file.
-    fn candidate_has_file_parent(&self, repo_root: &Path, path: &str) -> Result<bool, AppError> {
-        if let Some(io) = self.io {
-            return Self::candidate_has_file_parent_with_io(io, repo_root, path);
-        }
-
-        let io = crate::io::RepositoryIo { root: repo_root };
-        Self::candidate_has_file_parent_with_io(&io, &PathBuf::new(), path)
-    }
-
-    /// Applies candidate-parent inspection through the selected repository I/O.
-    fn candidate_has_file_parent_with_io(io: &dyn crate::UpdateIo, repo_root: &Path, path: &str) -> Result<bool, AppError> {
-        let Some(parent) = Path::new(path).parent() else {
-            // #[gamma::skip(literal.bool_flip, reason = "Candidate discovery interprets an absent parent as not nested below a file; the caller then handles the root candidate normally.", tag = "equivalent")]
-            return Ok(false);
-        };
-        // #[gamma::skip(cond.always_false, reason = "Root-level candidates have an empty parent; treating it as a real directory is still a no-file-parent result.", tag = "equivalent")]
-        if parent.as_os_str().is_empty() {
-            return Ok(false);
-        }
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository path resolution has a separate failure contract; candidate inspection only propagates those faults.", tag = "equivalent")]
-        let parent = crate::io::resolve_with_io(io, repo_root, parent.to_string_lossy().as_ref())?;
-        let parent = Path::new(&parent);
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
-        if io.read_directory(&repo_root.join(parent))?.is_some() {
-            return Ok(false);
-        }
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "Repository I/O failures remain refusal errors; this helper does not define recovery behavior.", tag = "equivalent")]
-        Ok(io.read_file(&repo_root.join(parent))?.is_some())
     }
 }
 
@@ -2598,65 +2402,6 @@ mod tests {
     use crate::anvil::artifacts::region;
     use crate::manifest::RegionKey;
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
-
-    /// Supplies repository shapes for candidate-parent unit tests without host I/O.
-    #[derive(Default)]
-    struct CandidateParentIo;
-
-    impl crate::UpdateIo for CandidateParentIo {
-        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
-            if path == Path::new("parent-file") {
-                Ok(Some(String::new()))
-            } else {
-                Ok(None)
-            }
-        }
-
-        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
-            if path == Path::new("inspection-error") {
-                return Err(ohno::app_err!("injected candidate-parent inspection failure"));
-            }
-            if path.as_os_str().is_empty() {
-                return Ok(Some(vec![
-                    crate::RepositoryEntry::new("parent-file", false),
-                    crate::RepositoryEntry::new("parent-directory", true),
-                    crate::RepositoryEntry::new("inspection-error", true),
-                ]));
-            }
-            if path == Path::new("parent-directory") {
-                Ok(Some(Vec::new()))
-            } else {
-                Ok(None)
-            }
-        }
-
-        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
-            unreachable!("candidate-parent inspection never writes files")
-        }
-
-        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
-            unreachable!("candidate-parent inspection never removes files")
-        }
-    }
-
-    #[test]
-    fn candidate_parent_detection_uses_in_memory_repository_shape() {
-        let io = CandidateParentIo;
-        let hosts = HostTextCache {
-            io: Some(&io),
-            ..HostTextCache::default()
-        };
-        let root = Path::new("");
-
-        assert!(!hosts.candidate_has_file_parent(root, "").unwrap());
-        assert!(!hosts.candidate_has_file_parent(root, "codecov.yml").unwrap());
-        assert!(hosts.candidate_has_file_parent(root, "parent-file/codecov.yml").unwrap());
-        assert!(!hosts.candidate_has_file_parent(root, "parent-directory/codecov.yml").unwrap());
-        assert!(!hosts.candidate_has_file_parent(root, "missing/codecov.yml").unwrap());
-
-        let error = hosts.candidate_has_file_parent(root, "inspection-error/codecov.yml").unwrap_err();
-        assert!(error.to_string().contains("injected candidate-parent inspection failure"));
-    }
 
     #[test]
     fn array_preflight_returns_unpaired_json_marker_errors() {

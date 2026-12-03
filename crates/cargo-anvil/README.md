@@ -98,20 +98,14 @@ can retain generated-action update PRs by putting the exact comment
 `# anvil: keep-generated-action-updates` in the configuration’s leading
 comment block. Existing exclusions are never removed.
 
-The GitHub backend also creates a root `codecov.yml` on first adoption or
-updates an existing repository-owned Codecov configuration in a supported
-location. Anvil retains per-platform coverage uploads, enables manual
-Codecov notification triggering (`codecov.notify.manual_trigger: true`),
-and adds a non-blocking `Publish Codecov` job that calls
-`send-notifications` after all test legs finish. It disables
-`codecov/project` (overall coverage) and `codecov/patch` (changed-line
-coverage), while Anvil’s coverage gate continues to determine the verdict.
-Existing unrelated Codecov settings remain repository-owned.
-
-Policy generation requires every active PR and scheduled implementation
-workflow in the catalog to match the built-in template and be writable or
-already in sync. Repositories with incompatible workflow changes can manage
-their Codecov policy independently.
+The GitHub backend also generates `codecov.yml` as a managed owned file.
+Anvil retains per-platform coverage uploads, enables manual Codecov
+notification triggering (`codecov.notify.manual_trigger: true`), and adds a
+non-blocking `Publish Codecov` job that calls `send-notifications` after all
+test legs finish. It disables `codecov/project` (overall coverage) and
+`codecov/patch` (changed-line coverage), while Anvil’s coverage gate
+continues to determine the verdict. Customizing `codecov.yml` transfers
+ownership to the repository under the standard owned-file contract.
 
 ### Running checks
 
@@ -488,7 +482,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbki-z0Rz3Mg8bvLi5tcLgb_MbJSQS_dIcZCcb_loKe9Voch1hZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbZ_4FDZkfACgbReh0_bt7tMMbETSZtBAx5VYbhis-51uworxhZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/

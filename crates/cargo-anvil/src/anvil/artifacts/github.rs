@@ -25,22 +25,19 @@ const REPORT_STATUS_ACTION: &str = include_str!("../../../templates/github/repor
 const IMPACT_ACTION: &str = include_str!("../../../templates/github/impact-action.yml");
 
 /// Embedded body of the PR reusable workflow.
-pub(crate) const PR_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/pr-impl-workflow.yml");
-
-/// Repository path of the PR implementation workflow.
-pub(crate) const PR_IMPL_WORKFLOW_PATH: &str = ".github/workflows/anvil-pr-impl.yml";
+const PR_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/pr-impl-workflow.yml");
 
 /// Embedded body of the scheduled reusable workflow.
-pub(crate) const SCHEDULED_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-impl-workflow.yml");
-
-/// Repository path of the scheduled implementation workflow.
-pub(crate) const SCHEDULED_IMPL_WORKFLOW_PATH: &str = ".github/workflows/anvil-scheduled-impl.yml";
+const SCHEDULED_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-impl-workflow.yml");
 
 /// Embedded body of the PR root workflow.
 const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-workflow.yml");
 
 /// Embedded body of the scheduled root workflow.
 const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-root-workflow.yml");
+
+/// Embedded body of the Codecov policy configuration.
+const CODECOV_CONFIG: &str = include_str!("../../../templates/github/codecov.yml");
 
 /// Review guidance consumed by GitHub Copilot code review as an agent skill.
 const CODE_REVIEW_SKILL: &str = include_str!("../../../templates/github/code-review-skill.md");
@@ -93,13 +90,17 @@ pub fn impact_action() -> Artifact {
 /// `.github/workflows/anvil-pr-impl.yml` — the PR reusable workflow.
 #[must_use]
 pub fn pr_impl_workflow() -> Artifact {
-    Artifact::backend_file(Backend::GitHub, PR_IMPL_WORKFLOW_PATH, PR_IMPL_WORKFLOW)
+    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-pr-impl.yml", PR_IMPL_WORKFLOW)
 }
 
 /// `.github/workflows/anvil-scheduled-impl.yml` — the scheduled reusable workflow.
 #[must_use]
 pub fn scheduled_impl_workflow() -> Artifact {
-    Artifact::backend_file(Backend::GitHub, SCHEDULED_IMPL_WORKFLOW_PATH, SCHEDULED_IMPL_WORKFLOW)
+    Artifact::backend_file(
+        Backend::GitHub,
+        ".github/workflows/anvil-scheduled-impl.yml",
+        SCHEDULED_IMPL_WORKFLOW,
+    )
 }
 
 /// `.github/workflows/anvil-pr.yml` — the PR root workflow.
@@ -112,6 +113,12 @@ pub fn pr_root_workflow() -> Artifact {
 #[must_use]
 pub fn scheduled_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-scheduled.yml", SCHEDULED_ROOT_WORKFLOW)
+}
+
+/// `codecov.yml` — informative-only Codecov configuration with manual notifications.
+#[must_use]
+pub fn codecov_config() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, "codecov.yml", CODECOV_CONFIG)
 }
 
 /// `.github/skills/code-review/SKILL.md` — review guidance for PR reviewers.
@@ -139,6 +146,7 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_impl_workflow(),
         pr_root_workflow(),
         scheduled_root_workflow(),
+        codecov_config(),
         code_review_skill(),
         test_review_rules(),
     ]
@@ -180,6 +188,7 @@ mod tests {
                 ".github/workflows/anvil-scheduled-impl.yml",
                 ".github/workflows/anvil-pr.yml",
                 ".github/workflows/anvil-scheduled.yml",
+                "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
                 ".github/skills/code-review/test-review.md",
             ]
