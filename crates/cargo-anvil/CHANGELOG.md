@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-03
+
+- ⚠️ Breaking
+
+  - cargo-anvil: move runtime analysis checks to scheduled builds
+
+- 🐛 Bug Fixes
+
+  - repair cargo-anvil checks and cargo-unused-deps catalog detection ([#402](https://github.com/microsoft/ox-tools/pull/402))
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.30.0 and regenerate Anvil artifacts
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+
+- 🧩 Miscellaneous
+
+  - Merge branch 'main' into u/sasaares/laughing-enigma
+
 ## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
