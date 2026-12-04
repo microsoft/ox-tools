@@ -2385,7 +2385,7 @@ fn prepare_git_metadata_with(
     let preparation = (|| {
         let mut clone = clean_git_command();
         clone
-            .args(["clone", "--mirror", "--local", "--quiet", "--origin", "origin"])
+            .args(["clone", "--mirror", "--local", "--template=", "--quiet", "--origin", "origin"])
             .arg(source.as_str())
             .arg(staged_repository.as_str());
         operations.run_git(&mut clone, "create a private mirror", source)?;
@@ -8498,7 +8498,7 @@ pub(super) mod tests {
             ),
         )
         .unwrap();
-        let template = home.join("empty-template");
+        let template = home.join("template");
         fs::create_dir(&template).unwrap();
         git_output(
             &source,
@@ -8512,31 +8512,44 @@ pub(super) mod tests {
         );
         fs::write(source.join(".git/info/attributes"), "version-input text\n").unwrap();
         fs::write(source.join("version-input"), "initial version input\r\n").unwrap();
-        let short_head = String::from_utf8(git_output(&source, &["rev-parse", "--short", "HEAD"]).stdout).unwrap();
-        assert_eq!(short_head.trim(), &head[..20]);
-        assert!(
-            git_output(&source, &["diff", "--", "version-input"]).stdout.is_empty(),
-            "the conditional newline setting keeps the source input clean"
-        );
-        let expected = git_version_inputs(&source);
-        let source_state = git_source_state(&source);
         let config = Config {
             cache_dir: Some(home.join("c")),
             ..Config::default()
         };
-        let mut work = Workspace::prepare(&source, &target, &config, &mut crate::testing::Recorder::default()).unwrap();
-        assert_eq!(
-            (
-                String::from_utf8(git_output(&work.root, &["rev-parse", "--short", "HEAD"]).stdout).unwrap(),
-                String::from_utf8(git_output(&work.root, &["diff", "--", "version-input"]).stdout).unwrap()
-            ),
-            (short_head, String::new()),
-            "source-conditional version and dirtiness inputs survive relocation"
-        );
-        assert_git_version_build(&work, &expected);
-        assert_eq!(git_source_state(&source), source_state);
-        assert_scratch_git_writes_are_private(&work, &source, &head);
-        work.teardown().unwrap();
+        for populated in [false, true] {
+            if populated {
+                fs::remove_file(source.join(".git/info/attributes")).unwrap();
+                fs::create_dir(template.join("info")).unwrap();
+                fs::write(template.join("info/attributes"), "version-input -text\n").unwrap();
+                fs::write(template.join("info/exclude"), "scratch-only\n").unwrap();
+            }
+            let short_head = String::from_utf8(git_output(&source, &["rev-parse", "--short", "HEAD"]).stdout).unwrap();
+            assert_eq!(short_head.trim(), &head[..20]);
+            assert!(
+                git_output(&source, &["diff", "--", "version-input"]).stdout.is_empty(),
+                "the conditional newline setting keeps the source input clean"
+            );
+            let expected = git_version_inputs(&source);
+            let source_state = git_source_state(&source);
+            let mut work = Workspace::prepare(&source, &target, &config, &mut crate::testing::Recorder::default()).unwrap();
+            assert_eq!(
+                git_output(&work.root, &["check-attr", "text", "--", "version-input"]).stdout,
+                git_output(&source, &["check-attr", "text", "--", "version-input"]).stdout,
+                "initialization templates must not introduce attributes absent from source"
+            );
+            assert_eq!(
+                (
+                    String::from_utf8(git_output(&work.root, &["rev-parse", "--short", "HEAD"]).stdout).unwrap(),
+                    String::from_utf8(git_output(&work.root, &["diff", "--", "version-input"]).stdout).unwrap()
+                ),
+                (short_head, String::new()),
+                "source-conditional version and dirtiness inputs survive relocation"
+            );
+            assert_git_version_build(&work, &expected);
+            assert_eq!(git_source_state(&source), source_state);
+            assert_scratch_git_writes_are_private(&work, &source, &head);
+            work.teardown().unwrap();
+        }
     }
 
     #[test]

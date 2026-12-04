@@ -61,8 +61,9 @@ The boundary comprises:
 - A forced Cargo `[env].GIT_INDEX_FILE` is refused before a build. Removing that
   override lets an owned build script read the selected version and successfully
   stage scratch bytes and update a scratch ref without changing source metadata.
-  The conditional-global fixture also uses an empty Git template directory,
-  proving that optional info files do not depend on template-created directories.
+  The conditional-global fixture covers empty and populated Git templates.
+  Source info files work without template-created directories, while template-only
+  attributes and exclusions cannot change version inputs or prevent scratch writes.
   Native non-Git link publication and Git helper diagnostics require `system-tests`.
 - The in-process Git metadata policy tests inject selected-worktree discovery,
   Git command results, filesystem checks, and private-file publication failures;

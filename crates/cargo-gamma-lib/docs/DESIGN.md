@@ -171,7 +171,9 @@ the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]
 tables, including included files, ancestor and Cargo-home configuration: Cargo would otherwise
 restore them after launch-environment cleanup. Remove the named entry before
 running again. Optional Git inputs create their private destination directories
-without relying on the user's Git initialization template. Remote
+without relying on the user's Git initialization template. Mirror initialization
+does not copy templates, so it cannot introduce attributes or exclusions absent
+from the source. Remote
 promisor flags use Git's effective boolean conversion; false values and overridden
 earlier values do not require external storage. Other supported VCS markers
 retain their existing visibility and link behavior.
