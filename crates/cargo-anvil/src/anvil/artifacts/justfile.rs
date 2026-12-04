@@ -124,6 +124,7 @@ macro_rules! group_functions {
                 (pr_runtime_analysis, "pr-runtime-analysis"),
                 (pr_fuzzing, "pr-fuzzing"),
                 (pr_mutants, "pr-mutants"),
+                (pr_release, "pr-release"),
                 (scheduled_test, "scheduled-test"),
                 (scheduled_advisories, "scheduled-advisories"),
                 (scheduled_runtime_analysis, "scheduled-runtime-analysis"),
@@ -213,6 +214,8 @@ const CHECK_FILES: &[(&str, &str)] = split_recipe_files!(
         "mutants-full",
         "pr-title",
         "readme-check",
+        "release-candidates",
+        "release-dependencies",
         "spellcheck",
         "udeps",
         "unused-deps",
@@ -276,6 +279,7 @@ paired_recipe_files!(
         "pr-runtime-analysis",
         "pr-fuzzing",
         "pr-mutants",
+        "pr-release",
         "scheduled-test",
         "scheduled-advisories",
         "scheduled-runtime-analysis",
@@ -377,6 +381,13 @@ pub mod checks {
     use super::{Artifact, check_artifact};
 
     check_functions!(check_artifact);
+    artifact_functions!(
+        check_artifact,
+        [
+            (release_candidates, "release-candidates"),
+            (release_dependencies, "release-dependencies")
+        ]
+    );
 
     /// The public impact-computation section.
     #[must_use]
@@ -555,6 +566,20 @@ pub(crate) fn group_files() -> Vec<Artifact> {
 mod tests {
     use super::*;
     use crate::Catalog;
+
+    #[test]
+    fn release_dependency_validation_uses_installed_ark() {
+        assert!(
+            checks::release_dependencies()
+                .body()
+                .contains("$report | cargo ark release-dependencies @tempArgs")
+        );
+        assert!(
+            setup::groups::pr_release()
+                .body()
+                .contains("(anvil-tool-cargo-ark-install installer)")
+        );
+    }
 
     #[test]
     fn source_templates_are_independently_addressable_catalog_sections() {

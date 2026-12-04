@@ -65,6 +65,7 @@ const GROUPS: &[&str] = &[
     "pr-runtime-analysis",
     "pr-fuzzing",
     "pr-mutants",
+    "pr-release",
     "scheduled-test",
     "scheduled-advisories",
     "scheduled-runtime-analysis",
@@ -237,6 +238,7 @@ pub(crate) const GROUP_STEPS: &[(&str, &str)] = &[
     ("pr-runtime-analysis", ".anvil/ado/steps/pr-runtime-analysis.yml"),
     ("pr-fuzzing", ".anvil/ado/steps/pr-fuzzing.yml"),
     ("pr-mutants", ".anvil/ado/steps/pr-mutants.yml"),
+    ("pr-release", ".anvil/ado/steps/pr-release.yml"),
     ("scheduled-test", ".anvil/ado/steps/scheduled-test.yml"),
     ("scheduled-advisories", ".anvil/ado/steps/scheduled-advisories.yml"),
     ("scheduled-runtime-analysis", ".anvil/ado/steps/scheduled-runtime-analysis.yml"),
@@ -371,6 +373,14 @@ mod tests {
         for needle in ["PR_TITLE", "Invoke-RestMethod", "SYSTEM_ACCESSTOKEN", "System.AccessToken"] {
             assert!(!body.contains(needle), "pr-msrv must not contain '{needle}'");
         }
+    }
+
+    #[test]
+    fn release_group_step_runs_without_an_impact_cache() {
+        let body = render_group_step("pr-release");
+        assert!(body.contains("group: pr-release"));
+        assert!(body.contains("just anvil-pr-release"));
+        assert!(body.contains(r#"ANVIL_IMPACT: "off""#));
     }
 
     #[test]

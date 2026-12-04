@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-04
+
+- ⚠️ Breaking
+
+  - cargo-anvil: release 0.30.0
+
+- ✨ Features
+
+  - anvil: observe release checks in pull requests
+  - anvil: validate shipped release candidate tests
+  - cargo-anvil: add standalone release-candidate discovery
+
+- 🐛 Bug Fixes
+
+  - anvil: use the default working directory for release checks
+  - anvil: remove unused flate2 dependency
+
+- ♻️ Code Refactoring
+
+  - anvil: delegate release dependency validation to Ark
+
+- 🧩 Miscellaneous
+
+  - Merge main and regenerate the Anvil 0.30.0 catalog
+  - Merge main and address Anvil release recipe review
+
 ## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
