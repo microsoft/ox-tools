@@ -790,6 +790,10 @@ impl Defaults {
         self.sources.is_enum(source, inline, path)
     }
 
+    pub(crate) fn source_enum_constructor(&self, source: &str, inline: &[String], owner: &[String], variant: &str) -> bool {
+        self.sources.enum_constructor(source, inline, owner, variant)
+    }
+
     pub(crate) fn source_defines(&self, source: &str, inline: &[String], path: &[String]) -> bool {
         self.sources.defines(source, inline, path)
     }

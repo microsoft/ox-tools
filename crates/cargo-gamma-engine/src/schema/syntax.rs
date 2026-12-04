@@ -4,10 +4,13 @@
 //! Syntax facts shared by every node in one schema render.
 
 use core::ops::Range;
+use std::borrow::Cow;
 
-use syn::Expr;
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
+use syn::{Expr, Ident, Meta, Token};
 
+use super::AssignedMutant;
 use crate::parse::Extent as _;
 use crate::{HashMap, HashSet};
 
@@ -18,6 +21,7 @@ pub(super) struct Syntax<'src> {
     leading: HashSet<Range<usize>>,
     contexts: HashMap<Range<usize>, usize>,
     returns: Vec<Vec<Range<usize>>>,
+    forced_inlining: Vec<(Range<usize>, Range<usize>)>,
     scope: usize,
 }
 
@@ -35,6 +39,47 @@ impl<'src> Syntax<'src> {
             syntax.visit_expr(&expression);
         }
         syntax
+    }
+
+    pub(super) fn without_forced_inlining(&self, sites: &[&AssignedMutant<'_>]) -> Cow<'src, str> {
+        let mut text = Cow::Borrowed(self.text);
+        for (body, argument) in &self.forced_inlining {
+            let start = sites.partition_point(|site| site.span.start < body.start);
+            // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "instrument_with_guards filters sites through spliceable, which requires start < end. A site starting at body.end also ends after it and fails the following containment check, so < and <= select identical rewrites.")]
+            if sites[start..]
+                .iter()
+                .take_while(|site| site.span.start < body.end)
+                .any(|site| site.span.end <= body.end)
+            {
+                // Equal byte lengths preserve every original mutation and syntax offset.
+                text.to_mut().replace_range(argument.clone(), "never ");
+            }
+        }
+        text
+    }
+
+    fn record_inlining(&mut self, attributes: &[syn::Attribute], body: Range<usize>) {
+        for attribute in attributes {
+            self.record_inline_meta(&attribute.meta, &body);
+        }
+    }
+
+    fn record_inline_meta(&mut self, meta: &Meta, body: &Range<usize>) {
+        let Meta::List(list) = meta else { return };
+        if list.path.is_ident("inline") {
+            if let Ok(argument) = list.parse_args::<Ident>()
+                && argument == "always"
+            {
+                self.forced_inlining.push((body.clone(), argument.span().byte_range()));
+            }
+        } else if list.path.is_ident("cfg_attr")
+            && let Ok(arguments) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        {
+            // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "Valid cfg_attr predicates cannot be inline(always) or cfg_attr(...); revisiting the predicate cannot record an inlining hint.")]
+            for argument in arguments.iter().skip(1) {
+                self.record_inline_meta(argument, body);
+            }
+        }
     }
 
     fn canonical(text: &str, span: &Range<usize>) -> Range<usize> {
@@ -130,6 +175,7 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
     }
 
     fn visit_expr_closure(&mut self, i: &'ast syn::ExprClosure) {
+        self.record_inlining(&i.attrs, i.body.extent().byte_range());
         self.nested(|syntax| visit::visit_expr_closure(syntax, i));
     }
 
@@ -138,14 +184,19 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
     }
 
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+        self.record_inlining(&i.attrs, i.block.brace_token.span.join().byte_range());
         self.nested(|syntax| visit::visit_item_fn(syntax, i));
     }
 
     fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
+        self.record_inlining(&i.attrs, i.block.brace_token.span.join().byte_range());
         self.nested(|syntax| visit::visit_impl_item_fn(syntax, i));
     }
 
     fn visit_trait_item_fn(&mut self, i: &'ast syn::TraitItemFn) {
+        if let Some(body) = &i.default {
+            self.record_inlining(&i.attrs, body.brace_token.span.join().byte_range());
+        }
         self.nested(|syntax| visit::visit_trait_item_fn(syntax, i));
     }
 }
@@ -154,6 +205,23 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_hint_selection_respects_both_body_boundaries() {
+        let text = "#[inline(always)] fn first() -> u8 { 11 }\nfn second() -> u8 { 22 }";
+        let body = text.find('{').unwrap()..text.find('}').unwrap() + 1;
+        let rewritten = "#[inline(never )] fn first() -> u8 { 11 }\nfn second() -> u8 { 22 }";
+        for (span, expected) in [
+            (body.clone(), rewritten),
+            (body.start + 1..body.end, rewritten),
+            (0..body.end, text),
+            (body.start + 1..text.find("22").unwrap() + 2, text),
+            (body.end..body.end + 1, text),
+        ] {
+            let site = AssignedMutant::from_parts(crate::schema::Ordinal::new(1), &span, "0", crate::ops::collect::Shape::Expr);
+            assert_eq!(Syntax::of(text).without_forced_inlining(&[&site]), expected, "{span:?}");
+        }
+    }
 
     #[test]
     fn canonical_spans_preserve_doc_comments_but_skip_ordinary_trivia() {
