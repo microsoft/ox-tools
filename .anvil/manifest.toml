@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.29.13"
-catalog_checksum = "sha256:d0ef37f7d66a0ca579e8eca6ebe95e3adcae21bf0aa951438a189e86eca52e26"
+tool_version = "0.30.0"
+catalog_checksum = "sha256:604a70e198a8974438e7bae1e27d3be43174ddec41968f56b6626a9d4d150219"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -69,7 +69,7 @@ checksum = "sha256:0a5175097db63c01ef0933a3b48fa55c485a7f92de504037b2f2a93e6376e
 
 [[file]]
 path = ".github/workflows/anvil-pr-impl.yml"
-checksum = "sha256:970dc323271d2b9334c046b0b031b2fbff5815fb20d040968280fcb486ca3b80"
+checksum = "sha256:afe3eb774eb94033cc3bc682bece417dc5084bc973b0041074978c208fdba093"
 
 [[file]]
 path = ".github/workflows/anvil-pr.yml"
@@ -77,11 +77,15 @@ checksum = "sha256:db16171eb0e10240221083d7d89e2f2f1f16b667ce6ae96f00f6a02bf6316
 
 [[file]]
 path = ".github/workflows/anvil-scheduled-impl.yml"
-checksum = "sha256:60dafee85245997334f961359806d519fbf2a06cddb987c8c88323b473344b60"
+checksum = "sha256:15abc5e95f956119488757781cbbd61c5cbd4ed872d8fd32fe22658b42be76c4"
 
 [[file]]
 path = ".github/workflows/anvil-scheduled.yml"
 checksum = "sha256:ae85e1c19d0d791dc06dbdc4f8a689997dfc5760c27b90e617101c33428a841e"
+
+[[file]]
+path = "codecov.yml"
+checksum = "sha256:050015c436af89215d1a6d797cb1a238f1a759aee8cfb97f217ac37cdeff2faf"
 
 [[region]]
 host = ".anvil/container/Dockerfile"

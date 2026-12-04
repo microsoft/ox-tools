@@ -194,6 +194,23 @@ default roots. Configure it for repositories requiring authenticated uploads.
 The generated workflow does not enable Codecov OIDC authentication. Codecov
 upload errors are non-blocking; the local coverage gate determines the verdict.
 
+With the GitHub backend, Anvil generates `codecov.yml` as a standard owned
+file tracked in `.anvil/manifest.toml`. The generated policy enables
+`codecov.notify.manual_trigger: true` and disables `coverage.status.project`
+and `coverage.status.patch`. Customizing `codecov.yml` transfers ownership to
+the repository under the [owned-file update contract](./updates.md): repository
+edits are preserved, and future template changes produce `codecov.yml.anvil-proposed`.
+
+The coverage matrices continue to make one upload per supported native
+platform. After all `pr-test` (or `scheduled-test`) matrix legs finish —
+including partial test failures, but not after cancellation or skip — a
+non-blocking `Publish Codecov` job runs `codecov/codecov-action` with
+`run_command: send-notifications` to publish the combined report without
+hardcoding an upload count in `codecov.yml`. `Required Anvil checks` and
+`Publish scheduled failure` do not depend on `Publish Codecov`. Upload and
+notification errors remain non-blocking; the local coverage gate still
+determines the verdict.
+
 ### Gamma reports and code scanning
 
 After PR mutation or scheduled exhaustive checks, completed Gamma reports

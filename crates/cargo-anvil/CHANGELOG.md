@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-04
+
+- ✨ Features
+
+  - cargo-anvil: use Codecov manual notification trigger
+  - cargo-anvil: coordinate Codecov notifications
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: check catalog Codecov ownership before workflow guard
+  - cargo-anvil: require built-in PR and scheduled workflows for manual Codecov trigger
+  - cargo-anvil: simplify Codecov suffix preservation
+  - cargo-anvil: replace Codecov flow mappings safely
+  - cargo-anvil: resolve Codecov parent casing
+  - cargo-anvil: harden Codecov policy migration
+  - cargo-anvil: cover Codecov refusal paths
+  - cargo-anvil: reject incomplete Codecov predicates
+  - cargo-anvil: preserve Codecov migration invariants
+  - cargo-anvil: use spellcheck-safe Codecov docs
+  - cargo-anvil: finish Codecov review fixes
+  - cargo-anvil: harden Codecov policy migration
+
+- ✔️ Tasks
+
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: record refusal coverage fix
+  - cargo-anvil: record predicate fixes
+  - cargo-anvil: update 0.30.0 release notes
+  - cargo-anvil: release v0.30.0
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: manage codecov.yml as a standard owned file
+  - cargo-anvil: inline Codecov suffix boundary
+
 ## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
