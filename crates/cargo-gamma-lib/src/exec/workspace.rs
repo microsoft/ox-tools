@@ -3878,7 +3878,7 @@ mod testing_resume_tests {
     }
 
     #[test]
-    fn testing_resume_restores_launch_environment_arguments_and_idle_resource_admission() {
+    fn git_metadata_testing_resume_restores_launch_environment_arguments_and_idle_resource_admission() {
         let source = Utf8Path::new("source");
         let base = Utf8Path::new("cache");
         let default_scratch = Utf8Path::new("default-scratch");
@@ -3934,13 +3934,23 @@ mod testing_resume_tests {
         let mut command = Command::new("unused");
         restored.configure_test_environment(&mut command, &binary);
         assert_eq!(
-            command.get_envs().collect::<Vec<_>>(),
+            command
+                .get_envs()
+                .filter(|(name, _)| !name.to_string_lossy().starts_with("GIT_"))
+                .collect::<Vec<_>>(),
             [
                 (OsStr::new("BUILD_SCRIPT_VALUE"), Some(OsStr::new("captured"))),
                 #[cfg(target_os = "linux")]
                 (OsStr::new("CARGO_GAMMA_SCOPE_STARTED"), None),
             ]
         );
+        for name in GIT_STORAGE_ENV {
+            assert_eq!(
+                command.get_envs().find(|(key, _)| *key == name).map(|(_, value)| value),
+                Some(None),
+                "resumed test commands remove {name}"
+            );
+        }
         let _fresh = restored.acquire_resources(&binary, Only::One("one"));
     }
 
