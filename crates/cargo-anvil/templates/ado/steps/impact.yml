@@ -26,3 +26,8 @@ steps:
     displayName: anvil impact (cargo-delta)
     env:
       JUST_VERBOSE: "1"
+  - pwsh: |
+      $unsafeTouched = (Get-Content -LiteralPath 'target/anvil/impact/unsafe-rs-touched' -Raw).Trim()
+      Write-Host "##vso[task.setvariable variable=unsafe_touched;isOutput=true]$unsafeTouched"
+    name: impact_detect
+    displayName: anvil impact (publish unsafe-rs flag)

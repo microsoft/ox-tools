@@ -118,6 +118,19 @@ anvil_msrv_workspace_selection := if workspace_rust_version == "" { "--none" } e
 _anvil-impact-consume-file tier file=(anvil_impact_input_dir + "/" + tier + ".packages"):
     {{ if anvil_impact_mode != "consume" { "# no downloaded impact input required" } else if path_exists(file) == "true" { if read(file) == "" { "# empty impact selection: " + tier } else { "# downloaded impact selection: " + tier } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
 
+# Validate a downloaded boolean impact flag file without recomputing it.
+[private]
+_anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
+    {{ if anvil_impact_mode != "consume" { "# no downloaded impact flag required" } else if path_exists(file) == "true" { if trim(read(file)) == "true" { "# downloaded impact flag: " + name + "=true" } else if trim(read(file)) == "false" { "# downloaded impact flag: " + name + "=false" } else { error("anvil-impact: " + file + " must contain 'true' or 'false'") } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Best-effort heuristic: detect whether changed `.rs` files appear to contain
+# `unsafe` outside `//...` line comments, using a large diff context window in
+# one platform-agnostic `git diff` call. Scheduled runtime analysis remains the
+# full-workspace backstop.
+[private]
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --no-renames -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+    {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
+
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.
 [private]
 _anvil-scheduled: anvil-scheduled-validate-prereqs \
@@ -126,9 +139,14 @@ _anvil-scheduled: anvil-scheduled-validate-prereqs \
     anvil-scheduled-runtime-analysis \
     anvil-scheduled-exhaustive
 # Used by anvil-full to run pull-request and scheduled tiers in one unscoped child.
+# `anvil-pr-miri` is omitted because `_anvil-scheduled` already runs full-workspace Miri.
 [private]
 _anvil-full: anvil-full-validate-prereqs \
-    anvil-pr \
+    anvil-pr-fast \
+    anvil-pr-test \
+    anvil-pr-msrv \
+    anvil-pr-fuzzing \
+    anvil-pr-mutants \
     _anvil-scheduled
 
 anvil_bolero_targets_file := "target" / ("bolero-list-" + just_pid() + ".jsonl")
@@ -227,6 +245,13 @@ anvil_readme_template_arg := if anvil_readme_template == "" {
 _anvil-readme mode: anvil-readme-check-validate-prereqs
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --lib {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and target-kind:bin and not (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --bin {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
+
+# Run `anvil-miri` only when impact analysis detected non-comment `unsafe`
+# in changed Rust files (or when impact scoping is disabled).
+[private]
+[env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
+_anvil-pr-miri-run touched=(if anvil_impact_mode == "off" { "true" } else { trim(read(anvil_impact_input_dir + "/unsafe-rs-touched")) }) child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }):
+    {{ if touched == "true" { just_executable() + " --justfile " + quote(justfile()) + " --set anvil_impact_override " + child_mode + " anvil-miri" } else { "echo " + quote("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri") } }}
 
 # Used by anvil-scheduled-test to run its full-workspace check fan-out.
 [private]

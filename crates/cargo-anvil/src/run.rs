@@ -9532,6 +9532,7 @@ mod tests {
             ".anvil/ado/steps/pr-msrv.yml",
             ".anvil/ado/steps/pr-fuzzing.yml",
             ".anvil/ado/steps/pr-mutants.yml",
+            ".anvil/ado/steps/pr-miri.yml",
             ".anvil/ado/steps/scheduled-test.yml",
             ".anvil/ado/steps/scheduled-advisories.yml",
             ".anvil/ado/steps/scheduled-runtime-analysis.yml",

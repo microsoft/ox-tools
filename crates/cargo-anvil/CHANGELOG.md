@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-04
+
+- ✨ Features
+
+  - cargo-anvil: add conditional pr-miri check for unsafe Rust changes
+
 ## [0.30.0] - 2026-12-04
 
 - ⚠️ Breaking
