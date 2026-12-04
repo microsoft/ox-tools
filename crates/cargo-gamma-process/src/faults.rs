@@ -199,10 +199,10 @@ mod tests {
 
     #[test]
     fn a_delayed_fault_that_never_fired_does_not_outlive_its_guard() {
-        drop(arm_late(Fault::Window, Duration::from_millis(1)));
+        let now = Instant::now();
+        let ripe = now + Duration::from_millis(25);
+        drop(ripe_at(Fault::Window, ripe));
 
-        std::thread::sleep(Duration::from_millis(5));
-
-        assert!(!fired(Fault::Window));
+        assert!(!fired_at(Fault::Window, ripe));
     }
 }
