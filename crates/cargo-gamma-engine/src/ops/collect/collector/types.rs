@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{GenericArgument, GenericParam, Generics, Path, PathArguments, ReturnType, Type, TypeParamBound, WherePredicate};
 
 use super::super::defaults::{DefaultPaths, standard_defaulted_parameters};
-use super::indexes::{ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, ROOT_EXTERN_PREFIX, import_target};
+use super::indexes::{ABSOLUTE_IMPORT_PREFIX, ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, ROOT_EXTERN_PREFIX, import_target};
 use super::predicates::payload;
 use super::values::{Kind, primitive_kind, resolve_type, strip, type_argument_values, type_arguments, type_name};
 use crate::ops::collect::Defaults;
@@ -293,10 +293,14 @@ pub(super) struct Types<'a> {
 
 impl Types<'_> {
     fn source_path(&self, ty: &Type) -> Option<(&str, &[String], Vec<String>)> {
-        if matches!(strip(ty), Type::Path(path) if path.path.leading_colon.is_some()) {
+        let (mut path, _absolute, external) = resolved_type_path_with_origin(ty, self.imports)?;
+        let absolute = matches!(strip(ty), Type::Path(path)
+            if path.path.leading_colon.is_some()
+                || path.path.segments.first().is_some_and(|root|
+                    self.imports.contains_key(&format!("{ABSOLUTE_IMPORT_PREFIX}{}", root.ident))));
+        if external || absolute && self.qualify_crate_root(&mut path, true, TypeQualification::Identity) {
             return None;
         }
-        let path = resolved_type_path(ty, self.imports)?;
         // A glob cannot replace an explicit local root or an explicit named import.
         if self.imports.contains_key("*") && !matches!(path.first().map(String::as_str), Some("crate" | "self" | "super")) {
             return None;
@@ -326,6 +330,13 @@ impl Types<'_> {
     pub(super) fn source_is_enum(&self, ty: &Type) -> bool {
         self.source_path(ty)
             .is_some_and(|(source, inline, path)| self.defaults.source_is_enum(source, inline, &path))
+    }
+
+    pub(super) fn source_enum_constructor(&self, ty: &Type) -> bool {
+        self.source_path(ty).is_some_and(|(source, inline, path)| {
+            path.split_last()
+                .is_some_and(|(variant, owner)| self.defaults.source_enum_constructor(source, inline, owner, variant))
+        })
     }
 
     pub(super) fn source_same_type(&self, left: &Path, right: &Path) -> bool {

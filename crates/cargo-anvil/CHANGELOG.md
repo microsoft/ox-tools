@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-12-03
+## [0.30.0] - 2026-12-04
 
 - ✨ Features
 
@@ -31,6 +31,7 @@
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: record refusal coverage fix
   - cargo-anvil: record predicate fixes
   - cargo-anvil: update 0.30.0 release notes
@@ -40,10 +41,6 @@
 
   - cargo-anvil: manage codecov.yml as a standard owned file
   - cargo-anvil: inline Codecov suffix boundary
-
-- 🔄 Continuous Integration
-
-  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
 
 ## [0.29.12] - 2026-12-03
 

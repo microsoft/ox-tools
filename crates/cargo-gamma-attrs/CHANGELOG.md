@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- Feature
+
+  - introduce cargo-spellotron, an all-Rust spell checker ([#415](https://github.com/microsoft/ox-tools/pull/415))
+
 ## [0.8.0] - 2026-11-24
 
 - 🐛 Bug Fixes

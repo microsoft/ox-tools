@@ -5,8 +5,8 @@
 
 use syn::visit::Visit;
 use syn::{
-    Attribute, BinOp, Block, Expr, ExprBlock, ExprBreak, ExprForLoop, ExprGroup, ExprLit, ExprLoop, ExprParen, ExprUnsafe, ExprWhile,
-    GenericArgument, Label, Lit, Macro, Pat, Path, PathArguments, ReturnType, Stmt, Type, UnOp,
+    Attribute, BinOp, Block, Expr, ExprBlock, ExprBreak, ExprCall, ExprForLoop, ExprGroup, ExprLit, ExprLoop, ExprParen, ExprUnsafe,
+    ExprWhile, GenericArgument, Label, Lit, Macro, Pat, Path, PathArguments, ReturnType, Stmt, Type, UnOp,
 };
 
 use super::super::defaults::{DefaultPaths, item_attrs};
@@ -21,18 +21,19 @@ use crate::cfg::CfgSet;
 /// Promotion is a property of const-evaluability, which cannot be decided from syntax alone. What
 /// is decidable is the shape that makes it plausible — an aggregate built only from literals — and
 /// that is the shape whose promotion a guard would silently take away.
-pub(super) fn is_promotable(expression: &Expr) -> bool {
+pub(super) fn is_promotable(expression: &Expr, constructor: &impl Fn(&ExprCall) -> bool) -> bool {
     match expression {
         // A path is either a constant, which is promotable, or a local, which is not a temporary
         // in the first place. Neither holds a mutation site, so the answer costs nothing either way.
         Expr::Lit(_) | Expr::Path(_) => true,
 
-        Expr::Array(array) => array.elems.iter().all(is_promotable),
-        Expr::Tuple(tuple) => tuple.elems.iter().all(is_promotable),
-        Expr::Repeat(repeat) => is_promotable(&repeat.expr),
-        Expr::Reference(reference) => is_promotable(&reference.expr),
-        Expr::Unary(unary) => matches!(unary.op, UnOp::Neg(_)) && is_promotable(&unary.expr),
-        Expr::Paren(paren) => is_promotable(&paren.expr),
+        Expr::Array(array) => array.elems.iter().all(|element| is_promotable(element, constructor)),
+        Expr::Tuple(tuple) => tuple.elems.iter().all(|element| is_promotable(element, constructor)),
+        Expr::Repeat(repeat) => is_promotable(&repeat.expr, constructor),
+        Expr::Reference(reference) => is_promotable(&reference.expr, constructor),
+        Expr::Unary(unary) => matches!(unary.op, UnOp::Neg(_)) && is_promotable(&unary.expr, constructor),
+        Expr::Paren(paren) => is_promotable(&paren.expr, constructor),
+        Expr::Call(call) => constructor(call) && call.args.iter().all(|argument| is_promotable(argument, constructor)),
 
         _ => false,
     }
@@ -904,6 +905,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constructor_promotion_requires_every_argument_to_be_promotable() {
+        for (text, expected) in [
+            ("Variant()", true),
+            ("Variant(1, 2)", true),
+            ("Variant(Variant(1), 2)", true),
+            ("Variant(1, runtime())", false),
+            ("Variant(runtime(), 2)", false),
+            ("Variant(runtime(), other())", false),
+            ("runtime(1, 2)", false),
+        ] {
+            let expression = parse_str::<Expr>(text).unwrap();
+            assert_eq!(
+                is_promotable(
+                    &expression,
+                    &|call| matches!(&*call.func, Expr::Path(path) if path.path.is_ident("Variant"))
+                ),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn parenthesized_callees_preserve_both_the_function_and_the_penultimate_type_name() {
         for text in ["(Vec::new)", "((std::vec::Vec::with_capacity))", "(((build)))"] {
             let callee: Expr = parse_str(text).unwrap();
@@ -989,7 +1013,7 @@ mod tests {
         ] {
             let expression = parse_str::<Expr>(text).unwrap();
             if text.starts_with('-') {
-                assert_eq!(is_promotable(&expression), expected, "{text}");
+                assert_eq!(is_promotable(&expression, &|_| false), expected, "{text}");
             } else {
                 assert_eq!(is_textual(&expression), expected, "{text}");
             }
@@ -1156,7 +1180,7 @@ mod tests {
             parse_quote!([1; 2]),
             parse_quote!(&(-1)),
         ] {
-            assert!(is_promotable(&expression), "{expression:?}");
+            assert!(is_promotable(&expression, &|_| false), "{expression:?}");
         }
         for expression in [
             parse_quote!([1, call()]),
@@ -1164,7 +1188,7 @@ mod tests {
             parse_quote!(!true),
             parse_quote!(call()),
         ] {
-            assert!(!is_promotable(&expression), "{expression:?}");
+            assert!(!is_promotable(&expression, &|_| false), "{expression:?}");
         }
 
         assert!(binds_a_pattern(&parse_quote!(let Some(value) = option)));

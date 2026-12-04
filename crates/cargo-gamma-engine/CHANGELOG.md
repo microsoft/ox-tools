@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: keep large mutation schemas compilable ([#430](https://github.com/microsoft/ox-tools/pull/430))
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+
 ## [0.8.0] - 2026-11-24
 
 - ✨ Features
