@@ -61,7 +61,8 @@ Repository additions are preserved by the owned-file flow.
 
 ADO stages depend on the preceding stage by default. Give custom stages an
 explicit `dependsOn` when they need to wait for several Anvil stages or run
-independently.
+independently. The first custom PR stage follows `pr_mutants` by default, not
+the advisory `pr_release` stage.
 
 ### Compliance templates and job wrapper
 

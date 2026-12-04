@@ -235,6 +235,26 @@ stages:
           steps:
             - template: steps/pr-fuzzing.yml
 
+  - stage: pr_release
+    displayName: anvil pr-release (observations)
+    dependsOn: []
+    jobs:
+      - template: steps/job.yml
+        parameters:
+          name: linux
+          stage: pr_release
+          pool: ${{ parameters.linuxPool }}
+          steps:
+            - template: steps/pr-release.yml
+      - template: steps/job.yml
+        parameters:
+          name: windows
+          stage: pr_release
+          pool: ${{ parameters.windowsPool }}
+          steps:
+            - template: steps/pr-release.yml
+
+  # Keep the default predecessor for appended custom PR stages.
   - stage: pr_mutants
     displayName: anvil pr-mutants (cargo-gamma)
     dependsOn: [impact]
@@ -259,25 +279,6 @@ stages:
               path: target/anvil/impact
           steps:
             - template: steps/pr-mutants.yml
-
-  - stage: pr_release
-    displayName: anvil pr-release (observations)
-    dependsOn: []
-    jobs:
-      - template: steps/job.yml
-        parameters:
-          name: linux
-          stage: pr_release
-          pool: ${{ parameters.linuxPool }}
-          steps:
-            - template: steps/pr-release.yml
-      - template: steps/job.yml
-        parameters:
-          name: windows
-          stage: pr_release
-          pool: ${{ parameters.windowsPool }}
-          steps:
-            - template: steps/pr-release.yml
 
 === .anvil/ado/scheduled.yml ===
 # Copyright (c) Microsoft Corporation.
