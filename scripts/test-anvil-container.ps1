@@ -737,6 +737,7 @@ $fixtureName = 'anvil-e2e'
 $workRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'anvil-container-e2e'
 $repo = Join-Path $workRoot $fixtureName
 $imagePrefix = "anvil-$fixtureName"
+$fixtureToolchain = '1.99.1'
 
 if (-not $SkipCleanup) {
     Write-Step 'pre-run cleanup'
@@ -772,13 +773,13 @@ pub const fn add(left: u64, right: u64) -> u64 {
     left + right
 }
 '@
-Write-Fixture (Join-Path $repo 'rust-toolchain.toml') @'
+Write-Fixture (Join-Path $repo 'rust-toolchain.toml') @"
 [toolchain]
-channel = "1.99.1"
+channel = "$fixtureToolchain"
 profile = "minimal"
 components = ["rust-src"]
 targets = ["wasm32-unknown-unknown"]
-'@
+"@
 Write-Fixture (Join-Path $repo 'Justfile') @'
 # A repository-owned recipe, to prove that forwarded values arrive.
 e2e-show-env:
@@ -852,17 +853,18 @@ $checkoutCompiler = Invoke-Just -Repo $repo -Arguments @(
 )
 Assert-Equal 'the checkout toolchain runs with automatic installation disabled' 0 $checkoutCompiler.ExitCode
 Assert-That 'the checkout toolchain overrides the root MSRV' `
-    ($checkoutCompiler.StdOut -match 'rustc 1\.95\.\d+') "$($checkoutCompiler.StdOut)$($checkoutCompiler.StdErr)"
+    ($checkoutCompiler.StdOut -match ('^rustc {0}(?:\s|$)' -f [regex]::Escape($fixtureToolchain))) `
+    "$($checkoutCompiler.StdOut)$($checkoutCompiler.StdErr)"
 
 $checkoutComponents = Invoke-Just -Repo $repo -Arguments @(
-    'anvil-container', 'rustup', 'component', 'list', '--toolchain', '1.95', '--installed'
+    'anvil-container', 'rustup', 'component', 'list', '--toolchain', $fixtureToolchain, '--installed'
 )
 Assert-Equal 'the checkout toolchain components are queryable' 0 $checkoutComponents.ExitCode
 Assert-That 'the checkout toolchain includes its file-declared rust-src component' `
     ($checkoutComponents.StdOut -match '(?m)^rust-src\r?$') $checkoutComponents.StdOut
 
 $checkoutTargets = Invoke-Just -Repo $repo -Arguments @(
-    'anvil-container', 'rustup', 'target', 'list', '--toolchain', '1.95', '--installed'
+    'anvil-container', 'rustup', 'target', 'list', '--toolchain', $fixtureToolchain, '--installed'
 )
 Assert-Equal 'the checkout toolchain targets are queryable' 0 $checkoutTargets.ExitCode
 Assert-That 'the checkout toolchain includes its file-declared non-host target' `
