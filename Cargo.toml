@@ -53,7 +53,7 @@ cargo-spellotron-text = { path = "crates/cargo-spellotron-text", default-feature
 # external dependencies
 cargo_metadata = { version = "0.23.1", default-features = false }
 cc = { version = "1.10.0", default-features = false }
-cel = { version = "0.15.0", default-features = false }
+cel = { version = "0.16.1", default-features = false }
 chrono = { version = "0.4.45", default-features = false }
 clap = { version = "4.6.7", default-features = false }
 clap_complete = { version = "4.6.11", default-features = false }
