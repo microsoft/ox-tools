@@ -5795,6 +5795,13 @@ pub(super) mod tests {
         let bad_destination = root.join("directory-input");
         let copy_failure = copy_git_file(&source, &bad_destination, root, "version inputs", false).unwrap_err();
         assert!(copy_failure.message().contains("could not copy version inputs"), "{copy_failure}");
+        let parent_failure = copy_git_file(&source, &destination.join("input"), root, "version inputs", false)
+            .expect_err("a file blocking destination-directory creation must return a copy error, not panic");
+        assert!(
+            parent_failure.message().contains("could not copy version inputs"),
+            "{parent_failure}"
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "selected Git input");
 
         let git_directory = root.join("git-directory");
         fs::create_dir(&git_directory).unwrap();
@@ -8325,6 +8332,13 @@ pub(super) mod tests {
         assert!(failure.message().contains("routing.toml"), "{failure}");
         assert!(failure.message().contains("[env].GIT_INDEX_FILE"), "{failure}");
         assert_eq!(git_source_state(&source), source_state);
+
+        fs::write(source.join(".cargo/routing.toml"), [0xff]).unwrap();
+        let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect_err("included configuration failures must abort preparation without panicking");
+        assert!(failure.message().contains("not UTF-8"), "{failure}");
+        assert_eq!(git_source_state(&source), source_state);
+        assert!(!source.join("scratch-only").exists());
 
         fs::write(
             &configuration,

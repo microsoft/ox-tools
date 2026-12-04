@@ -68,7 +68,7 @@ fn cargo_config_environment_in(
             let Some(path) = include.as_str().or_else(|| include.get("path").and_then(Value::as_str)) else {
                 continue;
             };
-            let path = origin.parent().unwrap_or_else(|| Utf8Path::new("")).join(path);
+            let path = origin.with_file_name(path);
             let optional = include.get("optional").and_then(Value::as_bool) == Some(true);
             let bytes = match read(&path) {
                 Ok(bytes) => bytes,
@@ -1393,6 +1393,68 @@ mod tests {
             .unwrap(),
             [("GIT_CONFIG".into(), included)]
         );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_checks_later_includes_after_unknown_and_repeated_entries() {
+        let (files, root) = tree(&[
+            ("first.toml", "[env]\nKEEP = 'version-input'\n"),
+            ("last.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+        ]);
+        let config = CargoConfig {
+            tables: vec![(
+                toml::from_str("include = [false, 'first.toml', 'first.toml', 'last.toml']").unwrap(),
+                root.join("config.toml"),
+            )],
+            ..CargoConfig::default()
+        };
+        let variables = cargo_config_environment_in(config, &files.reader(), &|path| Ok(path.to_owned())).unwrap();
+        assert_eq!(
+            variables,
+            [
+                ("KEEP".into(), root.join("first.toml")),
+                ("GIT_INDEX_FILE".into(), root.join("last.toml")),
+            ],
+            "an unrecognized or already visited entry must not hide a later storage override"
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_propagates_optional_read_and_identity_failures() {
+        let (_, root) = tree(&[]);
+        let included = root.join("included.toml");
+        for fail_read in [true, false] {
+            let config = CargoConfig {
+                tables: vec![(
+                    toml::from_str("include = [{ path = 'included.toml', optional = true }]").unwrap(),
+                    root.join("config.toml"),
+                )],
+                ..CargoConfig::default()
+            };
+            let failure = cargo_config_environment_in(
+                config,
+                &|path| {
+                    assert_eq!(path, included);
+                    if fail_read {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture read denial"))
+                    } else {
+                        Ok(b"[env]\nGIT_DIR = 'source-git'\n".to_vec())
+                    }
+                },
+                &|path| {
+                    assert!(!fail_read, "a failed read must not resolve identity");
+                    assert_eq!(path, included);
+                    Err(crate::error::error!("fixture identity failure"))
+                },
+            )
+            .expect_err("optional includes may ignore absence, not read or identity failures");
+            let expected = if fail_read {
+                "could not read included Cargo configuration"
+            } else {
+                "fixture identity failure"
+            };
+            assert!(failure.message().contains(expected), "{failure}");
+        }
     }
 
     #[test]

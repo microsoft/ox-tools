@@ -71,6 +71,10 @@ The boundary comprises:
   overrides, including case-insensitive Windows aliases, cannot redirect the
   private workspace metadata. Cargo include-parser cases supply both file bytes
   and path identities in memory, including aliases forming an include cycle.
+  They retain later overrides after repeated or unrecognized include entries
+  and propagate non-absence read and identity failures. The owned preparation
+  fixture also requires included-file errors to return without panicking;
+  private-file copying reports a blocked destination parent without changing it.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
   feature of the same name.
