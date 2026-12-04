@@ -345,6 +345,7 @@ succeed. If a command exits nonzero, the check reports
 `anvil-release-dependencies failed:` with the reason and exits nonzero. An
 empty candidate list is a success; Ark logs `no release candidates`.
 
+Full-catalog setup (`just anvil-setup`) installs Ark for the release check.
 The normal PR setup and prerequisite gate do not require Ark. Configured CI
 runs release observations on each PR runner platform, independently of impact
 analysis, and keeps the outcomes in the job logs rather than posting a PR

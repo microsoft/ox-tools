@@ -46,8 +46,11 @@ anvil-full-validate-prereqs: \
 
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
-anvil-setup installer="install": (anvil-full-setup installer) (anvil-tool-cargo-delta-install installer)
+anvil-setup installer="install": \
+    (anvil-full-setup installer) \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-pr-release-setup installer)
 
-# Validate every tool and component in the anvil catalog.
+# Validate required tools and components, not advisory release prerequisites.
 [group("anvil-setup")]
 anvil-validate-prereqs: anvil-full-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
