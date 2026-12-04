@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+
 ## [0.8.0] - 2026-11-24
 
 - 🐛 Bug Fixes

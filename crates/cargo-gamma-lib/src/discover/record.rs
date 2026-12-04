@@ -38,8 +38,8 @@ use crate::{HashMap, HashSet};
 /// already there, which no reader could detect for itself.
 const VERSION: u32 = 12;
 
-/// Increment when compiler attribution or isolation changes which exclusions can be trusted.
-const COMPILER_EVIDENCE_POLICY_EPOCH: u32 = 5;
+/// Increment when attribution, isolation, or schema repairs change which exclusions can be trusted.
+const COMPILER_EVIDENCE_POLICY_EPOCH: u32 = 6;
 
 /// The file name under the gamma scratch base.
 const FILE: &str = "last-gamma-run.json";
@@ -3896,14 +3896,24 @@ mod tests {
     #[test]
     fn compiler_policy_epoch_distinguishes_same_version_compiler_evidence() {
         let current = context_in(&plain(), None, &[]).expect("the controlled context supplies a compiler identity");
-        let legacy = ContextDigest {
-            tool: term(
+        for tool in [
+            term(
                 Term::Tool,
                 &[env!("CARGO_PKG_VERSION").as_bytes(), &MUTANT_ID_VERSION.to_le_bytes()],
             ),
-            ..current.clone()
-        };
-        assert_eq!(legacy.differences(&current), [Term::Tool]);
+            term(
+                Term::Tool,
+                &[
+                    env!("CARGO_PKG_VERSION").as_bytes(),
+                    &MUTANT_ID_VERSION.to_le_bytes(),
+                    b"compiler-evidence-policy",
+                    &5_u32.to_le_bytes(),
+                ],
+            ),
+        ] {
+            let legacy = ContextDigest { tool, ..current.clone() };
+            assert_eq!(legacy.differences(&current), [Term::Tool]);
+        }
     }
 
     #[test]

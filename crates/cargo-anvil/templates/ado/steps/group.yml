@@ -12,6 +12,7 @@ __PR_TITLE_STEP__
     displayName: anvil-__GROUP__
     env:
 __PR_TITLE_ENV__
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "__IMPACT_MODE__"

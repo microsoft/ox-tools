@@ -29,11 +29,15 @@ runs:
         group: none
     - name: Install impact tools
       shell: bash
+      env:
+        JUST_VERBOSE: "1"
       run: |
         just anvil-tool-cargo-each-install binstall
         just anvil-tool-cargo-delta-install binstall
     - name: Compute impact
       shell: bash
+      env:
+        JUST_VERBOSE: "1"
       # Run the shared anvil-impact recipe -- the same impact building block
       # adopters run locally. It resolves the base ref, delegates snapshots
       # and caching to cargo-delta, and writes package selections under

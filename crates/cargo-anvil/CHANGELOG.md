@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-12-03
+## [0.30.0] - 2026-12-04
 
 - ⚠️ Breaking
 
@@ -23,12 +23,9 @@
 
   - anvil: delegate release dependency validation to Ark
 
-- 🔄 Continuous Integration
-
-  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
-
 - 🧩 Miscellaneous
 
+  - Merge main and regenerate the Anvil 0.30.0 catalog
   - Merge main and address Anvil release recipe review
 
 ## [0.29.12] - 2026-12-03

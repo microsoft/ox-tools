@@ -352,18 +352,19 @@ pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Res
 
     let roots = build_tree(&sites)?;
     let syntax = syntax::Syntax::of(text);
+    let text = syntax.without_forced_inlining(&sites);
     // #[gamma::skip(all, tag = "equivalent", reason = "Only the output buffer's initial capacity changes; every emitted byte is appended independently of capacity.")]
     let mut out = String::with_capacity(text.len() + text.len() / 4);
     let mut spans = HashMap::default();
     let mut cursor = 0;
 
     for root in &roots {
-        out.push_str(copy(text, cursor..root.span.start));
-        render(text, root, &mut out, &mut spans, None, &syntax);
+        out.push_str(copy(&text, cursor..root.span.start));
+        render(&text, root, &mut out, &mut spans, None, &syntax);
         cursor = root.span.end;
     }
 
-    out.push_str(copy(text, cursor..text.len()));
+    out.push_str(copy(&text, cursor..text.len()));
 
     let guards = positions(&out, &spans);
 
@@ -954,6 +955,81 @@ mod tests {
             .iter()
             .map(|mutant| AssignedMutant::from_parts(Ordinal::new(mutant.ordinal), &mutant.span, &mutant.replacement, mutant.shape))
             .collect()
+    }
+
+    #[test]
+    fn guarded_functions_do_not_force_inline_their_expanded_bodies() {
+        let text = r##"const LABEL: &str = "#[inline(always)]";
+macro_rules! sample { () => { #[inline(always)] fn generated() {} } }
+#[inline(/* keep */ always)]
+fn changed() -> u8 {
+    11
+}
+#[inline(always)]
+fn unchanged() -> u8 { 22 }
+"##;
+        let only = mutant(span_of(text, "11"), 7, "12", Shape::Expr);
+
+        let (out, guards) = instrument_with_guards(text, &[&only]).unwrap();
+
+        assert!(out.starts_with(
+            "const LABEL: &str = \"#[inline(always)]\";\nmacro_rules! sample { () => { #[inline(always)] fn generated() {} } }\n"
+        ));
+        assert!(out.contains("#[inline(/* keep */ never )]\nfn changed()"));
+        assert!(out.contains("(if ::gamma_rt::a(7u32) { 12 } else { 11 })"));
+        assert!(out.contains("#[inline(always)]\nfn unchanged() -> u8 { 22 }"));
+        assert_eq!(guards[&7].site.start, at(5, 5));
+        parse_file(&out).unwrap();
+    }
+
+    #[test]
+    fn guarded_methods_and_closures_disable_conditional_forced_inlining() {
+        for text in [
+            "impl Thing { #[cfg_attr(all(), inline(always))] fn f() -> u8 { 11 } }",
+            "trait Thing { #[cfg_attr(all(), cfg_attr(all(), inline(always)), allow(unused))] fn f() -> u8 { 11 } }",
+            "fn outer() { let f = #[inline(always)] || 11; }",
+        ] {
+            let only = mutant(span_of(text, "11"), 1, "12", Shape::Expr);
+
+            let out = instrument(text, &[&only]).unwrap();
+
+            assert!(out.contains("inline(never )"), "{out}");
+            assert!(!out.contains("inline(always)"), "{out}");
+            assert!(out.contains("(if ::gamma_rt::a(1u32) { 12 } else { 11 })"), "{out}");
+            parse_file(&out).unwrap();
+        }
+    }
+
+    #[test]
+    fn functions_without_spliceable_guards_keep_their_original_inlining() {
+        let text = "#[inline(always)] fn untouched() -> u8 { 11 }";
+        let invalid = mutant(text.len()..text.len() + 1, 1, "12", Shape::Expr);
+        for selection in [Vec::new(), vec![&invalid]] {
+            let (out, guards) = instrument_with_guards(text, &selection).unwrap();
+            assert_eq!(out, text);
+            assert!(guards.is_empty());
+        }
+    }
+
+    #[test]
+    fn inline_selection_handles_enclosing_sites_and_disjoint_functions() {
+        let body = "{\n    #[inline(always)] fn nested() -> u8 { 11 }\n    nested()\n}";
+        let text = format!(
+            "#[inline(always)] fn outer() -> u8 {body}\n\
+             #[inline(always)] fn untouched() -> u8 {{ 22 }}\n\
+             #[inline(always)] fn last() -> u8 {{ 33 }}"
+        );
+        let outer = mutant(span_of(&text, body), 1, "0", Shape::Block);
+        let nested = mutant(span_of(&text, "11"), 2, "12", Shape::Expr);
+        let last = mutant(span_of(&text, "33"), 3, "34", Shape::Expr);
+
+        let out = instrument(&text, &[&last, &outer, &nested]).unwrap();
+
+        for name in ["outer", "nested", "last"] {
+            assert!(out.contains(&format!("#[inline(never )] fn {name}()")), "{out}");
+        }
+        assert!(out.contains("#[inline(always)] fn untouched() -> u8 { 22 }"), "{out}");
+        parse_file(&out).unwrap();
     }
 
     /// Every `else` arm of an `IterBlock` must be wrapped, not only the one holding the original.

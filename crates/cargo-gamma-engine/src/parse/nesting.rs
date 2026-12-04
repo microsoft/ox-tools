@@ -275,8 +275,8 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 previous = Previous::Expression;
             }
 
-            // A chain cannot span a separator, so the count starts again after one.
-            b';' | b',' => {
+            // Inner attributes start siblings; outer attributes can belong to a nested operand.
+            b';' | b',' | b'#' if byte != b'#' || inner_attribute_after_hash(&text[at + 1..]) => {
                 let inherited = base.get(depth).copied().unwrap_or_default();
                 set(&mut path, depth, inherited);
                 set(&mut ladders, depth, 0);
@@ -314,6 +314,17 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
     }
 
     None
+}
+
+fn inner_attribute_after_hash(text: &str) -> bool {
+    rustc_lexer::tokenize(text)
+        .find(|token| {
+            !matches!(
+                token.kind,
+                rustc_lexer::TokenKind::Whitespace | rustc_lexer::TokenKind::LineComment | rustc_lexer::TokenKind::BlockComment { .. }
+            )
+        })
+        .is_some_and(|token| token.kind == rustc_lexer::TokenKind::Not)
 }
 
 /// Counts one more link at `depth`, returning whether that took the chain past `limit`.
@@ -421,6 +432,20 @@ mod tests {
             ("r#é", 5, None),
         ] {
             assert_eq!(identifier_end(text, at), expected, "{text:?} at {at}");
+        }
+    }
+
+    #[test]
+    fn inner_attributes_reset_siblings_but_outer_attributes_keep_exact_prefix_depth() {
+        for (text, expected) in [
+            ("#![a]".repeat(8), None),
+            ("# ![a]".repeat(8), None),
+            ("# /* gap */ ![a]".repeat(8), None),
+            ("# // gap\n ![a]".repeat(8), None),
+            ("!#[a] ".repeat(3), Some(8)),
+            ("!#-[a] ".repeat(3), Some(10)),
+        ] {
+            assert_eq!(beyond_limit(&text, 2), expected, "{text}");
         }
     }
 

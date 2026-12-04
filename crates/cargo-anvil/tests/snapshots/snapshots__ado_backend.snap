@@ -414,6 +414,8 @@ steps:
       just anvil-tool-cargo-each-install install
       just anvil-tool-cargo-delta-install install
     displayName: anvil impact (install tools)
+    env:
+      JUST_VERBOSE: "1"
   - pwsh: just anvil-impact
     # Run the shared anvil-impact recipe -- the same impact building block
     # adopters run locally. It resolves the base ref, delegates snapshots
@@ -421,6 +423,8 @@ steps:
     # target/anvil/impact/. This is the only job that needs cargo-delta; the
     # group stages just download the artifact it produces.
     displayName: anvil impact (cargo-delta)
+    env:
+      JUST_VERBOSE: "1"
 
 === .anvil/ado/steps/job.yml ===
 # Copyright (c) Microsoft Corporation.
@@ -533,6 +537,7 @@ steps:
     env:
       # Resolved by the preceding pr-fast step; empty only outside PR builds.
       PR_TITLE: $(PR_TITLE)
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "consume"
@@ -557,6 +562,7 @@ steps:
     displayName: anvil-pr-fuzzing
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "consume"
@@ -581,6 +587,7 @@ steps:
     displayName: anvil-pr-msrv
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "consume"
@@ -605,6 +612,7 @@ steps:
     displayName: anvil-pr-mutants
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "consume"
@@ -629,6 +637,7 @@ steps:
     displayName: anvil-pr-release
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "off"
@@ -653,6 +662,7 @@ steps:
     displayName: anvil-pr-runtime-analysis
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "consume"
@@ -677,6 +687,7 @@ steps:
     displayName: anvil-pr-test
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "consume"
@@ -701,6 +712,7 @@ steps:
     displayName: anvil-scheduled-advisories
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "off"
@@ -725,6 +737,7 @@ steps:
     displayName: anvil-scheduled-exhaustive
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "off"
@@ -749,6 +762,7 @@ steps:
     displayName: anvil-scheduled-runtime-analysis
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "off"
@@ -773,6 +787,7 @@ steps:
     displayName: anvil-scheduled-test
     env:
 
+      JUST_VERBOSE: "1"
       # Only impact-scoped PR groups consume the downloaded cache.
       # Release and scheduled groups disable impact.
       ANVIL_IMPACT: "off"
@@ -860,9 +875,13 @@ steps:
   - ${{ elseif eq(parameters.group, '') }}:
       - pwsh: just anvil-setup
         displayName: anvil setup (install full catalog)
+        env:
+          JUST_VERBOSE: "1"
   - ${{ else }}:
       - pwsh: just anvil-${{ parameters.group }}-setup
         displayName: anvil setup (install ${{ parameters.group }} prerequisites)
+        env:
+          JUST_VERBOSE: "1"
 
 === .anvil/anvil.just ===
 # Copyright (c) Microsoft Corporation.
