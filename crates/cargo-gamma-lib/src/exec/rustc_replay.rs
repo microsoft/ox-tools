@@ -619,7 +619,6 @@ struct Unit<'a> {
     runtime: Option<&'a Utf8Path>,
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 fn extern_header_matches(extension: &str, bytes: &[u8]) -> bool {
     match extension {
         "rmeta" => bytes.starts_with(b"rust\0"),
@@ -1306,9 +1305,11 @@ pub(in crate::exec) mod compiler_campaign_tests {
     const RUNTIME_SOURCE: &[u8] = b"pub fn selected() -> bool { false }";
 
     fn with_unit<T>(with_runtime: bool, operation: impl FnOnce(&Workspace, OwnedUnit, Record) -> T) -> T {
-        let base = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap())
-            .unwrap()
-            .join("nov21-injected-compiler");
+        let base = Utf8PathBuf::from(if cfg!(windows) {
+            r"C:\cargo-gamma-test\nov21-injected-compiler"
+        } else {
+            "/cargo-gamma-test/nov21-injected-compiler"
+        });
         let root = base.join("workspace");
         let target = root.join("target");
         let compiler = base.join("toolchain").join("bin").join("rustc.exe");
@@ -1665,6 +1666,21 @@ pub(in crate::exec) mod compiler_campaign_tests {
             unit.invocation.externs.push(artifact);
             assert!(unit.borrowed().snapshot(&NativeFiles, Vec::new(), Vec::new()).is_none());
         });
+    }
+
+    #[test]
+    fn extern_headers_reject_truncation_other_formats_and_unsupported_extensions() {
+        for (extension, bytes, expected) in [
+            ("rmeta", b"rust\0metadata".as_slice(), true),
+            ("rlib", b"!<arch>\narchive".as_slice(), true),
+            ("rmeta", b"rust".as_slice(), false),
+            ("rlib", b"!<arch>".as_slice(), false),
+            ("rmeta", b"!<arch>\narchive".as_slice(), false),
+            ("rlib", b"rust\0metadata".as_slice(), false),
+            ("so", b"rust\0metadata".as_slice(), false),
+        ] {
+            assert_eq!(extern_header_matches(extension, bytes), expected, "{extension}: {bytes:?}");
+        }
     }
 
     #[test]

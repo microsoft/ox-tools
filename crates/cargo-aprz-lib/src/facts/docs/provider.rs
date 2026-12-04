@@ -636,8 +636,10 @@ mod tests {
                 }))
                 .build()
         });
-        let temp = tempfile::tempdir().unwrap();
-        let mut provider = Provider::new(Cache::new(temp.path(), core::time::Duration::MAX, false), None);
+        let mut provider = Provider::new(
+            Cache::new(std::path::Path::new("unused-docs-cache"), core::time::Duration::MAX, false),
+            None,
+        );
         provider.client = LazyHttpClient::from_client(fetch::HttpClient::new_fake(handler));
 
         let error = provider

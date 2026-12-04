@@ -97,7 +97,6 @@ fn saturating_ordinal(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 fn compare_identity_sites(
     (left_key, left_span): &(u128, Range<usize>),
     (right_key, right_span): &(u128, Range<usize>),
@@ -108,7 +107,6 @@ fn compare_identity_sites(
         .then_with(|| left_span.end.cmp(&right_span.end))
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 fn lifetime_only_arguments(arguments: &PathArguments) -> bool {
     match arguments {
         PathArguments::None => true,

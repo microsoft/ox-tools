@@ -1350,8 +1350,10 @@ mod tests {
             error!("verification failed").caused_by(std::io::Error::from(std::io::ErrorKind::InvalidData)),
             Ok(Publication::PublishedUndurable(error!("directory sync failed"))),
         );
-        assert!(failure.message().contains("was put back"));
-        assert!(failure.message().contains("directory sync failed"));
+        assert_eq!(
+            failure.message(),
+            "`hints.yaml` was put back after a promotion that could not be verified, but its directory could not be synced (directory sync failed)"
+        );
         let verification = std::error::Error::source(&failure)
             .unwrap()
             .downcast_ref::<crate::error::Error>()

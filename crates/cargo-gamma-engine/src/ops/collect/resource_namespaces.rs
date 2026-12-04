@@ -976,14 +976,17 @@ impl Namespace {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn macro_definition(&mut self, item: &syn::ItemMacro) {
         if let Some(name) = &item.ident {
-            let name = name.to_string();
-            self.opaque |= !self.macro_names.insert(name.clone());
-            if harmless_definition(&item.mac)
-                && let Some(modules) = generated_modules(&item.mac)
-            {
-                let _new = self.harmless.insert(name);
-                self.generated_modules.extend(modules);
-            }
+            self.named_macro_definition(name.to_string(), &item.mac);
+        }
+    }
+
+    fn named_macro_definition(&mut self, name: String, definition: &Macro) {
+        self.opaque |= !self.macro_names.insert(name.clone());
+        if harmless_definition(definition)
+            && let Some(modules) = generated_modules(definition)
+        {
+            let _new = self.harmless.insert(name);
+            self.generated_modules.extend(modules);
         }
     }
 
