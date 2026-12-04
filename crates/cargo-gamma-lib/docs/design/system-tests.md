@@ -52,7 +52,12 @@ The boundary comprises:
 - A child with an owned global Git configuration exercises a source-specific
   conditional include. Preparation preserves its abbreviated version and CRLF
   dirtiness observations, and a real build and scratch writes succeed without
-  changing source metadata or the parent process's configuration.
+  changing source metadata or the parent process's configuration. The condition
+  uses Git's resolved directory so Windows short-path aliases select it correctly.
+- Native preparation cases preserve optional configured exclusions and accept
+  Git's effective false promisor flags, including overridden earlier values.
+  A test-child write case restores source routing through captured environment
+  data and proves that the shared launch boundary still isolates scratch writes.
 - The in-process Git metadata policy tests inject selected-worktree discovery,
   Git command results, filesystem checks, and private-file publication failures;
   they invoke no native Git or Cargo subprocess. A command-environment test also

@@ -1200,6 +1200,7 @@ impl Workspace {
         if let Some(environment) = &self.test_environment {
             environment.configure(command, binary);
         }
+        clear_git_storage_overrides(command);
         #[cfg(any(test, feature = "internals"))]
         if binary.path.starts_with(&self.target)
             && let Some(home) = &self.test_cache_home
@@ -2456,12 +2457,29 @@ fn preserve_git_version_configuration(
     let text = std::str::from_utf8(&output)
         .map_err(|cause| error!("Git configuration for `{source}` is not UTF-8; use UTF-8 version-input settings").caused_by(cause))?;
     let mut records = text.split_terminator('\0');
+    let mut checked_promisors = crate::HashSet::default();
     while let Some(_scope) = records.next() {
         let record = records
             .next()
             .ok_or_else(|| error!("Git returned an incomplete configuration record for `{source}`"))?;
         let (key, value) = record.split_once('\n').unwrap_or((record, "true"));
-        if key == "extensions.partialclone" || (key.starts_with("remote.") && key.ends_with(".promisor") && value != "false") {
+        let requires_promisor = if key == "extensions.partialclone" {
+            true
+        } else if key.starts_with("remote.") && key.ends_with(".promisor") && checked_promisors.insert(key) {
+            let mut command = clean_git_command();
+            command.arg("-C").arg(source).args(["config", "--bool", "--get", key]);
+            match operations
+                .run_git(&mut command, "resolve effective promisor configuration", source)?
+                .as_slice()
+            {
+                b"true\n" => true,
+                b"false\n" => false,
+                _ => return Err(error!("Git returned an invalid boolean for `{key}` in `{source}`")),
+            }
+        } else {
+            false
+        };
+        if requires_promisor {
             return Err(error!(
                 "Git configuration `{key}` in `{source}` requires a promisor object store. \
                  Use a self-contained checkout containing the required history before running cargo-gamma."
@@ -2475,27 +2493,26 @@ fn preserve_git_version_configuration(
         {
             continue;
         }
-        let attributes_path;
-        let value = if key == "core.attributesfile" {
+        let input_name = match key {
+            "core.attributesfile" => Some("configured-attributes"),
+            "core.excludesfile" => Some("configured-excludes"),
+            _ => None,
+        };
+        let input_path;
+        let value = if let Some(name) = input_name {
             let mut command = clean_git_command();
             command.arg("-C").arg(source).args(["config", "--null", "--path", "--get", key]);
-            let output = operations.run_git(&mut command, "resolve configured attributes", source)?;
+            let output = operations.run_git(&mut command, &format!("resolve {key}"), source)?;
             let path =
-                std::str::from_utf8(&output).map_err(|cause| error!("Git attributes path for `{source}` is not UTF-8").caused_by(cause))?;
+                std::str::from_utf8(&output).map_err(|cause| error!("Git `{key}` path for `{source}` is not UTF-8").caused_by(cause))?;
             let path = path.trim_end_matches('\0');
             if path.is_empty() {
                 ""
             } else {
                 let path = source.join(path);
-                operations.copy_file(
-                    &path,
-                    &repository.join("info/configured-attributes"),
-                    source,
-                    "configured attributes",
-                    true,
-                )?;
-                attributes_path = final_repository.join("info/configured-attributes");
-                attributes_path.as_str()
+                operations.copy_file(&path, &repository.join("info").join(name), source, name, true)?;
+                input_path = final_repository.join("info").join(name);
+                input_path.as_str()
             }
         } else {
             value
@@ -5150,6 +5167,7 @@ pub(super) mod tests {
         git_paths: std::collections::VecDeque<Utf8PathBuf>,
         git_path_output: Option<Vec<u8>>,
         configured_path_output: Vec<u8>,
+        configured_bool_output: Vec<u8>,
         configuration: Vec<u8>,
         existing_paths: std::collections::HashSet<Utf8PathBuf>,
         split_indexes: Vec<Utf8PathBuf>,
@@ -5198,6 +5216,8 @@ pub(super) mod tests {
                 Ok(format!("{path}\n").into_bytes())
             } else if arguments.iter().any(|argument| argument == "--show-scope") {
                 Ok(self.configuration.clone())
+            } else if arguments.iter().any(|argument| argument == "--bool") {
+                Ok(self.configured_bool_output.clone())
             } else if arguments.iter().any(|argument| argument == "--get") {
                 Ok(self.configured_path_output.clone())
             } else {
@@ -5315,8 +5335,8 @@ pub(super) mod tests {
             "git:read version-input configuration",
             "git:preserve version-input configuration",
             "git:preserve version-input configuration",
-            "git:resolve configured attributes",
-            "copy:configured attributes",
+            "git:resolve core.attributesfile",
+            "copy:configured-attributes",
             "git:preserve version-input configuration",
             "git:resolve repository metadata",
             "copy:version inputs",
@@ -5593,6 +5613,7 @@ pub(super) mod tests {
         assert!(failure.message().contains("self-contained checkout"), "{failure}");
 
         operations.commands.clear();
+        operations.configured_bool_output = b"false\n".to_vec();
         operations.configuration = b"worktree\0remote.origin.promisor\nfalse\0\
             global\0includeif.gitdir:source/.git.path\nsource.ini\0\
             system\0core.worktree\nsource\0\
@@ -5616,6 +5637,7 @@ pub(super) mod tests {
             b"local\0remote.origin.promisor\0".as_slice(),
         ] {
             operations.configuration = configuration.to_vec();
+            operations.configured_bool_output = b"true\n".to_vec();
             let failure = preserve_git_version_configuration(source, private, private, &mut operations)
                 .expect_err("promisor storage cannot be detached while preserving version inputs");
             assert!(failure.message().contains("self-contained checkout"), "{failure}");
@@ -5628,33 +5650,65 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn git_metadata_configuration_copies_resolved_attributes_to_the_published_repository() {
+    fn git_metadata_configuration_resolves_each_effective_promisor_once() {
+        let source = Utf8Path::new("source");
+        let private = Utf8Path::new("private");
+        let mut operations = ScriptedGitMetadataOperations {
+            configuration: b"global\0remote.fixture.promisor\ntrue\0local\0remote.fixture.promisor\nno\0".to_vec(),
+            configured_bool_output: b"false\n".to_vec(),
+            ..ScriptedGitMetadataOperations::default()
+        };
+        preserve_git_version_configuration(source, private, private, &mut operations).unwrap();
+        assert_eq!(
+            operations
+                .commands
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "--bool"))
+                .count(),
+            1,
+            "the effective last value is resolved once, not rejected using an overridden raw value"
+        );
+        operations.configured_bool_output = b"unknown\n".to_vec();
+        let failure = preserve_git_version_configuration(source, private, private, &mut operations).unwrap_err();
+        assert!(failure.message().contains("invalid boolean"), "{failure}");
+        operations.configured_bool_output = b"false\n".to_vec();
+        operations.fail_at = Some(operations.steps.len() + 2);
+        let failure = preserve_git_version_configuration(source, private, private, &mut operations).unwrap_err();
+        assert!(failure.message().contains("resolve effective promisor configuration"), "{failure}");
+    }
+
+    #[test]
+    fn git_metadata_configuration_copies_resolved_inputs_to_the_published_repository() {
         let source = absolute(Utf8Path::new("source"));
         let staged = absolute(Utf8Path::new("staged"));
         let published = absolute(Utf8Path::new("published"));
-        for scope in ["global", "local", "worktree"] {
+        for (scope, key, name) in [
+            ("global", "core.attributesfile", "configured-attributes"),
+            ("local", "core.attributesfile", "configured-attributes"),
+            ("worktree", "core.attributesfile", "configured-attributes"),
+            ("global", "core.excludesfile", "configured-excludes"),
+            ("local", "core.excludesfile", "configured-excludes"),
+            ("worktree", "core.excludesfile", "configured-excludes"),
+        ] {
             let mut operations = ScriptedGitMetadataOperations {
-                configuration: format!("{scope}\0core.attributesfile\n.git/info/custom-attributes\0").into_bytes(),
+                configuration: format!("{scope}\0{key}\n.git/info/custom-attributes\0").into_bytes(),
                 configured_path_output: b".git/info/custom-attributes\0".to_vec(),
                 ..ScriptedGitMetadataOperations::default()
             };
             preserve_git_version_configuration(&source, &staged, &published, &mut operations).unwrap();
             assert_eq!(
                 operations.copied_files,
-                [(
-                    source.join(".git/info/custom-attributes"),
-                    staged.join("info/configured-attributes")
-                )]
+                [(source.join(".git/info/custom-attributes"), staged.join("info").join(name))]
             );
             assert_eq!(
                 operations.commands.last().unwrap().last().unwrap(),
-                published.join("info/configured-attributes").as_str(),
+                published.join("info").join(name).as_str(),
                 "configuration must remain usable after the staged repository is renamed"
             );
             operations.configured_path_output = vec![0xff];
             let failure = preserve_git_version_configuration(&source, &staged, &published, &mut operations)
                 .expect_err("an unrepresentable attributes path cannot be silently ignored");
-            assert!(failure.message().contains("attributes path"), "{failure}");
+            assert!(failure.message().contains(key), "{failure}");
         }
     }
 
@@ -7940,8 +7994,16 @@ pub(super) mod tests {
         let source_status = git_output(source, &["status", "--porcelain"]).stdout;
         let source_state = git_source_state(source);
         fs::write(work.root.join("scratch-only"), "private index\r\n").unwrap();
-        git_output(&work.root, &["add", "scratch-only"]);
-        git_output(&work.root, &["update-ref", "refs/heads/cargo-gamma-scratch", "HEAD"]);
+        for arguments in [
+            &["add", "scratch-only"][..],
+            &["update-ref", "refs/heads/cargo-gamma-scratch", "HEAD"][..],
+        ] {
+            let mut command = crate::fixtures::git_fixture_command(&work.root);
+            command.args(arguments);
+            work.configure_test_environment(&mut command, &crate::testing::test_binary("fixture"));
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
         let scratch_index = String::from_utf8(git_output(&work.root, &["diff", "--cached", "--name-only"]).stdout).unwrap();
         assert!(
             scratch_index.lines().any(|path| path == "scratch-only"),
@@ -8111,6 +8173,83 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "system-tests")]
+    fn git_metadata_test_children_cannot_restore_source_routing() {
+        let directory = private_system_tempdir("git-child-");
+        let source = Utf8Path::from_path(directory.path()).unwrap().join("r");
+        let target = Utf8Path::from_path(directory.path()).unwrap().join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
+        let binary = crate::testing::test_binary("fixture");
+        work.set_test_environment(&binary.package_id, "GIT_DIR", source.join(".git").as_str());
+        assert_scratch_git_writes_are_private(&work, &source, &head);
+        work.teardown().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_preparation_accepts_effectively_false_promisor_settings() {
+        let directory = private_system_tempdir("git-bool-");
+        let source = Utf8Path::from_path(directory.path()).unwrap().join("r");
+        let target = Utf8Path::from_path(directory.path()).unwrap().join("t");
+        initialize_git_build_fixture(&source, &target);
+        fs::write(source.join("version-input"), "changed version input\n").unwrap();
+        for value in ["no", "off", "0", "", "False", "false"] {
+            git_output(&source, &["config", "--replace-all", "remote.fixture.promisor", "true"]);
+            git_output(&source, &["config", "--add", "remote.fixture.promisor", value]);
+            assert_eq!(
+                git_output(&source, &["config", "--bool", "--get", "remote.fixture.promisor"]).stdout,
+                b"false\n",
+                "Git treats the final {value:?} setting as false"
+            );
+            let expected = git_version_inputs(&source);
+            let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+                .expect("an effectively false promisor flag does not require external storage");
+            assert_git_version_build(&work, &expected);
+            work.teardown().unwrap();
+        }
+        for value in ["true", "yes", "on", "1"] {
+            git_output(&source, &["config", "--replace-all", "remote.fixture.promisor", value]);
+            let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap_err();
+            assert!(failure.message().contains("self-contained checkout"), "{failure}");
+        }
+        git_output(&source, &["config", "--replace-all", "remote.fixture.promisor", "invalid"]);
+        let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap_err();
+        assert!(failure.message().contains("resolve effective promisor configuration"), "{failure}");
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_preparation_preserves_configured_exclusions() {
+        let directory = private_system_tempdir("git-exclude-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        fs::write(source.join("version-input"), "changed version input\n").unwrap();
+        fs::write(source.join(".git/info/custom-excludes"), "generated-version\n").unwrap();
+        for excludes in [".git/info/custom-excludes", ".git/info/absent-excludes", ""] {
+            git_output(&source, &["config", "core.excludesFile", excludes]);
+            let expected = git_version_inputs(&source);
+            let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
+            fs::write(source.join("generated-version"), "generated\n").unwrap();
+            fs::write(work.root.join("generated-version"), "generated\n").unwrap();
+            let arguments = ["status", "--porcelain", "--untracked-files=all", "--", "generated-version"];
+            let source_status = git_output(&source, &arguments).stdout;
+            assert_eq!(
+                source_status.is_empty(),
+                excludes == ".git/info/custom-excludes",
+                "the configured source exclusion is the independent oracle"
+            );
+            assert_eq!(git_output(&work.root, &arguments).stdout, source_status);
+            assert_git_version_build(&work, &expected);
+            assert_scratch_git_writes_are_private(&work, &source, &head);
+            work.teardown().unwrap();
+            fs::remove_file(source.join("generated-version")).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
     fn git_metadata_preparation_preserves_conditional_global_configuration() {
         let Some(home) = env::var_os("GAMMA_GIT_CONFIG_HOME") else {
             let directory = private_system_tempdir("git-config-");
@@ -8143,13 +8282,13 @@ pub(super) mod tests {
         for key in ["core.abbrev", "core.autocrlf", "core.attributesFile"] {
             git_output(&source, &["config", "--local", "--unset", key]);
         }
+        let git_directory = String::from_utf8(git_output(&source, &["rev-parse", "--absolute-git-dir"]).stdout).unwrap();
         fs::write(home.join("source.gitconfig"), "[core]\nautocrlf = true\nabbrev = 20\n").unwrap();
         fs::write(
             home.join(".gitconfig"),
             format!(
-                "[core]\nautocrlf = false\nabbrev = 9\n[includeIf \"gitdir/i:{}\"]\npath = \"{}\"\n",
-                source.join(".git").as_str().replace('\\', "/"),
-                home.join("source.gitconfig").as_str().replace('\\', "/")
+                "[core]\nautocrlf = false\nabbrev = 9\n[includeIf \"gitdir/i:{}\"]\npath = source.gitconfig\n",
+                git_directory.trim()
             ),
         )
         .unwrap();

@@ -156,18 +156,20 @@ source repository. Effective source version/dirtiness configuration from every
 scope, including conditional includes, is flattened into private configuration
 without source storage routing, include directives or remotes;
 Git attributes, exclusions and sparse-index inputs are copied into owned files.
-An effective `core.attributesFile` is resolved in the source context, including
-path expansion, and copied with its private configuration rewritten to the
+Effective `core.attributesFile` and `core.excludesFile` paths are resolved in the
+source context, including path expansion, and copied with private configuration rewritten to the
 published mirror so `.git`-relative inputs remain available after relocation.
-An empty setting remains empty, and a missing optional attributes file remains
+An empty setting remains empty, and a missing optional input file remains
 absent, matching Git's behavior without preventing preparation.
 The mirror is rebuilt under the workspace lock on every preparation, including
 cache reuse, and retained with settled or leaked workspaces for testing resume.
 A workspace below its Git worktree root, a symbolic-link Git marker, or a repository
 requiring object alternates or partial-clone storage is refused before a build.
-Cargo children also discard ambient Git storage-routing and configuration
-overrides so build-script Git commands follow the private pointer. Other
-supported VCS markers retain their existing visibility and link behavior.
+Cargo and test children also discard ambient or reconstructed Git storage-routing
+and configuration overrides so their Git commands follow the private pointer. Remote
+promisor flags use Git's effective boolean conversion; false values and overridden
+earlier values do not require external storage. Other supported VCS markers
+retain their existing visibility and link behavior.
 
 Every measured campaign, including `--incremental no`, publishes completed
 campaign state and therefore holds the process-held workspace lock for its
