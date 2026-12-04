@@ -51,7 +51,10 @@ x64. Changing these axes requires customizing the implementation workflows.
 Excluding a check from the catalog does not remove its workflow job.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
+under `.github/skills/code-review/`. The rules flag steps added to a Cargo
+crate build script when only test code consumes the output or setting. Steps
+needed by production builds are outside this rule, even when tests also use
+their output. These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
 are emitted for all backends.
 

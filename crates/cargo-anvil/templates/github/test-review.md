@@ -4,7 +4,7 @@
 
 Scope: every test target that `cargo test` runs (unit tests in `src/`, integration tests under `tests/`, and doctests), their helpers, and tests in Cargo example targets under `<crate>/examples/`. Benchmarks are out of scope. End-to-end or system tests that need provisioned services, credentials, or dedicated CI jobs are also out of scope: such coverage requires a separate design document defining purpose, boundaries, prerequisites, isolation, and runtime budget, so do not suggest it ad hoc.
 
-This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to tests that the pull request adds and to changed behavior within existing tests; adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
+This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to new or changed test behavior and setup, including test-only work in Cargo crate build scripts. Adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
 
 ## Determinism first
 
@@ -73,6 +73,14 @@ Markers: `SystemTime::now`, `Instant::now`, `Utc::now`, `thread_rng`, `rand::rng
 Tests must not write input fixtures to disk during setup. Prefer in-memory values, byte buffers, or injected readers. If a file fixture is required, commit it as source and read it unchanged (`include_str!`, `include_bytes!`, or a checked-in path).
 
 Markers: `fs::write`, `File::create`, `create_dir_all`.
+
+### Cargo crate build scripts
+
+In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
+
+Request in-memory inputs or checked-in fixtures, ordinary test helper code, or injected configuration and tool results. Moving a prohibited fixture write or subprocess from a test into a build step is not a fix.
+
+Markers: `OUT_DIR`, `rustc-env`, `rustc-cfg`.
 
 ### Shared mutable state
 

@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.29.13] - 2026-12-03
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: flag test-only build script scaffolding
+  - repair cargo-anvil checks and cargo-unused-deps catalog detection ([#402](https://github.com/microsoft/ox-tools/pull/402))
+
+- 📚 Documentation
+
+  - cargo-anvil: scope test setup guidance to Cargo build scripts
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+
 ## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
