@@ -210,31 +210,6 @@ stages:
           steps:
             - template: steps/pr-fuzzing.yml
 
-  - stage: pr_mutants
-    displayName: anvil pr-mutants (cargo-gamma)
-    dependsOn: [impact]
-    jobs:
-      - template: steps/job.yml
-        parameters:
-          name: linux
-          stage: pr_mutants
-          pool: ${{ parameters.linuxPool }}
-          inputArtifacts:
-            - name: anvil-impact-linux
-              path: target/anvil/impact
-          steps:
-            - template: steps/pr-mutants.yml
-      - template: steps/job.yml
-        parameters:
-          name: windows
-          stage: pr_mutants
-          pool: ${{ parameters.windowsPool }}
-          inputArtifacts:
-            - name: anvil-impact-windows
-              path: target/anvil/impact
-          steps:
-            - template: steps/pr-mutants.yml
-
   - stage: pr_miri
     displayName: anvil pr-miri (miri)
     dependsOn: [impact]
@@ -260,6 +235,31 @@ stages:
               path: target/anvil/impact
           steps:
             - template: steps/pr-miri.yml
+
+  - stage: pr_mutants
+    displayName: anvil pr-mutants (cargo-gamma)
+    dependsOn: [impact]
+    jobs:
+      - template: steps/job.yml
+        parameters:
+          name: linux
+          stage: pr_mutants
+          pool: ${{ parameters.linuxPool }}
+          inputArtifacts:
+            - name: anvil-impact-linux
+              path: target/anvil/impact
+          steps:
+            - template: steps/pr-mutants.yml
+      - template: steps/job.yml
+        parameters:
+          name: windows
+          stage: pr_mutants
+          pool: ${{ parameters.windowsPool }}
+          inputArtifacts:
+            - name: anvil-impact-windows
+              path: target/anvil/impact
+          steps:
+            - template: steps/pr-mutants.yml
 
 === .anvil/ado/scheduled.yml ===
 # Copyright (c) Microsoft Corporation.
@@ -2542,9 +2542,14 @@ _anvil-scheduled: anvil-scheduled-validate-prereqs \
     anvil-scheduled-runtime-analysis \
     anvil-scheduled-exhaustive
 # Used by anvil-full to run pull-request and scheduled tiers in one unscoped child.
+# `anvil-pr-miri` is omitted because `_anvil-scheduled` already runs full-workspace Miri.
 [private]
 _anvil-full: anvil-full-validate-prereqs \
-    anvil-pr \
+    anvil-pr-fast \
+    anvil-pr-test \
+    anvil-pr-msrv \
+    anvil-pr-fuzzing \
+    anvil-pr-mutants \
     _anvil-scheduled
 
 anvil_bolero_targets_file := "target" / ("bolero-list-" + just_pid() + ".jsonl")

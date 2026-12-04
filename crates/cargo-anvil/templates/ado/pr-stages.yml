@@ -152,31 +152,6 @@ stages:
           steps:
             - template: steps/pr-fuzzing.yml
 
-  - stage: pr_mutants
-    displayName: anvil pr-mutants (cargo-gamma)
-    dependsOn: [impact]
-    jobs:
-      - template: steps/job.yml
-        parameters:
-          name: linux
-          stage: pr_mutants
-          pool: ${{ parameters.linuxPool }}
-          inputArtifacts:
-            - name: anvil-impact-linux
-              path: target/anvil/impact
-          steps:
-            - template: steps/pr-mutants.yml
-      - template: steps/job.yml
-        parameters:
-          name: windows
-          stage: pr_mutants
-          pool: ${{ parameters.windowsPool }}
-          inputArtifacts:
-            - name: anvil-impact-windows
-              path: target/anvil/impact
-          steps:
-            - template: steps/pr-mutants.yml
-
   - stage: pr_miri
     displayName: anvil pr-miri (miri)
     dependsOn: [impact]
@@ -202,3 +177,28 @@ stages:
               path: target/anvil/impact
           steps:
             - template: steps/pr-miri.yml
+
+  - stage: pr_mutants
+    displayName: anvil pr-mutants (cargo-gamma)
+    dependsOn: [impact]
+    jobs:
+      - template: steps/job.yml
+        parameters:
+          name: linux
+          stage: pr_mutants
+          pool: ${{ parameters.linuxPool }}
+          inputArtifacts:
+            - name: anvil-impact-linux
+              path: target/anvil/impact
+          steps:
+            - template: steps/pr-mutants.yml
+      - template: steps/job.yml
+        parameters:
+          name: windows
+          stage: pr_mutants
+          pool: ${{ parameters.windowsPool }}
+          inputArtifacts:
+            - name: anvil-impact-windows
+              path: target/anvil/impact
+          steps:
+            - template: steps/pr-mutants.yml

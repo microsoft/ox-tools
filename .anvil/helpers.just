@@ -137,9 +137,14 @@ _anvil-scheduled: anvil-scheduled-validate-prereqs \
     anvil-scheduled-runtime-analysis \
     anvil-scheduled-exhaustive
 # Used by anvil-full to run pull-request and scheduled tiers in one unscoped child.
+# `anvil-pr-miri` is omitted because `_anvil-scheduled` already runs full-workspace Miri.
 [private]
 _anvil-full: anvil-full-validate-prereqs \
-    anvil-pr \
+    anvil-pr-fast \
+    anvil-pr-test \
+    anvil-pr-msrv \
+    anvil-pr-fuzzing \
+    anvil-pr-mutants \
     _anvil-scheduled
 
 anvil_bolero_targets_file := "target" / ("bolero-list-" + just_pid() + ".jsonl")
