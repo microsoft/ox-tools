@@ -166,7 +166,12 @@ cache reuse, and retained with settled or leaked workspaces for testing resume.
 A workspace below its Git worktree root, a symbolic-link Git marker, or a repository
 requiring object alternates or partial-clone storage is refused before a build.
 Cargo and test children also discard ambient or reconstructed Git storage-routing
-and configuration overrides so their Git commands follow the private pointer. Remote
+and configuration overrides, including `GIT_CONFIG`, so their Git commands follow
+the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]`
+tables, including included files, ancestor and Cargo-home configuration: Cargo would otherwise
+restore them after launch-environment cleanup. Remove the named entry before
+running again. Optional Git inputs create their private destination directories
+without relying on the user's Git initialization template. Remote
 promisor flags use Git's effective boolean conversion; false values and overridden
 earlier values do not require external storage. Other supported VCS markers
 retain their existing visibility and link behavior.

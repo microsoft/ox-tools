@@ -433,6 +433,7 @@ impl Workspace {
         prepare_workspace_git_metadata(source, &scratch, &root, config.cache_dir.is_none())?;
         vendor_runtime(&runtime)?;
         anchor_manifests(source, &root, &runtime)?;
+        ensure_cargo_git_environment(cfg::cargo_config_environment(&root)?)?;
 
         let libraries = toolchain_libraries(&root, &target);
 
@@ -2242,7 +2243,7 @@ fn expose_non_git_vcs_metadata_with(
 }
 
 const GIT_METADATA_DIR: &str = "git-metadata";
-const GIT_STORAGE_ENV: [&str; 9] = [
+const GIT_STORAGE_ENV: [&str; 10] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
@@ -2252,7 +2253,29 @@ const GIT_STORAGE_ENV: [&str; 9] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG",
 ];
+
+fn ensure_cargo_git_environment(variables: impl IntoIterator<Item = (String, Utf8PathBuf)>) -> Result<()> {
+    for (name, origin) in variables {
+        if is_git_storage_override(&name) {
+            return Err(error!(
+                "Cargo configuration `{origin}` sets `[env].{name}`, which can redirect scratch Git writes to source metadata. \
+                 Remove this Git storage override from Cargo configuration before running cargo-gamma."
+            )
+            .usage());
+        }
+    }
+    Ok(())
+}
+
+fn is_git_storage_override(name: &str) -> bool {
+    #[cfg(windows)]
+    let normalized = name.to_ascii_uppercase();
+    #[cfg(windows)]
+    let name = normalized.as_str();
+    GIT_STORAGE_ENV.contains(&name) || name.starts_with("GIT_CONFIG_")
+}
 
 static NEXT_GIT_METADATA_STAGE: AtomicUsize = AtomicUsize::new(1);
 
@@ -2578,13 +2601,13 @@ fn clear_git_storage_overrides_from(command: &mut Command, inherited_names: impl
     }
     let mut config_names: Vec<_> = command
         .get_envs()
-        .filter(|(name, _)| name.to_string_lossy().starts_with("GIT_CONFIG_"))
+        .filter(|(name, _)| is_git_storage_override(&name.to_string_lossy()))
         .map(|(name, _)| name.to_owned())
         .collect();
     config_names.extend(
         inherited_names
             .into_iter()
-            .filter(|name| name.to_string_lossy().starts_with("GIT_CONFIG_")),
+            .filter(|name| is_git_storage_override(&name.to_string_lossy())),
     );
     for name in config_names {
         command.env_remove(name);
@@ -2689,7 +2712,12 @@ fn copy_git_file(source_file: &Utf8Path, destination: &Utf8Path, source: &Utf8Pa
         description,
         missing_ok,
         |path| fs::symlink_metadata(path),
-        |source_file, destination| fs::copy(source_file, destination).map(|_copied| ()),
+        |source_file, destination| {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(source_file, destination).map(|_copied| ())
+        },
     )
 }
 
@@ -5089,6 +5117,7 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "system-tests")]
     fn git_metadata_native_exposure_publishes_non_git_link_targets() {
         let directory = private_system_tempdir("workspace-private-git-native-vcs-link-");
         let root = Utf8Path::from_path(directory.path()).unwrap();
@@ -5758,7 +5787,10 @@ pub(super) mod tests {
         assert!(not_file.message().contains("not a regular file"), "{not_file}");
         assert_eq!(fs::read_to_string(&destination).unwrap(), "selected Git input");
 
-        let bad_destination = root.join("missing-parent").join("input");
+        let nested_destination = root.join("missing-parent").join("input");
+        copy_git_file(&source, &nested_destination, root, "version inputs", false).unwrap();
+        assert_eq!(fs::read_to_string(&nested_destination).unwrap(), "selected Git input");
+        let bad_destination = root.join("directory-input");
         let copy_failure = copy_git_file(&source, &bad_destination, root, "version inputs", false).unwrap_err();
         assert!(copy_failure.message().contains("could not copy version inputs"), "{copy_failure}");
 
@@ -5894,7 +5926,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn native_git_helper_failures_keep_the_operation_and_error_context() {
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_native_helper_failures_keep_the_operation_and_error_context() {
         let directory = private_system_tempdir("workspace-private-git-command-errors-");
         let source = Utf8Path::from_path(directory.path()).unwrap().join("source");
         let mut command = clean_git_command();
@@ -7287,6 +7320,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn git_metadata_cargo_environment_refuses_storage_routing_but_keeps_other_variables() {
+        let origin = Utf8Path::new("workspace/.cargo/config.toml");
+        for name in [
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            #[cfg(windows)]
+            "git_index_file",
+        ] {
+            let failure = ensure_cargo_git_environment([(name.to_owned(), origin.to_owned())])
+                .expect_err("Cargo applies its child environment after launch-environment cleanup");
+            assert!(failure.message().contains(origin.as_str()), "{failure}");
+            assert!(failure.message().contains(name), "{failure}");
+            assert!(failure.message().contains("Remove this Git storage override"), "{failure}");
+        }
+        ensure_cargo_git_environment(
+            ["GIT_TRACE", "CARGO_HOME", "BUILD_VERSION"]
+                .into_iter()
+                .map(|name| (name.to_owned(), origin.to_owned())),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn git_metadata_cargo_commands_preserve_the_workspace_environment_and_clear_storage_overrides() {
         let directory = crate::testing::workdir("workspace-command-");
         let root = Utf8PathBuf::from_path_buf(directory.path().join("root")).expect("UTF-8 root");
@@ -7315,13 +7372,16 @@ pub(super) mod tests {
         }
         let mut routed_config = Command::new("git");
         routed_config
+            .env("GIT_CONFIG", "source-config")
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "core.worktree")
             .env("GIT_CONFIG_VALUE_0", "source")
             .env("CARGO_HOME", "cargo-home");
         clear_git_storage_overrides_from(
             &mut routed_config,
-            ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS"].into_iter().map(OsString::from),
+            ["GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS"]
+                .into_iter()
+                .map(OsString::from),
         );
         let routed_env: BTreeMap<_, _> = routed_config
             .get_envs()
@@ -7333,6 +7393,7 @@ pub(super) mod tests {
             })
             .collect();
         for name in [
+            "GIT_CONFIG",
             "GIT_CONFIG_COUNT",
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_VALUE_0",
@@ -8184,6 +8245,90 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "system-tests")]
+    fn git_metadata_cargo_configuration_refuses_source_routing_before_build_and_recovers() {
+        let directory = private_system_tempdir("git-cargo-env-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        fs::write(
+            source.join("build.rs"),
+            r#"fn main() {
+    assert_eq!(std::env::var("KEEP").unwrap(), "version-input");
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new("git").args(arguments).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    std::fs::write("observed-head", run(&["rev-parse", "HEAD"])).unwrap();
+    std::fs::write("scratch-only", "instrumented bytes\r\n").unwrap();
+    run(&["add", "scratch-only"]);
+    run(&["update-ref", "refs/heads/build-script", "HEAD"]);
+}
+"#,
+        )
+        .unwrap();
+        let configuration = source.join(".cargo/config.toml");
+        let original = fs::read_to_string(&configuration).unwrap();
+        fs::write(
+            &configuration,
+            format!(
+                "{original}\n[env]\nKEEP = 'version-input'\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+                source.join(".git/index")
+            ),
+        )
+        .unwrap();
+        let source_state = git_source_state(&source);
+        let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect_err("forced Cargo environment must not restore the source index destination");
+        assert!(failure.message().contains("[env].GIT_INDEX_FILE"), "{failure}");
+        assert!(!source.join("scratch-only").exists());
+        assert_eq!(git_source_state(&source), source_state);
+
+        fs::write(&configuration, format!("include = ['routing.toml']\n{original}")).unwrap();
+        fs::write(
+            source.join(".cargo/routing.toml"),
+            format!(
+                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+                source.join(".git/index")
+            ),
+        )
+        .unwrap();
+        let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect_err("included Cargo environment must not restore the source index destination");
+        assert!(failure.message().contains("routing.toml"), "{failure}");
+        assert!(failure.message().contains("[env].GIT_INDEX_FILE"), "{failure}");
+        assert_eq!(git_source_state(&source), source_state);
+
+        fs::write(
+            &configuration,
+            format!("include = [{{ path = 'absent.toml', optional = true }}, 'safe.toml']\n{original}"),
+        )
+        .unwrap();
+        fs::write(source.join(".cargo/safe.toml"), "[env]\nKEEP = 'version-input'\n").unwrap();
+        let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect("removing the unsupported routing entry restores successful builds");
+        let output = work.cargo().args(["build", "--quiet"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read_to_string(work.root.join("observed-head")).unwrap().trim(), head);
+        let staged = String::from_utf8(git_output(&work.root, &["diff", "--cached", "--name-only"]).stdout).unwrap();
+        assert!(staged.lines().any(|name| name == "scratch-only"), "{staged}");
+        assert_eq!(
+            String::from_utf8(git_output(&work.root, &["rev-parse", "refs/heads/build-script"]).stdout)
+                .unwrap()
+                .trim(),
+            head
+        );
+        assert_eq!(
+            git_source_state(&source),
+            source_state,
+            "successful build-script writes remain private"
+        );
+        work.teardown().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
     fn git_metadata_test_children_cannot_restore_source_routing() {
         let directory = private_system_tempdir("git-child-");
         let source = Utf8Path::from_path(directory.path()).unwrap().join("r");
@@ -8191,8 +8336,18 @@ pub(super) mod tests {
         let head = initialize_git_build_fixture(&source, &target);
         let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
         let binary = crate::testing::test_binary("fixture");
-        work.set_test_environment(&binary.package_id, "GIT_DIR", source.join(".git").as_str());
-        assert_scratch_git_writes_are_private(&work, &source, &head);
+        let source_config = fs::read(source.join(".git/config")).unwrap();
+        for (name, path) in [("GIT_DIR", source.join(".git")), ("GIT_CONFIG", source.join(".git/config"))] {
+            work.set_test_environment(&binary.package_id, name, path.as_str());
+            assert_scratch_git_writes_are_private(&work, &source, &head);
+            let mut command = crate::fixtures::git_fixture_command(&work.root);
+            command.args(["config", "core.abbrev", "17"]);
+            work.configure_test_environment(&mut command, &binary);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(git_output(&work.root, &["config", "core.abbrev"]).stdout, b"17\n");
+            assert_eq!(fs::read(source.join(".git/config")).unwrap(), source_config);
+        }
         work.teardown().unwrap();
     }
 
@@ -8303,6 +8458,19 @@ pub(super) mod tests {
             ),
         )
         .unwrap();
+        let template = home.join("empty-template");
+        fs::create_dir(&template).unwrap();
+        git_output(
+            &source,
+            &[
+                "config",
+                "--file",
+                home.join(".gitconfig").as_str(),
+                "init.templateDir",
+                template.as_str(),
+            ],
+        );
+        fs::write(source.join(".git/info/attributes"), "version-input text\n").unwrap();
         fs::write(source.join("version-input"), "initial version input\r\n").unwrap();
         let short_head = String::from_utf8(git_output(&source, &["rev-parse", "--short", "HEAD"]).stdout).unwrap();
         assert_eq!(short_head.trim(), &head[..20]);

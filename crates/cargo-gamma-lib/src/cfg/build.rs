@@ -40,6 +40,51 @@ pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
     rustc_wrapper_chain_using(root, |name| env::var_os(name), &Environment::ambient())
 }
 
+/// Cargo child-environment names and their declaring files, including included configuration.
+pub(crate) fn cargo_config_environment(root: &Utf8Path) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    cargo_config_environment_in(CargoConfig::load(root, &Environment::ambient(), &read_file), &read_file)
+}
+
+fn cargo_config_environment_in(
+    config: CargoConfig,
+    read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    let mut pending = std::collections::VecDeque::from(config.tables);
+    let mut visited = crate::HashSet::default();
+    let mut variables = Vec::new();
+    while let Some((table, origin)) = pending.pop_front() {
+        if let Some(environment) = table.get("env").and_then(Value::as_table) {
+            variables.extend(environment.keys().map(|name| (name.clone(), origin.clone())));
+        }
+        let Some(includes) = table.get("include").and_then(Value::as_array) else {
+            continue;
+        };
+        for include in includes {
+            let Some(path) = include.as_str().or_else(|| include.get("path").and_then(Value::as_str)) else {
+                continue;
+            };
+            let path = origin.parent().unwrap_or(Utf8Path::new("")).join(path);
+            let optional = include.get("optional").and_then(Value::as_bool) == Some(true);
+            let bytes = match read(&path) {
+                Ok(bytes) => bytes,
+                Err(cause) if optional && cause.kind() == io::ErrorKind::NotFound => continue,
+                Err(cause) => {
+                    return Err(crate::error::error!("could not read included Cargo configuration `{path}`").caused_by(cause));
+                }
+            };
+            if !visited.insert(crate::paths::physical(&path)?) {
+                continue;
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|cause| crate::error::error!("included Cargo configuration `{path}` is not UTF-8").caused_by(cause))?;
+            let table = toml::from_str(text)
+                .map_err(|cause| crate::error::error!("could not parse included Cargo configuration `{path}`").caused_by(cause))?;
+            pending.push_back((table, path));
+        }
+    }
+    Ok(variables)
+}
+
 fn rustc_wrapper_chain_using(
     root: &Utf8Path,
     get: impl FnMut(&str) -> Option<std::ffi::OsString>,
@@ -1254,6 +1299,83 @@ mod tests {
             cargo_home: Some(root.join("nowhere")),
             ..Environment::default()
         }
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_includes_workspace_ancestors_and_cargo_home() {
+        let (mut files, root) = tree(&[
+            (
+                "member/.cargo/config.toml",
+                "[env]\nGIT_INDEX_FILE = { value = 'source-index', force = true }\n",
+            ),
+            (".cargo/config", "[env]\nGIT_DIR = 'source-git'\n"),
+            (".cargo/config.toml", "[env]\nIGNORED = 'legacy-config-wins'\n"),
+            ("home/config.toml", "[env]\nGIT_CONFIG_COUNT = '1'\n"),
+        ]);
+        let environment = Environment {
+            cargo_home: Some(root.join("home")),
+            ..Environment::default()
+        };
+        files.write("/.cargo/config.toml".into(), "[env]\nKEEP = 'ancestor'\n");
+        let variables = cargo_config_environment_in(
+            CargoConfig::load(&root.join("member"), &environment, &|path| files.read(path)),
+            &|path| files.read(path),
+        )
+        .unwrap();
+        assert_eq!(
+            variables,
+            [
+                ("GIT_INDEX_FILE".into(), root.join("member/.cargo/config.toml")),
+                ("GIT_DIR".into(), root.join(".cargo/config")),
+                ("KEEP".into(), "/.cargo/config.toml".into()),
+                ("GIT_CONFIG_COUNT".into(), root.join("home/config.toml")),
+            ]
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_checks_included_inputs_and_stops_cycles() {
+        let directory = crate::testing::workdir("cargo-env-includes-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let origin = root.join("config.toml");
+        let included = root.join("included.toml");
+        let load = |text: &str| {
+            let reads = std::cell::Cell::new(0);
+            cargo_config_environment_in(
+                CargoConfig {
+                    tables: vec![(toml::from_str(text).unwrap(), origin.clone())],
+                    ..CargoConfig::default()
+                },
+                &|path| {
+                    reads.set(reads.get() + 1);
+                    if reads.get() > 4 {
+                        return Err(io::Error::other(
+                            "include traversal did not terminate within the supplied read budget",
+                        ));
+                    }
+                    read_file(path)
+                },
+            )
+        };
+        let failure = load("include = ['included.toml']").unwrap_err();
+        assert!(
+            failure.message().contains("could not read included Cargo configuration"),
+            "{failure}"
+        );
+        fs::write(&included, [0xff]).unwrap();
+        let failure = load("include = ['included.toml']").unwrap_err();
+        assert!(failure.message().contains("not UTF-8"), "{failure}");
+        fs::write(&included, "invalid [toml").unwrap();
+        let failure = load("include = ['included.toml']").unwrap_err();
+        assert!(
+            failure.message().contains("could not parse included Cargo configuration"),
+            "{failure}"
+        );
+        fs::write(&included, "include = ['./included.toml']\n[env]\nGIT_CONFIG = 'source-config'\n").unwrap();
+        assert_eq!(
+            load("include = [{ path = 'missing.toml', optional = true }, { path = 'included.toml' }]").unwrap(),
+            [("GIT_CONFIG".into(), included)]
+        );
     }
 
     #[test]

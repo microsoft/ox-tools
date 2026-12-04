@@ -58,10 +58,16 @@ The boundary comprises:
   Git's effective false promisor flags, including overridden earlier values.
   A test-child write case restores source routing through captured environment
   data and proves that the shared launch boundary still isolates scratch writes.
+- A forced Cargo `[env].GIT_INDEX_FILE` is refused before a build. Removing that
+  override lets an owned build script read the selected version and successfully
+  stage scratch bytes and update a scratch ref without changing source metadata.
+  The conditional-global fixture also uses an empty Git template directory,
+  proving that optional info files do not depend on template-created directories.
+  Native non-Git link publication and Git helper diagnostics require `system-tests`.
 - The in-process Git metadata policy tests inject selected-worktree discovery,
   Git command results, filesystem checks, and private-file publication failures;
   they invoke no native Git or Cargo subprocess. A command-environment test also
-  verifies that ambient Git storage-routing variables and `GIT_CONFIG_*`
+  verifies that ambient Git storage-routing variables, `GIT_CONFIG` and `GIT_CONFIG_*`
   overrides cannot redirect the private workspace metadata.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
