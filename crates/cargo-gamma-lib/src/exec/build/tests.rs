@@ -1971,6 +1971,41 @@ fn finish_keeps_all_frozen_root_specs_when_only_one_root_produces_a_test_binary(
     );
 }
 
+#[test]
+fn final_codegen_preserves_cargo_default_and_explicit_job_settings() {
+    for extra in [
+        vec![],
+        vec!["-j".to_owned(), "3".to_owned()],
+        vec!["-j3".to_owned()],
+        vec!["--jobs".to_owned(), "3".to_owned()],
+        vec!["--jobs=3".to_owned()],
+        vec!["--jobs=1".to_owned()],
+    ] {
+        let mut work = policy_workspace();
+        work.cargo.extra = extra;
+        let mut plan = empty_plan(&work);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&observed);
+        let build = with_compiler(
+            move |_work, arguments, _budget, _events| {
+                recorded.borrow_mut().push(arguments.to_vec());
+                Ok(Some(scripted_output(true, "", "")))
+            },
+            || Converger::default().finish(&work, &mut plan, None, BuildLimits::default(), &mut Recorder::default()),
+        )
+        .unwrap();
+        assert!(build.stuck.is_none());
+        let commands = observed.borrow();
+        assert_eq!(commands.len(), 2);
+        let mut check = vec!["check", "--tests", "--keep-going", "--message-format=json", "--workspace"];
+        check.extend(work.cargo.extra.iter().map(String::as_str));
+        assert_eq!(commands[0], check);
+        let mut codegen = vec!["build", "--tests", "--keep-going", "--message-format=json", "--workspace"];
+        codegen.extend(work.cargo.extra.iter().map(String::as_str));
+        assert_eq!(commands[1], codegen);
+    }
+}
+
 /// A build that fails for a reason no guard explains stops rather than looping forever.
 #[test]
 fn a_build_that_no_guard_explains_stops_with_the_compiler_output() {

@@ -34,15 +34,15 @@ bytes = { version = "1.12.1", default-features = false }
 camino = { version = "1.2.6", default-features = false }
 # local dependencies
 cargo-aprz-lib = { path = "crates/cargo-aprz-lib", default-features = false, version = "1.2.2" }
-cargo-gamma-attrs = { path = "crates/cargo-gamma-attrs", default-features = false, version = "0.8.0" }
+cargo-gamma-attrs = { path = "crates/cargo-gamma-attrs", default-features = false, version = "0.9.0" }
 # Internal Gamma crates form one versioned unit: exact pins prevent mixed implementation releases.
 # The public cargo-gamma-attrs crate remains compatible within its release line.
-cargo-gamma-attrs-impl = { path = "crates/cargo-gamma-attrs-impl", default-features = false, version = "=0.8.0" }
-cargo-gamma-engine = { path = "crates/cargo-gamma-engine", default-features = false, version = "=0.8.0" }
-cargo-gamma-lib = { path = "crates/cargo-gamma-lib", default-features = false, version = "=0.8.0" }
-cargo-gamma-process = { path = "crates/cargo-gamma-process", default-features = false, version = "=0.8.0" }
-cargo-gamma-rt = { path = "crates/cargo-gamma-rt", default-features = false, version = "=0.8.0" }
-cargo-gamma-unsafe = { path = "crates/cargo-gamma-unsafe", default-features = false, version = "=0.8.0" }
+cargo-gamma-attrs-impl = { path = "crates/cargo-gamma-attrs-impl", default-features = false, version = "=0.9.0" }
+cargo-gamma-engine = { path = "crates/cargo-gamma-engine", default-features = false, version = "=0.9.0" }
+cargo-gamma-lib = { path = "crates/cargo-gamma-lib", default-features = false, version = "=0.9.0" }
+cargo-gamma-process = { path = "crates/cargo-gamma-process", default-features = false, version = "=0.9.0" }
+cargo-gamma-rt = { path = "crates/cargo-gamma-rt", default-features = false, version = "=0.9.0" }
+cargo-gamma-unsafe = { path = "crates/cargo-gamma-unsafe", default-features = false, version = "=0.9.0" }
 cargo-platform = { version = "0.3.3", default-features = false }
 # Internal Spellotron crates form one versioned unit: exact pins prevent mixed implementation releases.
 cargo-spellotron-engine = { path = "crates/cargo-spellotron-engine", default-features = false, version = "=0.1.0" }
@@ -69,6 +69,7 @@ flate2 = { version = "1.1.10", default-features = false }
 future_assert = { version = "0.1.0", default-features = false }
 futures = { version = "0.3.34", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
+git-conventional = { version = "1.1.0", default-features = false }
 glob = { version = "0.3.4", default-features = false }
 http-body-util = { version = "0.1.5", default-features = false }
 hunspell-dictgen = { path = "crates/hunspell-dictgen", default-features = false, version = "0.1.0" }

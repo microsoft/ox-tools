@@ -16,3 +16,21 @@ echo '[{"name":"my-crate","new_version":"1.2.0"}]' | cargo ark release-dependenc
 The command runs each package's tests with all features, with no default
 features, and without feature flags (Cargo's default selection).
 It does not discover candidates or publish packages.
+
+## GitHub release publishing
+
+From the repository root, with the full Git history and tags available, preview
+the release notes for a tag:
+
+```sh
+cargo ark publish-github-release my-crate-v1.2.0 --dry-run
+```
+
+To publish the release, use an authenticated GitHub CLI and specify the target
+repository:
+
+```sh
+cargo ark publish-github-release my-crate-v1.2.0 --repo owner/name
+```
+
+The notes come from commits affecting `crates/<crate>`, not `CHANGELOG.md`.
