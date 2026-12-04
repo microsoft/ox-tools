@@ -71,11 +71,13 @@ fn git_workspace(initial_lib_rs: &str) -> TempDir {
     )
     .unwrap();
 
-    git(root, &["init", "--quiet"]);
+    git(root, &["init", "--quiet", "--template="]);
     git(root, &["config", "user.name", "Test"]);
     git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "commit.gpgSign", "false"]);
+    git(root, &["config", "core.hooksPath", ""]);
     git(root, &["add", "."]);
-    git(root, &["commit", "--quiet", "-m", "base"]);
+    git(root, &["commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", "base"]);
     tmp
 }
 
