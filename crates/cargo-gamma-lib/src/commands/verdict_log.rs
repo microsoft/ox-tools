@@ -137,6 +137,8 @@ impl VerdictLog {
         Ok(())
     }
 
+    // Owning-file repair and reopen failures require native filesystem refusals.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn resume_progress_file(mut file: File, path: &Utf8Path) -> crate::Result<File> {
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Repair failure needs a native file read/truncate/seek refusal; the existing owned log policy does not supply an owning-file backend.", tag = "native-boundary")]
         Self::repair_log_tail(&mut file)

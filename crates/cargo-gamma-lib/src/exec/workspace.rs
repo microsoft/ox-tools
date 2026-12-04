@@ -2325,6 +2325,7 @@ fn claim_redirected_cache_using<L>(
     Ok(lock)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn prepare_redirected_cache(base: &Utf8Path) -> Result<()> {
     create_private_dir_all(base)
         .map_err(|cause| error!("could not create the redirected cargo-gamma cache at `{base}`").caused_by(cause))?;
@@ -2421,18 +2422,8 @@ fn inspect_cache_path(path: &Utf8Path) -> io::Result<fs::Metadata> {
 /// can write to their own cache can still change it under a run they started themselves, and no
 /// check here would be about a trust boundary.
 #[cfg(unix)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
-    /// The bits that let a group member or anyone else write to a directory.
-    const SHARED_WRITE: u32 = 0o022;
-
-    /// The bit that stops one user removing or renaming another's entries in a shared directory.
-    /// It is what makes a world-writable `/tmp` an acceptable place to keep a private subdirectory.
-    const STICKY: u32 = 0o1000;
-
-    /// The user id the kernel treats as unrestricted, and so the only foreign owner that could not
-    /// gain anything by substituting a file this run will execute.
-    const ROOT: u32 = 0;
-
     let user = cargo_gamma_unsafe::identity::effective_user();
     let physical = physical(base);
 
@@ -2446,25 +2437,41 @@ fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
         let metadata = fs::symlink_metadata(directory.as_std_path())
             .map_err(|cause| error!("could not inspect `{directory}` on the way to the redirected cache").caused_by(cause))?;
 
-        if metadata.uid() != user && metadata.uid() != ROOT {
-            return Err(error!(
-                "`{directory}`, on the way to the redirected cache at `{base}`, belongs to another user.\n\
+        check_cache_directory_access(base, directory, user, metadata.uid(), metadata.mode(), index == 0)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn check_cache_directory_access(base: &Utf8Path, directory: &Utf8Path, user: u32, owner: u32, mode: u32, is_base: bool) -> Result<()> {
+    /// The bits that let a group member or anyone else write to a directory.
+    const SHARED_WRITE: u32 = 0o022;
+
+    /// The bit that stops one user removing or renaming another's entries in a shared directory.
+    /// It is what makes a world-writable `/tmp` an acceptable place to keep a private subdirectory.
+    const STICKY: u32 = 0o1000;
+
+    /// The user id the kernel treats as unrestricted, and so the only foreign owner that could not
+    /// gain anything by substituting a file this run will execute.
+    const ROOT: u32 = 0;
+
+    if owner != user && owner != ROOT {
+        return Err(error!(
+            "`{directory}`, on the way to the redirected cache at `{base}`, belongs to another user.\n\
                  Choose a directory only you can write to for --cache-dir: this run builds test executables \
                  there and then runs them as you."
-            )
-            .usage());
-        }
+        )
+        .usage());
+    }
 
-        let mode = metadata.mode();
-
-        if mode & SHARED_WRITE != 0 && (index == 0 || mode & STICKY == 0) {
-            return Err(error!(
-                "`{directory}`, on the way to the redirected cache at `{base}`, is writable by other users.\n\
+    if mode & SHARED_WRITE != 0 && (is_base || mode & STICKY == 0) {
+        return Err(error!(
+            "`{directory}`, on the way to the redirected cache at `{base}`, is writable by other users.\n\
                  Choose a directory only you can write to for --cache-dir: this run builds test executables \
                  there and then runs them as you."
-            )
-            .usage());
-        }
+        )
+        .usage());
     }
 
     Ok(())
@@ -3967,6 +3974,35 @@ pub(super) mod tests {
     use super::*;
     use crate::HashMap;
     use crate::testing::private_system_tempdir;
+
+    #[test]
+    fn cache_directory_access_preserves_ownership_and_sticky_ancestor_rules() {
+        let base = Utf8Path::new("cache");
+        let directory = Utf8Path::new("parent");
+        for (owner, mode, is_base) in [(1000, 0o700, true), (0, 0o755, false), (1000, 0o1700, true), (1000, 0o1777, false)] {
+            check_cache_directory_access(base, directory, 1000, owner, mode, is_base).unwrap();
+        }
+
+        let failure = check_cache_directory_access(base, directory, 1000, 1001, 0o700, false).unwrap_err();
+        assert!(failure.is_usage());
+        assert_eq!(
+            failure.message(),
+            "`parent`, on the way to the redirected cache at `cache`, belongs to another user.\n\
+             Choose a directory only you can write to for --cache-dir: this run builds test executables \
+             there and then runs them as you."
+        );
+
+        for (mode, is_base) in [(0o770, true), (0o770, false), (0o702, false), (0o1777, true)] {
+            let failure = check_cache_directory_access(base, directory, 1000, 1000, mode, is_base).unwrap_err();
+            assert!(failure.is_usage());
+            assert_eq!(
+                failure.message(),
+                "`parent`, on the way to the redirected cache at `cache`, is writable by other users.\n\
+                 Choose a directory only you can write to for --cache-dir: this run builds test executables \
+                 there and then runs them as you."
+            );
+        }
+    }
 
     #[test]
     fn recovered_cache_owner_writer_keeps_the_exact_source_bytes_and_returns_writer_errors() {

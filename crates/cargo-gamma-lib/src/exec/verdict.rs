@@ -4081,6 +4081,8 @@ mod tests {
         assert_eq!(attempt.patient().timeout, None);
 
         assert_eq!(Termination::ExitCode(17).to_string(), "exit code 17");
+        #[cfg(unix)]
+        assert_eq!(Termination::Signal(15).to_string(), "signal 15");
         assert_eq!(Termination::Unknown.to_string(), "an unknown process termination");
         assert_eq!(ReaderStream::Stderr.to_string(), "standard error");
 

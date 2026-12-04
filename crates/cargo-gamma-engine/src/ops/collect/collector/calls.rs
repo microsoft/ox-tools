@@ -793,19 +793,29 @@ impl Walk<'_> {
             syn::UseTree::Rename(rename) => (Some(rename.rename.to_string()), rename.ident == "self"),
             syn::UseTree::Glob(_) => (Some("*".to_owned()), false),
         };
+        self.record_optional_import(name, type_only);
+    }
+
+    // A valid self import has a parent; keep that syntax guard separate from import bookkeeping.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn record_optional_import(&mut self, name: Option<String>, type_only: bool) {
         if let Some(name) = name {
-            if type_only {
-                let _inserted = self.calls.type_only_imports.insert((self.scope.clone(), name));
-                return;
-            }
-            let imports = self.indexes.scope_imports.get(&self.scope).unwrap_or(&self.indexes.root_imports);
-            let _previous = self
-                .calls
-                .value_imports
-                .entry(self.scope.clone())
-                .or_default()
-                .insert(name.clone(), imports.get(&name).cloned().flatten());
+            self.record_named_import(name, type_only);
         }
+    }
+
+    fn record_named_import(&mut self, name: String, type_only: bool) {
+        if type_only {
+            let _inserted = self.calls.type_only_imports.insert((self.scope.clone(), name));
+            return;
+        }
+        let imports = self.indexes.scope_imports.get(&self.scope).unwrap_or(&self.indexes.root_imports);
+        let _previous = self
+            .calls
+            .value_imports
+            .entry(self.scope.clone())
+            .or_default()
+            .insert(name.clone(), imports.get(&name).cloned().flatten());
     }
 
     /// Freezes a signature in its declaration environment, marking duplicate names unavailable.

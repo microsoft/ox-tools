@@ -560,6 +560,8 @@ fn finish_run<H: Host>(host: &mut H, args: &RunArgs, styler: Styler, executed: E
 }
 
 #[cfg(target_os = "linux")]
+// Native resume-state I/O and cgroup relaunch; resume_relaunch_with owns the decision policy.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn resume_relaunch<H: Host>(host: &H, args: &RunArgs) -> crate::Result<Option<i32>> {
     resume_relaunch_with(
         args,

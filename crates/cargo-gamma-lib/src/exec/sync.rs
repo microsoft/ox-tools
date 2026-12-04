@@ -559,6 +559,7 @@ pub fn sync_symlink(source: &Utf8Path, destination: &Utf8Path) -> Result<()> {
     sync_symlink_with(source, destination, super::copy::create_symlink)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn sync_symlink_with(
     source: &Utf8Path,
     destination: &Utf8Path,
@@ -1085,6 +1086,35 @@ mod tests {
             || panic!("unchanged bytes retain their mtime"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn link_sync_removes_stale_files_and_directories_before_recreating_the_link() {
+        let destination = Utf8Path::new("scratch-link");
+        for (previous, expected_directory, kind) in [
+            (FileDestination::File(()), false, "entry"),
+            (FileDestination::Directory, true, "directory"),
+        ] {
+            let failure = sync_link(
+                destination,
+                || Ok("target".into()),
+                || Ok(previous),
+                || panic!("ordinary entries have no symlink target"),
+                |directory| {
+                    assert_eq!(directory, expected_directory);
+                    Err(io::Error::new(ErrorKind::PermissionDenied, "owned removal refusal"))
+                },
+                |_| panic!("failed removal must not create a replacement"),
+            )
+            .unwrap_err();
+            let cause = std::error::Error::source(&failure).unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(cause.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(cause.to_string(), "owned removal refusal");
+            assert_eq!(
+                failure.to_string(),
+                format!("could not remove stale {kind} at `scratch-link`: owned removal refusal")
+            );
+        }
     }
 
     #[test]
