@@ -568,6 +568,20 @@ mod tests {
     use crate::Catalog;
 
     #[test]
+    fn release_dependency_validation_uses_installed_ark() {
+        assert!(
+            checks::release_dependencies()
+                .body()
+                .contains("$report | cargo ark release-dependencies @tempArgs")
+        );
+        assert!(
+            setup::groups::pr_release()
+                .body()
+                .contains("(anvil-tool-cargo-ark-install installer)")
+        );
+    }
+
+    #[test]
     fn source_templates_are_independently_addressable_catalog_sections() {
         let artifact = checks::clippy();
         let Artifact::OwnedFileSection(section) = artifact else {

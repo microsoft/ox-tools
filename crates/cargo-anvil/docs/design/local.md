@@ -16,14 +16,14 @@ The recipe validators currently check toolchain availability and workspace MSRV
 compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
-Local execution also requires rustup and **just 1.53.0+**. PowerShell 7+
-(`pwsh`) is needed for container commands and as the recipe interpreter on
-Windows. Non-container recipes use
-portable Just logic and Cargo tools. Impact analysis uses cargo-delta. Spellcheck
-dictionary preparation and source-build prerequisite checks use
-`cargo-spellcheck-helper` without PowerShell. Setup installs catalog tools and
-Rust components; install the prerequisites needed by the selected recipes
-before invoking them.
+Local execution also requires rustup and **just 1.53.0+**. The Just minimum
+supports recipe-aware diagnostics using `recipe_name()`. PowerShell 7+ (`pwsh`)
+is needed for container commands and release recipes on every platform, and as
+the recipe interpreter on Windows. Other checks use portable Just logic and
+Cargo tools. Impact analysis uses cargo-delta. Spellcheck dictionary preparation
+and source-build prerequisite checks use `cargo-spellcheck-helper` without
+PowerShell. Setup installs catalog tools and Rust components; install the
+prerequisites needed by the selected recipes before invoking them.
 
 ## 1. File layout
 
@@ -263,14 +263,16 @@ pipe, or save the JSON.
 
 Discovery compares effective Cargo versions for every current workspace member
 with a Git baseline. It includes saved, uncommitted manifest edits and honors
-workspace inheritance. It does not use impact scope or run as part of a check
-group or tier.
+workspace inheritance. It does not use impact scope. No group schedules it as a
+separate check; advisory archive validation runs it as a prerequisite.
 
-The baseline follows the same precedence as impact: `BASE_REF`, the ADO PR target,
-the GitHub PR target, `origin/main`, then `origin/master`. It must exist locally
-and is resolved once to an exact commit, not a merge base. A publishing caller
-can set `BASE_REF=HEAD^`; no PR context is required. The baseline is read in a
-temporary detached worktree with the current selected toolchain. Like impact,
+Discovery shares impact's override order: `BASE_REF`, the ADO PR target, then
+the GitHub PR target. With no override, both default to `origin/main`; only
+discovery falls back to `origin/master` if `origin/main` is absent. The baseline
+must exist locally and is resolved once to an exact commit, not a merge base.
+A publishing caller can set `BASE_REF=HEAD^`; no PR context is required.
+Discovery reads the baseline in a temporary detached worktree with the selected
+toolchain. Like impact,
 discovery uses `RUNNER_TEMP`, then `AGENT_TEMPDIRECTORY`, then the OS temp
 directory. It removes the worktree before emitting the report. A missing
 baseline workspace manifest means an empty inventory; invalid existing manifests
@@ -329,8 +331,8 @@ meets the requirement is also valid. A versionless dev-dependency that Cargo
 omits is not an error on its own. If a shipped test needs an omitted dependency
 or fixture, the test fails. Test targets omitted from the archive are not tested.
 
-Neither release check publishes anything. Both standalone `just` recipes
-return a nonzero exit status on failure.
+Neither standalone recipe publishes anything. Both return a nonzero exit
+status on failure.
 
 ## Release observations
 

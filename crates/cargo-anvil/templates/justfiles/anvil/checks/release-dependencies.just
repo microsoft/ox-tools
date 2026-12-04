@@ -7,10 +7,12 @@
 # Build and test the packaged release candidates.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
+[env("ANVIL_RELEASE_JUST", just_executable())]
+[env("ANVIL_RELEASE_JUSTFILE", justfile())]
 anvil-release-dependencies:
     $ErrorActionPreference = 'Stop'
 
-    $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
+    $report = & $env:ANVIL_RELEASE_JUST --justfile $env:ANVIL_RELEASE_JUSTFILE anvil-release-candidates
     if (-not $?) { throw '{{ recipe_name() }} failed: could not discover release candidates.' }
 
     $sysroot = rustc {{ anvil_stable_toolchain_arg }} --print sysroot

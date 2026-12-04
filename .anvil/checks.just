@@ -167,13 +167,19 @@ anvil-readme-check: (_anvil-readme "check")
 # Emit publishable new or version-changed workspace packages as JSON.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
+[env("ANVIL_RELEASE_BASE_REF", anvil_base_ref)]
 anvil-release-candidates:
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $false
-    $base = '{{ replace(anvil_base_ref, "'", "''") }}'
+    $base = $env:ANVIL_RELEASE_BASE_REF
     if (-not ($env:BASE_REF -or $env:SYSTEM_PULLREQUEST_TARGETBRANCH -or $env:GITHUB_BASE_REF)) {
         git show-ref --verify --quiet refs/remotes/origin/main
-        if ($LASTEXITCODE -eq 1) { $base = 'origin/master' }
+        $probeExitCode = $LASTEXITCODE
+        if ($probeExitCode -eq 1) {
+            $base = 'origin/master'
+        } elseif ($probeExitCode -ne 0) {
+            throw "Cannot check for 'origin/main': git show-ref exited with status $probeExitCode."
+        }
     }
     $baseCommit = git rev-parse --verify --end-of-options "$base^{commit}"
     if ($LASTEXITCODE -ne 0) { throw "Cannot resolve baseline '$base'. Set BASE_REF to an available commit or fetch the required history." }
@@ -201,7 +207,7 @@ anvil-release-candidates:
     $env:GIT_LFS_SKIP_SMUDGE = '1'
     $oldVersions = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $added = $false
-    $readBaseline = $false
+    $baselineReady = $false
     try {
         git -C $repository worktree add --quiet --detach $worktree $baseCommit | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Cannot check out baseline '$base' at '$worktree'." }
@@ -218,11 +224,11 @@ anvil-release-candidates:
                 Pop-Location
             }
         }
-        $readBaseline = $true
+        $baselineReady = $true
     } finally {
         try {
             if (-not $added) {
-                # Checkout can fail after Git registers the worktree.
+                # Checkout can fail after Git registers and locks the worktree for initialization.
                 $listed = git -C $repository worktree list --porcelain -z
                 if ($LASTEXITCODE -ne 0) { throw 'Cannot list Git worktrees.' }
                 $added = ($listed -join "`n").Split([char] 0) -ccontains "worktree $($worktree.Replace('\', '/'))"
@@ -235,7 +241,8 @@ anvil-release-candidates:
             }
         } catch {
             $message = "Cannot clean up baseline worktree '$worktree': $($_.Exception.Message)"
-            if ($readBaseline) { throw $message }
+            # Do not replace an earlier baseline error, or report success after failed cleanup.
+            if ($baselineReady) { throw $message }
             [Console]::Error.WriteLine($message)
         }
     }
@@ -277,6 +284,7 @@ anvil-release-candidates:
             manifest_path = [IO.Path]::GetRelativePath($current.workspace_root, $package.manifest_path).Replace('\', '/')
             old_version = $oldVersion
             new_version = $package.version
+            # Version transition only; no API compatibility check was performed.
             classification = $classification
         }
     })
@@ -285,10 +293,12 @@ anvil-release-candidates:
 # Build and test the packaged release candidates.
 [group("anvil")]
 [script("pwsh", "-NoProfile")]
+[env("ANVIL_RELEASE_JUST", just_executable())]
+[env("ANVIL_RELEASE_JUSTFILE", justfile())]
 anvil-release-dependencies:
     $ErrorActionPreference = 'Stop'
 
-    $report = & '{{ replace(just_executable(), "'", "''") }}' --justfile '{{ replace(justfile(), "'", "''") }}' anvil-release-candidates
+    $report = & $env:ANVIL_RELEASE_JUST --justfile $env:ANVIL_RELEASE_JUSTFILE anvil-release-candidates
     if (-not $?) { throw '{{ recipe_name() }} failed: could not discover release candidates.' }
 
     $sysroot = rustc {{ anvil_stable_toolchain_arg }} --print sysroot
