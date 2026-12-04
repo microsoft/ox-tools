@@ -1200,6 +1200,7 @@ impl Workspace {
         if let Some(environment) = &self.test_environment {
             environment.configure(command, binary);
         }
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "clear_git_storage_overrides returns unit; default_after preserves all of its child-environment removals.")]
         clear_git_storage_overrides(command);
         #[cfg(any(test, feature = "internals"))]
         if binary.path.starts_with(&self.target)
