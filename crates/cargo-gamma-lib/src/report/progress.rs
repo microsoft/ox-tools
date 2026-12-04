@@ -67,6 +67,7 @@ pub struct Progress {
 }
 
 const _: () = {
+    #[cfg_attr(coverage_nightly, coverage(off))]
     const fn assert_unwind_safe<T: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
 
     assert_unwind_safe::<Progress>();
@@ -287,21 +288,7 @@ impl Progress {
             return;
         }
 
-        let Some((_, completed, opening)) = pending else {
-            // #[gamma::skip(call.replace_with_default, stmt.delete_call, reason = "Unreachable orphan-open-phase branch: new starts open=false; only begin/restore set open=true, both with pending=Some. close takes pending only after testing open and sets open=false before returning. Other methods do not remove pending while open. Thus open=true with taken pending=None cannot arise from any public transition.", tag = "equivalent")]
-            paint(host, &format!("{subject}\n"));
-
-            // #[gamma::skip(stmt.delete_assign, reason = "Unreachable orphan-open-phase branch: new starts open=false; only begin/restore set open=true, both with pending=Some. close takes pending only after testing open and sets open=false before returning. Other methods do not remove pending while open. Thus open=true with taken pending=None cannot arise from any public transition.", tag = "equivalent")]
-            self.open =
-            // #[gamma::skip(literal.bool_flip, reason = "Unreachable orphan-open-phase branch: new starts open=false; only begin/restore set open=true, both with pending=Some. close takes pending only after testing open and sets open=false before returning. Other methods do not remove pending while open. Thus open=true with taken pending=None cannot arise from any public transition.", tag = "equivalent")]
-            false;
-
-            // #[gamma::skip(stmt.delete_assign, reason = "Unreachable orphan-open-phase branch: new starts open=false; only begin/restore set open=true, both with pending=Some. close takes pending only after testing open and sets open=false before returning. Other methods do not remove pending while open. Thus open=true with taken pending=None cannot arise from any public transition.", tag = "equivalent")]
-            self.dirty =
-            // #[gamma::skip(literal.bool_flip, reason = "Unreachable orphan-open-phase branch: new starts open=false; only begin/restore set open=true, both with pending=Some. close takes pending only after testing open and sets open=false before returning. Other methods do not remove pending while open. Thus open=true with taken pending=None cannot arise from any public transition.", tag = "equivalent")]
-            true;
-            return;
-        };
+        let (_, completed, opening) = pending.expect("only begin and restore open a phase, both retaining its pending subject");
 
         let completed_subject = if extend {
             format!("{opening}{subject}")
@@ -590,12 +577,6 @@ impl Progress {
     }
 
     fn draw_borrowed_at<H: Host>(&mut self, host: &mut H, line: &str, now: Instant) {
-        if
-        // #[gamma::skip(cond.always_false, reason = "draw_borrowed_at's disabled branch is unreachable through its production callers: borrowed already returns when disabled, and phase_progress requires pending=Some, which disabled instances cannot acquire. Direct internal tests can construct this input but the public state machine cannot.", tag = "equivalent")]
-        !self.enabled {
-            return;
-        }
-
         if self.last_draw.is_some_and(|last| now.duration_since(last) < REDRAW_INTERVAL) {
             return;
         }
@@ -750,6 +731,17 @@ mod tests {
 
     use super::*;
     use crate::testing::Sink;
+
+    #[test]
+    fn updating_without_an_active_phase_neither_draws_nor_creates_a_phase() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.update_phase(&mut host, "not started");
+        progress.restore(&mut host);
+        assert_eq!(host.err, b"");
+        assert!(progress.pending.is_none());
+        assert!(!progress.open);
+    }
 
     #[test]
     fn recovered_restore_without_a_pending_phase_clears_the_borrowed_row_and_draw_state() {

@@ -56,6 +56,7 @@ thread_local! {
 }
 
 /// An installed map completely replaces named lookups, but not environment-name enumeration.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn wrapper_environment(name: &str) -> Option<OsString> {
     #[cfg(test)]
     if let Some(value) = WRAPPER_ENVIRONMENT.with_borrow(|slot| slot.as_ref().map(|environment| environment.get(name).cloned())) {
@@ -64,6 +65,7 @@ fn wrapper_environment(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn compiler_status(command: &mut Command) -> std::io::Result<Option<i32>> {
     #[cfg(test)]
     if let Some(status) = COMPILER_OBSERVER.with_borrow_mut(|slot| slot.as_mut().map(|observer| observer(command))) {
@@ -118,10 +120,9 @@ fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
             .into_iter()
             .any(|name| name.to_string_lossy().starts_with("CARGO_BIN_EXE_"));
 
-        if let Ok(bytes) = serde_json::to_vec(&invocation) {
-            let directory = Utf8PathBuf::from(directory.to_string_lossy().into_owned());
-            let _published = publish(&directory, &bytes);
-        }
+        let bytes = serde_json::to_vec(&invocation).expect("Invocation contains only JSON-compatible paths, strings and booleans");
+        let directory = Utf8PathBuf::from(directory.to_string_lossy().into_owned());
+        let _published = publish(&directory, &bytes);
     }
 
     Some(

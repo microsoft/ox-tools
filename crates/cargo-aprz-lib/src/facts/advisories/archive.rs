@@ -210,9 +210,12 @@ pub fn unpack_with_limits(input: impl Read, destination: &Path, max_bytes: u64, 
         }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "On Unix tar 0.4.46 converts path bytes through OsStr/OsString and always returns Ok; non-Unicode path failure is Windows-only.", tag = "equivalent")]
         let path = entry.path()?;
-        let text =
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "On Windows tar rejects non-Unicode paths before this conversion; the Unix conversion failure has a direct test.", tag = "platform")]
-        path
+        #[cfg(windows)]
+        let text = path
+            .to_str()
+            .expect("tar rejects non-Unicode paths on Windows before returning entry.path()");
+        #[cfg(not(windows))]
+        let text = path
             .to_str()
             .ok_or_else(|| ohno::app_err!("advisory archive paths must be UTF-8"))?;
         if text.contains(

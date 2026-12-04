@@ -101,10 +101,9 @@ fn script<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Step<'a>> {
         )
     };
 
-    for d in 0..=isize::try_from(max).unwrap_or(
-        // #[gamma::skip(expr.decrement, reason = "Conversions take lengths of valid slices of &str. Their nonzero-sized16-byte elements on64-bit(8-byte on32-bit) bound lengths and the sum n+m strictly below isize::MAX. All four isize conversion fallbacks are unreachable; changing MAX to MAX-1 cannot be observed.", tag = "equivalent")]
-        isize::MAX,
-    ) {
+    let mut d = 0;
+    // At most n + m edits suffice: delete every old line, then insert every new line.
+    loop {
         rounds.extend_from_slice(furthest.get(shift(-d)..=shift(d)).unwrap_or_default());
 
         let mut k = -d;
@@ -147,9 +146,9 @@ fn script<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Step<'a>> {
                 "each edit-distance iteration must advance to the next diagonal"
             );
         }
+        // #[gamma::skip(assign.add_to_sub, stmt.delete_assign, literal.int_decrement, tag = "timeout", reason = "These mutations prevent monotonic edit-distance progress; CI observed timeouts or memory exhaustion rather than an assertion.")]
+        d += 1;
     }
-
-    Vec::new()
 }
 
 /// Recovers the edit script from the recorded rounds, by walking the corner back to the origin.
@@ -197,9 +196,8 @@ fn walk_back<'a>(old: &[&'a str], new: &[&'a str], rounds: &[isize], d: isize) -
             x -= 1;
             y -= 1;
 
-            if let Some(line) = usize::try_from(x).ok().and_then(|index| old.get(index)) {
-                steps.push(Step::Kept(line));
-            }
+            let index = usize::try_from(x).expect("backtracking a diagonal never crosses the start of the old text");
+            steps.push(Step::Kept(old[index]));
         }
 
         if
@@ -213,15 +211,13 @@ fn walk_back<'a>(old: &[&'a str], new: &[&'a str], rounds: &[isize], d: isize) -
         if down {
             y -= 1;
 
-            if let Some(line) = usize::try_from(y).ok().and_then(|index| new.get(index)) {
-                steps.push(Step::Added(line));
-            }
+            let index = usize::try_from(y).expect("backtracking an insertion never crosses the start of the new text");
+            steps.push(Step::Added(new[index]));
         } else {
             x -= 1;
 
-            if let Some(line) = usize::try_from(x).ok().and_then(|index| old.get(index)) {
-                steps.push(Step::Removed(line));
-            }
+            let index = usize::try_from(x).expect("backtracking a deletion never crosses the start of the old text");
+            steps.push(Step::Removed(old[index]));
         }
     }
 

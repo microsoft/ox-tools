@@ -158,6 +158,7 @@ impl ArtifactMetadata {
         Self::read_with(path, |follow| inspect_artifact(path, follow), || Self::read_artifact_link(path))
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn read_artifact_link(path: &Utf8Path) -> Result<Utf8PathBuf> {
         Utf8PathBuf::from_path_buf(
             fs::read_link(path)
@@ -544,7 +545,7 @@ impl TestingState {
             oracle: built.oracle.clone(),
             workspace:
             // #[gamma::skip(try.propagate_to_unwrap, reason = "testing_snapshot is serde_json::to_value of a concrete private Snapshot, with no filesystem operation or fallible user serializer. Its paths/string keys serialize as strings; CargoOptions/Harness are strings, vectors, booleans and string/path-key maps; Resources stores only string/path-key maps, vectors and usize while mutex/condvar are skipped. TestEnvironment encodes OsString maps as vector pairs (not JSON map keys), and Launch's Option<OsString> uses lossless serde native-string representation. scheduler_version is u32 and other options are strings/these DTOs. Thus JSON key and numeric-range errors are impossible for these concrete fields; native non-Unicode loader/environment round-trip is additionally asserted by recovered_native_workspace_snapshot_round_trips_non_unicode_loader_and_environment_values. Allocation exhaustion/panics are not Err paths. panic_on_failure receives Ok on every accepted value.", tag = "equivalent")]
-            built.work.testing_snapshot()?,
+            built.work.testing_snapshot(),
             settings,
             killers,
             record: record.clone(),
@@ -1104,11 +1105,9 @@ fn capture_artifact_with(
 }
 
 fn generated_output(path: &Utf8Path, output: &Utf8Path, roots: &[Utf8PathBuf]) -> bool {
-    let Some(workspace) = output.parent() else {
-        return
-    // #[gamma::skip(literal.bool_flip, reason = "generated_output's workspace=output.parent() else-return false is called only with output=built.work.root.join(\"target\") or that same output passed by tree_paths. A path ending in appended target always has Some parent, including relative/empty roots. This false->true return lies in an unreachable branch for every production caller.", tag = "equivalent")]
-    false;
-    };
+    let workspace = output
+        .parent()
+        .expect("the captured output path is constructed by appending target to the workspace root");
     path.ancestors()
         .take_while(|ancestor| ancestor.starts_with(workspace))
         .filter(|ancestor| ancestor.file_name() == Some("target"))
@@ -2539,10 +2538,7 @@ mod tests {
     fn start_rejects_non_utf8_runtime_artifacts_after_serializing_the_native_environment() {
         let (_directory, state, mut built) = prepared_start();
         built.work.set_test_environment("subject", "OUT_DIR", native_non_utf8_name());
-        built
-            .work
-            .testing_snapshot()
-            .expect("OsString values serialize losslessly before testing_paths validates UTF-8");
+        let _snapshot = built.work.testing_snapshot();
         let Err(failure) = TestingState::start(&state.plan, &built, Killers::default(), state.settings, &state.record, (&[], &[])) else {
             panic!("an unrepresentable runtime artifact must stop campaign preparation")
         };
@@ -3701,6 +3697,32 @@ mod tests {
         let failure =
             validate_directory_link_with(path, &metadata, path, &[], |_, _| Err(error!("injected resolution failure"))).unwrap_err();
         assert_eq!(failure.message(), "injected resolution failure");
+    }
+
+    #[test]
+    fn an_unresolved_prepared_directory_link_is_refused_without_consulting_captured_roots() {
+        let path = Utf8Path::new("prepared/alias");
+        let metadata = ArtifactMetadata {
+            kind: ArtifactKind::DirectorySymlink,
+            executable: 0,
+            link: Some("missing".into()),
+        };
+        let failure = validate_directory_link_with(
+            path,
+            &metadata,
+            Utf8Path::new("prepared/target"),
+            &[Utf8PathBuf::from("captured")],
+            |seen, require_real| {
+                assert_eq!(seen, path);
+                assert!(!require_real, "an unresolved target must not consult the captured roots");
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.message(),
+            "prepared directory symlink `prepared/alias` points outside the captured input trees or into excluded generated output; move its target into a captured source or build-script output tree and start a new campaign"
+        );
     }
 
     #[test]

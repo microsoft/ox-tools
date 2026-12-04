@@ -39,6 +39,39 @@ fn with_source_facts(source: &str, selector: &str, check: impl FnOnce(&mut Colle
 }
 
 #[test]
+fn identity_site_order_uses_source_position_to_break_equal_key_ties() {
+    let mut sites = [(2, 0..1), (1, 5..9), (1, 1..7), (1, 1..3)];
+    sites.sort_by(super::compare_identity_sites);
+    assert_eq!(sites, [(1, 1..3), (1, 1..7), (1, 5..9), (2, 0..1)]);
+}
+
+#[test]
+fn lifetime_only_alias_arguments_exclude_type_arguments_and_callable_signatures() {
+    for (source, expected) in [
+        ("Marker", true),
+        ("Marker<'a, 'b>", true),
+        ("Marker<'a, u8>", false),
+        ("Fn(u8) -> bool", false),
+    ] {
+        let bound: syn::TraitBound = syn::parse_str(source).unwrap();
+        let arguments = &bound.path.segments.last().unwrap().arguments;
+        assert_eq!(super::lifetime_only_arguments(arguments), expected, "{source}");
+    }
+}
+
+#[test]
+fn standard_enum_predicates_require_positive_receiver_type_evidence() {
+    with_source_facts("fn f(value: Unknown) { value.is_lt(); }", "ordering.is_lt_to_is_ge", |collector| {
+        let call = syn::parse_str("value.is_lt()").unwrap();
+        collector.enum_predicate(&call, "is_lt", None);
+        assert!(
+            collector.candidates.is_empty(),
+            "a method name alone cannot identify the standard Ordering API"
+        );
+    });
+}
+
+#[test]
 fn result_shaped_identity_aliases_do_not_enable_direct_default_replacements() {
     for (name, expected_count) in [("Result", 0), ("Value", 1)] {
         let source = format!("type {name}<T> = T; fn f(value: {name}<u8>) -> {name}<u8> {{ return value; }}");

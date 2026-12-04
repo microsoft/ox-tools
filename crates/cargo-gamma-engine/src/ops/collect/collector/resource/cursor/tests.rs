@@ -9,6 +9,26 @@ use crate::parse::SourceFile;
 const SOURCE: &str = include_str!("../fixtures/campaign/survey.rs");
 const DIFF: &str = include_str!("../fixtures/campaign/diff.rs");
 
+#[test]
+fn field_type_inference_rejects_non_record_receivers_without_guessing_their_fields() {
+    use super::Cursor;
+    use crate::{HashMap, HashSet};
+
+    let cursor = Cursor {
+        types: HashMap::default(),
+        records: HashMap::from_iter([("Frame".into(), HashMap::from_iter([("edge_at".into(), syn::parse_quote!(usize))]))]),
+        closures: HashSet::default(),
+        entry: None,
+    };
+    let expression = syn::parse_quote!(frame.edge_at);
+    for ty in [syn::parse_quote!((usize,)), syn::parse_quote!(&Frame)] {
+        let types = HashMap::from_iter([("frame".into(), ty)]);
+        assert!(cursor.ty(&expression, &types).is_none());
+    }
+    let types = HashMap::from_iter([("frame".into(), syn::parse_quote!(Frame))]);
+    assert_eq!(cursor.ty(&expression, &types).unwrap(), syn::parse_quote!(usize));
+}
+
 fn cursor_zero_retained(source: &str) -> bool {
     let file = SourceFile::parse("cursor.rs", source.into()).unwrap();
     let at = source.find("frame.edge_at += 1;").unwrap() + "frame.edge_at += ".len();
@@ -99,9 +119,11 @@ fn stationary_diagonal_reuses_the_paired_scan_stopping_point() {
 
 #[test]
 fn tuple_bound_slice_aliases_preserve_diagonal_progress_evidence() {
-    let source = DIFF.replacen("let mut k = -d;", "let (old_copy, new_copy) = (old, new); let mut k = -d;", 1);
-    assert_ne!(source, DIFF);
-    assert!(!diagonal_progress_retained(&source));
+    for setup in ["let (old_copy, new_copy) = (old, new);", "let (_, new_copy) = (old, new);"] {
+        let source = DIFF.replacen("let mut k = -d;", &format!("{setup} let mut k = -d;"), 1);
+        assert_ne!(source, DIFF);
+        assert!(!diagonal_progress_retained(&source));
+    }
 }
 
 #[test]

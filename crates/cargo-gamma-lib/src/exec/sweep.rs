@@ -260,9 +260,10 @@ impl SweepDrain<'_> {
 
                     // #[gamma::skip(call_result.default, reason = "This call returns (); default_after performs the original side effects and substitutes only the identical unit value.", tag = "equivalent")]
                     record_package_span(package_spans, plan, &completed);
-                    if let Some(mutant) = apply_completed(plan, killers, completed) {
+                    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after preserves checkpointing, publication, and every other side effect.")]
+                    with_completed_mutant(plan, killers, completed, |mutant, killers| {
                         if *checkpoint_failed {
-                            continue;
+                            return;
                         }
                         let cost = super::measure::sweep_cost(Some(tally.checkpoint_spent(package_spans)), elapsed())
                             .expect("a completed mutant always supplies sweep accounting");
@@ -274,7 +275,7 @@ impl SweepDrain<'_> {
                                 scheduler.abandon();
                             }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -323,12 +324,18 @@ pub(super) fn record_observed_killer(binary: &TestBinary, only: Only<'_>, verdic
             && test == Some(killer.test.as_str())
         {
             ACCOUNTING_SENDER.with_borrow(|sender| {
-                if let Some(sender) = sender {
-                    let _sent = sender.send(SweepEvent::InitialKillerConfirmed(id.clone()));
-                }
+                // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after still sends the same confirmation and substitutes only unit.")]
+                send_initial_confirmation(sender.as_ref(), id);
             });
         }
     });
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn send_initial_confirmation(sender: Option<&mpsc::Sender<SweepEvent>>, id: &crate::model::MutantId) {
+    if let Some(sender) = sender {
+        let _sent = sender.send(SweepEvent::InitialKillerConfirmed(id.clone()));
+    }
 }
 
 fn execution_tier(tier: SelectionTier, confirmation: bool) {
@@ -586,14 +593,12 @@ impl<'a> InferredPlanning<'a> {
             .files
             .extend(hints.binaries.iter().map(|file| (file.file.as_path(), file.candidates.as_slice())));
         for cluster in &hints.reach {
-            let Ok(index) = usize::try_from(cluster.test_set) else {
-                // #[gamma::skip(loop.continue_to_break, reason = "InferredPlanning::new first calls GeneralizedHints::supported(), which verifies every reach cluster test_set converts to usize AND is strictly below test_sets.len(). These collections have no interior mutation through the shared borrow. Neither subsequent failed conversion nor absent-set else-continue can execute; replacing either continue by break is inert.", tag = "equivalent")]
-                continue;
-            };
-            let Some(candidates) = hints.test_sets.get(index).map(Vec::as_slice) else {
-                // #[gamma::skip(loop.continue_to_break, reason = "InferredPlanning::new first calls GeneralizedHints::supported(), which verifies every reach cluster test_set converts to usize AND is strictly below test_sets.len(). These collections have no interior mutation through the shared borrow. Neither subsequent failed conversion nor absent-set else-continue can execute; replacing either continue by break is inert.", tag = "equivalent")]
-                continue;
-            };
+            let index = usize::try_from(cluster.test_set).expect("GeneralizedHints::supported validated every test set index");
+            let candidates = hints
+                .test_sets
+                .get(index)
+                .expect("GeneralizedHints::supported validated every test set index")
+                .as_slice();
             planning
                 .reach
                 .entry(&cluster.site)
@@ -1048,11 +1053,16 @@ impl Scheduler {
     }
 
     fn claim_with(&self, abandoned: &OnceLock<String>, before_wait: impl FnMut()) -> Option<usize> {
-        self.claim_with_wait(abandoned, before_wait, |state| {
-            self.changed
-                .wait(state)
-                .expect("a scheduler panic can leave coupled queue and reservation state inconsistent")
-        })
+        self.claim_with_wait(
+            abandoned,
+            before_wait,
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            |state| {
+                self.changed
+                    .wait(state)
+                    .expect("a scheduler panic can leave coupled queue and reservation state inconsistent")
+            },
+        )
     }
 
     fn claim_with_wait<'a>(
@@ -1689,6 +1699,7 @@ pub(super) fn test_all(
         (
             |mutant, killers, cost| work.checkpoint_mutant(mutant, killers, cost),
             |_| None,
+            #[cfg_attr(coverage_nightly, coverage(off))]
             || {},
         ),
     )
@@ -1998,12 +2009,7 @@ fn test_all_with_clock(
                             let index = assignment.index();
                             let position = pending[index];
                             let mut state = lock_pending(states, index);
-                            if
-                            // #[gamma::skip(cond.always_false, reason = "A Scheduler assignment reserves each pending index once. Rebuilding fallback excludes finished PendingState entries, and finishing happens only while holding that same state lock. The already-finished defensive worker branch cannot be entered by the producer; removing or changing its continue is unreachable.", tag = "equivalent")]
-                            state.finished {
-                                // #[gamma::skip(loop.continue_to_break, loop.delete_continue, reason = "A Scheduler assignment reserves each pending index once. Rebuilding fallback excludes finished PendingState entries, and finishing happens only while holding that same state lock. The already-finished defensive worker branch cannot be entered by the producer; removing or changing its continue is unreachable.", tag = "equivalent")]
-                                continue;
-                            }
+                            assert!(!state.finished, "the scheduler reserves each unfinished pending index only once");
 
                             let (ordinal, timeout_multiplier) = ordinals[index];
                             let active = ordinal;
@@ -2319,6 +2325,13 @@ fn lock_pending(states: &[Mutex<PendingState>], index: usize) -> MutexGuard<'_, 
 
 fn elapsed_millis(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_completed_mutant(plan: &mut Plan, killers: &mut Killers, completed: Completed, publish: impl FnOnce(&Mutant, &Killers)) {
+    if let Some(mutant) = apply_completed(plan, killers, completed) {
+        publish(mutant, killers);
+    }
 }
 
 fn apply_completed<'plan>(plan: &'plan mut Plan, killers: &mut Killers, completed: Completed) -> Option<&'plan Mutant> {

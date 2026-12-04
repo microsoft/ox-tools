@@ -1961,10 +1961,13 @@ mod tests {
     #[test]
     fn dependent_counts_are_unique_by_dependent_crate() {
         let mut crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
-        let dependent_versions = HashMap::from_iter([(
-            CrateId(10),
-            HashSet::from_iter([VersionId(1), VersionId(2), VersionId(3), VersionId(4)]),
-        )]);
+        let dependent_versions = HashMap::from_iter([
+            (
+                CrateId(10),
+                HashSet::from_iter([VersionId(1), VersionId(2), VersionId(3), VersionId(4)]),
+            ),
+            (CrateId(11), HashSet::from_iter([VersionId(1)])),
+        ]);
         let version_crates = HashMap::from_iter([
             (VersionId(1), CrateId(20)),
             (VersionId(2), CrateId(20)),
@@ -1976,6 +1979,7 @@ mod tests {
         });
 
         assert_eq!(crate_data[&CrateId(10)].dependents, 2);
+        assert_eq!(crate_data.len(), 1, "dependency rows must not create missing crate records");
         assert_eq!(
             logs.into_iter().map(|(level, _, message)| (level, message)).collect::<Vec<_>>(),
             [(

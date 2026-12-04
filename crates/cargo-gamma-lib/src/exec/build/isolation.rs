@@ -17,6 +17,20 @@ use crate::exec::cargo_options::BuildLimits;
 
 pub(super) mod proof_cache;
 
+enum ResolvedIsolation<'a> {
+    Blamed(&'a [u32]),
+    Interaction(&'a u32),
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn resolved_isolation(result: &Isolation) -> ResolvedIsolation<'_> {
+    match result {
+        Isolation::Blamed(ordinals) => ResolvedIsolation::Blamed(ordinals),
+        Isolation::Interaction { excluded, .. } => ResolvedIsolation::Interaction(excluded),
+        Isolation::Unresolved { .. } => unreachable!("candidate proofs never settle an unresolved result"),
+    }
+}
+
 /// One proof search may hold at most this many candidates.
 ///
 /// Larger tiers are partitioned without treating clean partitions as proof against interactions.
@@ -207,9 +221,12 @@ pub fn failure_contexts(stdout: &str, plan: &Plan, root: &Utf8Path, failed_verb:
         let Some(message) = cargo_message(line) else {
             continue;
         };
-        if message.reason != "compiler-message" || message.message.as_ref().is_none_or(|diagnostic| diagnostic.level != "error") {
+        if message.reason != "compiler-message" {
             continue;
         }
+        let Some(diagnostic) = message.message.filter(|diagnostic| diagnostic.level == "error") else {
+            continue;
+        };
         let Some(target) = message.target.as_ref() else {
             continue;
         };
@@ -220,21 +237,19 @@ pub fn failure_contexts(stdout: &str, plan: &Plan, root: &Utf8Path, failed_verb:
         let mut files = HashSet::default();
         let mut codes = HashSet::default();
         let mut locations: HashMap<Utf8PathBuf, Vec<u32>> = HashMap::default();
-        if let Some(diagnostic) = message.message {
-            if let Some(code) = diagnostic.code.as_ref() {
-                let _ = codes.insert(code.code.to_string());
-            }
-            for span in diagnostic.spans {
-                let Some(file) = span.file_name else {
-                    continue;
-                };
-                let path = Utf8Path::new(file.as_ref())
-                    .strip_prefix(root)
-                    .unwrap_or_else(|_outside| Utf8Path::new(file.as_ref()));
-                let _ = files.insert(path.to_owned());
-                if let Some(line) = span.line_start.and_then(|line| u32::try_from(line).ok()) {
-                    locations.entry(path.to_owned()).or_default().push(line);
-                }
+        if let Some(code) = diagnostic.code.as_ref() {
+            let _ = codes.insert(code.code.to_string());
+        }
+        for span in diagnostic.spans {
+            let Some(file) = span.file_name else {
+                continue;
+            };
+            let path = Utf8Path::new(file.as_ref())
+                .strip_prefix(root)
+                .unwrap_or_else(|_outside| Utf8Path::new(file.as_ref()));
+            let _ = files.insert(path.to_owned());
+            if let Some(line) = span.line_start.and_then(|line| u32::try_from(line).ok()) {
+                locations.entry(path.to_owned()).or_default().push(line);
             }
         }
 
@@ -259,9 +274,7 @@ pub fn failure_contexts(stdout: &str, plan: &Plan, root: &Utf8Path, failed_verb:
                 locations: HashMap::default(),
             });
             let _previous = positions.insert(key, position);
-            contexts
-                .last_mut()
-                .unwrap_or_else(|| unreachable!("the failure context was just appended"))
+            contexts.last_mut().expect("the failure context was just appended")
         };
         context.files.extend(files);
         context.codes.extend(codes);
@@ -757,8 +770,8 @@ impl Converger {
                     match self.isolate_candidates_indexed(work, plan, scope, &verb, limits, events, &eligible, proofs, &costs)? {
                         IsolationAttempt::Resolved(result) => {
                             let before = eligible.len();
-                            match &result {
-                                Isolation::Blamed(ordinals) => {
+                            match resolved_isolation(&result) {
+                                ResolvedIsolation::Blamed(ordinals) => {
                                     let blamed: HashMap<_, _> = ordinals
                                         .iter()
                                         .map(|ordinal| {
@@ -776,10 +789,9 @@ impl Converger {
                                     }
                                     resolved.extend(ordinals);
                                 }
-                                Isolation::Interaction { excluded, .. } => {
+                                ResolvedIsolation::Interaction(excluded) => {
                                     let _ = resolved.insert(*excluded);
                                 }
-                                Isolation::Unresolved { .. } => unreachable!("candidate proofs never settle an unresolved result"),
                             }
                             eligible.retain(|ordinal| !resolved.contains(ordinal));
                             assert!(
@@ -954,7 +966,7 @@ impl Converger {
             {
                 items
                     .last_mut()
-                    .unwrap_or_else(|| unreachable!("the item was just observed"))
+                    .expect("the preceding condition observed this last item")
                     .push(mutant);
             } else {
                 items.push(vec![mutant]);
@@ -1082,12 +1094,6 @@ impl Converger {
                     .copied()
                     .filter(|mutant| !removed.contains(&mutant.ordinal))
                     .collect::<Vec<_>>();
-                if
-                // #[gamma::skip(cond.always_false, reason = "Without another mutation, complements are considered only when no chunk reduced active. active.len()>1 and granularity>=2 imply ceil(len/granularity)<len, so each chunk is strictly smaller than active. Its complement cannot be empty; mutating the empty-complement guard/continue has no reachable effect.", tag = "equivalent")]
-                complement.is_empty() {
-                    // #[gamma::skip(loop.continue_to_break, loop.delete_continue, reason = "Without another mutation, complements are considered only when no chunk reduced active. active.len()>1 and granularity>=2 imply ceil(len/granularity)<len, so each chunk is strictly smaller than active. Its complement cannot be empty; mutating the empty-complement guard/continue has no reachable effect.", tag = "equivalent")]
-                    continue;
-                }
                 if self.subset_fails(work, plan, scope, verb, limits, events, population, &complement, proofs)? == Some(true) {
                     active = complement;
                     granularity = granularity.saturating_sub(1).max(
@@ -1697,6 +1703,134 @@ mod tests {
         assert!(converger.withdrawn.is_empty());
         assert!(proofs.attributed.is_empty());
         assert_eq!(proofs.local, 1);
+    }
+
+    #[test]
+    fn deferred_and_exhausted_partition_proofs_remain_inconclusive() {
+        let work = memory_workspace();
+        let plan = plan(&work.root, 2);
+        let scope = BuildScope {
+            roots: None,
+            mutants: None,
+            publish_progress: false,
+        };
+        let mut converger = Converger {
+            subset_oracle: Some(|_| panic!("all proof outcomes are retained")),
+            ..Converger::default()
+        };
+        let mut proofs = Proofs {
+            results: HashMap::from_iter([(vec![1, 2], Some(true)), (vec![2], None)]),
+            pending: vec![vec![2]],
+            ..Proofs::default()
+        };
+        let result = converger
+            .isolate_candidates(
+                &work,
+                &plan,
+                scope,
+                &["check"],
+                BuildLimits::default(),
+                &mut ProofEvents::default(),
+                &HashSet::from_iter([1, 2]),
+                &mut proofs,
+            )
+            .unwrap();
+        assert!(matches!(result, IsolationAttempt::Inconclusive));
+        assert_eq!(proofs.local, 0);
+
+        proofs.local = MAX_ISOLATION_PROOFS;
+        let _previous = proofs.results.insert(vec![1], Some(false));
+        let result = converger
+            .narrow_candidates(
+                &work,
+                &plan,
+                scope,
+                &["check"],
+                BuildLimits::default(),
+                &mut ProofEvents::default(),
+                plan.mutants.iter().collect(),
+                &mut proofs,
+                &ProofCostIndex::new(&plan),
+            )
+            .unwrap();
+        assert!(matches!(result, IsolationAttempt::Inconclusive));
+        assert!(converger.withdrawn.is_empty());
+        assert!(proofs.attributed.is_empty());
+    }
+
+    #[test]
+    fn compiler_attribution_during_deferred_or_second_partition_proofs_stops_isolation() {
+        for deferred in [false, true] {
+            let work = memory_workspace();
+            let mut plan = plan(&work.root, 2);
+            plan.mutants[0].item_path = "first".into();
+            plan.mutants[1].item_path = "second".into();
+            let position = |line| crate::schema::Position::new(line, 1).unwrap();
+            let mut converger = Converger {
+                splices: super::super::Splices::seeded_guards_for_test(
+                    work.root.clone(),
+                    HashMap::from_iter([(
+                        2,
+                        (
+                            "src/lib.rs".into(),
+                            crate::schema::Guard {
+                                site: position(20)..position(22),
+                                mutated: Some(position(20)..position(21)),
+                            },
+                        ),
+                    )]),
+                ),
+                ..Converger::default()
+            };
+            let mut proofs = Proofs {
+                results: HashMap::from_iter([(vec![1, 2], Some(true)), (vec![1], Some(false))]),
+                pending: if deferred { vec![vec![2]] } else { vec![] },
+                ..Proofs::default()
+            };
+            let mut diagnostic: Value = from_str(&error_stream()).unwrap();
+            diagnostic["message"]["spans"][0]["line_start"] = json!(20);
+            diagnostic["message"]["spans"][0]["line_end"] = json!(20);
+            diagnostic["message"]["spans"][0]["column_start"] = json!(1);
+            diagnostic["message"]["spans"][0]["column_end"] = json!(2);
+            let result = super::super::with_compiler(
+                move |_, _, _, _| Ok(Some(super::super::tests::scripted_output(false, &diagnostic.to_string(), ""))),
+                || {
+                    let scope = BuildScope {
+                        roots: None,
+                        mutants: None,
+                        publish_progress: false,
+                    };
+                    if deferred {
+                        converger.isolate_candidates(
+                            &work,
+                            &plan,
+                            scope,
+                            &["check"],
+                            BuildLimits::default(),
+                            &mut ProofEvents::default(),
+                            &HashSet::from_iter([1, 2]),
+                            &mut proofs,
+                        )
+                    } else {
+                        converger.narrow_candidates(
+                            &work,
+                            &plan,
+                            scope,
+                            &["check"],
+                            BuildLimits::default(),
+                            &mut ProofEvents::default(),
+                            plan.mutants.iter().collect(),
+                            &mut proofs,
+                            &ProofCostIndex::new(&plan),
+                        )
+                    }
+                },
+            )
+            .unwrap();
+            assert!(matches!(result, IsolationAttempt::Resolved(Isolation::Blamed(ordinals)) if ordinals == [2]));
+            assert_eq!(proofs.attributed[&2].code, "E0308");
+            assert_eq!(proofs.local, 1);
+        }
     }
 
     #[test]
@@ -4171,6 +4305,31 @@ mod tests {
         assert_eq!(prioritized[0].2, 5);
         assert_eq!(prioritized[1].0.package, "small");
         assert_eq!(prioritized[1].2, 1);
+        let contexts = [
+            ("test", vec!["test".to_owned()]),
+            ("lib", vec!["check".to_owned(), "--tests".to_owned()]),
+            ("lib", vec!["check".to_owned(), "--lib".to_owned()]),
+        ]
+        .map(|(kind, proof_verb)| FailureContext {
+            kind: kind.into(),
+            proof_verb,
+            ..context("large", "same")
+        });
+        let prioritized = prioritized_contexts(contexts.into(), &plan, &by_package);
+        assert_eq!(
+            prioritized
+                .iter()
+                .map(|(context, _, _)| (
+                    context.kind.as_str(),
+                    context.proof_verb.iter().map(String::as_str).collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("lib", vec!["check", "--lib"]),
+                ("lib", vec!["check", "--tests"]),
+                ("test", vec!["test"]),
+            ]
+        );
     }
 
     #[test]

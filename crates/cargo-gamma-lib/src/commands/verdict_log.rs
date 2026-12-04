@@ -137,6 +137,8 @@ impl VerdictLog {
         Ok(())
     }
 
+    // Owning-file repair and reopen failures require native filesystem refusals.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn resume_progress_file(mut file: File, path: &Utf8Path) -> crate::Result<File> {
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Repair failure needs a native file read/truncate/seek refusal; the existing owned log policy does not supply an owning-file backend.", tag = "native-boundary")]
         Self::repair_log_tail(&mut file)
@@ -286,6 +288,7 @@ impl VerdictLog {
                 selection_buffer,
                 selection_bytes,
                 selection_truncated,
+                selection_path,
                 ..
             } => Self::write_selection(
                 selection_file,
@@ -295,15 +298,12 @@ impl VerdictLog {
                 selection_truncated,
                 limit,
             )
-            .err(),
+            .err()
+            .map(|cause| (selection_path.clone(), cause)),
             Self::Disabled | Self::Failed { .. } => None,
         };
 
-        let Some(cause) = failed else { return };
-        let path = match self {
-            Self::Writing { selection_path, .. } => selection_path.clone(),
-            Self::Disabled | Self::Failed { .. } => return,
-        };
+        let Some((path, cause)) = failed else { return };
 
         *self = Self::Failed { path, cause };
     }
@@ -361,6 +361,23 @@ mod tests {
     use super::{RESUME_POLICY_OBSERVER, SELECTION_TRUNCATION_MARKER, TEST_SELECTION_LOG, TESTING_PROGRESS_LOG, VerdictLog};
     use crate::error::error;
     use crate::exec::{SelectionAttempt, SelectionResult, SelectionTier};
+
+    #[test]
+    fn selection_recording_preserves_disabled_and_failed_journals() {
+        let mut disabled = VerdictLog::Disabled;
+        disabled.record_selection_with_limit(&attempt(), 0);
+        assert!(matches!(disabled, VerdictLog::Disabled));
+        let mut failed = VerdictLog::Failed {
+            path: "selection.jsonl".into(),
+            cause: io::Error::from(io::ErrorKind::BrokenPipe),
+        };
+        failed.record_selection_with_limit(&attempt(), usize::MAX);
+        let VerdictLog::Failed { path, cause } = failed else {
+            panic!("recording must preserve the first failure")
+        };
+        assert_eq!(path, Utf8Path::new("selection.jsonl"));
+        assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn recovered_native_verdict_log_resume_forwards_the_exact_documented_selection_retention_policy() {
