@@ -1505,7 +1505,7 @@ anvil-pr-msrv: anvil-pr-msrv-validate-prereqs anvil-msrv-test
 
 # Run all slow pull-request groups sequentially.
 [group("anvil")]
-anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-runtime-analysis anvil-pr-fuzzing anvil-pr-mutants
+anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants
 
 # Run pull-request tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -1513,13 +1513,6 @@ anvil-pr-test: anvil-pr-test-validate-prereqs \
     anvil-llvm-cov \
     anvil-doc-test \
     anvil-examples
-
-# Run pull-request Miri, Careful, and Loom checks.
-[group("anvil")]
-anvil-pr-runtime-analysis: anvil-pr-runtime-analysis-validate-prereqs \
-    anvil-miri \
-    anvil-careful \
-    anvil-loom
 
 # Run the pull request fuzzing smoke checks.
 [group("anvil")]
@@ -1538,7 +1531,7 @@ anvil-scheduled-test: (_anvil-unscoped "scheduled-test")
 [group("anvil")]
 anvil-scheduled-advisories: (_anvil-unscoped "scheduled-advisories")
 
-# Run full-workspace Miri profiles on the schedule.
+# Run full-workspace Miri, Careful, and Loom checks on the schedule.
 [group("anvil")]
 anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")
 
@@ -1794,13 +1787,15 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled Miri profiles.
+# Used by anvil-scheduled-runtime-analysis to run all scheduled runtime analysis checks.
 [private]
 _anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
-    anvil-miri-race-coverage
+    anvil-miri-race-coverage \
+    anvil-careful \
+    anvil-loom
 
 # Used by anvil-scheduled-exhaustive to run exhaustive workspace checks.
 [private]
@@ -2426,8 +2421,6 @@ anvil-loom-setup installer="install": (anvil-tool-cargo-each-install installer) 
 [private]
 anvil-loom-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
 
-# --- pr-runtime-analysis members ---
-
 # Install prerequisites and prepare the sysroot for the `anvil-miri` recipe.
 [private]
 anvil-miri-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
@@ -2616,7 +2609,6 @@ anvil-pr-msrv-validate-prereqs: \
 anvil-pr-slow-setup installer="install": \
     (anvil-pr-test-setup installer) \
     (anvil-pr-msrv-setup installer) \
-    (anvil-pr-runtime-analysis-setup installer) \
     (anvil-pr-fuzzing-setup installer) \
     (anvil-pr-mutants-setup installer)
 
@@ -2625,7 +2617,6 @@ anvil-pr-slow-setup installer="install": \
 anvil-pr-slow-validate-prereqs: \
     anvil-pr-test-validate-prereqs \
     anvil-pr-msrv-validate-prereqs \
-    anvil-pr-runtime-analysis-validate-prereqs \
     anvil-pr-fuzzing-validate-prereqs \
     anvil-pr-mutants-validate-prereqs
 
@@ -2644,22 +2635,6 @@ anvil-pr-test-validate-prereqs: \
     anvil-llvm-cov-validate-prereqs \
     anvil-doc-test-validate-prereqs \
     anvil-examples-validate-prereqs
-
-# Install prerequisites for the `anvil-pr-runtime-analysis` recipe.
-[private]
-anvil-pr-runtime-analysis-setup installer="install": \
-    (anvil-tool-cargo-delta-install installer) \
-    (anvil-miri-setup installer) \
-    (anvil-careful-setup installer) \
-    (anvil-loom-setup installer)
-
-# Validate prerequisites for the `anvil-pr-runtime-analysis` recipe.
-[private]
-anvil-pr-runtime-analysis-validate-prereqs: \
-    anvil-tool-cargo-delta-validate-prereqs \
-    anvil-miri-validate-prereqs \
-    anvil-careful-validate-prereqs \
-    anvil-loom-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
@@ -2723,7 +2698,9 @@ anvil-scheduled-runtime-analysis-setup installer="install": \
     (anvil-miri-setup installer) \
     (anvil-miri-tree-borrows-setup installer) \
     (anvil-miri-strict-provenance-setup installer) \
-    (anvil-miri-race-coverage-setup installer)
+    (anvil-miri-race-coverage-setup installer) \
+    (anvil-careful-setup installer) \
+    (anvil-loom-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
@@ -2731,7 +2708,9 @@ anvil-scheduled-runtime-analysis-validate-prereqs: \
     anvil-miri-validate-prereqs \
     anvil-miri-tree-borrows-validate-prereqs \
     anvil-miri-strict-provenance-validate-prereqs \
-    anvil-miri-race-coverage-validate-prereqs
+    anvil-miri-race-coverage-validate-prereqs \
+    anvil-careful-validate-prereqs \
+    anvil-loom-validate-prereqs
 
 # Install prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]
@@ -2799,7 +2778,7 @@ as the source of truth for local verification.
 - Run `just anvil-pr` to execute the complete local pull-request tier.
 - If a recipe reports missing tools or toolchains, run `just anvil-setup`, then
   retry the failed command.
-- The complete tier includes tests, coverage, runtime analysis, MSRV testing,
+- The complete tier includes tests, coverage, MSRV testing, fuzzing,
   and mutation testing, so it can take a long time. When turnaround time
   matters and this repository has a generated CI backend that will validate
   the current change, offer to run only `just anvil-pr-fast` locally and let
@@ -2946,7 +2925,6 @@ its failures first. Examples:
 - `just anvil-doc-build`
 - `just anvil-pr-test`
 - `just anvil-pr-msrv`
-- `just anvil-pr-runtime-analysis`
 - `just anvil-pr-fuzzing`
 - `just anvil-pr-mutants`
 

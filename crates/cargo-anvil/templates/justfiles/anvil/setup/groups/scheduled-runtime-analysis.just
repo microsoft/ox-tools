@@ -10,7 +10,9 @@ anvil-scheduled-runtime-analysis-setup installer="install": \
     (anvil-miri-setup installer) \
     (anvil-miri-tree-borrows-setup installer) \
     (anvil-miri-strict-provenance-setup installer) \
-    (anvil-miri-race-coverage-setup installer)
+    (anvil-miri-race-coverage-setup installer) \
+    (anvil-careful-setup installer) \
+    (anvil-loom-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
@@ -18,4 +20,6 @@ anvil-scheduled-runtime-analysis-validate-prereqs: \
     anvil-miri-validate-prereqs \
     anvil-miri-tree-borrows-validate-prereqs \
     anvil-miri-strict-provenance-validate-prereqs \
-    anvil-miri-race-coverage-validate-prereqs
+    anvil-miri-race-coverage-validate-prereqs \
+    anvil-careful-validate-prereqs \
+    anvil-loom-validate-prereqs

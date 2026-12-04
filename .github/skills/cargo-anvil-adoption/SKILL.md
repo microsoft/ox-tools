@@ -126,7 +126,6 @@ its failures first. Examples:
 - `just anvil-doc-build`
 - `just anvil-pr-test`
 - `just anvil-pr-msrv`
-- `just anvil-pr-runtime-analysis`
 - `just anvil-pr-fuzzing`
 - `just anvil-pr-mutants`
 

@@ -42,7 +42,7 @@ anvil-pr-msrv: anvil-pr-msrv-validate-prereqs anvil-msrv-test
 
 # Run all slow pull-request groups sequentially.
 [group("anvil")]
-anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-runtime-analysis anvil-pr-fuzzing anvil-pr-mutants
+anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants
 
 # Run pull-request tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -50,13 +50,6 @@ anvil-pr-test: anvil-pr-test-validate-prereqs \
     anvil-llvm-cov \
     anvil-doc-test \
     anvil-examples
-
-# Run pull-request Miri, Careful, and Loom checks.
-[group("anvil")]
-anvil-pr-runtime-analysis: anvil-pr-runtime-analysis-validate-prereqs \
-    anvil-miri \
-    anvil-careful \
-    anvil-loom
 
 # Run the pull request fuzzing smoke checks.
 [group("anvil")]
@@ -75,7 +68,7 @@ anvil-scheduled-test: (_anvil-unscoped "scheduled-test")
 [group("anvil")]
 anvil-scheduled-advisories: (_anvil-unscoped "scheduled-advisories")
 
-# Run full-workspace Miri profiles on the schedule.
+# Run full-workspace Miri, Careful, and Loom checks on the schedule.
 [group("anvil")]
 anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")
 
