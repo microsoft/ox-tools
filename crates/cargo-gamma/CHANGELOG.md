@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: keep large mutation schemas compilable ([#430](https://github.com/microsoft/ox-tools/pull/430))
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+
 ## [0.8.0] - 2026-11-24
 
 - 🐛 Bug Fixes
