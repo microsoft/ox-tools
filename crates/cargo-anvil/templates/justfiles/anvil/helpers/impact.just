@@ -115,8 +115,10 @@ _anvil-impact-consume-file tier file=(anvil_impact_input_dir + "/" + tier + ".pa
 _anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
     {{ if anvil_impact_mode != "consume" { "# no downloaded impact flag required" } else if path_exists(file) == "true" { if trim(read(file)) == "true" { "# downloaded impact flag: " + name + "=true" } else if trim(read(file)) == "false" { "# downloaded impact flag: " + name + "=false" } else { error("anvil-impact: " + file + " must contain 'true' or 'false'") } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
 
-# Detect whether any changed `.rs` file contains non-comment `unsafe` using
-# full-file diff context (`-U99999`), ignoring diff headers and `//...` comments.
+# Best-effort heuristic: detect whether changed `.rs` files appear to contain
+# `unsafe` outside `//...` line comments, using a large diff context window in
+# one platform-agnostic `git diff` call. Scheduled runtime analysis remains the
+# full-workspace backstop.
 [private]
 _anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --no-renames -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
     {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}

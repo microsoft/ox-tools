@@ -74,9 +74,9 @@ path is eligible for upload.
 Most PR groups depend on both preparation jobs; fuzzing depends only on Linux
 impact. A failed preparation blocks its dependent groups. Successful impact
 does not skip most jobs: scoped recipes can no-op while unscoped checks still
-run, including on documentation-only PRs. The exception is `pr-miri`, which
-runs only when `impact-linux` reports `unsafe_touched == 'true'` (non-comment
-`unsafe` in changed `.rs` files).
+run, including on documentation-only PRs. The exception is `pr-miri`, which runs only when `impact-linux` reports
+`unsafe_touched == 'true'` (a best-effort heuristic for changed `.rs` files
+containing `unsafe`; scheduled runtime analysis remains the full backstop).
 
 PR groups consume the downloaded cache without recomputing it. Scheduled groups
 disable impact and check the full workspace. Both local and cloud impact load

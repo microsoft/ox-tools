@@ -223,7 +223,7 @@ invocations and the CI artifact path:
 | `modified.packages` | Modified workspace package specifications. |
 | `affected.packages` | Modified packages plus their workspace dependents. |
 | `required.packages` | Affected packages plus their workspace dependencies. |
-| `unsafe-rs-touched` | `true` or `false`: whether any changed `.rs` file contains non-comment `unsafe` (`git diff -U99999` against the merge base, ignoring diff headers and `//...` comments). |
+| `unsafe-rs-touched` | `true` or `false`: best-effort heuristic indicating whether changed `.rs` files appear to contain `unsafe` (`git diff --no-renames -U99999` against the merge base, stripping diff headers and `//...` line comments; scheduled runtime analysis remains the full backstop). |
 
 Each package file is directly consumable by cargo-each. An empty file is an
 explicit successful no-op for scoped checks. Dependent recipes start only after

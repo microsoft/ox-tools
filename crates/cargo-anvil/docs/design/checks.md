@@ -16,7 +16,7 @@ that floor universally.
 | `pr-msrv` | msrv-test |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
-| `pr-miri` | miri (conditional on non-comment `unsafe` in changed `.rs` files) |
+| `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
 | `scheduled-advisories` | deny, audit, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
@@ -161,14 +161,22 @@ See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-
 
 ### `pr-miri`
 
-`pr-miri` runs the standard `miri` check on affected packages when impact
-analysis detects non-comment `unsafe` in any changed `.rs` file. During
-`anvil-impact`, Anvil inspects `git diff -U99999` against the merge base for
-`*.rs` files, strips diff headers and `//...` comments, and records
-`unsafe-rs-touched` (`true` or `false`) in the impact directory. When no
-changed `.rs` file contains non-comment `unsafe`, `anvil-pr-miri` skips Miri
-locally and CI skips the `pr-miri` job/stage entirely. Direct `just anvil-miri`
-invocations and unscoped runs (`ANVIL_IMPACT=off`) always execute Miri.
+`pr-miri` is a best-effort heuristic that brings the standard `miri` check
+forward from scheduled builds into pull-request validation when a change appears
+relevant to `unsafe` Rust code. It makes no guarantee of catching every
+unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
+backstop.
+
+During `anvil-impact`, Anvil inspects `git diff --no-renames -U99999` against
+the merge base for `*.rs` files, strips diff headers and `//...` line comments,
+checks for `\bunsafe\b`, and records `unsafe-rs-touched` (`true` or `false`) in
+the impact directory. The scan is intentionally a lightweight text heuristic
+rather than a Rust parser: it does not parse string literals or `/* ... */`
+block comments, uses a large finite diff context window, and inspects only
+tracked diff entries. When `unsafe-rs-touched` is `false`, `anvil-pr-miri` skips
+Miri locally and CI skips the `pr-miri` job/stage entirely. Direct
+`just anvil-miri` invocations and unscoped runs (`ANVIL_IMPACT=off`) always
+execute Miri.
 
 ### `scheduled-test`
 

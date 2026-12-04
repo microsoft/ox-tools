@@ -144,9 +144,9 @@ Impact preparation fails if its checkout is dirty; only the normal clean cache
 path is eligible for publication.
 
 Successful impact does not skip most stages: scoped recipes can no-op while
-unscoped checks still run. The exception is `pr_miri`, which runs only when
-`impact` reports `unsafe_touched == 'true'` (non-comment `unsafe` in changed
-`.rs` files). Scheduled groups run independently over the full
+unscoped checks still run. The exception is `pr_miri`, which runs only when `impact` reports
+`unsafe_touched == 'true'` (a best-effort heuristic for changed `.rs` files
+containing `unsafe`; scheduled runtime analysis remains the full backstop). Scheduled groups run independently over the full
 workspace with impact disabled. Cloud impact loads `.delta.toml`, including
 repository-owned parsers, exclusions, and comparison settings; existing
 top-level `trip_wire_patterns` are preserved rather than duplicated.
