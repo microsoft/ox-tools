@@ -1,0 +1,10 @@
+# The extension is shipped unbundled, so `node_modules` has to go into the package: it is where
+# `vscode-languageclient` lives at run time. Only the sources and the build inputs are left out.
+.vscode/**
+src/**
+tsconfig.json
+tsconfig.test.json
+out/test/**
+**/*.ts
+**/*.map
+.gitignore

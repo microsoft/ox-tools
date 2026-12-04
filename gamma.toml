@@ -10,6 +10,7 @@ exclude-files = [
     "crates/automation/**",
     # Integration-test fixtures are deliberately compiled through the `internals` feature.
     "crates/cargo-gamma-lib/src/testing.rs",
+    "crates/cargo-gamma-lib/src/testing/**",
     "crates/cargo-gamma-lib/src/commands/run/recovery_test_util.rs",
     "crates/cargo-gamma-lib/src/commands/suppress/native_test_util.rs",
     "crates/cargo-gamma-lib/src/commands/verdict_log/native_test_util.rs",

@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
 tool_version = "0.30.0"
-catalog_checksum = "sha256:e1027ea4f333a7cf7f81703ae24401d85f0487473c0e4daedbd5ddadf9708308"
+catalog_checksum = "sha256:a2525990eec6ccf2eeba94f1ff1193906e3ec1ed49e014597a4f539f59b8daca"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -9,7 +9,7 @@ checksum = "sha256:607eeaa37d75a2feade07c55370b277333c2fa66997f0b643c937c7a5a9ee
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:30bcf3a88cba58a45e7e70ba54a140d3942a23acd8f5c9052f23a2e8be75a96e"
+checksum = "sha256:f6a9caa3741f0a409166de5a764c4277961b9b67f46e2e7df208e8ecfdc3afa3"
 
 [[file]]
 path = ".anvil/container.just"
@@ -21,7 +21,7 @@ checksum = "sha256:7db532041052116c3f1227e98ffc1bfbb0ffd043e414189beabc78779abff
 
 [[file]]
 path = ".anvil/github/actions/impact/action.yml"
-checksum = "sha256:91667124683d54f8e647b230f7c9feeebd706e829139f1858c3adf2e04054cfa"
+checksum = "sha256:0f5de0688f6134162340e75610237aab70497ab42ab3816630406b17d4cf96ee"
 
 [[file]]
 path = ".anvil/github/actions/report-status/action.yml"
@@ -29,11 +29,11 @@ checksum = "sha256:aafbb7dc4f981d0dacb9a6696aaec148604f489fea2a0ac7bcbf65514682b
 
 [[file]]
 path = ".anvil/github/actions/run-group/action.yml"
-checksum = "sha256:05d7a547884d54ab18a0875b4f7b02b68037cb7ebaecccc33e6175ca6225bc2c"
+checksum = "sha256:0bd5ed7e03c40f662b798ddb3d6772f94e1aa46ffda0fc8c86771cb4246e2689"
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
-checksum = "sha256:977b14e9f58ec5c92043f52f90e8cb4715a8e2e2ee83b781921a862f18511b3d"
+checksum = "sha256:6bdedb45bee1471991551bbca406d06177232b7af4da7e3e2b02c1bb4a161b56"
 
 [[file]]
 path = ".anvil/github/actions/setup/just-problem-matcher.json"
@@ -41,11 +41,11 @@ checksum = "sha256:957b1ccebc39b2111cb0efe8eeeab442ec515869d5505dcc13b8898df8994
 
 [[file]]
 path = ".anvil/groups.just"
-checksum = "sha256:ae4cb05020de930c251ace4f701e955700343a24f001c35b2a7a6acea8dc1ff1"
+checksum = "sha256:2ed0dc2f8f9e4fdf6e80034c4ed2bfb15a3f9c9d586547675a2432fa0662b718"
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:d812d39d322afed403de8891af19e679fcd1295d430d414a398318f469c8246c"
+checksum = "sha256:bca60522a8270479baaec4479d9edd55f4c7ea25aab6983def772b2456490388"
 
 [[file]]
 path = ".anvil/setup.just"
@@ -106,7 +106,7 @@ checksum = "sha256:ca8525b428792d61f89754ceebb71bf59a9b8a89adb317e7e9c1062094b9e
 [[region]]
 host = ".anvil/container/Dockerfile"
 id = "anvil-container-tools"
-checksum = "sha256:e8098c44e85ed9f2c4632ea13779bee52ab677c1805722f909684cbbe567e268"
+checksum = "sha256:853ec71d70d5e4e76594f2bb31c823c6829fd89cf8d2775feb49c49dd9309ce6"
 
 [[region]]
 host = ".delta.toml"
@@ -235,6 +235,41 @@ checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103a
 
 [[region]]
 host = "crates/cargo-spellcheck-helper/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-engine/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-extract/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-fuzz/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-lib/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-lsp/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron-text/Cargo.toml"
+id = "anvil-lints"
+checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
+
+[[region]]
+host = "crates/cargo-spellotron/Cargo.toml"
 id = "anvil-lints"
 checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
 

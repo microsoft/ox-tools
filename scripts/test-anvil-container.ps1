@@ -31,7 +31,10 @@
          reaches neither a build command nor the image filesystem.
       8. A hook returning an empty value fails closed.
       9. A hook's returned value does not change the tag; its file content does.
-     10. The recipes run natively inside the image (no nesting).
+     10. The image installs the checkout toolchain and its components while a
+         different root MSRV remains available as a bootstrap.
+     11. Full-workspace wrappers export impact mode to child processes.
+     12. The recipes run natively inside the image (no nesting).
 
 .PARAMETER Engine
     Container engine to test against. Defaults to $env:ANVIL_CONTAINER_ENGINE,
@@ -752,6 +755,7 @@ Write-Fixture (Join-Path $repo 'Cargo.toml') @'
 name = "anvil-e2e"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 
 [dependencies]
 
@@ -771,6 +775,9 @@ pub const fn add(left: u64, right: u64) -> u64 {
 Write-Fixture (Join-Path $repo 'rust-toolchain.toml') @'
 [toolchain]
 channel = "1.99.1"
+profile = "minimal"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown"]
 '@
 Write-Fixture (Join-Path $repo 'Justfile') @'
 # A repository-owned recipe, to prove that forwarded values arrive.
@@ -787,6 +794,10 @@ e2e-show-token:
 # unless the driver mounts the common git directory.
 e2e-show-git:
     @echo "E2E-GIT:[$(git rev-parse --abbrev-ref HEAD)]"
+
+# The child name follows _anvil-unscoped's _anvil-<name> convention.
+_anvil-e2e-impact:
+    @echo "E2E-IMPACT:${ANVIL_IMPACT:-}"
 '@
 
 Invoke-Native -Command 'git' -Arguments @('init', '-q') -WorkingDirectory $repo | Out-Null
@@ -835,6 +846,34 @@ Write-Detail (($firstRun.StdErr -split "`r?`n" | Select-Object -Last 4) -join "`
 Assert-Equal 'anvil-fmt succeeds inside the container' 0 $firstRun.ExitCode
 Assert-That 'the run reported building the image' ($firstRun.StdErr -match 'building .*(inputs changed|first run)')
 Assert-That 'image is present afterwards' (Test-ImagePresent $reference)
+
+$checkoutCompiler = Invoke-Just -Repo $repo -Arguments @(
+    'anvil-container', 'env', 'RUSTUP_AUTO_INSTALL=0', 'rustc', '--version'
+)
+Assert-Equal 'the checkout toolchain runs with automatic installation disabled' 0 $checkoutCompiler.ExitCode
+Assert-That 'the checkout toolchain overrides the root MSRV' `
+    ($checkoutCompiler.StdOut -match 'rustc 1\.95\.\d+') "$($checkoutCompiler.StdOut)$($checkoutCompiler.StdErr)"
+
+$checkoutComponents = Invoke-Just -Repo $repo -Arguments @(
+    'anvil-container', 'rustup', 'component', 'list', '--toolchain', '1.95', '--installed'
+)
+Assert-Equal 'the checkout toolchain components are queryable' 0 $checkoutComponents.ExitCode
+Assert-That 'the checkout toolchain includes its file-declared rust-src component' `
+    ($checkoutComponents.StdOut -match '(?m)^rust-src\r?$') $checkoutComponents.StdOut
+
+$checkoutTargets = Invoke-Just -Repo $repo -Arguments @(
+    'anvil-container', 'rustup', 'target', 'list', '--toolchain', '1.95', '--installed'
+)
+Assert-Equal 'the checkout toolchain targets are queryable' 0 $checkoutTargets.ExitCode
+Assert-That 'the checkout toolchain includes its file-declared non-host target' `
+    ($checkoutTargets.StdOut -match '(?m)^wasm32-unknown-unknown\r?$') $checkoutTargets.StdOut
+
+$unscopedImpact = Invoke-Just -Repo $repo `
+    -Arguments @('anvil-container', 'just', '_anvil-unscoped', 'e2e-impact') `
+    -Environment @{ ANVIL_IMPACT = 'consume' }
+Assert-Equal 'the unscoped wrapper runs its probe' 0 $unscopedImpact.ExitCode
+Assert-That 'the unscoped wrapper exports impact off to the child' `
+    ($unscopedImpact.StdOut -match 'E2E-IMPACT:off') $unscopedImpact.StdOut
 
 # ------------------------------------------------------------ 3. second run --
 

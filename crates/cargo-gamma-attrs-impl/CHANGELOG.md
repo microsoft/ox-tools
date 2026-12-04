@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: keep large mutation schemas compilable ([#430](https://github.com/microsoft/ox-tools/pull/430))
+
 ## [0.8.0] - 2026-11-24
 
 - 🐛 Bug Fixes

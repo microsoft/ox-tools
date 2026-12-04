@@ -29,6 +29,11 @@ components and checks; otherwise the declared root MSRV selects the default
 compiler. The MSRV toolchain remains installed for its separate validation
 group. The host's `RUSTUP_TOOLCHAIN` is not inherited.
 
+The image retries failed cargo-binstall downloads, limiting both the number
+of retries and when a new attempt may start. A transfer already in progress
+can outlast the retry window. The build fails if the download does not
+succeed or its checksum does not match the pinned value.
+
 ## 2. Commands and controls
 
 | Recipe | Behavior |
