@@ -49,6 +49,10 @@ The boundary comprises:
 - A focused native preparation regression also builds with empty and missing
   configured attributes files, preserving Git's attribute observations and
   source metadata after successful scratch writes.
+- A child with an owned global Git configuration exercises a source-specific
+  conditional include. Preparation preserves its abbreviated version and CRLF
+  dirtiness observations, and a real build and scratch writes succeed without
+  changing source metadata or the parent process's configuration.
 - The in-process Git metadata policy tests inject selected-worktree discovery,
   Git command results, filesystem checks, and private-file publication failures;
   they invoke no native Git or Cargo subprocess. A command-environment test also

@@ -152,8 +152,9 @@ Workspace preparation gives Git metadata its own cache-owned mirror outside
 the copied source tree. The mirror keeps refs and immutable objects available,
 but its worktree path, selected `HEAD`, index, and split-index dependencies are
 private to the scratch copy; scratch Git writes therefore do not target the
-source repository. Source-local and selected-worktree version/dirtiness configuration
-is flattened into private configuration without source storage routing or remotes;
+source repository. Effective source version/dirtiness configuration from every
+scope, including conditional includes, is flattened into private configuration
+without source storage routing, include directives or remotes;
 Git attributes, exclusions and sparse-index inputs are copied into owned files.
 An effective `core.attributesFile` is resolved in the source context, including
 path expansion, and copied with its private configuration rewritten to the

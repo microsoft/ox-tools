@@ -2456,14 +2456,11 @@ fn preserve_git_version_configuration(
     let text = std::str::from_utf8(&output)
         .map_err(|cause| error!("Git configuration for `{source}` is not UTF-8; use UTF-8 version-input settings").caused_by(cause))?;
     let mut records = text.split_terminator('\0');
-    while let Some(scope) = records.next() {
+    while let Some(_scope) = records.next() {
         let record = records
             .next()
             .ok_or_else(|| error!("Git returned an incomplete configuration record for `{source}`"))?;
         let (key, value) = record.split_once('\n').unwrap_or((record, "true"));
-        if !matches!(scope, "local" | "worktree") && key != "core.attributesfile" {
-            continue;
-        }
         if key == "extensions.partialclone" || (key.starts_with("remote.") && key.ends_with(".promisor") && value != "false") {
             return Err(error!(
                 "Git configuration `{key}` in `{source}` requires a promisor object store. \
@@ -5560,11 +5557,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn git_metadata_configuration_flattens_local_and_worktree_inputs_without_source_routing() {
+    fn git_metadata_configuration_flattens_all_scopes_without_source_routing() {
         let source = Utf8Path::new("source");
         let private = Utf8Path::new("private");
         let mut operations = ScriptedGitMetadataOperations {
-            configuration: b"global\0core.abbrev\n7\0local\0core.abbrev\n12\0local\0core.filemode\0\
+            configuration: b"system\0core.abbrev\n5\0global\0core.abbrev\n7\0local\0core.abbrev\n12\0local\0core.filemode\0\
                 local\0custom.promisor\ntrue\0local\0include.path\nsource.ini\0\
                 local\0core.worktree\nsource\0local\0remote.origin.url\nsource\0\
                 worktree\0core.abbrev\n16\0worktree\0core.autocrlf\nfalse\0"
@@ -5580,6 +5577,8 @@ pub(super) mod tests {
         assert_eq!(
             added,
             [
+                vec!["core.abbrev", "5"],
+                vec!["core.abbrev", "7"],
                 vec!["core.abbrev", "12"],
                 vec!["core.filemode", "true"],
                 vec!["custom.promisor", "true"],
@@ -5595,7 +5594,8 @@ pub(super) mod tests {
 
         operations.commands.clear();
         operations.configuration = b"worktree\0remote.origin.promisor\nfalse\0\
-            local\0includeif.gitdir:source/.git.path\nsource.ini\0\
+            global\0includeif.gitdir:source/.git.path\nsource.ini\0\
+            system\0core.worktree\nsource\0\
             local\0extensions.worktreeconfig\ntrue\0"
             .to_vec();
         preserve_git_version_configuration(source, private, private, &mut operations).unwrap();
@@ -5608,6 +5608,8 @@ pub(super) mod tests {
         );
 
         for configuration in [
+            b"global\0remote.origin.promisor\ntrue\0".as_slice(),
+            b"system\0extensions.partialclone\norigin\0".as_slice(),
             b"local\0remote.origin.promisor\ntrue\0".as_slice(),
             b"worktree\0remote.upstream.promisor\ntrue\0".as_slice(),
             b"local\0extensions.partialclone\norigin\0".as_slice(),
@@ -8105,6 +8107,78 @@ pub(super) mod tests {
             ],
         );
         assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(&cache), &selected_head);
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_preparation_preserves_conditional_global_configuration() {
+        let Some(home) = env::var_os("GAMMA_GIT_CONFIG_HOME") else {
+            let directory = private_system_tempdir("git-config-");
+            let mut command = Command::new(env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "exec::workspace::tests::git_metadata_preparation_preserves_conditional_global_configuration",
+                "--nocapture",
+            ]);
+            clear_git_storage_overrides(&mut command);
+            let output = command
+                .env("GAMMA_GIT_CONFIG_HOME", directory.path())
+                .env("HOME", directory.path())
+                .env("USERPROFILE", directory.path())
+                .env("XDG_CONFIG_HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let home = Utf8PathBuf::from_path_buf(home.into()).unwrap();
+        let source = home.join("r");
+        let target = home.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        for key in ["core.abbrev", "core.autocrlf", "core.attributesFile"] {
+            git_output(&source, &["config", "--local", "--unset", key]);
+        }
+        fs::write(home.join("source.gitconfig"), "[core]\nautocrlf = true\nabbrev = 20\n").unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[core]\nautocrlf = false\nabbrev = 9\n[includeIf \"gitdir/i:{}\"]\npath = \"{}\"\n",
+                source.join(".git").as_str().replace('\\', "/"),
+                home.join("source.gitconfig").as_str().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        fs::write(source.join("version-input"), "initial version input\r\n").unwrap();
+        let short_head = String::from_utf8(git_output(&source, &["rev-parse", "--short", "HEAD"]).stdout).unwrap();
+        assert_eq!(short_head.trim(), &head[..20]);
+        assert!(
+            git_output(&source, &["diff", "--", "version-input"]).stdout.is_empty(),
+            "the conditional newline setting keeps the source input clean"
+        );
+        let expected = git_version_inputs(&source);
+        let source_state = git_source_state(&source);
+        let config = Config {
+            cache_dir: Some(home.join("c")),
+            ..Config::default()
+        };
+        let mut work = Workspace::prepare(&source, &target, &config, &mut crate::testing::Recorder::default()).unwrap();
+        assert_eq!(
+            (
+                String::from_utf8(git_output(&work.root, &["rev-parse", "--short", "HEAD"]).stdout).unwrap(),
+                String::from_utf8(git_output(&work.root, &["diff", "--", "version-input"]).stdout).unwrap()
+            ),
+            (short_head, String::new()),
+            "source-conditional version and dirtiness inputs survive relocation"
+        );
+        assert_git_version_build(&work, &expected);
+        assert_eq!(git_source_state(&source), source_state);
+        assert_scratch_git_writes_are_private(&work, &source, &head);
+        work.teardown().unwrap();
     }
 
     #[test]
