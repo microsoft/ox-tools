@@ -155,6 +155,9 @@ private to the scratch copy; scratch Git writes therefore do not target the
 source repository. Source-local and selected-worktree version/dirtiness configuration
 is flattened into private configuration without source storage routing or remotes;
 Git attributes, exclusions and sparse-index inputs are copied into owned files.
+An effective `core.attributesFile` is resolved in the source context, including
+path expansion, and copied with its private configuration rewritten to the
+published mirror so `.git`-relative inputs remain available after relocation.
 The mirror is rebuilt under the workspace lock on every preparation, including
 cache reuse, and retained with settled or leaked workspaces for testing resume.
 A workspace below its Git worktree root, a symbolic-link Git marker, or a repository

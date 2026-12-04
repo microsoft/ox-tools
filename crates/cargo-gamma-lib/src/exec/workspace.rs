@@ -2384,7 +2384,7 @@ fn prepare_git_metadata_with(
         set_private_git_config(&staged_repository, "core.bare", "false", source, operations)?;
         set_private_git_config(&staged_repository, "core.worktree", workspace.as_str(), source, operations)?;
         remove_private_git_config_section(&staged_repository, "remote.origin", source, operations)?;
-        preserve_git_version_configuration(source, &staged_repository, operations)?;
+        preserve_git_version_configuration(source, &staged_repository, &final_repository, operations)?;
         let version_input_names =
             // #[gamma::skip(collection.reverse_array, reason = "The four paths are copied into an unpublished staging mirror, and any copy failure discards that stage. Their traversal order does not change successful contents or publish a partial mirror.", tag = "equivalent")]
             ["attributes", "exclude", "sparse-checkout", "grafts"];
@@ -2441,7 +2441,12 @@ fn has_git_marker_with(source: &Utf8Path, mut inspect: impl FnMut(&Path) -> io::
     Ok(false)
 }
 
-fn preserve_git_version_configuration(source: &Utf8Path, repository: &Utf8Path, operations: &mut impl GitMetadataOperations) -> Result<()> {
+fn preserve_git_version_configuration(
+    source: &Utf8Path,
+    repository: &Utf8Path,
+    final_repository: &Utf8Path,
+    operations: &mut impl GitMetadataOperations,
+) -> Result<()> {
     let mut command = clean_git_command();
     command
         .arg("-C")
@@ -2455,10 +2460,10 @@ fn preserve_git_version_configuration(source: &Utf8Path, repository: &Utf8Path, 
         let record = records
             .next()
             .ok_or_else(|| error!("Git returned an incomplete configuration record for `{source}`"))?;
-        if !matches!(scope, "local" | "worktree") {
+        let (key, value) = record.split_once('\n').unwrap_or((record, "true"));
+        if !matches!(scope, "local" | "worktree") && key != "core.attributesfile" {
             continue;
         }
-        let (key, value) = record.split_once('\n').unwrap_or((record, "true"));
         if key == "extensions.partialclone" || (key.starts_with("remote.") && key.ends_with(".promisor") && value != "false") {
             return Err(error!(
                 "Git configuration `{key}` in `{source}` requires a promisor object store. \
@@ -2473,6 +2478,26 @@ fn preserve_git_version_configuration(source: &Utf8Path, repository: &Utf8Path, 
         {
             continue;
         }
+        let attributes_path;
+        let value = if key == "core.attributesfile" {
+            let mut command = clean_git_command();
+            command.arg("-C").arg(source).args(["config", "--null", "--path", "--get", key]);
+            let output = operations.run_git(&mut command, "resolve configured attributes", source)?;
+            let path =
+                std::str::from_utf8(&output).map_err(|cause| error!("Git attributes path for `{source}` is not UTF-8").caused_by(cause))?;
+            let path = source.join(path.trim_end_matches('\0'));
+            operations.copy_file(
+                &path,
+                &repository.join("info/configured-attributes"),
+                source,
+                "configured attributes",
+                true,
+            )?;
+            attributes_path = final_repository.join("info/configured-attributes");
+            attributes_path.as_str()
+        } else {
+            value
+        };
         let mut command = clean_git_command();
         command
             .args(["config", "--file"])
@@ -2508,19 +2533,18 @@ fn git_metadata_path_exists_with<T>(
 }
 
 fn clean_git_command() -> Command {
+    clean_git_command_with(env::vars_os().map(|(name, _)| name))
+}
+
+fn clean_git_command_with(inherited_names: impl IntoIterator<Item = std::ffi::OsString>) -> Command {
     let mut command = Command::new("git");
-    clean_git_command_with(&mut command, env::vars_os().map(|(name, _)| name));
-    command
-}
-
-fn clean_git_command_with(command: &mut Command, inherited_names: impl IntoIterator<Item = std::ffi::OsString>) {
-    clear_inherited_git_environment(command, inherited_names);
-}
-
-fn clear_inherited_git_environment(command: &mut Command, names: impl IntoIterator<Item = std::ffi::OsString>) {
-    for name in names.into_iter().filter(|name| name.to_string_lossy().starts_with("GIT_")) {
+    for name in inherited_names
+        .into_iter()
+        .filter(|name| name.to_string_lossy().starts_with("GIT_"))
+    {
         command.env_remove(name);
     }
+    command
 }
 
 fn clear_git_storage_overrides(command: &mut Command) {
@@ -2586,6 +2610,7 @@ fn create_git_metadata_stage(scratch: &Utf8Path) -> Result<Utf8PathBuf> {
 }
 
 fn next_git_metadata_stage_sequence() -> usize {
+    // #[gamma::skip(expr.increment, expr.decrement, literal.int_increment, tag = "equivalent", reason = "The sequence is used only in private staging names alongside the process id. Offsetting each returned value by one, or advancing by two instead of one, still yields distinct names for every live preparation; collisions are retried by create_git_metadata_stage_with. No numeric value is exposed or used as an ordering/count contract.")]
     NEXT_GIT_METADATA_STAGE.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -5040,14 +5065,26 @@ pub(super) mod tests {
         let source = root.join("source");
         let scratch = root.join("scratch");
         fs::create_dir_all(&source).unwrap();
-        fs::create_dir_all(&scratch).unwrap();
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"vcs-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
+                ),
+                ("src/lib.rs", "pub fn present() {}\n"),
+            ],
+        );
         fs::write(source.join(".hg"), "Mercurial metadata").unwrap();
 
-        expose_non_git_vcs_metadata(&source, &scratch).expect("native non-Git metadata exposure succeeds");
+        let mut events = crate::testing::Recorder::default();
+        let mut work = Workspace::prepare(&source, &scratch, &Config::default(), &mut events)
+            .expect("default workspace preparation exposes non-Git metadata");
 
-        let metadata = fs::symlink_metadata(scratch.join(".hg")).unwrap();
+        let metadata = fs::symlink_metadata(work.root.join(".hg")).unwrap();
         assert!(metadata.file_type().is_symlink());
-        assert_eq!(fs::read_to_string(scratch.join(".hg")).unwrap(), "Mercurial metadata");
+        assert_eq!(fs::read_to_string(work.root.join(".hg")).unwrap(), "Mercurial metadata");
+        work.teardown().unwrap();
     }
 
     #[test]
@@ -5110,6 +5147,7 @@ pub(super) mod tests {
         markers: Vec<Utf8PathBuf>,
         git_paths: std::collections::VecDeque<Utf8PathBuf>,
         git_path_output: Option<Vec<u8>>,
+        configured_path_output: Vec<u8>,
         configuration: Vec<u8>,
         existing_paths: std::collections::HashSet<Utf8PathBuf>,
         split_indexes: Vec<Utf8PathBuf>,
@@ -5158,6 +5196,8 @@ pub(super) mod tests {
                 Ok(format!("{path}\n").into_bytes())
             } else if arguments.iter().any(|argument| argument == "--show-scope") {
                 Ok(self.configuration.clone())
+            } else if arguments.iter().any(|argument| argument == "--get") {
+                Ok(self.configured_path_output.clone())
             } else {
                 Ok(Vec::new())
             }
@@ -5254,7 +5294,9 @@ pub(super) mod tests {
         let scratch = root.join("scratch");
         let workspace = scratch.join("workspace");
         let git_directory = source.join(".git");
-        let configuration = b"local\0core.abbrev\n12\0worktree\0core.autocrlf\nfalse\0".to_vec();
+        let configuration = b"local\0core.abbrev\n12\0worktree\0core.autocrlf\nfalse\0\
+            local\0core.attributesfile\n.git/info/custom-attributes\0"
+            .to_vec();
         let expected = vec![
             "has_git",
             "git:resolve repository metadata",
@@ -5270,6 +5312,9 @@ pub(super) mod tests {
             "git:remove source remotes from its private metadata",
             "git:read version-input configuration",
             "git:preserve version-input configuration",
+            "git:preserve version-input configuration",
+            "git:resolve configured attributes",
+            "copy:configured attributes",
             "git:preserve version-input configuration",
             "git:resolve repository metadata",
             "copy:version inputs",
@@ -5295,12 +5340,14 @@ pub(super) mod tests {
 
         let mut baseline = scripted_git_metadata_operations(&source, &git_directory);
         baseline.configuration = configuration.clone();
+        baseline.configured_path_output = b".git/info/custom-attributes\0".to_vec();
         prepare_git_metadata_with(&source, &scratch, &workspace, &mut baseline).unwrap();
         assert_eq!(baseline.steps, expected);
 
         for (index, step) in expected.iter().enumerate() {
             let mut operations = scripted_git_metadata_operations(&source, &git_directory);
             operations.configuration = configuration.clone();
+            operations.configured_path_output = b".git/info/custom-attributes\0".to_vec();
             operations.fail_at = Some(index + 1);
             let failure = prepare_git_metadata_with(&source, &scratch, &workspace, &mut operations)
                 .expect_err("every failed metadata operation must abort preparation");
@@ -5519,7 +5566,7 @@ pub(super) mod tests {
                 .to_vec(),
             ..ScriptedGitMetadataOperations::default()
         };
-        preserve_git_version_configuration(source, private, &mut operations).unwrap();
+        preserve_git_version_configuration(source, private, private, &mut operations).unwrap();
         let added: Vec<_> = operations
             .commands
             .iter()
@@ -5536,9 +5583,9 @@ pub(super) mod tests {
             ]
         );
         operations.configuration = b"local\0".to_vec();
-        assert!(preserve_git_version_configuration(source, private, &mut operations).is_err());
+        assert!(preserve_git_version_configuration(source, private, private, &mut operations).is_err());
         operations.configuration = b"local\0extensions.partialclone\norigin\0".to_vec();
-        let failure = preserve_git_version_configuration(source, private, &mut operations).unwrap_err();
+        let failure = preserve_git_version_configuration(source, private, private, &mut operations).unwrap_err();
         assert!(failure.message().contains("self-contained checkout"), "{failure}");
 
         operations.commands.clear();
@@ -5546,7 +5593,7 @@ pub(super) mod tests {
             local\0includeif.gitdir:source/.git.path\nsource.ini\0\
             local\0extensions.worktreeconfig\ntrue\0"
             .to_vec();
-        preserve_git_version_configuration(source, private, &mut operations).unwrap();
+        preserve_git_version_configuration(source, private, private, &mut operations).unwrap();
         assert!(
             operations
                 .commands
@@ -5562,15 +5609,46 @@ pub(super) mod tests {
             b"local\0remote.origin.promisor\0".as_slice(),
         ] {
             operations.configuration = configuration.to_vec();
-            let failure = preserve_git_version_configuration(source, private, &mut operations)
+            let failure = preserve_git_version_configuration(source, private, private, &mut operations)
                 .expect_err("promisor storage cannot be detached while preserving version inputs");
             assert!(failure.message().contains("self-contained checkout"), "{failure}");
         }
 
         operations.configuration = vec![0xff];
-        let failure = preserve_git_version_configuration(source, private, &mut operations)
+        let failure = preserve_git_version_configuration(source, private, private, &mut operations)
             .expect_err("non-UTF-8 Git configuration must not be silently ignored");
         assert!(failure.message().contains("not UTF-8"), "{failure}");
+    }
+
+    #[test]
+    fn git_metadata_configuration_copies_resolved_attributes_to_the_published_repository() {
+        let source = absolute(Utf8Path::new("source"));
+        let staged = absolute(Utf8Path::new("staged"));
+        let published = absolute(Utf8Path::new("published"));
+        for scope in ["global", "local", "worktree"] {
+            let mut operations = ScriptedGitMetadataOperations {
+                configuration: format!("{scope}\0core.attributesfile\n.git/info/custom-attributes\0").into_bytes(),
+                configured_path_output: b".git/info/custom-attributes\0".to_vec(),
+                ..ScriptedGitMetadataOperations::default()
+            };
+            preserve_git_version_configuration(&source, &staged, &published, &mut operations).unwrap();
+            assert_eq!(
+                operations.copied_files,
+                [(
+                    source.join(".git/info/custom-attributes"),
+                    staged.join("info/configured-attributes")
+                )]
+            );
+            assert_eq!(
+                operations.commands.last().unwrap().last().unwrap(),
+                published.join("info/configured-attributes").as_str(),
+                "configuration must remain usable after the staged repository is renamed"
+            );
+            operations.configured_path_output = vec![0xff];
+            let failure = preserve_git_version_configuration(&source, &staged, &published, &mut operations)
+                .expect_err("an unrepresentable attributes path cannot be silently ignored");
+            assert!(failure.message().contains("attributes path"), "{failure}");
+        }
     }
 
     #[test]
@@ -7193,15 +7271,7 @@ pub(super) mod tests {
         }
         assert_eq!(routed_env.get("CARGO_HOME").map(Option::as_deref), Some(Some("cargo-home")));
 
-        let mut inherited = Command::new("git");
-        inherited
-            .env("GIT_CONFIG_SYSTEM", "system-config")
-            .env("GIT_TRACE", "trace")
-            .env("CARGO_HOME", "cargo-home");
-        clean_git_command_with(
-            &mut inherited,
-            ["GIT_CONFIG_SYSTEM", "GIT_TRACE", "CARGO_HOME"].into_iter().map(OsString::from),
-        );
+        let inherited = clean_git_command_with(["GIT_CONFIG_SYSTEM", "GIT_TRACE", "CARGO_HOME"].into_iter().map(OsString::from));
         let inherited_env: BTreeMap<_, _> = inherited
             .get_envs()
             .map(|(name, value)| {
@@ -7213,7 +7283,7 @@ pub(super) mod tests {
             .collect();
         assert_eq!(inherited_env["GIT_CONFIG_SYSTEM"], None);
         assert_eq!(inherited_env["GIT_TRACE"], None);
-        assert_eq!(inherited_env["CARGO_HOME"].as_deref(), Some("cargo-home"));
+        assert!(!inherited_env.contains_key("CARGO_HOME"));
 
         work.cargo.color = false;
         let command = work.cargo();
@@ -7222,6 +7292,26 @@ pub(super) mod tests {
             .find(|(name, _value)| *name == "CARGO_TERM_COLOR")
             .and_then(|(_name, value)| value);
         assert_eq!(color, Some(OsStr::new("never")));
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_native_commands_clear_inherited_routing() {
+        let child = run_child(
+            "clean_git",
+            &[
+                ("GIT_CONFIG_COUNT", Some("not-a-count")),
+                ("GIT_CONFIG_PARAMETERS", Some("invalid config parameters")),
+                ("GIT_DIR", Some("missing-git-directory")),
+            ],
+        );
+        for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR"] {
+            assert_eq!(child[name], PAYLOAD_REMOVED);
+        }
+        assert_eq!(
+            child["success"], "true",
+            "native Git must run without inherited configuration overrides"
+        );
     }
 
     #[test]
@@ -7791,8 +7881,9 @@ pub(super) mod tests {
         );
         git_output(source, &["config", "core.abbrev", "12"]);
         git_output(source, &["config", "core.autocrlf", "true"]);
+        git_output(source, &["config", "core.attributesFile", ".git/info/custom-attributes"]);
         fs::create_dir_all(source.join(".git/info")).unwrap();
-        fs::write(source.join(".git/info/attributes"), "version-input -text\n").unwrap();
+        fs::write(source.join(".git/info/custom-attributes"), "version-input -text\n").unwrap();
 
         String::from_utf8(git_output(source, &["rev-parse", "HEAD"]).stdout)
             .expect("Git hashes are UTF-8")
@@ -7805,7 +7896,11 @@ pub(super) mod tests {
         let mut command = crate::fixtures::git_fixture_command(source);
         command.args(arguments);
         let output = command.output().expect("Git runs");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         output
     }
 
@@ -7899,6 +7994,11 @@ pub(super) mod tests {
         let mut work =
             Workspace::prepare(&survey.root, &survey.target, &config, &mut events).expect("the production preparation path prepares");
 
+        assert_eq!(
+            git_output(&work.root, &["check-attr", "text", "--", "version-input"]).stdout,
+            git_output(source, &["check-attr", "text", "--", "version-input"]).stdout,
+            "configured attributes retain their source meaning"
+        );
         let pointer = fs::read_to_string(work.root.join(".git")).expect("the scratch workspace has a private Git pointer");
         let private_git = Utf8Path::new(
             pointer
@@ -7990,7 +8090,38 @@ pub(super) mod tests {
         let cache = worktree.join(".gamma-cache");
         git_output(&repository, &["config", "extensions.worktreeConfig", "true"]);
         git_output(&worktree, &["config", "--worktree", "core.abbrev", "16"]);
+        git_output(
+            &worktree,
+            &[
+                "config",
+                "--worktree",
+                "core.attributesFile",
+                repository.join(".git/info/custom-attributes").as_str(),
+            ],
+        );
         assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(&cache), &selected_head);
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_workspace_preparation_returns_malformed_marker_errors() {
+        let directory = private_system_tempdir("git-invalid-");
+        let source = Utf8Path::from_path(directory.path()).unwrap().join("source");
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"invalid-git\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
+                ),
+                ("src/lib.rs", "pub fn present() {}\n"),
+                (".git", "gitdir: missing-metadata\n"),
+            ],
+        );
+        let mut events = crate::testing::Recorder::default();
+        let failure = Workspace::prepare(&source, &source.join("target"), &Config::default(), &mut events)
+            .expect_err("malformed Git metadata must return a preparation error, not panic or launch a build");
+        assert!(failure.message().contains("resolve repository metadata"), "{failure}");
     }
 
     #[test]
@@ -8895,6 +9026,15 @@ pub(super) mod tests {
         let mut payload: Vec<(&str, String)> = Vec::new();
 
         match scenario.as_str() {
+            #[cfg(feature = "system-tests")]
+            "clean_git" => {
+                let mut command = clean_git_command();
+                for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR"] {
+                    payload.push((name, command_env(&command, name)));
+                }
+                let output = command.args(["config", "--list", "--show-scope"]).output().expect("Git runs");
+                payload.push(("success", output.status.success().to_string()));
+            }
             "cargo_binary" => payload.push(("cargo", cargo_binary())),
             "wrapper_capture" | "wrapper_self" => {
                 let directory = private_system_tempdir("workspace-parent-capture-child-");

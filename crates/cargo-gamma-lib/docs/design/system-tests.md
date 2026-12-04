@@ -41,7 +41,8 @@ The boundary comprises:
   requires `system-tests` and native Git/Cargo. It uses an owned checkout and linked
   worktree, staged and unstaged version inputs, tags, and split-index state. The
   real build must observe those inputs, including source-local abbreviation and
-  newline/attribute settings; successful scratch `git add` and ref updates must
+  newline/attribute settings, including a configured `.git`-relative attributes
+  file; successful scratch `git add` and ref updates must
   leave the source index and refs unchanged. Default, external explicit and
   in-repository explicit caches retain usable metadata after settled teardown and repeat the write
   isolation check after synchronizing with refreshed source inputs.
