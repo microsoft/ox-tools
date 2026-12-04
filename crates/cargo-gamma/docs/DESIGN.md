@@ -575,7 +575,7 @@ limits. Oversized stdout is rejected rather than parsed as complete metadata;
 stderr diagnostics retain a bounded tail. Error chains are encoded as terminal
 data, including embedded line breaks, with gamma's own error label styled
 separately. An advisory systemd scope launch is accepted only after the child
-acknowledges startup; refusal before acknowledgement leaves the original
+acknowledges startup; refusal before acknowledgment leaves the original
 process's explicit-or-inherited memory policy in force.
 The child acknowledges once, before command execution. A connection or write
 failure stops the child before campaign work so that parent fallback cannot

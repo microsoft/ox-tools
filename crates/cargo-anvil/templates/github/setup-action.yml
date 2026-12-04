@@ -136,15 +136,6 @@ runs:
       shell: bash
       run: rustup toolchain install --profile minimal
 
-    # cargo-spellcheck links libclang when cargo-binstall falls back to a source
-    # build. Install it eagerly on Linux jobs whose selected setup group includes
-    # spellcheck, keeping package-manager policy in the GitHub runner adapter
-    # rather than in the portable Just catalog.
-    - name: Install libclang (Linux spellcheck groups)
-      if: runner.environment == 'github-hosted' && runner.os == 'Linux' && (inputs.group == '' || inputs.group == 'spellcheck' || inputs.group == 'pr-fast' || inputs.group == 'pr' || inputs.group == 'full')
-      shell: bash
-      run: sudo apt-get update && sudo apt-get install -y libclang-dev
-
     - name: Install just
       shell: pwsh -NoProfile -Command ". '{0}'"
       env:

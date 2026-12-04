@@ -5188,7 +5188,7 @@ mod tests {
 
     #[test]
     fn a_dense_graph_matches_the_brute_force_oracle() {
-        // A handful of criss-crossing edges and no cycle, curated rather than random so a failure
+        // A handful of crisscrossing edges and no cycle, curated rather than random so a failure
         // here is easy to reason about by hand.
         let edges = vec![
             vec![1, 2],
@@ -5725,7 +5725,7 @@ mod tests {
 
     /// The sibling of the test above, with a root that is itself a package. Cargo's own
     /// `default_members` answers `["alpha"]` here too, but an `owning_package` lookup consulted
-    /// first finds the root package and pre-empts it — so a bare `cargo gamma` mutates only the
+    /// first finds the root package and preempts it — so a bare `cargo gamma` mutates only the
     /// root while a bare `cargo test` runs `alpha`.
     #[test]
     fn a_root_package_workspace_honours_the_default_members() {

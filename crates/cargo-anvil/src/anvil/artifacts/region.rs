@@ -5,7 +5,7 @@
 //!
 //! Covers the `Justfile` imports region, the `Cargo.toml` lint regions, and
 //! the shared-config regions (`deny.toml`, `rustfmt.toml`, `.delta.toml`,
-//! `spellcheck.toml`, `clippy.toml`).
+//! `clippy.toml`).
 //!
 //! Holds the embedded region bodies, the region ids, the lint-body render
 //! helpers, and the registry functions wrapping them as [`Artifact`]s.
@@ -20,6 +20,8 @@ const WORKSPACE_CLIPPY_LINTS_REGION_ID: &str = "anvil-workspace-clippy-lints";
 const RUST_LINTS_REGION_ID: &str = "anvil-rust-lints";
 const RUSTDOC_LINTS_REGION_ID: &str = "anvil-rustdoc-lints";
 const CLIPPY_LINTS_REGION_ID: &str = "anvil-clippy-lints";
+const WORKSPACE_SPELLOTRON_REGION_ID: &str = "anvil-workspace-spellotron";
+const SPELLOTRON_REGION_ID: &str = "anvil-spellotron";
 
 /// Region id for crate-scope lints — used both for single-crate repos (full
 /// catalog) and for each member of a multi-crate workspace (`workspace =
@@ -58,11 +60,6 @@ const DELTA_PATH: &str = ".delta.toml";
 /// Region id for the managed section of `.delta.toml`.
 pub(crate) const DELTA_REGION_ID: &str = "anvil-delta";
 
-/// Repo-root-relative path of the `cargo-spellcheck` config.
-const SPELLCHECK_PATH: &str = "spellcheck.toml";
-/// Region id for the managed section of `spellcheck.toml`.
-const SPELLCHECK_REGION_ID: &str = "anvil-spellcheck-root";
-
 /// Repo-root-relative path of the `clippy` lint-tuning config.
 const CLIPPY_PATH: &str = "clippy.toml";
 /// Region id for the managed section of `clippy.toml`.
@@ -91,10 +88,8 @@ const RUSTFMT_BODY: &str = include_str!("../../../templates/regions/rustfmt.toml
 /// Embedded body of the .delta.toml managed region.
 const DELTA_BODY: &str = include_str!("../../../templates/regions/delta.toml");
 
-/// Embedded body of the spellcheck.toml managed region.
-const SPELLCHECK_BODY: &str = include_str!("../../../templates/regions/spellcheck.toml");
-const SPELLCHECK_HUNSPELL_BODY: &str = include_str!("../../../templates/regions/spellcheck-hunspell.toml");
-const SPELLCHECK_QUIRKS_BODY: &str = include_str!("../../../templates/regions/spellcheck-quirks.toml");
+/// Embedded body of the Spellotron vocabulary region in the root `Cargo.toml`.
+const SPELLOTRON_VOCABULARY_BODY: &str = include_str!("../../../templates/regions/cargo-spellotron-vocabulary.toml");
 
 /// Embedded body of the clippy.toml managed region.
 const CLIPPY_BODY: &str = include_str!("../../../templates/regions/clippy.toml");
@@ -216,6 +211,34 @@ pub fn single_crate_clippy_lints() -> Artifact {
     )
 }
 
+/// Workspace `Cargo.toml` / `anvil-workspace-spellotron` — Spellotron vocabulary.
+///
+/// Lives in the manifest rather than `spellotron.toml`, which Spellotron reads
+/// on top of it, so the repository owns `spellotron.toml` outright and its word
+/// lists accumulate with these.
+#[must_use]
+pub fn workspace_spellotron() -> Artifact {
+    lint_region(
+        HostSelector::WorkspaceCargoToml,
+        WORKSPACE_SPELLOTRON_REGION_ID,
+        "workspace.metadata.spellotron",
+        "vocabulary",
+        SPELLOTRON_VOCABULARY_BODY,
+    )
+}
+
+/// Single-crate `Cargo.toml` / `anvil-spellotron` — Spellotron vocabulary.
+#[must_use]
+pub fn single_crate_spellotron() -> Artifact {
+    lint_region(
+        HostSelector::SingleCrateCargoToml,
+        SPELLOTRON_REGION_ID,
+        "package.metadata.spellotron",
+        "vocabulary",
+        SPELLOTRON_VOCABULARY_BODY,
+    )
+}
+
 /// `<member>/Cargo.toml` / `anvil-lints` — the per-member `workspace = true`
 /// inheritance stub, replicated across every member of a workspace.
 #[must_use]
@@ -265,24 +288,6 @@ pub fn delta() -> Artifact {
     path_region(DELTA_PATH, DELTA_REGION_ID, DELTA_BODY)
 }
 
-/// Root settings of `spellcheck.toml`, before its tables.
-#[must_use]
-pub fn spellcheck() -> Artifact {
-    path_region(SPELLCHECK_PATH, SPELLCHECK_REGION_ID, SPELLCHECK_BODY)
-}
-
-/// Independently extensible `[Hunspell]` settings.
-#[must_use]
-pub fn spellcheck_hunspell() -> Artifact {
-    path_region(SPELLCHECK_PATH, "anvil-spellcheck-hunspell", SPELLCHECK_HUNSPELL_BODY)
-}
-
-/// Independently extensible `[Hunspell.quirks]` settings.
-#[must_use]
-pub fn spellcheck_quirks() -> Artifact {
-    path_region(SPELLCHECK_PATH, "anvil-spellcheck-quirks", SPELLCHECK_QUIRKS_BODY)
-}
-
 /// `clippy.toml` / `anvil-clippy`.
 #[must_use]
 pub fn clippy() -> Artifact {
@@ -303,7 +308,7 @@ pub fn gitattributes() -> Artifact {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::region::{TomlAdoption, adopt_unmanaged_toml_tables, upsert_region};
+    use crate::region::upsert_region;
 
     #[test]
     fn workspace_bodies_open_namespace_subtables() {
@@ -383,48 +388,21 @@ mod tests {
     }
 
     #[test]
-    fn spellcheck_body_configures_hunspell_with_extra_dictionary() {
-        let doc = format!("{SPELLCHECK_BODY}\n{SPELLCHECK_HUNSPELL_BODY}\n{SPELLCHECK_QUIRKS_BODY}")
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        assert_eq!(doc["Hunspell"]["lang"].as_str(), Some("en_US"));
-        assert_eq!(doc["Hunspell"]["extra_dictionaries"][0].as_str(), Some("target/spelling.dic"));
-        assert_eq!(doc["Hunspell"]["skip_os_lookups"].as_bool(), Some(true));
-        assert_eq!(doc["Hunspell"]["use_builtin"].as_bool(), Some(true));
-        assert_eq!(doc["Hunspell"]["quirks"]["allow_concatenation"].as_bool(), Some(true));
+    fn spellotron_regions_enable_the_rust_vocabularies_in_cargo_metadata() {
+        for (artifact, table) in [(workspace_spellotron(), "workspace"), (single_crate_spellotron(), "package")] {
+            let Artifact::Region(spec) = artifact else {
+                panic!("the Spellotron vocabulary must be a managed region");
+            };
+            let doc = spec.body.parse::<toml_edit::DocumentMut>().unwrap();
+            let vocabularies = doc[table]["metadata"]["spellotron"]["vocabulary"]["domain-vocabularies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(vocabularies, ["code", "rust"]);
+        }
     }
-
-    /// Separate regions leave extension space in the correct table.
-    #[test]
-    fn a_hand_written_hunspell_setting_is_never_moved_into_quirks() {
-        let host = "[Hunspell]\nlang = \"en_US\"\ntransform_regex = [\"^'\"]\n";
-        let adoption = adopt_unmanaged_toml_tables(host, SPELLCHECK_HUNSPELL_BODY, CommentSyntax::Hash);
-
-        assert_eq!(
-            adoption,
-            TomlAdoption::Adopted {
-                text: String::new(),
-                residue: "transform_regex = [\"^'\"]\n".into(),
-            },
-            "the setting stays below the Hunspell region, not the quirks region"
-        );
-    }
-
-    #[test]
-    fn matching_hunspell_settings_are_emitted_once() {
-        let host = "[Hunspell]\nlang = \"en_US\"\n";
-        let adoption = adopt_unmanaged_toml_tables(host, SPELLCHECK_HUNSPELL_BODY, CommentSyntax::Hash);
-
-        assert_eq!(
-            adoption,
-            TomlAdoption::Adopted {
-                text: String::new(),
-                residue: String::new(),
-            },
-            "the remedy the diagnostic names is the one that works"
-        );
-    }
-
     #[test]
     #[cfg_attr(
         miri,
@@ -438,7 +416,6 @@ mod tests {
             (DENY_SOURCES_REGION_ID, DENY_SOURCES_BODY),
             (RUSTFMT_REGION_ID, RUSTFMT_BODY),
             (DELTA_REGION_ID, DELTA_BODY),
-            (SPELLCHECK_REGION_ID, SPELLCHECK_BODY),
             (CLIPPY_REGION_ID, CLIPPY_BODY),
         ] {
             let spliced = upsert_region("", id, body, CommentSyntax::Hash).unwrap();

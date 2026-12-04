@@ -14,7 +14,7 @@ To run all repository tooling locally, you will need the following prerequisites
 * [Latest version of Visual Studio Code](https://code.visualstudio.com/Download) with extensions:
   * C/C++ (ms-vscode.cpptools)
   * rust-analyzer (rust-lang.rust-analyzer)
-  * WSL (ms-vscode-remote.remote-wsl)
+  * WSL (`ms-vscode-remote.remote-wsl`)
 
 > 💡 Using an IDE other than Visual Studio Code is possible, though the setup process is not documented here.
 

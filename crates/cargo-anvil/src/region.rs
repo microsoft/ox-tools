@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::iter;
 
 use ohno::{AppError, app_err, bail};
 use toml_edit::{Item, Key, RawString, Table};
@@ -1366,6 +1367,60 @@ pub(crate) fn lint_region_placement(region_id: &str, current: Option<&str>) -> O
     ))
 }
 
+/// Where an absent Spellotron metadata region lands in its manifest.
+///
+/// `cargo sort --grouped` requires every table under one root (`[workspace.*]`
+/// or `[package.*]`) to stay together, so appending the region at end-of-file,
+/// after `[dependencies]` or `[profile.*]`, fails that check. The region goes
+/// after the last table of its root instead, ahead of any comment lines that
+/// belong to the table that follows.
+pub(crate) fn metadata_region_placement(region_id: &str, current: Option<&str>) -> Option<RegionPlacement> {
+    let root = match region_id {
+        "anvil-workspace-spellotron" => "workspace",
+        "anvil-spellotron" => "package",
+        _ => return None,
+    };
+    let Some(text) = current else {
+        return Some(RegionPlacement::End);
+    };
+    if matches!(find_toml_region(text, region_id, CommentSyntax::Hash), Ok(Some(_))) {
+        return Some(RegionPlacement::End);
+    }
+    // #[gamma::skip(collection.reverse_array, reason = "BTreeSet sorts these distinct owned strings; reversing their insertion order produces the identical set")]
+    let retiring = BTreeSet::from(["anvil-workspace-lints".to_owned(), "anvil-lints".to_owned()]);
+    let parseable = mask_retiring_toml_regions(text, CommentSyntax::Hash, &retiring);
+    let following = headed_tables(&parseable).and_then(|tables| {
+        let last = tables
+            .iter()
+            .rposition(|table| table.path.first().is_some_and(|first| first == root))?;
+        tables.get(last + 1).map(|table| table.header.start)
+    });
+    Some(following.map_or(RegionPlacement::End, |header| {
+        RegionPlacement::At(attached_comment_start(text, header))
+    }))
+}
+
+/// The start of the comment lines directly above the line containing `offset`.
+///
+/// A line inside a managed region resolves to the region's opening marker
+/// first, so the result never lands inside a region. Only real TOML comment
+/// lines are walked, never multi-line string contents, and a blank line or a
+/// managed region's closing marker ends the walk.
+fn attached_comment_start(text: &str, offset: usize) -> usize {
+    let line_start = text[..offset].trim_end_matches(is_horizontal_whitespace).len();
+    let header_start = toml_region_ranges(text, CommentSyntax::Hash)
+        .into_iter()
+        .find(|region| (region.start..region.end).contains(&line_start))
+        .map_or(line_start, |region| region.start);
+    let comment_starts_by_end: BTreeMap<usize, usize> = toml_comment_lines(text)
+        .filter(|line| CommentSyntax::Hash.marker_id(text[line.start..line.end].trim(), false).is_none())
+        .map(|line| (line.end, line.start))
+        .collect();
+    iter::successors(Some(header_start), |start| comment_starts_by_end.get(start).copied())
+        .last()
+        .expect("successors yields its seed before any comment line")
+}
+
 /// Move dotted assignments from a headed parent table into a managed child
 /// table. For example, introducing `[workspace.lints.rust]` must turn an
 /// existing `rust.missing_docs = "warn"` under `[workspace.lints]` into the
@@ -1602,13 +1657,6 @@ struct TableEntry {
 
 /// The configuration a TOML table declares, as canonical path/value pairs.
 type TableValues = BTreeMap<Vec<String>, String>;
-
-/// Whether trailing assignments in `text` belong to this ordinary TOML table.
-pub(crate) fn ends_in_toml_table(text: &str, path: &[&str]) -> bool {
-    headed_tables(text)
-        .and_then(|mut tables| tables.pop())
-        .is_some_and(|table| !table.array_of_tables && table.path == path)
-}
 
 /// Every explicitly headed table in `text`, in document order.
 ///
@@ -3083,20 +3131,6 @@ mod tests {
     }
 
     #[test]
-    fn ends_in_toml_table_wants_the_last_table_and_an_ordinary_one() {
-        let path = ["Hunspell", "quirks"];
-        assert!(ends_in_toml_table("[Hunspell]\nk = 1\n[Hunspell.quirks]\nj = 2\n", &path));
-        // A later header takes the trailing assignments, so they no longer
-        // belong to the table asked about.
-        assert!(!ends_in_toml_table("[Hunspell.quirks]\nj = 2\n[Hunspell]\nk = 1\n", &path));
-        // Same path, but an array-of-tables entry rather than the ordinary
-        // table this reports on.
-        assert!(!ends_in_toml_table("[[Hunspell.quirks]]\nj = 2\n", &path));
-        // Not TOML at all: nothing can be concluded about what trails.
-        assert!(!ends_in_toml_table("[unclosed\n", &path));
-    }
-
-    #[test]
     fn slash_slash_syntax_works() {
         let text = "// >>> anvil-managed: x\nbody\n// <<< anvil-managed: x\n";
         let region = find_region(text, "x", CommentSyntax::SlashSlash).unwrap().unwrap();
@@ -3771,6 +3805,119 @@ mod tests {
             Some(RegionPlacement::End),
             "a new host appends its first region"
         );
+    }
+
+    #[test]
+    fn metadata_region_placement_keeps_the_root_tables_together() {
+        let clippy = "[workspace]\n\
+                      # >>> anvil-managed: anvil-workspace-clippy-lints\n\
+                      [workspace.lints.clippy]\n\
+                      # <<< anvil-managed: anvil-workspace-clippy-lints\n";
+        let workspace = format!("{clippy}\n# Release tuning.\n# More.\n[profile.release]\nlto = true\n");
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(&workspace)),
+            Some(RegionPlacement::At(clippy.len() + 1)),
+            "the region follows the last workspace table, above the profile's own comments"
+        );
+
+        let adjacent = format!("{clippy}# Release tuning.\n[profile.release]\n");
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(&adjacent)),
+            Some(RegionPlacement::At(clippy.len())),
+            "a closing marker is never crossed"
+        );
+
+        let spaced = "[workspace]\n# >>> anvil-managed: other\n\n[profile.release]\n# <<< anvil-managed: other\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(spaced)),
+            Some(RegionPlacement::At("[workspace]\n".len())),
+            "a following table inside a managed region resolves to its opening marker"
+        );
+
+        let multiline = "[workspace.package]\nnote = \"\"\"\n# Heading\n# Summary\"\"\"\n[profile.release]\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(multiline)),
+            Some(RegionPlacement::At(
+                multiline.find("[profile.release]").expect("the fixture declares a profile")
+            )),
+            "string contents that look like comments are not walked"
+        );
+
+        let closed = "[workspace]\n# >>> anvil-managed: other\n# <<< anvil-managed: other\n[profile.release]\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(closed)),
+            Some(RegionPlacement::At(
+                closed.find("[profile.release]").expect("the fixture declares a profile")
+            )),
+            "a table directly after a closed region is not inside it"
+        );
+
+        let later = "[workspace]\n[profile.release]\n# >>> anvil-managed: other\n# <<< anvil-managed: other\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(later)),
+            Some(RegionPlacement::At("[workspace]\n".len())),
+            "a region after the following table does not claim it"
+        );
+
+        let indented = "[workspace]\n# Release.\n  [profile.release]\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(indented)),
+            Some(RegionPlacement::At("[workspace]\n".len())),
+            "an indented header still carries its comment lines"
+        );
+
+        let legacy_workspace = "[workspace]\n# >>> anvil-managed: anvil-workspace-lints\n[workspace.lints.clippy]\n\
+                                # <<< anvil-managed: anvil-workspace-lints\n[workspace.lints.clippy]\n[profile.release]\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(legacy_workspace)),
+            Some(RegionPlacement::At(
+                legacy_workspace.find("[profile.release]").expect("the fixture declares a profile")
+            )),
+            "a retiring workspace lint region does not make the manifest unparseable"
+        );
+
+        let legacy_package = "[package]\n# >>> anvil-managed: anvil-lints\n[lints.clippy]\n\
+                              # <<< anvil-managed: anvil-lints\n[lints.clippy]\n";
+        assert_eq!(
+            metadata_region_placement("anvil-spellotron", Some(legacy_package)),
+            Some(RegionPlacement::At(
+                legacy_package.rfind("[lints.clippy]").expect("the fixture declares lints")
+            )),
+            "a retiring package lint region does not make the manifest unparseable"
+        );
+
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some("[package]\nname = \"p\"\n")),
+            Some(RegionPlacement::End),
+            "a manifest without the root's tables appends the region"
+        );
+
+        let package = "[package]\nname = \"p\"\n\n[dependencies]\n[lints.clippy]\n";
+        assert_eq!(
+            metadata_region_placement("anvil-spellotron", Some(package)),
+            Some(RegionPlacement::At(
+                package.find("[dependencies]").expect("the fixture declares dependencies")
+            )),
+            "package metadata precedes the dependency tables"
+        );
+
+        let existing = "[workspace]\n[profile.release]\n# >>> anvil-managed: anvil-workspace-spellotron\n\
+                        # <<< anvil-managed: anvil-workspace-spellotron\n";
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some(existing)),
+            Some(RegionPlacement::End),
+            "an existing region updates in place"
+        );
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", Some("[workspace]\nmembers = []\n")),
+            Some(RegionPlacement::End),
+            "nothing follows the workspace tables"
+        );
+        assert_eq!(
+            metadata_region_placement("anvil-workspace-spellotron", None),
+            Some(RegionPlacement::End)
+        );
+        assert_eq!(metadata_region_placement("anvil-workspace-clippy-lints", Some(clippy)), None);
     }
 
     #[test]

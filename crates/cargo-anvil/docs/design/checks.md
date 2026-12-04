@@ -57,7 +57,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `deny-test-features` | Rejects denied feature requests on production dependencies and in the default features of publishable packages. |
 | `doc-build` | Builds all-features documentation for selected packages without dependency documentation; rustdoc warnings fail. Local `--open` opens the result. |
 | `readme-check` | Checks generated READMEs for publishable crates except `[package.metadata.ox-gen-readme]` opt-outs. Library/proc-macro rustdoc takes precedence over binary rustdoc. |
-| `spellcheck` | Checks spelling with cargo-spellcheck and repository configuration. |
+| `spellcheck` | Checks spelling across the repository root with cargo-spellotron, ignoring per-user configuration; the explicit root keeps a `spellotron.toml` in a parent directory from widening the scan. Anvil manages the built-in technical vocabularies in `Cargo.toml` metadata; the repository owns `spellotron.toml` and its word lists. |
 | `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
 | `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
 | `audit` | Checks the lockfile against security advisories. |
