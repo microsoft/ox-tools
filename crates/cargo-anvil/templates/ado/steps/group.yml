@@ -13,6 +13,7 @@ __PR_TITLE_STEP__
     displayName: anvil-__GROUP__
     env:
 __PR_TITLE_ENV__
+      JUST_VERBOSE: "1"
       # The impact mode is fixed by group class at emit time -- never probed from a
       # marker file. PR group jobs downloaded the target/anvil/impact artifact
       # and trust it verbatim (consume: anvil-impact no-ops -- no snapshot,

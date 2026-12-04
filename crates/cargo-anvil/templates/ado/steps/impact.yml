@@ -15,6 +15,8 @@ steps:
       just anvil-tool-cargo-each-install install
       just anvil-tool-cargo-delta-install install
     displayName: anvil impact (install tools)
+    env:
+      JUST_VERBOSE: "1"
   - pwsh: just anvil-impact
     # Run the shared anvil-impact recipe -- the same impact building block
     # adopters run locally. It resolves the base ref, delegates snapshots
@@ -22,3 +24,5 @@ steps:
     # target/anvil/impact/. This is the only job that needs cargo-delta; the
     # group stages just download the artifact it produces.
     displayName: anvil impact (cargo-delta)
+    env:
+      JUST_VERBOSE: "1"
