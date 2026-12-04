@@ -2581,10 +2581,12 @@ fn clean_git_command() -> Command {
 
 fn clean_git_command_with(inherited_names: impl IntoIterator<Item = std::ffi::OsString>) -> Command {
     let mut command = Command::new("git");
-    for name in inherited_names
-        .into_iter()
-        .filter(|name| name.to_string_lossy().starts_with("GIT_"))
-    {
+    for name in inherited_names.into_iter().filter(|name| {
+        let name = name.to_string_lossy();
+        #[cfg(windows)]
+        let name = name.to_ascii_uppercase();
+        name.starts_with("GIT_")
+    }) {
         command.env_remove(name);
     }
     command
@@ -7404,7 +7406,15 @@ pub(super) mod tests {
         }
         assert_eq!(routed_env.get("CARGO_HOME").map(Option::as_deref), Some(Some("cargo-home")));
 
-        let inherited = clean_git_command_with(["GIT_CONFIG_SYSTEM", "GIT_TRACE", "CARGO_HOME"].into_iter().map(OsString::from));
+        let git_names = [
+            "GIT_CONFIG_SYSTEM",
+            "GIT_TRACE",
+            #[cfg(windows)]
+            "git_dir",
+            #[cfg(windows)]
+            "git_config_count",
+        ];
+        let inherited = clean_git_command_with(git_names.into_iter().chain(["CARGO_HOME"]).map(OsString::from));
         let inherited_env: BTreeMap<_, _> = inherited
             .get_envs()
             .map(|(name, value)| {
@@ -7414,8 +7424,9 @@ pub(super) mod tests {
                 )
             })
             .collect();
-        assert_eq!(inherited_env["GIT_CONFIG_SYSTEM"], None);
-        assert_eq!(inherited_env["GIT_TRACE"], None);
+        for name in git_names {
+            assert_eq!(inherited_env.get(name), Some(&None), "{name}");
+        }
         assert!(!inherited_env.contains_key("CARGO_HOME"));
 
         work.cargo.color = false;
@@ -7445,6 +7456,21 @@ pub(super) mod tests {
             child["success"], "true",
             "native Git must run without inherited configuration overrides"
         );
+        #[cfg(windows)]
+        {
+            let child = run_child(
+                "clean_git",
+                &[
+                    ("git_config_count", Some("not-a-count")),
+                    ("git_config_parameters", Some("invalid config parameters")),
+                    ("git_dir", Some("missing-git-directory")),
+                ],
+            );
+            assert_eq!(
+                child["success"], "true",
+                "native Git must also run without case-insensitive Windows aliases"
+            );
+        }
     }
 
     #[test]

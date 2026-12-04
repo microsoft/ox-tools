@@ -42,12 +42,17 @@ pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
 
 /// Cargo child-environment names and their declaring files, including included configuration.
 pub(crate) fn cargo_config_environment(root: &Utf8Path) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
-    cargo_config_environment_in(CargoConfig::load(root, &Environment::ambient(), &read_file), &read_file)
+    cargo_config_environment_in(
+        CargoConfig::load(root, &Environment::ambient(), &read_file),
+        &read_file,
+        &crate::paths::physical,
+    )
 }
 
 fn cargo_config_environment_in(
     config: CargoConfig,
     read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+    identity: &impl Fn(&Utf8Path) -> crate::Result<Utf8PathBuf>,
 ) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
     let mut pending = std::collections::VecDeque::from(config.tables);
     let mut visited = crate::HashSet::default();
@@ -63,7 +68,7 @@ fn cargo_config_environment_in(
             let Some(path) = include.as_str().or_else(|| include.get("path").and_then(Value::as_str)) else {
                 continue;
             };
-            let path = origin.parent().unwrap_or(Utf8Path::new("")).join(path);
+            let path = origin.parent().unwrap_or_else(|| Utf8Path::new("")).join(path);
             let optional = include.get("optional").and_then(Value::as_bool) == Some(true);
             let bytes = match read(&path) {
                 Ok(bytes) => bytes,
@@ -72,7 +77,7 @@ fn cargo_config_environment_in(
                     return Err(crate::error::error!("could not read included Cargo configuration `{path}`").caused_by(cause));
                 }
             };
-            if !visited.insert(crate::paths::physical(&path)?) {
+            if !visited.insert(identity(&path)?) {
                 continue;
             }
             let text = std::str::from_utf8(&bytes)
@@ -1320,6 +1325,7 @@ mod tests {
         let variables = cargo_config_environment_in(
             CargoConfig::load(&root.join("member"), &environment, &|path| files.read(path)),
             &|path| files.read(path),
+            &|_| panic!("configuration without includes needs no path identity"),
         )
         .unwrap();
         assert_eq!(
@@ -1335,11 +1341,17 @@ mod tests {
 
     #[test]
     fn git_metadata_cargo_environment_checks_included_inputs_and_stops_cycles() {
-        let directory = crate::testing::workdir("cargo-env-includes-");
-        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let (_, root) = tree(&[]);
         let origin = root.join("config.toml");
         let included = root.join("included.toml");
-        let load = |text: &str| {
+        let alias = root.join("alias.toml");
+        let load = |text: &str, bytes: Option<&[u8]>| {
+            let files = Files(
+                bytes
+                    .into_iter()
+                    .flat_map(|bytes| [(included.clone(), bytes.to_vec()), (alias.clone(), bytes.to_vec())])
+                    .collect(),
+            );
             let reads = std::cell::Cell::new(0);
             cargo_config_environment_in(
                 CargoConfig {
@@ -1353,27 +1365,32 @@ mod tests {
                             "include traversal did not terminate within the supplied read budget",
                         ));
                     }
-                    read_file(path)
+                    files.read(path)
+                },
+                &|path| {
+                    assert!(path == included || path == alias, "unexpected identity lookup: {path}");
+                    Ok(included.clone())
                 },
             )
         };
-        let failure = load("include = ['included.toml']").unwrap_err();
+        let failure = load("include = ['included.toml']", None).unwrap_err();
         assert!(
             failure.message().contains("could not read included Cargo configuration"),
             "{failure}"
         );
-        fs::write(&included, [0xff]).unwrap();
-        let failure = load("include = ['included.toml']").unwrap_err();
+        let failure = load("include = ['included.toml']", Some(&[0xff])).unwrap_err();
         assert!(failure.message().contains("not UTF-8"), "{failure}");
-        fs::write(&included, "invalid [toml").unwrap();
-        let failure = load("include = ['included.toml']").unwrap_err();
+        let failure = load("include = ['included.toml']", Some(b"invalid [toml")).unwrap_err();
         assert!(
             failure.message().contains("could not parse included Cargo configuration"),
             "{failure}"
         );
-        fs::write(&included, "include = ['./included.toml']\n[env]\nGIT_CONFIG = 'source-config'\n").unwrap();
         assert_eq!(
-            load("include = [{ path = 'missing.toml', optional = true }, { path = 'included.toml' }]").unwrap(),
+            load(
+                "include = [{ path = 'missing.toml', optional = true }, { path = 'included.toml' }]",
+                Some(b"include = ['alias.toml']\n[env]\nGIT_CONFIG = 'source-config'\n")
+            )
+            .unwrap(),
             [("GIT_CONFIG".into(), included)]
         );
     }

@@ -68,7 +68,9 @@ The boundary comprises:
   Git command results, filesystem checks, and private-file publication failures;
   they invoke no native Git or Cargo subprocess. A command-environment test also
   verifies that ambient Git storage-routing variables, `GIT_CONFIG` and `GIT_CONFIG_*`
-  overrides cannot redirect the private workspace metadata.
+  overrides, including case-insensitive Windows aliases, cannot redirect the
+  private workspace metadata. Cargo include-parser cases supply both file bytes
+  and path identities in memory, including aliases forming an include cycle.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
   feature of the same name.
