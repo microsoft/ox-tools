@@ -370,8 +370,12 @@ An empty impact set skips the PR campaign. Gamma 0.7.0 accepts an empty diff
 selection, but an empty full campaign fails its score gate. The Gamma changes
 in this source tree also accept empty full campaigns; that behavior requires
 a release containing those changes and is not guaranteed by Anvil's 0.7.0 pin.
-Wholly ungradeable nonempty populations fail their gates. Infrastructure and
-baseline failures still fail.
+The source tree also accepts a nonempty `--in-diff` population when every mutation
+has an explicit source or configuration suppression and none has a source expectation.
+Its gates are not applicable, and reports retain the suppression counts.
+That exception also requires a release containing the change and is not guaranteed by Anvil's 0.7.0 pin.
+Other wholly ungradeable nonempty populations fail their gates, including full campaigns.
+Infrastructure and baseline failures still fail.
 
 Gamma reads native `gamma.toml` configuration. Mutators, Cargo features, build
 profile, tests, concurrency, and memory policy follow Gamma's settings and
