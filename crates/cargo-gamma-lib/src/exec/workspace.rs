@@ -2485,16 +2485,21 @@ fn preserve_git_version_configuration(
             let output = operations.run_git(&mut command, "resolve configured attributes", source)?;
             let path =
                 std::str::from_utf8(&output).map_err(|cause| error!("Git attributes path for `{source}` is not UTF-8").caused_by(cause))?;
-            let path = source.join(path.trim_end_matches('\0'));
-            operations.copy_file(
-                &path,
-                &repository.join("info/configured-attributes"),
-                source,
-                "configured attributes",
-                true,
-            )?;
-            attributes_path = final_repository.join("info/configured-attributes");
-            attributes_path.as_str()
+            let path = path.trim_end_matches('\0');
+            if path.is_empty() {
+                ""
+            } else {
+                let path = source.join(path);
+                operations.copy_file(
+                    &path,
+                    &repository.join("info/configured-attributes"),
+                    source,
+                    "configured attributes",
+                    true,
+                )?;
+                attributes_path = final_repository.join("info/configured-attributes");
+                attributes_path.as_str()
+            }
         } else {
             value
         };
@@ -8100,6 +8105,41 @@ pub(super) mod tests {
             ],
         );
         assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(&cache), &selected_head);
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_preparation_preserves_empty_and_missing_configured_attributes() {
+        for attributes in [".git/info/missing-attributes", ""] {
+            let directory = private_system_tempdir("git-attrs-");
+            let root = Utf8Path::from_path(directory.path()).unwrap();
+            let source = root.join("r");
+            let target = root.join("t");
+            let head = initialize_git_build_fixture(&source, &target);
+            git_output(&source, &["config", "core.attributesFile", attributes]);
+            fs::write(source.join("version-input"), "changed version input\r\n").unwrap();
+            let expected = git_version_inputs(&source);
+            let source_state = git_source_state(&source);
+
+            let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+                .expect("an empty or absent optional attributes file must not prevent preparation");
+            assert_eq!(
+                git_output(&work.root, &["check-attr", "text", "--", "version-input"]).stdout,
+                git_output(&source, &["check-attr", "text", "--", "version-input"]).stdout,
+                "disabled or absent attributes must retain their source meaning"
+            );
+            if attributes.is_empty() {
+                assert_eq!(
+                    git_output(&work.root, &["config", "--null", "--get", "core.attributesFile"]).stdout,
+                    b"\0",
+                    "an explicitly empty attributes setting must remain empty"
+                );
+            }
+            assert_git_version_build(&work, &expected);
+            assert_eq!(git_source_state(&source), source_state);
+            assert_scratch_git_writes_are_private(&work, &source, &head);
+            work.teardown().unwrap();
+        }
     }
 
     #[test]

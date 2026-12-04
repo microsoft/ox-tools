@@ -46,6 +46,9 @@ The boundary comprises:
   leave the source index and refs unchanged. Default, external explicit and
   in-repository explicit caches retain usable metadata after settled teardown and repeat the write
   isolation check after synchronizing with refreshed source inputs.
+- A focused native preparation regression also builds with empty and missing
+  configured attributes files, preserving Git's attribute observations and
+  source metadata after successful scratch writes.
 - The in-process Git metadata policy tests inject selected-worktree discovery,
   Git command results, filesystem checks, and private-file publication failures;
   they invoke no native Git or Cargo subprocess. A command-environment test also
