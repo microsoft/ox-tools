@@ -50,6 +50,12 @@ Linux x64 and ARM64; scheduled exhaustive checks run only on Linux and Windows
 x64. Changing these axes requires customizing the implementation workflows.
 Excluding a check from the catalog does not remove its workflow job.
 
+Generated steps that invoke Anvil recipes set `JUST_VERBOSE=1` so the job log
+shows which recipes ran, including their dependencies. Just writes recipe
+names and line commands to stderr without adding script-body dumps. Keep
+secrets in the shell environment rather than interpolating them into Just
+command text. Local Just runs are unchanged.
+
 The GitHub backend also emits a code-review skill and linked test-review rules
 under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
@@ -95,7 +101,7 @@ and D:, even after earlier failures. It writes no files and scans no directories
 Reporting failures do not change the checks' verdict. These are final
 observations, not peak usage; runner termination can prevent reporting.
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.47.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
 or newer. Individual tools can impose higher requirements. Stable-toolchain
 selection follows the [local contract](./local.md): caller
 `RUSTUP_TOOLCHAIN`, then native rustup toolchain-file selection, then the root
@@ -107,6 +113,12 @@ installs the selected group's tools and public toolchains. Custom/path
 toolchains remain the runner owner's responsibility. GitHub-hosted Linux setup
 installs `libclang-dev` for spellcheck groups; self-hosted runners must provision
 system dependencies themselves.
+
+The cargo-binstall action receives up to three outer attempts with bounded
+delays. Any action failure is retryable, including HTTP responses that the
+action's internal curl policy omits and failures from its platform-specific
+installer. Exhausting the attempts fails setup; a missing bootstrap never
+silently degrades later checks.
 
 ## Caching
 

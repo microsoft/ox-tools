@@ -206,6 +206,7 @@ pub(super) fn copy_tree_with(from: &Utf8Path, to: &Utf8Path, skip: &Utf8Path, op
                 return WalkState::Continue;
             }
 
+            // #[gamma::skip(call.replace_with_default, tag = "timeout", reason = "written by cargo gamma suppress 2026-12-03")]
             if is_pruned(source, relative, &excluded) {
                 return WalkState::Skip;
             }

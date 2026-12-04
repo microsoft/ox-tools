@@ -42,7 +42,7 @@ steps:
     displayName: anvil setup (cache cargo home)
 
   - pwsh: |
-      $minimum = [version]'1.47.0'
+      $minimum = [version]'1.51.0'
       $installed = if (Get-Command just -ErrorAction SilentlyContinue) {
         [version]((& just --version) -replace '^just\s+', '')
       } else {
@@ -75,6 +75,10 @@ steps:
   - ${{ elseif eq(parameters.group, '') }}:
       - pwsh: just anvil-setup
         displayName: anvil setup (install full catalog)
+        env:
+          JUST_VERBOSE: "1"
   - ${{ else }}:
       - pwsh: just anvil-${{ parameters.group }}-setup
         displayName: anvil setup (install ${{ parameters.group }} prerequisites)
+        env:
+          JUST_VERBOSE: "1"

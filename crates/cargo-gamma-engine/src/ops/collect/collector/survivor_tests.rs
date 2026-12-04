@@ -5056,7 +5056,7 @@ fn pattern_binding_discards_shadowed_types_and_keeps_unsigned_evidence_and_type_
                 collector.numeric_evidence.unsigned.insert(pattern.span().byte_range());
             }
             collector.bind_pattern(&pattern, None);
-            assert_eq!(collector.bindings.get("value"), Some(&true));
+            assert_eq!(collector.bindings.get("value").map(|binding| binding.numeric), Some(true));
             assert_eq!(collector.inferred_unsigned.contains("value"), unsigned);
             assert!(collector.type_of_place(&parse_quote!(value)).is_none());
         });
@@ -5065,7 +5065,7 @@ fn pattern_binding_discards_shadowed_types_and_keeps_unsigned_evidence_and_type_
         let statement: Stmt = parse_quote!(let value: u16 = 1;);
         let Stmt::Local(local) = statement else { unreachable!() };
         collector.bind_pattern(&local.pat, None);
-        assert_eq!(collector.bindings.get("value"), Some(&true));
+        assert_eq!(collector.bindings.get("value").map(|binding| binding.numeric), Some(true));
         assert_eq!(collector.type_of_place(&parse_quote!(value)), Some(&parse_quote!(u16)));
     });
 }
@@ -5086,7 +5086,11 @@ fn unsupported_patterns_clear_every_nested_binding_without_claiming_numeric_type
             }
             collector.bind_pattern(&pattern, None);
             for name in names {
-                assert_eq!(collector.bindings.get(*name), Some(&false), "{source}: {name}");
+                assert_eq!(
+                    collector.bindings.get(*name).map(|binding| binding.numeric),
+                    Some(false),
+                    "{source}: {name}"
+                );
                 assert!(collector.type_of_place(&parse_str(name).unwrap()).is_none(), "{source}: {name}");
             }
         });

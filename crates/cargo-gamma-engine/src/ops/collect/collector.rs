@@ -149,6 +149,11 @@ struct ReceiverFacts<'a> {
     imports: &'a HashMap<String, Option<Vec<String>>>,
 }
 
+struct LocalBinding {
+    numeric: bool,
+    scope: ScopePath,
+}
+
 /// One reversible change to the block-scoped binding evidence.
 ///
 /// Remembered so a lexical block can undo exactly what it wrote — its own insertions and shadows —
@@ -165,7 +170,7 @@ struct BindingType {
 enum Undo {
     /// Restores `bindings[name]` to the value it held before the block wrote it: `Some(was)` puts
     /// the prior type evidence back, `None` removes a name the block introduced.
-    Binding(String, Option<bool>),
+    Binding(String, Option<LocalBinding>),
     BindingType(String, Option<Box<BindingType>>),
     InferredUnsigned(String, bool),
     InferredFloating(String, bool),
@@ -239,8 +244,14 @@ pub(super) struct Collector<'a> {
     /// Whether enclosing impl attributes may introduce parameter uses during expansion.
     impl_parameters_opaque: bool,
 
-    /// The concrete type named by `Self` inside the enclosing `impl` block.
+    /// The type named by `Self` inside the enclosing `impl` block.
     impl_self_type: Option<Type>,
+
+    /// Whether the impl owner resolves through a type parameter declared by that impl.
+    impl_self_generic: bool,
+
+    /// The declaration scope in which the enclosing impl owner resolves.
+    impl_self_scope: ScopePath,
 
     /// Concrete associated types declared by the enclosing `impl` block.
     impl_self_associated: HashMap<String, Type>,
@@ -294,7 +305,7 @@ pub(super) struct Collector<'a> {
     /// lets the site be screened.
     foreign_error_return: bool,
 
-    /// Whether each named binding in the enclosing function holds a number.
+    /// Numeric evidence and declaration scopes for bindings in the enclosing function.
     ///
     /// The perturbation family adds one to an expression, and the commonest thing it is offered is
     /// a bare identifier — for which nothing in the syntax says whether it is an integer or a
@@ -303,10 +314,9 @@ pub(super) struct Collector<'a> {
     /// answer. A binding that is not here was never written down, and is left alone rather than
     /// assumed either way.
     ///
-    /// `true` means the source says the name holds a number. Absent and `false` both mean the
-    /// source does not say so, and are treated alike: the family is only offered on positive
-    /// evidence.
-    bindings: HashMap<String, bool>,
+    /// `numeric` means the source says the name holds a number. Absent and `false` both mean
+    /// the source does not say so: the family is only offered on positive evidence.
+    bindings: HashMap<String, LocalBinding>,
 
     /// Source-written types of in-scope parameters and locals.
     binding_types: HashMap<String, BindingType>,
@@ -390,6 +400,8 @@ pub(super) struct Collector<'a> {
     /// `E` or a trait's `Self::Value` has a `Default`, and on a serde-shaped API almost none of
     /// them do. Holding the names lets the guess be withheld exactly where it is unfounded.
     generics: Vec<String>,
+    /// Type-parameter declarations and their lexical scopes, innermost last.
+    generic_declarations: Vec<(String, ScopePath)>,
     ownership_generics: Vec<String>,
     format_macro_shadowed: bool,
 
@@ -505,6 +517,10 @@ impl<'a> Collector<'a> {
             in_default_impl: false,
             impl_parameters_opaque: false,
             impl_self_type: None,
+            impl_self_generic:
+            // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The initial impl_self_type is None, so Self is not an enum constructor regardless of this flag. Entering an impl replaces both owner and flag before visiting its body, and leaving restores both. Traits clear the owner. Flipping only this initial flag cannot change constructor classification or candidates.")]
+            false,
+            impl_self_scope: Vec::new(),
             impl_self_associated: HashMap::default(),
             declarations,
             numeric_return: false,
@@ -554,6 +570,7 @@ impl<'a> Collector<'a> {
             deferred: HashSet::default(),
             undo: Vec::new(),
             generics: Vec::new(),
+            generic_declarations: Vec::new(),
             ownership_generics: Vec::new(),
             format_macro_shadowed: read_only.format_macro_shadowed,
             defaulted: Vec::new(),
@@ -3772,11 +3789,14 @@ impl<'a> Collector<'a> {
                     || path.path.get_ident().is_some_and(|ident| {
                         let name = ident.to_string();
 
-                        self.bindings.get(&name).copied().unwrap_or_else(|| {
-                            // #[gamma::skip(logical.or_remove_right, reason = "The earlier last-segment expression already includes is_primitive_constant(path). If that predicate is true it short-circuits the whole return before the later binding fallback; if false, the repeated primitive-constant disjunct in that fallback is false.", tag = "equivalent")]
-                            self.numeric_evidence.numeric.contains(&path.extent().byte_range())
-                                || path.path.get_ident().is_some_and(|_| self.is_primitive_constant(&path.path))
-                        })
+                        self.bindings.get(&name).map_or_else(
+                            || {
+                                // #[gamma::skip(logical.or_remove_right, reason = "The earlier last-segment expression already includes is_primitive_constant(path). If that predicate is true it short-circuits the whole return before the later binding fallback; if false, the repeated primitive-constant disjunct in that fallback is false.", tag = "equivalent")]
+                                self.numeric_evidence.numeric.contains(&path.extent().byte_range())
+                                    || path.path.get_ident().is_some_and(|_| self.is_primitive_constant(&path.path))
+                            },
+                            |binding| binding.numeric,
+                        )
                     })
             }
 
@@ -3855,9 +3875,10 @@ impl<'a> Collector<'a> {
         if constant { self.inert(body) } else { body(self) }
     }
 
-    /// Runs `body` with type parameters that explicitly implement standard `Default` in scope.
+    /// Runs `body` with generic bounds and declaration scopes recorded.
     fn with_defaulted_parameters<T>(&mut self, generics: &Generics, body: impl FnOnce(&mut Self) -> T) -> T {
         let depth = self.defaulted.len();
+        let declaration_depth = self.generic_declarations.len();
         let const_depth = self.const_parameters.len();
         let iterator_depth = self.iterator_bounded.len();
         let reader_depth = self.reader_bounded.len();
@@ -3865,6 +3886,11 @@ impl<'a> Collector<'a> {
         let iterators = Types::standard_iterator_bounded_parameters(generics, self.current_imports());
 
         self.defaulted.extend(names);
+        self.generic_declarations.extend(
+            generics
+                .type_params()
+                .map(|parameter| (parameter.ident.to_string(), self.scope_path.clone())),
+        );
         self.const_parameters
             .extend(generics.const_params().map(|parameter| parameter.ident.to_string()));
         self.iterator_bounded.extend(iterators);
@@ -3874,6 +3900,7 @@ impl<'a> Collector<'a> {
         let result = body(self);
 
         self.defaulted.truncate(depth);
+        self.generic_declarations.truncate(declaration_depth);
         self.const_parameters.truncate(const_depth);
         self.iterator_bounded.truncate(iterator_depth);
         self.reader_bounded.truncate(reader_depth);
@@ -4172,7 +4199,13 @@ impl<'a> Collector<'a> {
     /// number; absent and `false` are treated alike, so an overwrite of one by the other still has
     /// to be recorded to be reversible.
     fn bind(&mut self, name: String, numeric: bool) {
-        let prior = self.bindings.insert(name.clone(), numeric);
+        let prior = self.bindings.insert(
+            name.clone(),
+            LocalBinding {
+                numeric,
+                scope: self.scope_path.clone(),
+            },
+        );
         let floating = self.inferred_floating.remove(&name);
         self.undo.push(Undo::InferredFloating(name.clone(), floating));
         self.undo.push(Undo::Binding(name, prior));
@@ -5300,9 +5333,17 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             return;
         }
 
+        let generic_depth = self.generics.len();
+        self.generics
+            .extend(undefaulted_parameters(&node.generics, &self.declarations.paths));
+        let outer_self_type = self.impl_self_type.take();
+        let outer_associated = core::mem::take(&mut self.impl_self_associated);
         self.scoped(&node.ident, |collector| {
             collector.with_defaulted_parameters(&node.generics, |collector| visit::visit_item_trait(collector, node));
         });
+        self.generics.truncate(generic_depth);
+        self.impl_self_type = outer_self_type;
+        self.impl_self_associated = outer_associated;
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
@@ -5311,6 +5352,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         }
 
         let depth = self.generics.len();
+        let declaration_depth = self.generic_declarations.len();
         let defaulted_depth = self.defaulted.len();
         let const_depth = self.const_parameters.len();
         let iterator_depth = self.iterator_bounded.len();
@@ -5326,6 +5368,18 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 .map(|segment| Arc::from(segment.ident.to_string())),
         );
         let outer_self_type = self.impl_self_type.replace((*node.self_ty).clone());
+        let outer_self_scope = replace(&mut self.impl_self_scope, self.scope_path.clone());
+        let outer_self_generic = replace(
+            &mut self.impl_self_generic,
+            match node.self_ty.as_ref() {
+                Type::Path(owner) if owner.path.leading_colon.is_none() => owner
+                    .path
+                    .segments
+                    .first()
+                    .is_some_and(|root| node.generics.type_params().any(|parameter| parameter.ident == root.ident)),
+                _ => false,
+            },
+        );
         let outer_associated = replace(
             &mut self.impl_self_associated,
             node.items
@@ -5344,6 +5398,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.generics
             .extend(undefaulted_parameters(&node.generics, &self.declarations.paths));
+        self.generic_declarations.extend(
+            node.generics
+                .type_params()
+                .map(|parameter| (parameter.ident.to_string(), self.scope_path.clone())),
+        );
         self.defaulted
             .extend(standard_defaulted_parameters(&node.generics, &self.declarations.paths));
         self.const_parameters
@@ -5356,6 +5415,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.scoped(scope, |collector| visit::visit_item_impl(collector, node));
         self.generics.truncate(depth);
+        self.generic_declarations.truncate(declaration_depth);
         self.defaulted.truncate(defaulted_depth);
         self.const_parameters.truncate(const_depth);
         self.iterator_bounded.truncate(iterator_depth);
@@ -5364,6 +5424,8 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         self.impl_parameters_opaque = outer_parameters_opaque;
         self.trait_impl = outer_trait_impl;
         self.impl_self_type = outer_self_type;
+        self.impl_self_generic = outer_self_generic;
+        self.impl_self_scope = outer_self_scope;
         self.impl_self_associated = outer_associated;
     }
 
@@ -5567,7 +5629,56 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         // call, so instrumenting anything inside one stops it being constant, the array becomes an
         // ordinary temporary, and the borrow no longer outlives the function. The result is a
         // borrow-check error over the whole enclosing expression rather than at the mutated site.
-        self.in_const(is_promotable(&node.expr), |collector| {
+        let promotable = is_promotable(&node.expr, &|call| {
+            let Expr::Path(path) = &*call.func else {
+                return false;
+            };
+            if path.path.leading_colon.is_none()
+                && path.path.segments.len() > 1
+                && path.path.segments.first().is_some_and(|segment| {
+                    let name = segment.ident.to_string();
+                    self.generic_declarations
+                        .iter()
+                        .rev()
+                        .find(|(parameter, _)| parameter == &name)
+                        .is_some_and(|(_, origin)| !self.calls.has_inner_import(&name, &self.scope_path, origin))
+                })
+            {
+                return false;
+            }
+            if path.path.get_ident().is_some_and(|name| {
+                let name = name.to_string();
+                self.calls
+                    .value_item_or_binding(&name, &self.scope_path, self.bindings.get(&name).map(|binding| &binding.scope))
+            }) {
+                return false;
+            }
+            let mut scope = &self.scope_path;
+            let mut callee = path.path.clone();
+            if callee.segments.first().is_some_and(|segment| segment.ident == "Self") {
+                if self.impl_self_generic {
+                    return false;
+                }
+                let Some(Type::Path(owner)) = self.impl_self_type.as_ref() else {
+                    return false;
+                };
+                let tail = callee.segments.into_iter().skip(1);
+                callee = owner.path.clone();
+                callee.segments.extend(tail);
+                scope = &self.impl_self_scope;
+            }
+            let imports = self.imports_in_scope(scope);
+            if self.calls.enum_constructor(&callee, scope, imports) {
+                return true;
+            }
+            let ty = Type::Path(syn::TypePath {
+                attrs: Vec::new(),
+                qself: path.qself.clone(),
+                path: callee,
+            });
+            self.types_with_in_scope(scope, imports).source_enum_constructor(&ty)
+        });
+        self.in_const(promotable, |collector| {
             visit::visit_expr_reference(collector, node);
         });
     }
@@ -5731,6 +5842,10 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             }
             collector.in_nested_return_context(Some(&node.output), |collector| {
                 if let Some(expected) = return_type(&node.output) {
+                    let whole = node.body.extent().byte_range();
+                    let _inserted = collector
+                        .statement_blocks
+                        .insert(collector.expression_contents.get(&whole).unwrap_or(&whole).clone());
                     collector.in_typed_expression(&node.body, expected, |collector| visit::visit_expr_closure(collector, node));
                 } else {
                     visit::visit_expr_closure(collector, node);

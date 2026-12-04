@@ -102,7 +102,7 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(!generated.groups.lines().any(|line| line.starts_with("_anvil-unscoped ")));
     assert!(!generated.helpers.lines().any(|line| line.starts_with("anvil-impact:")));
     assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-readme ")));
-    assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-unscoped ")));
+    assert!(generated.helpers.contains("[env(\"ANVIL_IMPACT\", \"off\")]\n_anvil-unscoped "));
     assert!(!generated.checks.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("cargo_delta_version"));
@@ -191,18 +191,22 @@ fn cargo_commands_preserve_workspace_member_source_identity() {
 }
 
 #[test]
-fn formatting_does_not_require_impact_or_package_dispatch() {
+fn formatting_dispatches_explicit_package_including_root_without_impact() {
     let recipe = include_str!("../templates/justfiles/anvil/checks/fmt.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/fmt.just");
-    assert!(recipe.contains(r#"cargo +{{ rust_nightly }} fmt --all {{ if fix == "true" { "" } else { "--check" } }}"#));
+    assert!(recipe.contains(
+        r#"cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}"#
+    ));
+    assert!(setup.contains(
+        r#"anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)"#
+    ));
+    assert!(
+        setup.contains(
+            "anvil-fmt-validate-prereqs: anvil-component-nightly-rustfmt-validate-prereqs anvil-tool-cargo-each-validate-prereqs"
+        )
+    );
     for contents in [recipe, setup] {
-        for scoped_dependency in [
-            "anvil-impact",
-            "anvil_modified_selection",
-            "cargo-each",
-            "cargo each",
-            "cargo-delta",
-        ] {
+        for scoped_dependency in ["anvil-impact", "anvil_modified_selection", "cargo-delta"] {
             assert!(!contents.contains(scoped_dependency), "unexpected dependency: {scoped_dependency}");
         }
     }
@@ -283,7 +287,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
         "cargo install --locked --version =",
-        "cargo binstall --no-confirm --locked --version =",
+        "cargo_binstall_command + \" --no-confirm --locked --version =",
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
@@ -293,6 +297,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
     assert!(!recipes.contains(r#"source_command=(if name == "cargo-each""#));
     assert!(!recipes.contains("anvil-toolchain-stable-install"));
     assert!(generated.setup.contains("set lazy"));
+    assert!(!generated.setup.contains("set lists"));
     assert!(recipes.contains("--disable-strategies compile"));
     assert!(!recipes.contains("`rustup run {{"));
     assert!(!generated.helpers.contains("`rustc +{{"));
@@ -462,10 +467,9 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(ignore.contains(&format!("!.anvil/{path}")));
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
-    assert!(dockerfile.contains("import '.anvil/anvil.just'"));
-    assert!(dockerfile.contains("ARG ANVIL_ROOT_MSRV"));
-    assert!(dockerfile.contains("setup_toolchain=stable"));
-    assert!(dockerfile.contains("RUSTUP_TOOLCHAIN=\"${setup_toolchain}\" just anvil-setup"));
+    assert!(generated.container.contains(r#"anvil_container_workdir := "/workspace/repo""#));
+    assert!(dockerfile.contains("RUN mkdir -p /workspace/repo && chmod 1777 /workspace"));
+    assert!(dockerfile.contains("WORKDIR /workspace/repo"));
 }
 
 #[test]
@@ -473,6 +477,7 @@ fn generated_root_imports_only_the_hub() {
     let generated = generated();
     let root = std::fs::read_to_string(generated.temp.path().join("Justfile")).unwrap();
     assert!(root.contains("import '.anvil/anvil.just'"));
+    assert!(!root.contains("set unstable"));
     assert!(!root.contains("checks.just"));
     assert!(!root.contains("setup.just"));
     assert!(!root.contains("container.just"));

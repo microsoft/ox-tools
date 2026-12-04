@@ -10,7 +10,7 @@ use syn::{Expr, File, FnArg, GenericArgument, Member, PathArguments, Signature, 
 
 use crate::cfg::CfgSet;
 use crate::ops::collect::collector::indexes::{
-    ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, Indexes, ROOT_EXTERN_PREFIX, ScopePath, block_id, module_id,
+    ABSOLUTE_IMPORT_PREFIX, ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, Indexes, ROOT_EXTERN_PREFIX, ScopePath, block_id, module_id,
 };
 use crate::ops::collect::collector::predicates::{expr_attrs, stmt_attrs};
 use crate::ops::collect::defaults::{Declarations, Defaults, impl_item_attrs, item_attrs, trait_item_attrs};
@@ -35,6 +35,7 @@ pub(super) struct Calls {
     free: HashMap<(ScopePath, String), Option<ScopedSignature>>,
     value_types: HashMap<(ScopePath, String), Type>,
     value_imports: HashMap<ScopePath, HashMap<String, Option<Vec<String>>>>,
+    type_only_imports: HashSet<(ScopePath, String)>,
     type_only: HashSet<(ScopePath, String)>,
     qualified: HashMap<Vec<String>, Option<ScopedSignature>>,
     modules: HashMap<ScopePath, Vec<String>>,
@@ -54,6 +55,27 @@ pub(super) struct Calls {
 }
 
 impl Calls {
+    pub(super) fn has_inner_import(&self, name: &str, scope: &ScopePath, outer: &ScopePath) -> bool {
+        for depth in (outer.len() + 1..=scope.len()).rev() {
+            let scope = &scope[..depth];
+            let key = (scope.to_vec(), name.to_owned());
+            if self.type_only.contains(&key) {
+                return false;
+            }
+            if self.type_only_imports.contains(&key) || self.value_imports.get(scope).is_some_and(|imports| imports.contains_key(name)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn value_item_or_binding(&self, name: &str, scope: &ScopePath, binding_scope: Option<&ScopePath>) -> bool {
+        self.value_type(name, scope, binding_scope).map_or_else(
+            || binding_scope.is_some(),
+            |(_, origin)| self.free.contains_key(&(origin.clone(), name.to_owned())),
+        )
+    }
+
     /// Finds a value item before an enclosing binding; an unavailable type still shadows outer names.
     pub(super) fn value_type(
         &self,
@@ -393,6 +415,13 @@ impl Calls {
             .is_some_and(|path| self.enums.contains(&path))
     }
 
+    pub(super) fn enum_constructor(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
+        self.source_path(path, scope, imports).is_some_and(|path| {
+            path.split_last()
+                .is_some_and(|(variant, owner)| self.declarations.identities.enum_constructor(owner, variant))
+        })
+    }
+
     pub(super) fn structure(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
         self.nominal_path(path, scope, imports)
             .is_some_and(|path| self.structures.contains(&path))
@@ -420,6 +449,7 @@ impl Calls {
         let root =
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The input is a source-parsed or canonicalized Path, both of which have nonempty segments. This first access precedes import expansion, so names cannot be empty.")]
             names.first()?;
+        let absolute = imports.contains_key(&format!("{ABSOLUTE_IMPORT_PREFIX}{root}"));
         if path.leading_colon.is_some() {
             if !matches!(root.as_str(), "crate" | "self" | "super") {
                 if !self.crate_aliases.contains(root) {
@@ -450,6 +480,9 @@ impl Calls {
             && self.crate_aliases.contains(root)
         {
             "crate".clone_into(root);
+        }
+        if absolute && !matches!(names.first().map(String::as_str), Some("crate" | "self" | "super")) {
+            return None;
         }
         let mut scope = scope.clone();
         while !self.modules.contains_key(&scope) {
@@ -746,20 +779,25 @@ impl Walk<'_> {
         }
     }
 
-    fn record_imports(&mut self, tree: &syn::UseTree) {
-        let name = match tree {
-            syn::UseTree::Path(path) => return self.record_imports(&path.tree),
+    fn record_imports(&mut self, tree: &syn::UseTree, parent: Option<&syn::Ident>) {
+        let (name, type_only) = match tree {
+            syn::UseTree::Path(path) => return self.record_imports(&path.tree, Some(&path.ident)),
             syn::UseTree::Group(group) => {
                 for item in &group.items {
-                    self.record_imports(item);
+                    self.record_imports(item, parent);
                 }
                 return;
             }
-            syn::UseTree::Name(name) => (name.ident != "self").then(|| name.ident.to_string()),
-            syn::UseTree::Rename(rename) => (rename.ident != "self").then(|| rename.rename.to_string()),
-            syn::UseTree::Glob(_) => Some("*".to_owned()),
+            syn::UseTree::Name(name) if name.ident == "self" => (parent.map(ToString::to_string), true),
+            syn::UseTree::Name(name) => (Some(name.ident.to_string()), false),
+            syn::UseTree::Rename(rename) => (Some(rename.rename.to_string()), rename.ident == "self"),
+            syn::UseTree::Glob(_) => (Some("*".to_owned()), false),
         };
         if let Some(name) = name {
+            if type_only {
+                let _inserted = self.calls.type_only_imports.insert((self.scope.clone(), name));
+                return;
+            }
             let imports = self.indexes.scope_imports.get(&self.scope).unwrap_or(&self.indexes.root_imports);
             let _previous = self
                 .calls
@@ -1178,7 +1216,7 @@ impl<'ast> Visit<'ast> for Walk<'_> {
         visit::visit_item_const(self, node);
     }
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        self.record_imports(&node.tree);
+        self.record_imports(&node.tree, None);
     }
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
         self.record_value(&node.ident, &node.ty);
@@ -1453,6 +1491,16 @@ mod tests {
                 "Outside".into(),
                 Some(vec![ABSOLUTE_ROOT.into(), "dependency".into(), "Record".into()]),
             ),
+            (
+                "External".into(),
+                Some(vec![ABSOLUTE_ROOT.into(), "dependency".into(), "Record".into()]),
+            ),
+            (format!("{ABSOLUTE_IMPORT_PREFIX}External"), None),
+            (
+                "AbsoluteLocal".into(),
+                Some(vec![ABSOLUTE_ROOT.into(), "this".into(), "Root".into()]),
+            ),
+            (format!("{ABSOLUTE_IMPORT_PREFIX}AbsoluteLocal"), None),
             ("Blocked".into(), None),
         ]);
         for (ty, expected) in [
@@ -1460,6 +1508,8 @@ mod tests {
             ("::Renamed", None),
             ("Renamed::Member", Some(vec!["Root".to_owned(), "Member".to_owned()])),
             ("Outside", Some(vec!["dependency".to_owned(), "Record".to_owned()])),
+            ("External", None),
+            ("AbsoluteLocal", Some(vec!["Root".to_owned()])),
             ("::Outside", None),
             ("Blocked", None),
             ("self::Root", Some(vec!["Root".to_owned()])),

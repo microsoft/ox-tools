@@ -253,12 +253,17 @@ optional/feature declarations, and over-broad declarations.
 
 ### Manifest evidence — what the TOML already says
 
-Inheritance is written down: a member draws from the catalog by declaring
-`dep = { workspace = true }`. Comparing the root's `[workspace.dependencies]` against
-every member manifest therefore answers the catalog question outright — no compilation,
-no source parsing, and no false positives. It is invisible to both tools above because
-an uninherited entry never enters any crate's dependency graph. See
-[the catalog design](./workspace-catalog.md).
+The catalog check compares `[workspace.dependencies]` with the keys inherited
+by every member (`workspace = true`). A workspace may also list its own packages
+centrally, including their versions, before any member inherits them. An entry
+with an explicit `path` relative to the workspace root or an absolute path
+that resolves to a member package directory is therefore kept, even under
+`--fix`. As Cargo does, the checker cancels `directory/..` in a dependency
+path before following symlinks. When `--manifest-path` links to another
+workspace's `Cargo.toml`, both member enumeration and relative catalog paths
+use that target workspace.
+The dependency key can be an alias. A matching name alone does not
+exempt a registry entry, and a path to a nonmember does not qualify.
 
 Feature definitions also carry manifest-level use. A dependency referenced through
 `dep:name`, `name/feature`, or `name?/feature` is required even when crate source never
@@ -575,13 +580,13 @@ Reading the counters gives every verdict directly:
 | `[dev-dependencies]` | — | yes | fine |
 | `[dev-dependencies]` | — | no | **unused dev-dependency** |
 
-Catalog entries are judged in phase 1 and need no evidence at all: an entry no member
-inherits cannot be used by anything.
+Catalog entries are judged in phase 1 using manifest evidence and Cargo's
+workspace membership, without compiling packages.
 
 The two halves interact in one direction. A member that inherits a catalog entry it does
 not use is a per-crate finding; the catalog entry stays "inherited" and therefore clean
-until that member's declaration is removed. A later run may then expose the catalog entry
-as uninherited.
+until that member's declaration is removed. A later run may report the
+catalog entry unless it points to a member or is explicitly allowed.
 
 ## 6. User-visible shape
 
@@ -602,7 +607,7 @@ cargo +nightly unused-deps [--manifest-path <PATH>]
 | `--workspace`         | *(off)*      | Gather compile evidence for every workspace member.                          |
 | `--exclude`           | *(none)*     | Exclude an exact package name or `name@version` from `--workspace`. Missing exclusions retain Cargo's warning-only behavior. |
 | `--check`             | *(all)*      | Restrict per-package checks to `unused` and/or `misplaced`; catalog still runs. |
-| `--fix`               | *(off)*      | Remove uninherited catalog entries.                                          |
+| `--fix`               | *(off)*      | Remove unused catalog entries; retain workspace-member path entries.         |
 | `--require-workspace` | *(off)*      | Treat a manifest with no `[workspace]` table as an error.                    |
 
 The catalog check always reads every workspace member and always runs, including
@@ -679,7 +684,7 @@ ordinary findings. Success summaries go to stdout.
 | Code | Meaning |
 |------|---------|
 | 0    | No catalog or selected package findings — or, under `--fix`, catalog findings were removed successfully. |
-| 1    | An uninherited catalog entry, selected unused/misplaced declaration, invalid selector/configuration, manifest/workspace error, or compiler/doctest evidence failure. |
+| 1    | An unused catalog entry, selected unused/misplaced declaration, invalid selector/configuration, manifest/workspace error, or compiler/doctest evidence failure. |
 
 A `[workspace]` table with no `dependencies` catalog is a pass: no entry can be
 uninherited when none is declared. Configured allow-list names are still compared with
@@ -718,7 +723,9 @@ The workspace root manifest is the one file whose loss breaks every other tool i
 the repository, so it is never truncated in place. The replacement is written to a
 temporary file in the manifest's own directory and renamed over the original, which
 is atomic on a single filesystem. Before that rename Cargo re-resolves the member
-set and compares it with the original set, then the root manifest and every
+set and compares it with the original set. The tool resolves catalog paths
+again, including previously missing paths: if a planned removal now points
+to a member, it leaves the whole catalog unchanged. The root manifest and every
 original member manifest are re-read and compared against the bytes used by
 detection. `cargo metadata` and member scanning run in between, which is a wide
 enough window for an editor to save into an input or for a glob to match a new

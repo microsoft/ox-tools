@@ -113,6 +113,28 @@ fn the_proc_macro_limits_match_the_library() {
     );
 }
 
+#[test]
+fn sibling_attributes_do_not_accumulate_expression_nesting() {
+    for attribute in [
+        "#![cfg_attr(all(), allow(unused))]\n",
+        "# ![allow(unused)]\n",
+        "# /* gap */ ![allow(unused)]\n",
+        "# // gap\n ![allow(unused)]\n",
+    ] {
+        let text = format!("{}fn value() -> u8 {{ 1 }}", attribute.repeat(300));
+        assert!(!engine_exceeds_nesting_limit(&text), "{attribute}");
+        assert!(!attrs_exceeds_nesting_limit(&text.parse().unwrap(), NESTING_LIMIT), "{attribute}");
+        SourceFile::parse("attributes.rs", text).unwrap();
+    }
+}
+
+#[test]
+fn outer_attributes_do_not_reset_the_prefix_expression_budget() {
+    let text = format!("fn value() -> bool {{ {}true }}", "!#[allow(unused)] ".repeat(300));
+    assert!(engine_exceeds_nesting_limit(&text));
+    assert!(attrs_exceeds_nesting_limit(&text.parse().unwrap(), NESTING_LIMIT));
+}
+
 /// Sweeps one syntax family from shallow to `ceiling`, and asserts the engine's and the
 /// proc-macro's scanners give the same accept-or-reject verdict at every depth.
 ///

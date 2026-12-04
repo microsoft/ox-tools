@@ -261,7 +261,7 @@ fn issue_017_a_string_return_gets_an_owned_replacement() {
     let found = replacements("pub fn f() -> String { String::new() }");
 
     assert!(
-        found.iter().any(|text| text.contains("\"xyzzy\".to_owned()")),
+        found.iter().any(|text| text == "String::from(\"xyzzy\")"),
         "the string mutant is not owned: {found:?}"
     );
 }

@@ -1,0 +1,270 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: Spellotron integrations
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+jobs:
+  editor-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SPELLOTRON_BIN: ${{ github.workspace }}/target/release/spellotron
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup Rust
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 20
+      # The Electron that @vscode/test-electron downloads needs these shared libraries, and a
+      # display; xvfb provides the latter to the real editor without a screen.
+      - name: Install desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libnss3 libnspr4 libgbm1 libasound2t64 \
+            libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libgtk-3-0t64 \
+            libxkbcommon0 libxdamage1 libxcomposite1 libxrandr2 libxfixes3 \
+            libpango-1.0-0 libcairo2 libatspi2.0-0t64
+      - name: Build the spellotron binary
+        run: cargo build --release --bin spellotron --locked
+      # Real Neovim and Helix builds, pinned, so the client tests run against actual editors.
+      - name: Install Neovim and Helix
+        run: bash spellotron/ci/install-editor-tools.sh "$GITHUB_WORKSPACE/.editor-tools"
+      - name: Editor guide stays in sync with the tested fixtures
+        run: python3 spellotron/editors/tests/check_docs_sync.py
+      - name: Neovim client test
+        run: bash spellotron/editors/tests/neovim/run.sh
+      - name: Helix client test
+        run: bash spellotron/editors/tests/helix/run.sh
+      - name: Install VS Code extension dependencies
+        working-directory: spellotron/editors/vscode
+        run: npm ci
+      - name: VS Code unit tests
+        working-directory: spellotron/editors/vscode
+        run: npm test
+      - name: VS Code extension integration test (real Extension Host)
+        working-directory: spellotron/editors/vscode
+        run: xvfb-run -a npm run test:integration
+      - name: VS Code extension installed from a .vsix into a clean profile
+        working-directory: spellotron/editors/vscode
+        run: xvfb-run -a npm run test:vsix
+      - name: Generic LSP Client running spellotron
+        working-directory: spellotron/editors/vscode
+        run: xvfb-run -a npm run test:glspc
+      - name: Zed tests
+        run: cargo test --manifest-path spellotron/editors/zed/Cargo.toml --locked
+      - name: Zed lint
+        run: |
+          rustup component add clippy
+          cargo clippy --manifest-path spellotron/editors/zed/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Zed format and manifest
+        run: |
+          just anvil-fmt-setup binstall anvil-cargo-sort-setup binstall
+          rustup run "$(just --evaluate rust_nightly)" rustfmt --edition 2021 --config-path rustfmt.toml --check spellotron/editors/zed/src/spellotron.rs
+          cargo sort --grouped --check --check-format spellotron/editors/zed
+      - name: Zed dependency policy
+        run: |
+          just anvil-deny-setup binstall
+          cargo deny --manifest-path spellotron/editors/zed/Cargo.toml check
+
+  # The launchers and package builders branch on the host platform, so they run on each one.
+  packaging:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        if: runner.os == 'Linux'
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+      # Node 22 expands the test globs itself, which the Windows shell does not.
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Build and validate the PyPI package
+        run: python spellotron/ci/package-pypi.py --outdir dist/pypi
+      - name: Python launcher tests
+        working-directory: spellotron/packaging/pypi
+        run: python -m unittest discover -s tests
+      - name: Test and validate the npm package
+        working-directory: spellotron/packaging/npm
+        run: npm test
+      - name: Validate the publishable npm artifact
+        run: python spellotron/ci/package-npm.py
+      - name: Build and validate the VS Code extension
+        working-directory: spellotron/editors/vscode
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm test
+          ./node_modules/.bin/vsce package --out spellotron.vsix
+      - name: Validate the .vsix
+        run: python spellotron/ci/package-vscode.py --vsix spellotron/editors/vscode/spellotron.vsix
+      - name: Build and validate the Zed extension
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-wasip2
+          cargo build --manifest-path spellotron/editors/zed/Cargo.toml --release --target wasm32-wasip2 --locked
+          python3 spellotron/ci/package-zed.py
+
+  infrastructure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup Rust
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+      - name: Install a YAML parser
+        run: pip install --require-hashes -r spellotron/ci/requirements.txt
+      - name: Validate release and artifact contracts
+        run: |
+          set -euo pipefail
+          python3 spellotron/ci/action-pins.test.py
+          python3 spellotron/ci/artifact-interface.test.py
+          python3 spellotron/ci/cargo-package-selectors.test.py
+          python3 spellotron/ci/release-governance.test.py
+          python3 spellotron/ci/release-checksums.test.py
+          for test in spellotron/ci/*.test.sh; do
+            bash "$test"
+          done
+      - name: Validate publishable Rust packages
+        run: python3 spellotron/ci/package-crates.py
+
+  # The Spellotron crates' tests under the nextest `ci` profile, whose JUnit report feeds the
+  # flake and duration checks, and the published pre-commit hooks run as pre-commit runs them.
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+      - name: Install a YAML parser
+        run: pip install --require-hashes -r spellotron/ci/requirements.txt
+      - name: Run the tests
+        run: >-
+          cargo nextest run --profile ci --locked
+          -p cargo-spellotron -p cargo-spellotron-lib -p cargo-spellotron-lsp
+          -p cargo-spellotron-engine -p cargo-spellotron-extract -p cargo-spellotron-text
+      - name: No test passed only on retry
+        if: ${{ !cancelled() }}
+        run: bash spellotron/ci/flake-report.sh target/nextest/ci/junit.xml
+      - name: The tests stay within their duration budget
+        if: ${{ !cancelled() }}
+        run: python3 spellotron/ci/test-duration.py target/nextest/ci/junit.xml 300 10
+      - name: The pre-commit hooks check and fix staged files
+        run: |
+          set -euo pipefail
+          cargo build --locked -p cargo-spellotron --bin spellotron
+          python3 spellotron/ci/pre-commit-hook.test.py target/debug/spellotron
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install a YAML parser
+        run: pip install --require-hashes -r spellotron/ci/requirements.txt
+      - name: Validate the container publishing infrastructure
+        run: python3 spellotron/ci/validate-container.py
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Lint the Dockerfile without building or pushing
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./spellotron/Dockerfile
+          call: check
+
+  portability:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm32-unknown-unknown, x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+
+      # execute
+      - name: Add target
+        run: rustup target add ${{ matrix.target }}
+      - name: Check the libraries on a target with no C toolchain
+        run: cargo check -p cargo-spellotron-text -p cargo-spellotron-extract -p cargo-spellotron-engine --target ${{ matrix.target }} --verbose --locked --color always
+
+  release-dry-run:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu]
+    steps:
+      # prep
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Setup
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+      - name: Set up the cross toolchain
+        uses: taiki-e/setup-cross-toolchain-action@12b7ad4acfa95a1476779d6c06699b96ec1691f8 # v1
+        with:
+          target: ${{ matrix.target }}
+
+      # execute
+      - name: Build the binary
+        run: cargo build --locked --release -p cargo-spellotron --bin spellotron --target ${{ matrix.target }} --color always
+      - name: Check that it runs
+        run: cargo run --locked --release -p cargo-spellotron --bin spellotron --target ${{ matrix.target }} -- --version

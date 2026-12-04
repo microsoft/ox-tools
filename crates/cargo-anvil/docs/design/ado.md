@@ -34,6 +34,12 @@ Linux-only. **No ARM jobs are generated.** Self-hosted ARM coverage or other
 matrix changes require customizing the stages templates; an empty pool object
 does not remove a job. Excluding a check does not remove its stage or setup.
 
+Generated steps that invoke Anvil recipes set `JUST_VERBOSE=1` so the pipeline
+log shows which recipes ran, including their dependencies. Just writes recipe
+names and line commands to stderr without adding script-body dumps. The
+PowerShell steps fail on nonzero exit codes, not on stderr output alone. The
+setting does not apply to repository hooks or local runs.
+
 ## Repository extension points
 
 The default job wrapper appends a non-blocking `Report disk usage` step after
@@ -155,7 +161,7 @@ ADO's predefined pull-request target branch.
 
 ## Toolchains, setup, and caches
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.47.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
 or newer; individual tools can require newer versions. The runner or repository
 bootstrap must provide Rust/rustup, Cargo, PowerShell, and native dependencies.
 Generated command steps use `pwsh`, not Bash.

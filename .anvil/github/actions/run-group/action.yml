@@ -46,6 +46,7 @@ runs:
       if: steps.setup.outcome == 'success'
       shell: bash
       env:
+        JUST_VERBOSE: "1"
         ANVIL_GROUP: ${{ inputs.group }}
         # Scoped checks read downloaded target/anvil/impact package files.
         ANVIL_IMPACT: ${{ inputs.impact_mode }}

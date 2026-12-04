@@ -2741,8 +2741,9 @@ mod tests {
 
 #[cfg(loom)]
 pub(crate) mod loom_models {
+    use std::sync::Arc;
+
     use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use loom::sync::{Arc, Mutex};
 
     use super::{claim_reaper, next_name_ticket, release_reaper_claim};
 
@@ -2756,37 +2757,20 @@ pub(crate) mod loom_models {
     ///
     /// Fails as soon as the read-modify-write becomes a load followed by a store, which is the one
     /// edit that looks harmless here.
-    pub(super) fn concurrent_leaf_creations_never_share_a_name() {
+    pub fn concurrent_leaf_creations_never_share_a_name() {
         loom::model(|| {
             let sequence = Arc::new(AtomicU64::new(0));
-            let handed_out = Arc::new(Mutex::new(Vec::new()));
 
-            let workers: Vec<_> = (0..2)
-                .map(|_worker| {
-                    let sequence = Arc::clone(&sequence);
-                    let handed_out = Arc::clone(&handed_out);
-
-                    loom::thread::spawn(move || {
-                        let ticket = next_name_ticket(&sequence);
-
-                        handed_out.lock().expect("ticket recorder").push(ticket);
-                    })
-                })
-                .collect();
-
-            for worker in workers {
-                worker.join().expect("ticket thread");
-            }
-
-            let mut tickets = handed_out.lock().expect("ticket recorder").clone();
-
-            tickets.sort_unstable();
-
-            let issued = tickets.len();
-
-            tickets.dedup();
-
-            assert_eq!(tickets.len(), issued, "two concurrent leaf creations were handed the same name");
+            let worker = {
+                let sequence = Arc::clone(&sequence);
+                loom::thread::spawn(move || next_name_ticket(&sequence))
+            };
+            let main_ticket = next_name_ticket(&sequence);
+            let worker_ticket = worker.join().expect("a ticket worker panic indicates a violated model invariant");
+            assert_ne!(
+                main_ticket, worker_ticket,
+                "two concurrent leaf creations were handed the same name"
+            );
         });
     }
 
@@ -2799,29 +2783,19 @@ pub(crate) mod loom_models {
     ///
     /// Fails as soon as the claim becomes a load followed by a store, which lets both callers see
     /// `false`.
-    pub(super) fn only_one_caller_ever_starts_the_reaper() {
+    pub fn only_one_caller_ever_starts_the_reaper() {
         loom::model(|| {
             let running = Arc::new(AtomicBool::new(false));
-            let starters = Arc::new(Mutex::new(0_usize));
 
-            let callers: Vec<_> = (0..2)
-                .map(|_caller| {
-                    let running = Arc::clone(&running);
-                    let starters = Arc::clone(&starters);
-
-                    loom::thread::spawn(move || {
-                        if claim_reaper(&running) {
-                            *starters.lock().expect("start recorder") += 1;
-                        }
-                    })
-                })
-                .collect();
-
-            for caller in callers {
-                caller.join().expect("claim thread");
-            }
-
-            assert_eq!(*starters.lock().expect("start recorder"), 1, "the number of reaper threads started");
+            let caller = {
+                let running = Arc::clone(&running);
+                loom::thread::spawn(move || claim_reaper(&running))
+            };
+            let main_started = claim_reaper(&running);
+            let worker_started = caller.join().expect("a claim worker panic indicates a violated model invariant");
+            let starters = usize::from(main_started) + usize::from(worker_started);
+            assert_eq!(starters, 1, "the number of reaper threads started");
+            assert!(running.load(Ordering::SeqCst));
         });
     }
 
@@ -2832,10 +2806,9 @@ pub(crate) mod loom_models {
     /// that need one are exactly the ones foreground cleanup already gave up on. Modelled against
     /// a concurrent claimant so that handing the claim back cannot instead take it away from
     /// somebody who has already started the thread.
-    pub(super) fn a_reaper_claim_handed_back_can_be_taken_again() {
+    pub fn a_reaper_claim_handed_back_can_be_taken_again() {
         loom::model(|| {
             let running = Arc::new(AtomicBool::new(false));
-            let started = Arc::new(Mutex::new(0_usize));
 
             // The caller whose thread spawn fails: it claims, cannot start, and gives the claim up.
             let failing = {
@@ -2848,37 +2821,17 @@ pub(crate) mod loom_models {
                 })
             };
 
-            let retrying = {
-                let running = Arc::clone(&running);
-                let started = Arc::clone(&started);
-
-                loom::thread::spawn(move || {
-                    if claim_reaper(&running) {
-                        *started.lock().expect("start recorder") += 1;
-                    }
-                })
-            };
-
-            failing.join().expect("failing thread");
-            retrying.join().expect("retrying thread");
+            let started = claim_reaper(&running);
+            failing.join().expect("a release worker panic indicates a violated model invariant");
 
             // Whoever ends up holding the claim, the run must not be left believing a reaper is
             // running when none is: either the second caller started one, or the claim is free for
             // the next abandoned leaf to try again.
             let running_now = running.load(Ordering::SeqCst);
-            let started_now = *started.lock().expect("start recorder");
-
-            assert!(
-                started_now == 1 || !running_now,
-                "the reaper claim was left held with no reaper behind it"
+            assert_eq!(
+                running_now, started,
+                "the claim must belong exactly to the caller that started a reaper"
             );
         });
-    }
-
-    /// Runs every cgroup atomic model.
-    pub(crate) fn run() {
-        concurrent_leaf_creations_never_share_a_name();
-        only_one_caller_ever_starts_the_reaper();
-        a_reaper_claim_handed_back_can_be_taken_again();
     }
 }

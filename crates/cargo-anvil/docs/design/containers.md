@@ -22,10 +22,17 @@ See [local execution](./local.md) for the recipes it wraps,
 The host needs Git, `just`, PowerShell Core (`pwsh`), and a running container
 engine. Anvil installs none of these and manages no virtual machine.
 
-The image installs tools through `just anvil-setup binstall`. A root
-`rust-toolchain.toml` or `rust-toolchain` is honored when present; otherwise the
-declared root MSRV selects the default compiler. The host's `RUSTUP_TOOLCHAIN`
-is not inherited.
+The image installs tools through `just anvil-setup binstall`. Cargo tools use
+current stable Rust so source fallbacks are not limited by an older workspace
+MSRV. A root `rust-toolchain.toml` or `rust-toolchain` is honored for repository
+components and checks; otherwise the declared root MSRV selects the default
+compiler. The MSRV toolchain remains installed for its separate validation
+group. The host's `RUSTUP_TOOLCHAIN` is not inherited.
+
+The image retries failed cargo-binstall downloads, limiting both the number
+of retries and when a new attempt may start. A transfer already in progress
+can outlast the retry window. The build fails if the download does not
+succeed or its checksum does not match the pinned value.
 
 ## 2. Commands and controls
 
@@ -120,15 +127,19 @@ registry tags and restricted push access.
 ## 5. Runtime, mounts, and environment
 
 Each invocation creates one container and removes it on exit. The caller must
-run from inside the repository; its working directory is mapped beneath
-`/workspace`.
+run from inside the repository. Its working directory is mapped beneath
+`/workspace/repo`.
 
 | Host resource | Container path |
 | --- | --- |
-| Repository bind mount, writable | `/workspace` |
+| Repository bind mount, writable | `/workspace/repo` |
 | Common Git directory, for supported redirected checkouts | `/anvil/gitdir` |
 | `anvil-<repo>-cargo-registry` volume | `/usr/local/cargo/registry` |
 | `anvil-<repo>-cargo-git` volume | `/usr/local/cargo/git` |
+
+The `/workspace` parent is writable. cargo-delta creates temporary baseline
+worktrees beside the Git root, so this layout keeps those worktrees inside the
+container without granting write access to `/`.
 
 Linked worktrees and separate-Git-directory clones are supported when their
 Git directory lies within the common directory. Redirected checkouts with
@@ -138,6 +149,10 @@ superproject or an ordinary clone instead.
 Tools and toolchains come from the image, not host Cargo or rustup directories.
 `target/` remains on the repository bind mount; switching between native and
 container builds can trigger recompilation.
+
+The image includes Git LFS so cargo-delta can create baseline worktrees in
+repositories whose checkout hooks require it. Baseline content still skips LFS
+smudging during impact analysis.
 
 Image and volume names use the sanitized repository directory name. Checkouts
 with the same sanitized name share download caches, so `anvil-container-down`

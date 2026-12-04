@@ -16,7 +16,7 @@ The recipe validators currently check toolchain availability and workspace MSRV
 compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
-Local execution also requires rustup and **just 1.47.0+**. PowerShell 7+
+Local execution also requires rustup and **just 1.51.0+**. PowerShell 7+
 (`pwsh`) is needed for container commands and as the recipe interpreter on
 Windows. Non-container recipes use
 portable Just logic and Cargo tools. Impact analysis uses cargo-delta. Spellcheck
@@ -100,7 +100,18 @@ GitHub setup uses `binstall`; ADO uses source installation.
 Cargo tools are installed at their exact catalog versions. Already-installed
 versions at or above the catalog minimum are accepted and are not downgraded.
 Pins are recorded in `.anvil/setup.just`. Bootstrap utilities such as cargo-binstall
-are not covered by the catalog's exact-version guarantee.
+are not covered by the catalog's exact-version guarantee. Setup recognizes
+cargo-binstall either from Cargo's install inventory or from an explicitly
+supplied prebuilt executable path. The generated container uses the latter for
+its pinned binary, and setup invokes that exact path rather than relying on
+Cargo subcommand discovery through `PATH`.
+
+Generated recipes use no unstable Just features. Variadic container commands
+retain their whitespace-delimited string contract, and repositories do not need
+to enable unstable mode for the generated import.
+Container images compile Cargo tools with current stable Rust, while repository
+components and checks continue to use the selected workspace toolchain. The
+MSRV group still installs and tests the declared minimum separately.
 
 ### System prerequisites
 

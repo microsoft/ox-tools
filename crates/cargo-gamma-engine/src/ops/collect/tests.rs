@@ -66,7 +66,7 @@ fn spine_extents_preserve_mutant_ids_and_ranges_over_nested_corpus() {
         "5249e30ab4d0704aa6818c688707002d83ff950af6e254623e91032d7bf4718b",
         "ff550bae87dd06c52a33dad9e01f900e48bd7e15e76123fe92b0379549c415aa",
         "b71b419f740a6bbd7b7c830fd16c9a7c97b32fd99fc05083b1f78b6286c9a00d",
-        "6fda6fa754116149639af6c1e0d824e252f91d7675064a3cd3346736775094c6",
+        "d7b7d328e4620651293f5bc55e60930770eb9a1e42cd005c70b50eefa28758cf",
     ];
     for (source, expected) in [binary.as_str(), nested.as_str(), loops.as_str(), EVERY_FAMILY_FIXTURE]
         .into_iter()
@@ -2866,7 +2866,7 @@ fn a_string_returning_function_gets_an_owned_marker() {
     // every one of these mutants is withdrawn as unviable.
     let found = candidates("fn f() -> String { String::new() }", "fn_value.xyzzy_string");
 
-    assert_eq!(found[0].replacement, "\"xyzzy\".to_owned()");
+    assert_eq!(found[0].replacement, "String::from(\"xyzzy\")");
 }
 
 #[test]

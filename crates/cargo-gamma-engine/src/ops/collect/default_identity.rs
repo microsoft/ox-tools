@@ -678,6 +678,7 @@ pub(super) struct Identities {
     implementations: Vec<(Vec<String>, bool)>,
     generic: HashSet<Vec<String>>,
     enums: HashSet<Vec<String>>,
+    enum_variants: HashSet<Vec<String>>,
     exports: HashSet<Vec<String>>,
     complete_modules: HashSet<Vec<String>>,
     opaque_modules: HashSet<Vec<String>>,
@@ -768,6 +769,7 @@ impl Pending {
         }
         identities.modules.extend(other.modules.iter().map(|path| local(path)));
         identities.enums.extend(other.enums.iter().map(|path| local(path)));
+        identities.enum_variants.extend(other.enum_variants.iter().map(|path| local(path)));
         identities.generic.extend(other.generic.iter().map(|path| local(path)));
         identities.unexpanded_implementations |= other.unexpanded_implementations;
         identities.exports.extend(other.exports.iter().map(|path| local(path)));
@@ -943,6 +945,12 @@ impl Identities {
         self.resolve_path(path).is_some_and(|path| self.enums.contains(&path))
     }
 
+    pub(super) fn enum_constructor(&self, owner: &[String], variant: &str) -> bool {
+        let mut path = owner.to_vec();
+        path.push(variant.to_owned());
+        self.resolve_path_with(&path, |path| self.enum_variants.contains(path)).is_some()
+    }
+
     pub(super) fn default_for(&self, path: &[String]) -> Option<bool> {
         let path = self.resolve_path(path)?;
         self.declarations
@@ -959,6 +967,10 @@ impl Identities {
     }
 
     pub(super) fn resolve_path(&self, path: &[String]) -> Option<Vec<String>> {
+        self.resolve_path_with(path, |path| self.declarations.contains_key(path))
+    }
+
+    fn resolve_path_with(&self, path: &[String], terminal: impl Fn(&[String]) -> bool) -> Option<Vec<String>> {
         let mut path = path.to_vec();
         if matches!(path.first().map(String::as_str), Some("crate" | "self")) {
             let _root = path.remove(0);
@@ -976,7 +988,7 @@ impl Identities {
             }
             // #[gamma::skip(all, tag = "timeout", reason = "This decrement terminates expanding alias cycles such as A = A::Member, whose accumulated paths never repeat and evade the visited-path set.")]
             remaining -= 1;
-            if self.declarations.contains_key(&path) {
+            if terminal(&path) {
                 return Some(path);
             }
             let mut replaced =
@@ -1197,6 +1209,11 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
         if nominal_expansion(&node.attrs, self.cfg).is_some_and(|attrs| self.cfg.guaranteed_for(&attrs) && nominal_attributes(&attrs)) {
             let _added = self.identities.enums.insert(self.key(node.ident.to_string()));
+            for variant in node.variants.iter().filter(|variant| self.cfg.guaranteed_for(&variant.attrs)) {
+                let mut path = self.key(node.ident.to_string());
+                path.push(variant.ident.to_string());
+                let _added = self.identities.enum_variants.insert(path);
+            }
         }
         self.declaration(node.ident.to_string(), &node.attrs, !node.generics.params.is_empty());
         visit::visit_item_enum(self, node);
@@ -1767,6 +1784,35 @@ mod tests {
         let source = "use custom::Default; #[derive(Default)] struct Shape;";
         let identities = Identities::of(&parse_file(source).unwrap(), &CfgSet::unconditional());
         assert_eq!(identities.default_for(&["Shape".into()]), None);
+    }
+
+    #[test]
+    fn enum_constructor_reexports_do_not_become_type_declarations() {
+        let source = "
+            pub enum Arity { Between(u8, u8) }
+            pub struct Record;
+            mod api {
+                #[doc(inline)]
+                pub use super::Arity::Between as Bounds;
+                #[doc(inline)]
+                pub use super::Record as Shape;
+            }
+            use api::Bounds as Forwarded;";
+        let identities = Identities::of(&parse_file(source).unwrap(), &CfgSet::unconditional());
+        for (mut owner, variant) in [
+            (vec!["Arity".into()], "Between"),
+            (vec!["api".into()], "Bounds"),
+            (vec![], "Forwarded"),
+        ] {
+            assert!(identities.enum_constructor(&owner, variant), "{owner:?}::{variant}");
+            owner.push(variant.to_owned());
+            assert_eq!(identities.resolve_path(&owner), None, "{owner:?}");
+        }
+        assert!(!identities.enum_constructor(&["api".into()], "Shape"));
+        assert_eq!(
+            identities.resolve_path(&["api".into(), "Shape".into()]),
+            Some(vec!["Record".into()])
+        );
     }
 
     #[test]

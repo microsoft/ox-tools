@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 #[path = "support/flag_values.rs"]
 mod flag_values;
-#[path = "support/project_inputs.rs"]
+#[path = "../src/testing/project_inputs.rs"]
 mod project_inputs;
 
 #[test]

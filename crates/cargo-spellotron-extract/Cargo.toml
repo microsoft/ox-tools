@@ -1,0 +1,64 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-spellotron-extract"
+description = "Internal source extraction for cargo-spellotron"
+version = "0.1.0"
+readme = "README.md"
+keywords = ["cargo", "spellcheck", "spelling"]
+categories = ["development-tools"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-spellotron-extract"
+# Test targets are declared explicitly with crate-prefixed names so they stay unique across
+# the workspace.
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+# Initial Windows baseline across both feature configurations: 265/268 lines.
+[package.metadata.coverage-gate]
+min-lines-percent = 98.0
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = ["cargo_spellotron_text::span::Span"]
+
+# HARD CONSTRAINT: no C, no `build.rs`, no generated grammars.
+# This is the crate where a tree-sitter dependency would be most tempting and most expensive: its
+# grammars are generated C. See the crate docs for the trade that was made instead.
+# The application binary is the single documented exception (it installs mimalloc); this library
+# graph remains pure Rust.
+
+# Every Spellotron crate forbids unsafe code, and the suite's dictionary-backed and
+# filesystem tests more than double the Miri job's duration.
+# Standard, coverage, fuzz, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
+
+[dependencies]
+cargo-spellotron-text = { workspace = true }
+caseless = { workspace = true }
+memchr = { workspace = true, features = ["std"] }
+
+[[test]]
+name = "cargo-spellotron-extract-directives"
+path = "tests/directives.rs"
+
+[[test]]
+name = "cargo-spellotron-extract-extraction"
+path = "tests/extraction.rs"
+
+[[test]]
+name = "cargo-spellotron-extract-model"
+path = "tests/model.rs"
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints
