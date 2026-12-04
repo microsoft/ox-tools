@@ -13,13 +13,16 @@
 //! read. That means the slug of a heading's rendered text, and the explicit `<a id="…">` anchors
 //! that any hand-maintained table of contents ends up depending on.
 
-use core::str;
+use core::fmt::Write as _;
+use core::{iter, str};
 use std::borrow::Cow;
 use std::{fs, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_spellotron_engine::{Span, edits};
-use rustc_hash::FxHashMap;
+use cargo_spellotron_extract::markdown_outline;
+use caseless::Caseless;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::project_root::ProjectRoot;
@@ -164,8 +167,22 @@ fn check_with(
 /// Replaces only the basename of a complete target.
 fn replace_file(target: &str, candidate: &str) -> String {
     let (path, fragment) = target.split_once('#').unwrap_or((target, ""));
-    let parent = Utf8Path::new(path).parent().filter(|parent| !parent.as_str().is_empty());
-    let mut replacement = parent.map_or_else(|| String::from(candidate), |parent| crate::path::portable(&parent.join(candidate)));
+    // A query does not say which file is named, so it is kept as written.
+    let (path, query) = path.split_once('?').map_or((path, None), |(path, query)| (path, Some(query)));
+    let (start, lone_backslash) = basename_start(path);
+    let name = encoded(candidate);
+    let mut replacement = String::from(&path[..start]);
+
+    // Doubled, a backslash separator stays a separator rather than escaping the name after it.
+    if lone_backslash && name.starts_with(|character: char| character.is_ascii_punctuation()) {
+        replacement.push('\\');
+    }
+    replacement.push_str(&name);
+
+    if let Some(query) = query {
+        replacement.push('?');
+        replacement.push_str(query);
+    }
 
     if !fragment.is_empty() {
         replacement.push('#');
@@ -173,6 +190,50 @@ fn replace_file(target: &str, candidate: &str) -> String {
     }
 
     replacement
+}
+
+/// Where the last component of a destination starts, as written: after its last `/`, or after its
+/// last backslash that separates directories rather than escaping a punctuation character. An
+/// escaped backslash is a backslash, so it separates directories too.
+///
+/// Also says whether the separator is a lone backslash, which would escape punctuation written
+/// right after it.
+fn basename_start(path: &str) -> (usize, bool) {
+    let mut start = (0, false);
+    let mut characters = path.char_indices().peekable();
+    while let Some((at, character)) = characters.next() {
+        let separator_end = match character {
+            '/' => Some((at + 1, false)),
+            // An escaped `/` is still a separator, so it is left for the next iteration.
+            '\\' => match characters.next_if(|&(_, next)| next != '/' && next.is_ascii_punctuation()) {
+                None => Some((at + 1, true)),
+                Some((escaped, '\\')) => Some((escaped + 1, false)),
+                Some(_) => None,
+            },
+            _ => None,
+        };
+        if let Some(separator) = separator_end {
+            start = separator;
+        }
+    }
+    start
+}
+
+/// A file name written so that a link destination reads it back as itself.
+///
+/// A space, a control character, a parenthesis, an angle bracket, or a backslash could end the
+/// destination or escape what follows, and `%`, `#`, and `?` would start an escape, a fragment, or
+/// a query, so each is percent-encoded.
+fn encoded(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character == ' ' || character.is_ascii_control() || matches!(character, '(' | ')' | '<' | '>' | '\\' | '%' | '#' | '?') {
+            _ = write!(out, "%{:02X}", u32::from(character));
+        } else {
+            out.push(character);
+        }
+    }
+    out
 }
 
 /// Replaces only the fragment of a complete target.
@@ -307,17 +368,25 @@ where
 fn anchors(source: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut seen: FxHashMap<String, usize> = FxHashMap::default();
-    let mut fenced = false;
+    let mut fence = None;
 
     for line in source.lines() {
         let trimmed = line.trim_start();
 
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
+        if let Some((delimiter, length)) = fence {
+            // Only a run of the opening's delimiter at least as long as it, with nothing after,
+            // closes a fence, so a shorter or different run inside is part of the code it shows.
+            let run = delimiter_run(trimmed, delimiter);
+            if run >= length && trimmed.get(run..).is_some_and(|tail| tail.trim().is_empty()) {
+                fence = None;
+            }
             continue;
         }
 
-        if fenced {
+        if let Some(delimiter) = trimmed.bytes().next().filter(|&byte| byte == b'`' || byte == b'~')
+            && let length @ 3.. = delimiter_run(trimmed, delimiter)
+        {
+            fence = Some((delimiter, length));
             continue;
         }
 
@@ -342,6 +411,11 @@ fn anchors(source: &str) -> Vec<String> {
     }
 
     found
+}
+
+/// The length of the run of `delimiter` that opens `line`.
+fn delimiter_run(line: &str, delimiter: u8) -> usize {
+    line.bytes().take_while(|&byte| byte == delimiter).count()
 }
 
 /// The text of an ATX heading, if this line is one.
@@ -566,7 +640,7 @@ impl<'a> Target<'a> {
         let (raw_path, fragment) = text.split_once('#').unwrap_or((text, ""));
         // A query selects how the file is served, not which file it is.
         let raw_path = raw_path.split_once('?').map_or(raw_path, |(path, _query)| path);
-        let path = decoded(raw_path);
+        let path = interpreted(raw_path);
 
         if path.contains("://") || raw_path.starts_with("//") || raw_path.starts_with(r"\\") {
             return None;
@@ -584,9 +658,40 @@ impl<'a> Target<'a> {
 
         Some(Self {
             path,
-            fragment: decoded(fragment),
+            fragment: interpreted(fragment),
         })
     }
+}
+
+/// A destination as written in Markdown, turned into the path it names.
+///
+/// Its backslash escapes are resolved first and then its percent-escapes, as a renderer does.
+fn interpreted(text: &str) -> Cow<'_, str> {
+    match unescaped(text) {
+        Cow::Borrowed(text) => decoded(text),
+        Cow::Owned(text) => Cow::Owned(decoded(&text).into_owned()),
+    }
+}
+
+/// A destination with its backslash escapes resolved.
+///
+/// Markdown lets a backslash make any ASCII punctuation character literal, so `a\(b.md` names
+/// `a(b.md`. A backslash before anything else, as in a Windows path, is kept.
+fn unescaped(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match characters.next_if(|&next| character == '\\' && next.is_ascii_punctuation()) {
+            Some(escaped) => out.push(escaped),
+            None => out.push(character),
+        }
+    }
+
+    Cow::Owned(out)
 }
 
 /// A path with the percent-escapes a link may carry turned back into the bytes they stand for.
@@ -627,32 +732,60 @@ fn decoded(path: &str) -> Cow<'_, str> {
 /// Every link target in a Markdown document, in the order they are written.
 ///
 /// Inline links and reference definitions both, since a table of contents may be written either
-/// way. Code is skipped — fenced blocks and inline spans — because a link inside code is a link
-/// being shown rather than made, and reporting the example in a manual as broken would be exactly
-/// backwards.
+/// way. A definition counts only when a label written in the document could name it; see
+/// [`References`] for which labels count. One that is never used renders nothing, so its target
+/// cannot mislead a reader — and generators such as cargo-doc2readme store data that is not a path
+/// in exactly such a definition. Code is skipped — fenced and indented blocks and inline spans —
+/// because a link inside code is a link being shown rather than made, and reporting the example in
+/// a manual as broken would be exactly backwards.
+///
+/// The links, the prose, and where its blocks start all come from the one scan the extractor makes
+/// of the document, so the spelling and link checks agree on what is a link and what is prose.
 fn targets(source: &str) -> Vec<Link<'_>> {
-    let mut found = Vec::new();
-    let mut fenced = false;
-    let mut offset = 0;
+    let outline = markdown_outline(source);
+    let mut references = References::default();
+    let mut previous_end =
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "Only the gap before the first segment changes, and the first segment always starts a block, so that gap is never carried.")]
+        0;
+    let mut seen =
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "The first segment always starts the first block, so starting the count at one only trades an end_block for a carry, and with no label open both do nothing.")]
+        0;
 
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim_start();
+    for segment in &outline.prose {
+        let span = segment.span();
+        let blocks = outline.blocks.partition_point(|&start| start <= span.start);
 
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            offset += line.len();
-            continue;
+        if blocks > seen {
+            references.end_block();
+        } else {
+            references.carry(source.get(previous_end..span.start).unwrap_or_default());
         }
-
-        if !fenced {
-            inline(line, offset, &mut found);
-            definition(line, offset, &mut found);
-        }
-
-        offset += line.len();
+        seen = blocks;
+        references.read(segment.text(source).unwrap_or_default());
+        previous_end = span.end;
     }
+    references.end_block();
 
-    found
+    // Only the first definition of a label is ever rendered, even when its destination is empty.
+    let mut defined = FxHashSet::default();
+    outline
+        .links
+        .iter()
+        .filter_map(|link| {
+            let used = link.label.is_none_or(|label| {
+                label.slice(source).is_some_and(|label| {
+                    let label = normalized_label(label);
+                    references.used.contains(&label) && defined.insert(label)
+                })
+            });
+            let text = link.destination.slice(source).filter(|text| !text.is_empty())?;
+
+            used.then_some(Link {
+                text,
+                span: link.destination,
+            })
+        })
+        .collect()
 }
 
 /// Files and directory listings whose state can change this document's link findings.
@@ -681,112 +814,124 @@ pub(crate) fn cache_inputs(root: &ProjectRoot, path: &Utf8Path, source: &str) ->
     inputs
 }
 
-/// The inline links on one line, added to `found`.
-fn inline<'a>(line: &'a str, offset: usize, found: &mut Vec<Link<'a>>) {
-    let mut index = 0;
+/// The labels a document's prose uses, which a reference definition could be named by.
+///
+/// Read from the prose the extractor finds, so code, link destinations, and titles never count.
+/// Collected generously: any `[text]` may be a shortcut reference, so counting a label that is not
+/// really a reference only means a definition is checked anyway. Two forms are exact, though. In a
+/// full reference, `[text][label]`, only `label` names a definition, and the text of an inline
+/// link, `[text](destination)`, names none. A label may continue onto the next line of its block,
+/// and a backslash-escaped bracket is part of a label rather than one of its delimiters.
+#[derive(Default)]
+struct References {
+    /// The labels used, each as [`normalized_label`] gives it.
+    used: FxHashSet<String>,
 
-    while let Some(at) = line.get(index..).and_then(|rest| rest.find("](")) {
-        let open = index + at + 2;
+    /// The text of a label still open at the end of the previous run of prose.
+    pending: Option<String>,
 
-        let Some(close) = line.get(open..).and_then(closing_parenthesis) else {
-            // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "These mutations timed out in the 2026-11-27 campaign.")]
-            break;
+    /// The label closed most recently, held until the next `[` shows whether it is the text of a
+    /// full reference. It counts as used unless a label opened right after it closes.
+    pending_text: Option<String>,
+}
+
+impl References {
+    /// Ends the current block, so no label continues past it.
+    fn end_block(&mut self) {
+        self.pending = None;
+        let text = self.pending_text.take();
+        self.settle(text);
+    }
+
+    /// Adds the source between two runs of prose in one block to any label still open.
+    fn carry(&mut self, gap: &str) {
+        let Some(pending) = &mut self.pending else {
+            return;
         };
 
-        let end = open + close;
-
-        if !within_code(line, open)
-            && let Some(target) = line.get(open..end)
-        {
-            let (text, start) = trimmed(target, open);
-
-            found.push(Link {
-                text,
-                span: Span::new(offset + start, offset + start + text.len()),
-            });
-        }
-
-        // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "These mutations exceeded the memory limit in the 2026-11-27 campaign.")]
-        index =
-        // #[gamma::skip(arith.add_to_mul, tag = "equivalent", reason = "Both replacements set the next search index to end instead of end+1. end is the ASCII closing ) byte, which cannot begin the searched ]( token and is a valid UTF-8 boundary. Starting the search there yields the identical next match and always makes progress.")]
-        end +
-        // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "Both replacements set the next search index to end instead of end+1. end is the ASCII closing ) byte, which cannot begin the searched ]( token and is a valid UTF-8 boundary. Starting the search there yields the identical next match and always makes progress.")]
-        1;
-    }
-}
-
-/// Where the `)` that ends an inline target sits in `rest`, which starts just after its `(`.
-///
-/// Parentheses inside a target nest, so `docs/a(1).md` is one target rather than `docs/a(1`.
-fn closing_parenthesis(rest: &str) -> Option<usize> {
-    let mut depth = 0_usize;
-
-    for (at, character) in rest.char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Some(at),
-            ')' => depth -= 1,
-            _ => {}
+        if gap.trim_start().starts_with("](") {
+            // An inline link closes the open label, which was the link's text instead.
+            self.pending = None;
+            let text = self.pending_text.take();
+            self.settle(text);
+        } else {
+            pending.push_str(gap);
         }
     }
 
-    None
+    /// Collects the labels in the next run of prose in the current block.
+    fn read(&mut self, prose: &str) {
+        let mut carried = self.pending.take();
+        let mut text = self.pending_text.take();
+        let mut open = carried.is_some().then_some(0);
+        let mut text_end = None;
+        let mut bytes = prose.bytes().enumerate();
+
+        while let Some((at, byte)) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    _ = bytes.next();
+                }
+                b'[' => {
+                    if text_end != Some(at) {
+                        self.settle(text.take());
+                    }
+                    open = Some(at + 1);
+                    carried = None;
+                }
+                b']' => {
+                    if let Some(start) = open.take() {
+                        let mut label = carried.take().unwrap_or_default();
+                        label.push_str(&prose[start..at]);
+
+                        // A label that closes a full reference is not also the text of the next.
+                        // Any other is held as text until the next `[` shows whether it is.
+                        if text.is_none() && !prose[at + 1..].starts_with("[]") {
+                            text = Some(label);
+                            text_end = Some(at + 1);
+                        } else {
+                            text = None;
+                            self.settle(Some(label));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.pending = open.map(|start| {
+            let mut label = carried.unwrap_or_default();
+            label.push_str(&prose[start..]);
+            label
+        });
+        self.pending_text = text;
+    }
+
+    /// Counts `label`, if there is one, as used.
+    fn settle(&mut self, label: Option<String>) {
+        if let Some(label) = label {
+            _ = self.used.insert(normalized_label(&label));
+        }
+    }
 }
 
-/// A reference definition on this line, added to `found`.
+/// A label as Markdown matches it: by Unicode case folding, with runs of whitespace as one space.
 ///
-/// Written `[label]: target "title"` at the start of a line, which is how a document keeps its
-/// links out of its prose.
-fn definition<'a>(line: &'a str, offset: usize, found: &mut Vec<Link<'a>>) {
-    if !line.starts_with('[') {
-        return;
-    }
+/// The block-quote markers that open each of its continuation lines inside a quote are not part
+/// of it.
+fn normalized_label(label: &str) -> String {
+    let mut lines = label.split('\n');
+    let first = lines.next();
 
-    let Some((_label, target)) = line.split_once("]: ") else {
-        return;
-    };
-
-    let (text, start) = trimmed(target.trim_end(), line.len() - target.len());
-
-    if text.is_empty() {
-        return;
-    }
-
-    found.push(Link {
-        text,
-        span: Span::new(offset + start, offset + start + text.len()),
-    });
-}
-
-/// A link target with the title and the angle brackets that may surround it removed, and where what
-/// is left begins.
-///
-/// The span has to follow the trimming, or a fix would rewrite the quotes along with the path.
-fn trimmed(target: &str, start: usize) -> (&str, usize) {
-    let mut text = target.trim();
-    let start = start + (target.len() - target.trim_start().len());
-
-    // Angle brackets come off first: they exist to hold a path with a space in it, so cutting at
-    // the space before looking for them would cut such a path in half.
-    if let Some((inside, _after)) = text.strip_prefix('<').and_then(|rest| rest.split_once('>')) {
-        return (inside, start + 1);
-    }
-
-    // A title follows the path after a space, and is prose rather than part of the target.
-    if let Some((path, _title)) = text.split_once(char::is_whitespace) {
-        text = path;
-    }
-
-    (text, start)
-}
-
-/// Whether `at` falls inside an inline code span on this line.
-///
-/// Counted rather than parsed: an odd number of backticks before a position means it sits inside a
-/// span that has been opened and not yet closed. Good enough for the case that matters, which is a
-/// manual showing what a link looks like.
-fn within_code(line: &str, at: usize) -> bool {
-    line.get(..at).is_some_and(|before| before.matches('`').count() % 2 == 1)
+    first
+        .into_iter()
+        // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A char-array pattern matches any of its members, so trimming with the same characters in another order removes the same prefix.")]
+        .chain(lines.map(|line| line.trim_start_matches(['>', ' ', '\t'])))
+        .flat_map(str::split_whitespace)
+        .flat_map(|word| iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .default_case_fold()
+        .collect()
 }
 
 #[cfg(test)]
@@ -795,15 +940,16 @@ mod tests {
     use std::{fs, io};
 
     use camino::{Utf8Path, Utf8PathBuf};
+    use cargo_spellotron_engine::Span;
     use proptest::collection;
-    use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
+    use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
     use proptest::sample::select;
     use rustc_hash::FxHashMap;
     use tempfile::TempDir;
 
     use super::{
-        Anchors, Target, anchors, cache_inputs, check as check_links, classify_metadata, decoded, definition, heading, nearby_files,
-        nearest, read_markdown, rendered, replace_file, slug, targets,
+        Anchors, Target, anchors, cache_inputs, check as check_links, classify_metadata, decoded, heading, interpreted, nearby_files,
+        nearest, normalized_label, read_markdown, rendered, replace_file, slug, targets,
     };
     use crate::project_root::ProjectRoot;
 
@@ -812,11 +958,19 @@ mod tests {
     enum Line {
         Prose(String),
         Inline(Vec<(String, String)>),
-        Definition(String),
+        Definition(String, String, Usage),
         Heading(usize, Vec<&'static str>),
         Explicit(&'static str),
         Fence,
         Code(String),
+    }
+
+    /// Where a generated definition's label is used, if anywhere.
+    #[derive(Debug, Clone, Copy)]
+    enum Usage {
+        Before,
+        After,
+        Unused,
     }
 
     fn prose() -> impl Strategy<Value = String> {
@@ -841,7 +995,8 @@ mod tests {
         prop_oneof![
             prose().prop_map(Line::Prose),
             collection::vec(target(), 1..3).prop_map(Line::Inline),
-            target().prop_map(|(_target, written)| Line::Definition(written)),
+            (target(), select(&[Usage::Before, Usage::After, Usage::Unused][..]))
+                .prop_map(|((target, written), usage)| Line::Definition(target, written, usage)),
             (1..=6_usize, collection::vec(select(&["Intro", "set up", "café", "a1"][..]), 1..3))
                 .prop_map(|(level, words)| Line::Heading(level, words)),
             select(&["top", "x-y", "über"][..]).prop_map(Line::Explicit),
@@ -866,17 +1021,18 @@ mod tests {
                         }
                     }
                 }
-                Line::Definition(written) => {
-                    write!(text, "[label]: {written}").expect("writing to a String cannot fail");
-                    if !fenced {
-                        linked.push(
-                            written
-                                .trim_start_matches('<')
-                                .split(['>', ' '])
-                                .next()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        );
+                Line::Definition(target, written, usage) => {
+                    // Each definition has a label of its own, so only its own use can select it.
+                    let label = format!("label{}", text.len());
+                    let definition = format!("[{label}]: {written}");
+                    match usage {
+                        Usage::Before => write!(text, "see [{label}]\n\n{definition}"),
+                        Usage::After => write!(text, "\n{definition}\n\nsee [{label}]"),
+                        Usage::Unused => write!(text, "\n{definition}"),
+                    }
+                    .expect("writing to a String cannot fail");
+                    if !fenced && !matches!(usage, Usage::Unused) {
+                        linked.push(target.clone());
                     }
                 }
                 Line::Heading(level, words) => {
@@ -906,6 +1062,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
         #[test]
         fn a_document_yields_exactly_the_targets_and_anchors_it_writes(lines in collection::vec(line(), 0..12)) {
             let (text, linked, offered) = document(&lines);
@@ -995,7 +1153,7 @@ mod tests {
     fn regression_fence_lines_are_not_anchors_and_indentation_does_not_change_fencing() {
         for marker in ["```", "~~~"] {
             let source = format!(
-                "  {marker}markdown\n<a id=\"hidden\"></a>\n# Hidden\n  {marker} <a id=\"also-hidden\"></a>\n<a name=\"legacy\"></a>\n# Visible\n"
+                "  {marker}markdown <a id=\"also-hidden\"></a>\n<a id=\"hidden\"></a>\n# Hidden\n  {marker}\n<a name=\"legacy\"></a>\n# Visible\n"
             );
             assert_eq!(anchors(&source), ["legacy", "visible"]);
         }
@@ -1023,8 +1181,9 @@ mod tests {
             assert!(Target::parse(remote).is_none(), "{remote:?}");
         }
         let local = Target::parse(r"docs\trailing\\").expect("trailing separators do not make a local path a UNC path");
-        assert_eq!(local.path, r"docs\trailing\\");
+        assert_eq!(local.path, r"docs\trailing\");
         assert!(matches!(decoded("ordinary.md"), std::borrow::Cow::Borrowed("ordinary.md")));
+        assert!(matches!(interpreted("ordinary.md"), std::borrow::Cow::Borrowed("ordinary.md")));
         assert_eq!(slug("under_score - café"), "under_score---café");
         assert_eq!(slug("A\0B"), "ab");
     }
@@ -1037,24 +1196,18 @@ mod tests {
             assert_eq!(found.len(), 1, "{source:?}");
             assert_eq!(found[0].text, "café file.md");
             let start = source.find("café file.md").expect("target literal");
-            assert_eq!(
-                found[0].span,
-                cargo_spellotron_engine::Span::new(start, start + "café file.md".len())
-            );
+            assert_eq!(found[0].span, Span::new(start, start + "café file.md".len()));
         }
     }
 
     #[test]
     fn regression_reference_target_trimming_preserves_span_and_requires_a_line_start_label() {
-        let source = "prose [not-a-definition]: nope.md\n[label]:    <café file.md> \"title\"   \n";
+        let source = "prose [not-a-definition]: nope.md [label]\n\n[label]:    <café file.md> \"title\"   \n";
         let found = targets(source);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].text, "café file.md");
         let start = source.find("café file.md").expect("target");
-        assert_eq!(
-            found[0].span,
-            cargo_spellotron_engine::Span::new(start, start + "café file.md".len())
-        );
+        assert_eq!(found[0].span, Span::new(start, start + "café file.md".len()));
     }
 
     #[test]
@@ -1271,6 +1424,16 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_closes_only_at_a_bare_run_of_its_own_delimiter_at_least_as_long() {
+        assert_eq!(anchors("````\n```\n# Inner\n````\n# Visible\n"), ["visible"]);
+        assert_eq!(anchors("```\n~~~\n# Inner\n```\n# Visible\n"), ["visible"]);
+        assert_eq!(anchors("~~~\n```\n# Inner\n~~~\n# Visible\n"), ["visible"]);
+        assert_eq!(anchors("```\n``` rust\n# Inner\n```\n# Visible\n"), ["visible"]);
+        assert_eq!(anchors("```\n````  \n# Visible\n"), ["visible"]);
+        assert_eq!(anchors("`` not a fence\n# Visible\n"), ["visible"]);
+    }
+
+    #[test]
     fn a_heading_is_recognized_by_its_hashes_and_its_space() {
         assert_eq!(heading("# Title"), Some("Title"));
         assert_eq!(heading("###### Deep"), Some("Deep"));
@@ -1378,7 +1541,8 @@ mod tests {
         let (_guard, root) = tree();
         let _target = write(&root, "docs/a(1).md", "# A\n");
         let _guide = write(&root, "guide.md", "# Guide\n");
-        let source = "[a](docs/a(1).md) [b](guide.md?plain=1) [c](guide.md?plain=1#guide) [d](docs/b(1).md)\n";
+        let source = "[a](docs/a(1).md) [b](guide.md?plain=1) [c](guide.md?plain=1#guide) [d](docs/b(1).md) \
+            [e](docs/a\\(1\\).md) [f](docs\\a(1).md)\n";
         let path = write(&root, "README.md", source);
 
         let mut found = Vec::new();
@@ -1573,16 +1737,269 @@ mod tests {
     }
 
     #[test]
+    fn a_label_is_matched_by_its_case_folded_words_without_quote_markers() {
+        assert_eq!(normalized_label("The  Stra\u{df}e\n > big\n>\t> Guide"), "the strasse big guide");
+    }
+
+    #[test]
+    fn a_suggested_file_name_reads_back_as_itself() {
+        assert_eq!(replace_file("guid\\(1.md", "guide(1.md"), "guide%281.md");
+        assert_eq!(replace_file("docs\\guid.md", "guide.md"), "docs\\guide.md");
+        assert_eq!(replace_file("docs\\/guid.md", "guide.md"), "docs\\/guide.md");
+        assert_eq!(replace_file("docs\\\\guid.md", "guide.md"), "docs\\\\guide.md");
+        assert_eq!(replace_file("docs\\\\\\(.md", "guide.md"), "docs\\\\guide.md");
+        assert_eq!(replace_file("docs\\guid.md", "_guid.md"), "docs\\\\_guid.md");
+        assert_eq!(Target::parse("docs\\\\_guid.md").expect("a local target").path, "docs\\_guid.md");
+        assert_eq!(replace_file("docs\\\\guid.md", "_guid.md"), "docs\\\\_guid.md");
+        assert_eq!(replace_file("docs/guid.md", "_guid.md"), "docs/_guid.md");
+        assert_eq!(replace_file("guid.md", "_guid.md"), "_guid.md");
+        assert_eq!(
+            replace_file("guid.md?next=docs/file#intro", "guide.md"),
+            "guide.md?next=docs/file#intro"
+        );
+        assert_eq!(replace_file("guid.md?", "guide.md"), "guide.md?");
+        assert_eq!(Target::parse("docs\\/guide.md").expect("a local target").path, "docs/guide.md");
+
+        let name = "a b(c)<d>\\e%f#g?h\ti\u{e9}.md";
+        let replacement = replace_file("docs/gu\\(id.md#intro", name);
+        assert_eq!(replacement, "docs/a%20b%28c%29%3Cd%3E%5Ce%25f%23g%3Fh%09i\u{e9}.md#intro");
+
+        let source = format!("[x]({replacement})\n");
+        let found = found_in(&source);
+        assert_eq!(found, [replacement.as_str()]);
+        let target = Target::parse(found[0]).expect("a local target");
+        assert_eq!(target.path, format!("docs/{name}"));
+        assert_eq!(target.fragment, "intro");
+    }
+
+    #[test]
     fn a_directory_target_has_no_nearby_file_suggestions() {
         assert_eq!(nearby_files(Utf8Path::new("..")).len(), 0);
     }
 
-    #[test]
-    fn an_empty_reference_definition_target_is_ignored() {
-        let mut found = Vec::new();
-        definition("[label]: ", 0, &mut found);
+    /// The link targets [`targets`] finds in `source`, in order.
+    fn found_in(source: &str) -> Vec<&str> {
+        targets(source).iter().map(|link| link.text).collect()
+    }
 
-        assert!(found.is_empty());
+    #[test]
+    fn an_empty_or_code_indented_reference_definition_names_nothing() {
+        for source in [
+            "[docs]\n\n[docs]: \n",
+            "[docs]\n\n[docs]: <>\n",
+            "[docs]\n\n    [docs]: missing.md\n",
+        ] {
+            assert_eq!(found_in(source), [] as [&str; 0], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_reference_definition_may_be_indented_up_to_three_spaces_and_omit_the_space() {
+        for line in ["   [docs]: missing.md\n", "[docs]:missing.md\n"] {
+            let source = format!("[docs]\n\n{line}");
+            let start = source.find("missing.md").expect("every line names the target");
+            assert_eq!(
+                targets(&source).iter().map(|link| (link.text, link.span)).collect::<Vec<_>>(),
+                [("missing.md", Span::new(start, start + "missing.md".len()))],
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_referenced_definition_that_is_not_a_footnote_is_a_link() {
+        let source = concat!(
+            "Read [the Guide] and [it][Other  LABEL].\n",
+            "\n",
+            " [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZl\n",
+            "[the guide]: guide.md\n",
+            "[other label]: other.md\n",
+            "[unused]: unused.md\n",
+            "See [^note].\n",
+            "\n",
+            "  [^note]: Read [docs] and [lab\\]el].\n",
+            "\n",
+            "[docs]: docs.md\n",
+            "[lab\\]el]: escaped.md\n",
+        );
+
+        assert_eq!(found_in(source), ["guide.md", "other.md", "docs.md", "escaped.md"]);
+    }
+
+    #[test]
+    fn a_label_may_continue_onto_the_next_line_of_its_paragraph_only() {
+        assert_eq!(found_in("See [the\n other].\n\n[the other]: multi.md\n"), ["multi.md"]);
+        assert_eq!(found_in("> See [the\n> other].\n\n[the other]: quoted.md\n"), ["quoted.md"]);
+        assert_eq!(found_in("[the\n\nother]\n\n[the other]: a.md\n"), [] as [&str; 0]);
+        assert_eq!(found_in("[the\n```\nx\n```\nother]\n\n[the other]: a.md\n"), [] as [&str; 0]);
+        assert_eq!(found_in("[the `x` [other]\n\n[other]: other.md\n"), ["other.md"]);
+    }
+
+    #[test]
+    fn inline_link_text_code_and_titles_name_no_definition() {
+        assert_eq!(
+            found_in(concat!(
+                "See [it](real.md), not `[metadata]`.\n",
+                "\n",
+                "[text](https://example.com \"[title]\")\n",
+                "\n",
+                "[it]: text.md\n",
+                "[metadata]: unused.md\n",
+                "[title]: unused.md\n",
+            )),
+            ["real.md", "https://example.com"]
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_no_definition_is_prose_whose_labels_count() {
+        assert_eq!(
+            found_in(concat!(
+                "[Note]: See [guide].\n",
+                "\n",
+                "Text\n",
+                "[Other]: [docs] and [lab\\]:el].\n",
+                "\n",
+                "    [metadata]\n",
+                "\n",
+                "[guide]: guide.md\n",
+                "[docs]: docs.md\n",
+                "[metadata]: unused.md\n",
+                "[lab\\]:el]: escaped.md\n",
+            )),
+            ["guide.md", "docs.md", "escaped.md"]
+        );
+    }
+
+    #[test]
+    fn a_definition_title_holds_no_link() {
+        for source in [
+            "[unused]: https://example.com \"See [a](missing.md)\"\n",
+            "[unused]: <> \"See [a](missing.md)\"\n",
+        ] {
+            assert_eq!(found_in(source), [] as [&str; 0], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_definition_may_follow_a_quoted_heading_or_a_comment() {
+        for opener in ["> # Quoted heading", "<!-- spellotron:ignore-next-line -->"] {
+            let source = format!("{opener}\n[docs]: missing.md\n\nSee [docs].\n");
+            assert_eq!(found_in(&source), ["missing.md"], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_label_of_a_full_reference_names_a_definition() {
+        assert_eq!(
+            found_in("[Install][setup]\n\n  [Install]: missing.md\n[setup]: https://example.com\n"),
+            ["https://example.com"]
+        );
+        assert_eq!(found_in("[a][b][c]\n\n[a]: a.md\n[b]: b.md\n[c]: c.md\n"), ["b.md", "c.md"]);
+        assert_eq!(found_in("[docs][]\n\n[docs]: docs.md\n"), ["docs.md"]);
+        assert_eq!(found_in("[docs][] here\n\n[docs]: docs.md\n"), ["docs.md"]);
+        assert_eq!(
+            found_in("[guide][docs ](recommended) c]\n\n[guide]: guide.md\n[docsc]: dc.md\n"),
+            ["recommended", "guide.md"]
+        );
+        assert_eq!(
+            found_in("See [docs].\n\n[docs]: first.md\n[docs]: second.md\n[DOCS]: third.md\n"),
+            ["first.md"]
+        );
+        assert_eq!(found_in("See [docs].\n\n[docs]: <>\n[docs]: second.md\n"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn the_text_before_a_label_that_never_closes_is_a_shortcut_reference() {
+        // The inline link closes `docs`, which is its text, so `guide` alone is a reference.
+        assert_eq!(
+            found_in("[guide][docs](recommended) here.\n\n[guide]: guide.md\n[docs]: docs.md\n"),
+            ["recommended", "guide.md"]
+        );
+        assert_eq!(found_in("[guide][docs\n\nMore.\n\n[guide]: guide.md\n"), ["guide.md"]);
+        assert_eq!(found_in("[guide]: guide.md\n\n[guide][docs"), ["guide.md"]);
+        assert_eq!(
+            found_in("[guide][docs [other]\n\n[guide]: guide.md\n[other]: other.md\n"),
+            ["guide.md", "other.md"]
+        );
+    }
+
+    #[test]
+    fn labels_match_by_unicode_case_folding() {
+        assert_eq!(found_in("[STRASSE]\n\n[Straße]: z.md\n"), ["z.md"]);
+        assert_eq!(
+            found_in("[Street names][STRASSE]\n\n[Straße]: streets.md\n[street names]: unused.md\n"),
+            ["streets.md"]
+        );
+    }
+
+    #[test]
+    fn a_malformed_inline_link_leaves_the_links_after_it_intact() {
+        assert_eq!(found_in("[a](x.md \"Version (\") and [b](y.md)\n"), ["x.md", "y.md"]);
+        assert_eq!(found_in("[a](x 't' y) and [b](y.md)\n"), ["y.md"]);
+    }
+
+    #[test]
+    fn a_backslash_escapes_only_punctuation_in_a_destination() {
+        assert_eq!(found_in("[a](docs/my\\ file.md)\n"), [] as [&str; 0]);
+        assert_eq!(found_in("[a](docs/a\\)b.md)\n"), ["docs/a\\)b.md"]);
+        assert_eq!(found_in("[a](README.md\u{a0}qiuck)\n"), ["README.md\u{a0}qiuck"]);
+    }
+
+    #[test]
+    fn only_a_closed_backtick_run_opens_a_code_span() {
+        assert_eq!(
+            found_in(concat!(
+                "Use a ` character, [docs], and [a](qiuck.md).\n",
+                "\n",
+                "See ``[code` ``.\n",
+                "\n",
+                "[docs]: https://example.com \"[metadata]\"\n",
+                "[metadata]: unused.md\n",
+                "[code`]: unused.md\n",
+            )),
+            ["qiuck.md", "https://example.com"]
+        );
+    }
+
+    #[test]
+    fn code_blocks_hide_links_only_until_they_close() {
+        assert_eq!(found_in("````\n```\n````\n[docs]\n\n[docs]: qiuck.md\n"), ["qiuck.md"]);
+        assert_eq!(found_in("~~~\n~~~\u{a0}\n[guide](missing.md)\n"), ["missing.md"]);
+        assert_eq!(found_in("Text\n\n    [a](qiuck.md)\n"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn fences_blocks_empty_targets_and_escaped_angle_brackets_match_the_extractor() {
+        for source in [
+            "[docs\n\nfoo]\n\n[docsfoo]: qiuck.md\n",
+            "[docs\n \t\nfoo]\n\n[docs foo]: qiuck.md\n",
+            "```\n```rust\n[a](qiuck.md)\n```\n",
+            "```\n```x\n[a](qiuck.md)\n```\n",
+            "````\n```\n[a](qiuck.md)\n````\n",
+            "[x]\n\n[x]: <>\n",
+            "[ab] [axyzzyb]\n\n[a b]: qiuck.md\n",
+        ] {
+            assert!(targets(source).is_empty(), "{source:?}");
+        }
+        assert_eq!(
+            targets("``\n[a](qiuck.md)\n").iter().map(|link| link.text).collect::<Vec<_>>(),
+            ["qiuck.md"]
+        );
+        assert_eq!(
+            targets("[the\n`guide`\nother]\n\n[the `guide` other]: missing.md\n")
+                .iter()
+                .map(|link| link.text)
+                .collect::<Vec<_>>(),
+            ["missing.md"]
+        );
+        let source = "[docs]\n\n[docs]: <docs/a\\>b.md>\n[a](<c\\>d.md> \"t\") [b](<e\\\\>)\n";
+        let found = targets(source);
+        assert_eq!(
+            found.iter().map(|link| link.text).collect::<Vec<_>>(),
+            ["docs/a\\>b.md", "c\\>d.md", "e\\\\"]
+        );
+        assert!(found.iter().all(|link| &source[link.span.start..link.span.end] == link.text));
     }
 
     #[test]
@@ -1632,16 +2049,5 @@ mod tests {
             cache_inputs(&confined, &root.join("README.md"), source),
             [root.clone(), root.join("a.md"), root.join("b.md")]
         );
-    }
-
-    #[test]
-    fn within_code_counts_the_backticks_strictly_before_the_position() {
-        assert_eq!(
-            [0, 1, 2, 3, 4].map(|at| super::within_code("````", at)),
-            [false, true, false, true, false]
-        );
-        assert!(super::within_code("`a", 1));
-        assert!(!super::within_code("a`", 1));
-        assert!(!super::within_code("xx", 1));
     }
 }
