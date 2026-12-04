@@ -57,7 +57,7 @@ its nightly requirement.
 
 The evidence is sound for what was compiled, which is also its limit — one platform,
 one feature selection, and only the target kinds the invocation asked for. Two
-consequences shape the check that replaces it: doctests are never analysed, and this
+consequences shape the check that replaces it: doctests are never analyzed, and this
 repository must run udeps **twice**, because the default-targets run is the only one
 that reveals a `[dependencies]` entry used solely by tests while the `--all-targets`
 run is the only one that compiles dev-dependencies at all.
@@ -246,7 +246,7 @@ Measured against the same fixtures (`cargo +nightly check --all-targets -Z cargo
 | Normal dependency used only from `tests/` | flagged, **suggesting the move to `dev-dependencies`** — question 3, answered natively |
 | Dependency used by the lib, or only by a test | correctly silent: it aggregates across units |
 | Doctest-only dev-dependency | silent — no false positive |
-| **Dev-dependency used by nothing at all** | **also silent** — dev-dependencies are not analysed |
+| **Dev-dependency used by nothing at all** | **also silent** — dev-dependencies are not analyzed |
 
 The last two rows go together: cargo avoids the doctest false positive by not looking
 at dev-dependencies at all. That is the right conservative default for a compiler
@@ -254,7 +254,7 @@ warning and a real gap for a gate, because unused dev-dependencies are exactly w
 this repository's second udeps pass exists to catch.
 
 So the honest position is: cargo is going where this design is going, and will
-eventually own the middle layer. Until `-Z cargo-lints` stabilises and grows
+eventually own the middle layer. Until `-Z cargo-lints` stabilizes and grows
 dev-dependency coverage, this tool takes evidence from the rustc lint and aggregates it
 itself — which works on stable and does cover dev-dependencies. When cargo's lint
 covers them, this layer should shrink to consuming cargo's diagnostics instead, and the

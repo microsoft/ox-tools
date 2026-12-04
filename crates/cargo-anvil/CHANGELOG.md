@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-08
+
+- ⚠️ Breaking
+
+  - cargo-anvil: replace cargo-spellcheck with cargo-spellotron 0.1.1; move spellcheck.toml settings and .spelling words into spellotron.toml word-files; use cargo-gamma 0.9.0
+
 ## [0.32.2] - 2026-12-08
 
 - ✔️ Tasks

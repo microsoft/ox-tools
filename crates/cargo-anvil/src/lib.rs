@@ -210,7 +210,7 @@
 //! - **Documentation and repository policy:** Cargo documentation
 //!   (`doc-build`), documentation tests (`doc-test`), generated README checks
 //!   with [`cargo-doc2readme`](https://crates.io/crates/cargo-doc2readme),
-//!   [`cargo-spellcheck`](https://crates.io/crates/cargo-spellcheck), and
+//!   [`cargo-spellotron`](https://crates.io/crates/cargo-spellotron), and
 //!   [Conventional Commits](https://www.conventionalcommits.org/) pull-request
 //!   titles.
 //! - **Dependencies and public API:** [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/),
@@ -266,11 +266,24 @@
 //!
 //! ### Spelling
 //!
-//! Add project names, acronyms, and domain terms to the repository's
-//! `.spelling` file, one term per line. `anvil-spellcheck` uses
-//! `cargo-spellcheck-helper` to convert it to the dictionary format expected
-//! by cargo-spellcheck without PowerShell. Setup installs the helper and uses
-//! it to check native prerequisites when cargo-spellcheck needs a source build.
+//! `anvil-spellcheck` runs `cargo spellotron check` over the repository.
+//! Anvil enables Spellotron's built-in programming and Rust vocabularies in the
+//! root `Cargo.toml` metadata. Add project names, acronyms, and domain terms to
+//! a word list, one term per line, and name it in a repository-owned
+//! `spellotron.toml`:
+//!
+//! ```toml
+//! [vocabulary]
+//! word-files = ["words.txt"]
+//! ```
+//!
+//! Keep `spellotron.toml` at the repository root: Spellotron searches parent
+//! directories for one, so without it a configuration above the repository
+//! could decide which files are checked.
+//!
+//! Repositories migrating from cargo-spellcheck can delete `spellcheck.toml`
+//! once its settings are carried over, and move the words in `.spelling` into
+//! a configured word list. Anvil reports both files until then.
 //!
 //! ### Coverage
 //!

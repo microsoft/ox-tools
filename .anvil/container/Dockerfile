@@ -34,12 +34,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # <<< anvil-managed: anvil-container-base
 
 # >>> anvil-managed: anvil-container-tools
-# clang/libclang are required by cargo-spellcheck; the rest is the usual Rust
-# link-time set. A bare base has no C runtime development files, so every link
-# step fails without build-essential.
+# The usual Rust link-time set. A bare base has no C runtime development files,
+# so every link step fails without build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang libclang-dev curl git git-lfs libicu-dev \
+        build-essential ca-certificates curl git git-lfs libicu-dev \
         libssl-dev pkg-config tar \
     && rm -rf /var/lib/apt/lists/*
 

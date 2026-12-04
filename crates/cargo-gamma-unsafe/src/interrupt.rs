@@ -460,7 +460,7 @@ fn install_with(mut install: impl FnMut(i32, &libc::sigaction) -> Result<(), i32
         action.sa_sigaction = target;
         action.sa_flags = libc::SA_RESTART;
 
-        // SAFETY: `sigemptyset` initialises the signal set through the pointer it is given,
+        // SAFETY: `sigemptyset` initializes the signal set through the pointer it is given,
         // which addresses the fully owned local above. The zeroing before it is not enough on
         // its own: the representation of an empty set is the platform's business, not this
         // module's.
@@ -578,7 +578,7 @@ impl Spawning {
     ///
     /// The registration is discharged by the cgroup's own `Drop`, which waits for any handler
     /// sweep still using its descriptor before the owning `File` closes it. There is deliberately
-    /// no way for a caller to hold, forget, or mis-order that discharge: the cgroup is taken by
+    /// no way for a caller to hold, forget, or misorder that discharge: the cgroup is taken by
     /// unique reference so the slot can be recorded inside it, and from here on the registration
     /// lives exactly as long as the cgroup does, wherever the cgroup is moved to.
     ///
@@ -1581,18 +1581,19 @@ mod tests {
         let ours: libc::sighandler_t = handler as extern "C" fn(i32) as usize;
 
         for signal in TERMINAL {
-            let mut installed = core::mem::MaybeUninit::<libc::sigaction>::uninit();
+            let mut installed = core::mem::MaybeUninit::<libc::sigaction>::zeroed();
 
             // SAFETY: `sigaction` is being asked to report the current disposition of a valid
             // signal number without changing it, which is what a null new-action pointer means.
             // The out pointer addresses a fully owned local of exactly the type it writes, so the
-            // write is in bounds and correctly aligned, and it initialises the struct on success.
+            // write is in bounds and correctly aligned, and it initializes the struct on success.
             let read = unsafe { libc::sigaction(signal, core::ptr::null(), installed.as_mut_ptr()) };
 
             assert_eq!(read, 0, "the disposition of signal {signal} could not be read back");
 
-            // SAFETY: the call above returned success, which is its guarantee that it wrote a
-            // complete `sigaction` through the pointer, so the value is initialised.
+            // SAFETY: the buffer started zeroed, which is a valid `sigaction`, and the successful
+            // call above wrote only valid field values over it. Some C libraries, such as musl,
+            // leave fields they do not report untouched, so starting from zeroes is required.
             let installed = unsafe { installed.assume_init() };
 
             assert_eq!(installed.sa_sigaction, ours, "signal {signal} is not handled by this module");

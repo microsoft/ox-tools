@@ -167,8 +167,7 @@ anvil-readme-check: (_anvil-readme "check")
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
-    cargo spellcheck-helper prepare-dictionary --input .spelling --output target/spelling.dic
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} spellcheck --cfg spellcheck.toml check --code 1
+    cargo spellotron --no-user-config check .
 
 # Check required packages for unused normal and development dependencies.
 anvil-udeps: anvil-udeps-validate-prereqs anvil-impact
