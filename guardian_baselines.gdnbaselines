@@ -6,8 +6,8 @@
   "baselines": {
     "guardian-baseline": {
       "name": "guardian-baseline",
-      "createdDate": "2026-12-04 09:56:59Z",
-      "lastUpdatedDate": "2026-12-04 09:56:59Z"
+      "createdDate": "2026-12-04 11:36:15Z",
+      "lastUpdatedDate": "2026-12-04 11:36:15Z"
     }
   },
   "results": {
@@ -26,9 +26,9 @@
       ],
       "tool": "bandit",
       "ruleId": "B102",
-      "createdDate": "2026-12-04 09:56:59Z",
-      "expirationDate": "2027-05-23 13:16:37Z",
-      "justification": "This error is baselined with an expiration date of 180 days from 2026-12-04 13:16:37Z"
+      "createdDate": "2026-12-04 11:36:15Z",
+      "expirationDate": "2027-05-23 13:39:40Z",
+      "justification": "This error is baselined with an expiration date of 180 days from 2026-12-04 13:39:40Z"
     }
   }
 }
