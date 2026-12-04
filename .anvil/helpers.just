@@ -126,7 +126,7 @@ _anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
 # Detect whether any changed `.rs` file contains non-comment `unsafe` using
 # full-file diff context (`-U99999`), ignoring diff headers and `//...` comments.
 [private]
-_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --no-renames -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
     {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
 
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.

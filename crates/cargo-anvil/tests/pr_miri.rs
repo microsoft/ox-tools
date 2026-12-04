@@ -170,6 +170,16 @@ fn unsafe_before_inline_comment_marks_unsafe_true() {
 }
 
 #[test]
+fn renamed_unsafe_rs_file_marks_unsafe_true() {
+    if !tools_available() {
+        return;
+    }
+    let tmp = git_workspace("pub fn value() -> u8 { unsafe { 1 } }\n");
+    git(tmp.path(), &["mv", "crates/alpha/src/lib.rs", "crates/alpha/src/moved.rs"]);
+    assert!(detect_unsafe(tmp.path()));
+}
+
+#[test]
 fn pr_miri_skips_when_flag_is_false() {
     if !tools_available() {
         return;
