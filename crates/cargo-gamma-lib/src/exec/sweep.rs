@@ -260,6 +260,7 @@ impl SweepDrain<'_> {
 
                     // #[gamma::skip(call_result.default, reason = "This call returns (); default_after performs the original side effects and substitutes only the identical unit value.", tag = "equivalent")]
                     record_package_span(package_spans, plan, &completed);
+                    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after preserves checkpointing, publication, and every other side effect.")]
                     with_completed_mutant(plan, killers, completed, |mutant, killers| {
                         if *checkpoint_failed {
                             return;
@@ -323,6 +324,7 @@ pub(super) fn record_observed_killer(binary: &TestBinary, only: Only<'_>, verdic
             && test == Some(killer.test.as_str())
         {
             ACCOUNTING_SENDER.with_borrow(|sender| {
+                // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after still sends the same confirmation and substitutes only unit.")]
                 send_initial_confirmation(sender.as_ref(), id);
             });
         }

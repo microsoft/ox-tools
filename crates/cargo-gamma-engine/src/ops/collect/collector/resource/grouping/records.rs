@@ -725,6 +725,7 @@ pub(super) fn prove(
     if !plain_attributes(&schema.attrs) || conflicting_impl(file, &schema.ident.to_string()) {
         return None;
     }
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Grouping::new already admitted this unchanged input projection as Member::Named.")]
     let member = named_member(&input.member)?;
     // #[gamma::skip(try.propagate_to_unwrap, reason = "Grouping::new already found this same immutable named input field.", tag = "equivalent")]
     let input_field = schema.fields.iter().find(|field| field.ident.as_ref() == Some(member))?;
@@ -850,6 +851,7 @@ pub(super) fn prove(
         }
         let mut members = HashSet::default();
         for projected in &output.fields {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Grouping::new already checked every field in this unchanged output literal as Member::Named.")]
             let member = named_member(&projected.member)?;
             if
             // #[gamma::skip(logical.or_remove_right, reason = "Supported struct literals cannot initialize the same named field twice; attributed fields remain independently rejected.", tag = "equivalent")]

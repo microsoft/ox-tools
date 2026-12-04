@@ -682,6 +682,7 @@ impl Types<'_> {
     }
 
     fn prelude_path(&self, ty: &Type, names: &[String]) -> Option<Vec<String>> {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The sole caller obtained names from a successfully resolved parsed type path, whose segment list is nonempty.")]
         let name = resolved_type_name(names)?;
         let (module, roots) = match name {
             "String" => ("string", &["std", "alloc"]),

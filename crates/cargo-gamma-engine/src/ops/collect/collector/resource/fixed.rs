@@ -67,7 +67,7 @@ impl Primitive {
     fn integer_width(self) -> Option<u8> {
         match self {
             Self::Unsigned(width) | Self::Signed(width) => Some(width),
-            Self::Float(_) => None,
+            Self::Float(_) => None, // #[gamma::skip(option.none_to_some, tag = "equivalent", reason = "The sole caller invokes integer_width only after admitting integer arithmetic; a floating primitive cannot reach this arm.")]
         }
     }
 }
@@ -665,13 +665,20 @@ fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr,
             return None;
         }
         let pattern = match &right.pat {
+            // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "Syn parses top-level match-pattern attributes into Arm::attrs, rejected above, not PatLit::attrs.")]
             Pat::Lit(pattern) if pattern.attrs.is_empty() => {
                 let Lit::Char(character) = &pattern.lit else { return None };
                 SelectorPattern::Literal(character)
             }
-            Pat::Ident(pattern) if pattern.attrs.is_empty() && pattern.subpat.is_none() && pattern.by_ref.is_none() => {
+            Pat::Ident(pattern)
+                if (
+                    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Syn parses top-level match-pattern attributes into Arm::attrs, rejected above, not PatIdent::attrs.")]
+                    pattern.attrs.is_empty() && pattern.subpat.is_none()
+                ) && pattern.by_ref.is_none() =>
+            {
                 SelectorPattern::Ident(pattern)
             }
+            // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "Syn parses top-level match-pattern attributes into Arm::attrs, rejected above, not PatWild::attrs.")]
             Pat::Wild(pattern) if pattern.attrs.is_empty() => SelectorPattern::Wild,
             _ => return None,
         };
@@ -1130,7 +1137,9 @@ impl Machine<'_> {
                 }
                 let index = self.eval(&node.args[0], Some(Binding::Primitive(Primitive::Unsigned(64))))?;
                 let value = Value::Symbol(identity(format_args!("{receiver:?}[{index:?}]"))?, Binding::Char);
-                let character = self.facts.get(&identity(format_args!("{value:?}"))?)?.clone().into_character()?;
+                let fact = self.facts.get(&identity(format_args!("{value:?}"))?)?.clone();
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Facts for this VecChar element identity are installed only as Value::Char; missing facts are still rejected by the preceding lookup.")]
+                let character = fact.into_character()?;
                 Some(Value::MaybeChar(character))
             }
             Expr::MethodCall(node) if node.attrs.is_empty() && node.turbofish.is_none() && node.args.len() == 1 => {
@@ -1590,6 +1599,7 @@ mod numeric {
             }
             _ => return None,
         };
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The preceding arithmetic dispatch admits only signed or unsigned integer primitives, both of which have an integer width.")]
         let width = primitive.integer_width()?;
         if matches!(op, BinOp::Shl(_) | BinOp::Shr(_)) && b >= u128::from(width) {
             return None;

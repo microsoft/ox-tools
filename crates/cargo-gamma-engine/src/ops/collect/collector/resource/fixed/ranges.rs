@@ -304,7 +304,9 @@ mod tests {
             (8, None),
             (128, None),
         ] {
-            assert_eq!(binary(&parse_quote!(>>), &value, &Value::Int(shift, ty)).map(bounds), expected);
+            let result = binary(&parse_quote!(>>), &value, &Value::Int(shift, ty));
+            assert_eq!(result.as_ref().map(Value::kind), expected.map(|_| Binding::Primitive(ty)));
+            assert_eq!(result.map(bounds), expected);
         }
         assert!(binary(&parse_quote!(<<), &value, &Value::Int(1, ty)).is_none());
         assert!(binary(&parse_quote!(>>), &value, &Value::Bool(true)).is_none());

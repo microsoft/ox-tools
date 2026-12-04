@@ -258,6 +258,7 @@ impl WorkspaceSnapshot {
 /// joins every worker thread before this function reads it back, and the results list, locked only
 /// long enough to push one already-computed [`SnapshotFile`].
 fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) -> Vec<SnapshotFile> {
+    // #[gamma::skip(call.replace_with_default, call_result.default, tag = "native-boundary", reason = "This supplies the native walk's filesystem boundary; capture_boundary and capture_entry policy are tested with scripted filesystem results.")]
     let boundary = capture_boundary(root, complete, &NativeFiles);
 
     let complete_flag = AtomicBool::new(*complete);
@@ -290,6 +291,7 @@ fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) 
             move |entry: Result<ignore::DirEntry, ignore::Error>| {
                 let entry = entry.map_err(|_walk_error| ()).and_then(|entry| {
                     Ok(SnapshotEntry {
+                        // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "ignore supplies native filenames; supplied-entry tests cover failed conversion without manufacturing platform-specific names.")]
                         path: Utf8PathBuf::from_path_buf(entry.path().to_path_buf()).map_err(|_non_utf8_path| ())?,
                         directory: entry.file_type().is_some_and(|kind| kind.is_dir()),
                         symlink: entry.path_is_symlink(),
@@ -301,6 +303,7 @@ fn capture_tree(root: &Utf8Path, excluded: &[Utf8PathBuf], complete: &mut bool) 
     });
 
     // The parallel walk has joined every worker before this load.
+    // #[gamma::skip(stmt.delete_assign, tag = "native-boundary", reason = "This publishes the native workers' completion flag; supplied-entry tests check flag changes without a real filesystem walk.")]
     *complete = complete_flag.load(Ordering::Relaxed);
     let mut files = files.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -318,6 +321,7 @@ trait SnapshotFiles {
 struct NativeFiles;
 
 // Native operations only; capture_entry owns the cache-safety policy.
+// #[gamma::skip(all, tag = "native-boundary", reason = "This impl only performs native filesystem operations; SnapshotFiles scripts cover cache policy without host metadata or symlink privileges.")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 impl SnapshotFiles for NativeFiles {
     fn canonicalize(&self, path: &Utf8Path) -> std::io::Result<std::path::PathBuf> {
@@ -357,6 +361,7 @@ fn capture_boundary(root: &Utf8Path, complete: &mut bool, filesystem: &impl Snap
         .ok()
         .and_then(|path| Utf8PathBuf::from_path_buf(path).ok());
     if boundary.is_none() {
+        // #[gamma::skip(assign_value.default, tag = "equivalent", reason = "The default value of bool is the same false value assigned here.")]
         *complete = false;
     }
 
@@ -619,7 +624,7 @@ mod tests {
         use super::{AtomicBool, Mutex, Ordering, SnapshotEntry, WalkState};
 
         let root = Utf8Path::new("workspace");
-        let path = root.join("input");
+        let path = root.join("input").join("nested");
         for (operations, complete, expected) in [
             (vec![Regular(Err(PermissionDenied.into()))], false, None),
             (vec![Regular(Ok(false))], false, None),
@@ -628,7 +633,7 @@ mod tests {
                 vec![Regular(Ok(true)), Read(Ok(b"source".to_vec())), Modified(true, Some(17))],
                 true,
                 Some(super::SnapshotFile {
-                    path: "input".into(),
+                    path: Utf8Path::new("input").join("nested"),
                     digest: digest(b"source"),
                     size: 6,
                     modified: Some(17),
@@ -767,7 +772,7 @@ mod tests {
                 }),
                 root,
                 boundary,
-                &["target".into()],
+                &["unrelated".into(), "target".into()],
                 &flag,
                 &files,
                 &script,

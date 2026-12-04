@@ -402,6 +402,7 @@ impl Grouping {
         let (_, original_boundary) = local(before.body.stmts.get(1)?)?;
         let statement = after.body.stmts.get(1)?;
         let Stmt::Local(boundary_local) = statement else { return None };
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Grouping::new admitted this binding's pattern and initializer; generated expression mutations preserve them, and the preceding local-statement check rejects shifted statements.")]
         let (_, boundary) = local(statement)?;
         let _progress = self.boundary(original_boundary, false)?;
         let _stationary = self.boundary(boundary, true)?;

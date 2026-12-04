@@ -146,6 +146,7 @@ fn script<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Step<'a>> {
                 "each edit-distance iteration must advance to the next diagonal"
             );
         }
+        // #[gamma::skip(assign.add_to_sub, stmt.delete_assign, literal.int_decrement, tag = "timeout", reason = "These mutations prevent monotonic edit-distance progress; CI observed timeouts or memory exhaustion rather than an assertion.")]
         d += 1;
     }
 }

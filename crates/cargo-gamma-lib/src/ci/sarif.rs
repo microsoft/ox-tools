@@ -319,18 +319,18 @@ mod tests {
         let population = [mutant("/w/src/a.rs", 12, "relational.gt_to_ge", Outcome::Survived)];
         let (empty, _) = sarif(&[], &root(), Level::Warning);
         let (one, _) = sarif(&population, &root(), Level::Warning);
-        let budget = empty.len() + 1;
-        assert!(one.len() > budget, "the budget lies strictly between zero and one actual findings");
-        let (text, truncation) = sarif_fitting(&population, &root(), Level::Warning, |bytes| bytes <= budget);
-        let document: Value = from_str(&text).expect("the rendered document is valid JSON");
-        assert_eq!(
-            document["runs"][0]["results"].as_array().expect("SARIF results are an array").len(),
-            0
-        );
-        let truncation = truncation.expect("the single omitted result must be announced");
-        assert_eq!(truncation.found, 1);
-        assert_eq!(truncation.written, 0);
-        assert!(text.len() <= budget);
+        let (exact, truncation) = sarif_fitting(&population, &root(), Level::Warning, |bytes| bytes <= one.len());
+        assert_eq!(exact, one);
+        assert!(truncation.is_none());
+        for budget in [empty.len() + 1, one.len() - 1] {
+            assert!(one.len() > budget, "the budget lies strictly between zero and one actual findings");
+            let (text, truncation) = sarif_fitting(&population, &root(), Level::Warning, |bytes| bytes <= budget);
+            assert_eq!(text, empty);
+            let truncation = truncation.expect("the single omitted result must be announced");
+            assert_eq!(truncation.found, 1);
+            assert_eq!(truncation.written, 0);
+            assert!(text.len() <= budget);
+        }
     }
 
     #[test]

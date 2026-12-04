@@ -75,6 +75,15 @@ fn local_root_shadowing_cannot_reuse_an_outer_projection_as_its_own_field() {
 }
 
 #[test]
+fn focused_match_rejects_reference_and_subpattern_bindings_without_changing_the_pattern() {
+    for pattern in ["ref bound", "bound @ _"] {
+        let original: Block = parse_str(&format!("{{ match ch {{ {pattern} => {{ ready = false; }} }} }}")).unwrap();
+        let mutated: Block = parse_str(&format!("{{ match ch {{ {pattern} => {{}} }} }}")).unwrap();
+        assert!(changed_arm(&original, &mutated).is_none(), "{pattern}");
+    }
+}
+
+#[test]
 fn focused_match_shape_checks_attach_metadata_to_the_exact_match_and_arm_block_nodes() {
     let original: Block = parse_quote!({
         match ch {

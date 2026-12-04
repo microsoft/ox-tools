@@ -99,6 +99,7 @@ pub(crate) fn note(message: impl Into<String>) {
     let Some(run) = current() else {
         return;
     };
+    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after retains the note and substitutes only the identical unit value.")]
     note_pending(run.pending.lock(), message);
 }
 

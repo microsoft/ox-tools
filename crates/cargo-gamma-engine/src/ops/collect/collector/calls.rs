@@ -321,6 +321,7 @@ impl Calls {
                     let _old = imports.insert(super::types::BLOCK_TYPES.to_owned(), Some(shadows));
                     break;
                 }
+                // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "Deleting this pop prevents the enclosing-scope walk from advancing to the root; the CI campaign timed out.")]
                 enclosing
                     .pop()
                     .expect("Calls::of installs the root module before annotating imports");
