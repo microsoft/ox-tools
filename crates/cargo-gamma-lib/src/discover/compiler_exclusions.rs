@@ -18,7 +18,7 @@ use crate::{HashSet, Result};
 
 const FILE: &str = "compiler-exclusions.json";
 const VERSION: u32 = 1;
-const EVIDENCE_REVISION: u32 = 4;
+const EVIDENCE_REVISION: u32 = 5;
 const HISTORICAL_REASON: &str = "historical compiler exclusion imported from earlier campaign evidence";
 
 /// Authoritative cumulative exclusion policy, not context-validated compiler-cache evidence.
@@ -202,6 +202,8 @@ fn repaired_schema(mutant: &Mutant, reason: &str) -> bool {
         return true;
     }
     match mutant.mutator.as_ref() {
+        "fn_value.empty_string" if mutant.replacement.ends_with("::new()") => return true,
+        "fn_value.xyzzy_string" if mutant.replacement.ends_with("::from(\"xyzzy\")") => return true,
         "parameter.default_shadow" if mutant.replacement.contains("::gamma_rt::default_like") => return true,
         "fn_value.one_element" if mutant.replacement.contains("core::iter::once::<") => return true,
         "string.lower_to_upper" | "string.upper_to_lower" if mutant.shape == Shape::IterExpr => return true,
@@ -641,6 +643,59 @@ mod tests {
                     mutant.original
                 );
             }
+        }
+    }
+
+    #[test]
+    fn saved_owned_string_exclusions_require_fresh_proofs_but_borrowed_strings_remain_excluded() {
+        let population = [
+            ("fn_value.empty_string", "alloc::string::String::new()"),
+            ("fn_value.xyzzy_string", "alloc::string::String::from(\"xyzzy\")"),
+            ("fn_value.empty_string", "\"\""),
+            ("fn_value.xyzzy_string", "\"xyzzy\""),
+            ("literal.bool_flip", "false"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (mutator, replacement))| Mutant {
+            mutator: mutator.into(),
+            replacement: replacement.into(),
+            ..candidate(u32::try_from(index + 1).unwrap())
+        })
+        .collect::<Vec<_>>();
+        let reason = "rustc E0599: no method named <value> found; primary span identified the replacement site";
+        let saved = serde_json::json!({
+            "version": VERSION,
+            "evidence_revision": 4,
+            "mutants": population.iter().map(|mutant| (mutant.id.to_string(), reason)).collect::<BTreeMap<_, _>>()
+        })
+        .to_string();
+        let mut published = None;
+        let inventory = CompilerExclusions::from_saved(&saved, Utf8Path::new(FILE), |inventory| {
+            published = Some(serde_json::to_string(inventory).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inventory.reason(&population[0]), None);
+        assert_eq!(inventory.reason(&population[1]), None);
+        let mut restored = CompilerExclusions::from_saved(&published.unwrap(), Utf8Path::new(FILE), |_| {
+            panic!("loading the published migration must not publish again")
+        })
+        .unwrap();
+        let mut current = population.clone();
+        assert_eq!(restored.exclude(&mut current), 3);
+        for (index, mutant) in current.iter().enumerate() {
+            assert_eq!(mutant.outcome, if index < 2 { Outcome::Pending } else { Outcome::CompileError });
+            assert_eq!(mutant.ordinal, if index < 2 { u32::try_from(index + 1).unwrap() } else { 0 });
+        }
+        assert!(restored.remember(&population, &HashSet::from_iter([1]), |_| {
+            panic!("reconfirmation must preserve the original reason")
+        }));
+        let confirmed = CompilerExclusions::decode(&serde_json::to_string(&restored).unwrap(), Utf8Path::new(FILE)).unwrap();
+        assert_eq!(confirmed.reason(&population[0]), Some(reason));
+        assert_eq!(confirmed.reason(&population[1]), None);
+        for mutant in &population[2..] {
+            assert_eq!(confirmed.reason(mutant), Some(reason));
         }
     }
 

@@ -2,32 +2,30 @@
 
 ## [Unreleased]
 
-## [0.31.0] - 2026-12-03
+## [0.31.0] - 2026-12-04
 
 - ✨ Features
 
   - cargo-anvil: add conditional pr-miri check for unsafe Rust changes
 
-## [0.30.0] - 2026-12-03
+## [0.30.0] - 2026-12-04
 
 - ⚠️ Breaking
 
   - cargo-anvil: move runtime analysis checks to scheduled builds
 
-- 🐛 Bug Fixes
+- ✨ Features
 
-  - repair cargo-anvil checks and cargo-unused-deps catalog detection ([#402](https://github.com/microsoft/ox-tools/pull/402))
+  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
 
 - ✔️ Tasks
 
+  - cargo-anvil: refresh 0.30.0 changelog after merging main
   - cargo-anvil: release 0.30.0 and regenerate Anvil artifacts
-
-- 🔄 Continuous Integration
-
-  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
 
 - 🧩 Miscellaneous
 
+  - Merge branch 'main' into u/sasaares/laughing-enigma
   - Merge branch 'main' into u/sasaares/laughing-enigma
 
 ## [0.29.12] - 2026-12-03

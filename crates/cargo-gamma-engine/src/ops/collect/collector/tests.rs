@@ -1363,7 +1363,11 @@ fn local_binding_evidence_preserves_pattern_trust_and_clears_shadowed_types() {
             collector.visit_local(local);
             assert!(!collector.binding_types.contains_key("value"), "{statement}");
             assert!(!collector.inferred_unsigned.contains("value"), "{statement}");
-            assert_eq!(collector.bindings.get("value"), Some(&false), "{statement}");
+            assert_eq!(
+                collector.bindings.get("value").map(|binding| binding.numeric),
+                Some(false),
+                "{statement}"
+            );
         });
     }
 }
@@ -1763,7 +1767,7 @@ fn default_recursion_filter_does_not_remove_nonrecursive_value_families() {
                 .iter()
                 .map(|candidate| candidate.replacement.as_str())
                 .collect();
-            assert_eq!(replacements, ["String::new()", "\"xyzzy\".to_owned()"]);
+            assert_eq!(replacements, ["String::new()", "String::from(\"xyzzy\")"]);
             assert!(
                 collector
                     .candidates
@@ -3317,7 +3321,7 @@ fn lexical_evidence_undo_restores_every_shadow_and_new_binding() {
             collector.bind_type("number".into(), syn::parse_quote!(i8));
             collector.record_declaration(&declaration(syn::parse_quote!(let deferred;)));
         });
-        assert!(!collector.bindings["number"]);
+        assert!(!collector.bindings["number"].numeric);
         assert!(!collector.binding_types.contains_key("number"));
         assert!(!collector.deferred.contains("deferred"));
         73
@@ -3325,7 +3329,7 @@ fn lexical_evidence_undo_restores_every_shadow_and_new_binding() {
     assert_eq!(result, 73);
     assert_eq!(collector.undo.len(), mark);
     assert_eq!(collector.bindings.len(), 2);
-    assert!(collector.bindings["number"]);
+    assert!(collector.bindings["number"].numeric);
     assert_eq!(collector.binding_types.len(), 1);
     assert_eq!(collector.binding_types["number"].ty, syn::parse_quote!(u32));
     assert_eq!(collector.binding_types["number"].imports, collector.root_imports);
@@ -3632,8 +3636,8 @@ fn nested_function_and_closure_contexts_restore_all_outer_evidence() {
         assert_eq!(collector.generics, ["Outer", "T"]);
         assert!(!collector.bindings.contains_key("outer"));
         assert_eq!(collector.bindings.len(), 2);
-        assert!(!collector.bindings["inner"]);
-        assert!(collector.bindings["last"]);
+        assert!(!collector.bindings["inner"].numeric);
+        assert!(collector.bindings["last"].numeric);
         assert_eq!(collector.binding_types["inner"].ty, syn::parse_quote!(bool));
         assert_eq!(collector.parameter_types["last"], syn::parse_quote!(i16));
         assert!(collector.inferred_unsigned.is_empty());
@@ -3660,7 +3664,7 @@ fn nested_function_and_closure_contexts_restore_all_outer_evidence() {
     assert_eq!(collector.undo.len(), undo);
     assert_eq!(collector.generics, ["Outer"]);
     assert_eq!(collector.bindings.len(), 1);
-    assert!(collector.bindings["outer"]);
+    assert!(collector.bindings["outer"].numeric);
     assert_eq!(collector.binding_types["outer"].ty, syn::parse_quote!(u32));
     assert_eq!(collector.parameter_types.len(), 1);
     assert!(collector.parameter_types.contains_key("outer"));
@@ -4979,7 +4983,7 @@ fn numeric_and_temporal_classification_preserves_exact_confidence() {
         ("vector", "Vec<u8>"),
     ] {
         let ty = syn::parse_str(ty).unwrap();
-        let _old = collector.bindings.insert(name.to_owned(), is_numeric_binding(&ty));
+        collector.bind(name.to_owned(), is_numeric_binding(&ty));
         let _old = collector.binding_types.insert(
             name.to_owned(),
             BindingType {
@@ -6093,7 +6097,10 @@ fn every_return_type_is_served_the_values_that_belong_to_it() {
         ("&mut str", &[]),
         (
             "String",
-            &["fn_value.empty_string=String::new()", "fn_value.xyzzy_string=\"xyzzy\".to_owned()"],
+            &[
+                "fn_value.empty_string=String::new()",
+                "fn_value.xyzzy_string=String::from(\"xyzzy\")",
+            ],
         ),
         (
             "NonZeroU32",

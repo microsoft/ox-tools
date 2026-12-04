@@ -122,6 +122,11 @@ impl Sources {
             .is_some_and(|(identities, path)| identities.is_enum(&path))
     }
 
+    pub(super) fn enum_constructor(&self, source: &str, inline: &[String], owner: &[String], variant: &str) -> bool {
+        self.resolve(source, inline, owner)
+            .is_some_and(|(identities, owner)| identities.enum_constructor(&owner, variant))
+    }
+
     pub(super) fn defines(&self, source: &str, inline: &[String], path: &[String]) -> bool {
         self.resolve(source, inline, path)
             .is_some_and(|(identities, path)| identities.resolve_path(&path).is_some())
