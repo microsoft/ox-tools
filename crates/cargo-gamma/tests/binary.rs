@@ -185,6 +185,8 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
     use cargo_gamma_lib::internals::elements::Report;
 
     let directory = private_system_tempdir("gamma-stale-hint-");
+    let tools = private_system_tempdir("gamma-stale-hint-tools-");
+    let path = stale_hint_nextest_path(tools.path());
     let root = directory.path();
     let retained = "#[test]\nfn b_retained() { assert_eq!(subject::add_one(2), 3); }\n";
     let deleted = "#[test]\nfn a_deleted() { assert_eq!(subject::add_one(2), 3); }\n";
@@ -210,6 +212,7 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
             .arg(root.join(format!("cache-{case}")))
             .args(["--color", "never"])
             .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("PATH", &path)
             .env("RUSTC_WRAPPER", "")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("RUSTFLAGS")
@@ -301,4 +304,53 @@ fn commit_stale_hint_fixture(root: &std::path::Path) {
         let output = Command::new("git").current_dir(root).args(arguments).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+#[cfg(feature = "system-tests")]
+fn stale_hint_nextest_path(root: &std::path::Path) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").expect("native system tests require Cargo, rustc and Git on PATH");
+    match Command::new("cargo-nextest").args(["nextest", "--version"]).output() {
+        Ok(output) => {
+            assert!(
+                output.status.success(),
+                "nextest version probe failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return inherited;
+        }
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+        Err(cause) => panic!("could not inspect the native nextest prerequisite: {cause}"),
+    }
+    let installed = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args(["install", "--locked", "--version", "=0.9.150", "--root"])
+        .arg(root)
+        .arg("--target-dir")
+        .arg(root.join("build"))
+        .args(["--bin", "cargo-nextest", "cargo-nextest"])
+        .env("CARGO_TARGET_DIR", root.join("build"))
+        .env("RUSTC_WRAPPER", "")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .output()
+        .expect("the selected native Cargo must start the fixture-owned nextest restore");
+    eprintln!(
+        "Fixture-owned nextest restore:\n{}\n{}",
+        String::from_utf8_lossy(&installed.stdout),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert!(installed.status.success(), "fixture-owned nextest 0.9.150 restoration failed");
+    let bin = root.join("bin");
+    let executable = bin.join(format!("cargo-nextest{}", std::env::consts::EXE_SUFFIX));
+    let version = Command::new(executable).args(["nextest", "--version"]).output().unwrap();
+    assert!(
+        version.status.success() && String::from_utf8_lossy(&version.stdout).contains("cargo-nextest 0.9.150"),
+        "restored nextest is not usable: {}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+        .expect("native nextest fixture PATH entries must remain representable")
 }
