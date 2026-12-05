@@ -202,7 +202,7 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
     commit_stale_hint_fixture(root);
 
     let command = |case: &str, operation: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-gamma"));
+        let mut command = stale_hint_command(env!("CARGO_BIN_EXE_cargo-gamma"));
         command
             .current_dir(root)
             .arg(operation)
@@ -294,6 +294,7 @@ fn commit_stale_hint_fixture(root: &std::path::Path) {
             "-c",
             "user.email=223556219+Copilot@users.noreply.github.com",
             "commit",
+            "--no-gpg-sign",
             "--quiet",
             "-m",
             "test: seed stale hint fixture",
@@ -301,13 +302,83 @@ fn commit_stale_hint_fixture(root: &std::path::Path) {
             "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
         ],
     ] {
-        let output = Command::new("git")
+        let output = stale_hint_command("git")
             .current_dir(root)
             .args(arguments)
             .output()
             .expect("Git must be available to commit the fixture before promoting hints");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+#[cfg(feature = "system-tests")]
+fn stale_hint_command(executable: &str) -> Command {
+    let mut command = Command::new(executable);
+    // Match the private library fixture helper's `git rev-parse --local-env-vars` cleanup.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+#[test]
+#[cfg(feature = "system-tests")]
+fn stale_hint_fixture_git_ignores_inherited_repository_and_signing() {
+    const CHILD_ROOT: &str = "CARGO_GAMMA_STALE_HINT_GIT_FIXTURE";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        commit_stale_hint_fixture(std::path::Path::new(&root));
+        return;
+    }
+    let directory = private_system_tempdir("gamma-stale-hint-git-");
+    let caller = directory.path().join("caller");
+    let fixture = directory.path().join("fixture");
+    std::fs::create_dir_all(&caller).unwrap();
+    std::fs::create_dir_all(&fixture).unwrap();
+    std::fs::write(caller.join("caller.txt"), "caller\n").unwrap();
+    std::fs::write(fixture.join("fixture.txt"), "fixture\n").unwrap();
+    commit_stale_hint_fixture(&caller);
+    let git = |root: &std::path::Path, args: &[&str]| {
+        let output = stale_hint_command("git").current_dir(root).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    let caller_head = git(&caller, &["rev-parse", "HEAD"]);
+    let caller_index = std::fs::read(caller.join(".git/index")).unwrap();
+    let config = directory.path().join("signing.gitconfig");
+    std::fs::write(&config, "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = fixture-missing-signer\n").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stale_hint_fixture_git_ignores_inherited_repository_and_signing",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT, &fixture)
+        .env("GIT_DIR", caller.join(".git"))
+        .env("GIT_WORK_TREE", &caller)
+        .env("GIT_INDEX_FILE", caller.join(".git/index"))
+        .env("GIT_CONFIG_GLOBAL", config)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(git(&fixture, &["ls-tree", "--name-only", "HEAD"]), b"fixture.txt\n");
+    assert_eq!(git(&caller, &["rev-parse", "HEAD"]), caller_head);
+    assert_eq!(std::fs::read(caller.join(".git/index")).unwrap(), caller_index);
 }
 
 #[cfg(feature = "system-tests")]

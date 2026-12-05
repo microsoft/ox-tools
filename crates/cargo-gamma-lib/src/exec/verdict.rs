@@ -3076,7 +3076,12 @@ mod final_survivor_tests {
                     false,
                 );
                 if startup_failure {
-                    assert!(matches!(verdict, Verdict::Unmetered(reason) if reason.contains("startup environment")));
+                    assert_eq!(
+                        verdict,
+                        Verdict::Unmetered(
+                            "the guard runtime could not acquire the process startup environment or install its startup selection".into()
+                        )
+                    );
                 } else if code == nextest::TEST_RUN_FAILED {
                     assert_eq!(verdict, Verdict::Failed(None));
                 } else if code == nextest::NO_TESTS_RUN && matches!(only, Only::One(_)) {
