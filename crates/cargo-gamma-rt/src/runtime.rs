@@ -2622,6 +2622,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_multibyte_unicode_value_split_across_a_read_boundary_still_matches() {
+        // spellotron:ignore-next-line héllo
         // "héllo" as UTF-8: 'é' is the two-byte sequence 0xC3 0xA9, split here between two reads.
         let mut destination = [0_u8; 16];
         let answer = scan_environ(

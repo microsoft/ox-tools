@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.29.13"
-catalog_checksum = "sha256:d0ef37f7d66a0ca579e8eca6ebe95e3adcae21bf0aa951438a189e86eca52e26"
+tool_version = "0.30.0"
+catalog_checksum = "sha256:2feb8abaacc137925edb80d4652d56a93469c9b69ed3f3ee259f1e1aa68b90f0"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -9,7 +9,7 @@ checksum = "sha256:607eeaa37d75a2feade07c55370b277333c2fa66997f0b643c937c7a5a9ee
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:f6a9caa3741f0a409166de5a764c4277961b9b67f46e2e7df208e8ecfdc3afa3"
+checksum = "sha256:fa0813bccc05cd292d65ff1c180c56527b2fc6e4e87481744127c2dd7ac29852"
 
 [[file]]
 path = ".anvil/container.just"
@@ -33,7 +33,7 @@ checksum = "sha256:0bd5ed7e03c40f662b798ddb3d6772f94e1aa46ffda0fc8c86771cb4246e2
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
-checksum = "sha256:6bdedb45bee1471991551bbca406d06177232b7af4da7e3e2b02c1bb4a161b56"
+checksum = "sha256:03a87884b2f2dc381b27be2c2c58946a29abe338598e7cdf860d6e2587726058"
 
 [[file]]
 path = ".anvil/github/actions/setup/just-problem-matcher.json"
@@ -49,7 +49,7 @@ checksum = "sha256:bca60522a8270479baaec4479d9edd55f4c7ea25aab6983def772b2456490
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:351ac4f31b6406295308593356c1bab328f79be05e4b7ec2e312b7cfc2cd6f66"
+checksum = "sha256:9850a6091fcbf4ab4d0e04a74b4e0f2ba8ade84c7ac913c7d5b2e2bc27cbc9fc"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
@@ -57,11 +57,11 @@ checksum = "sha256:09541ab8fcfc017de87d68715dbbd1b71d36becb6c3b17d49407bf1ccbc16
 
 [[file]]
 path = ".github/skills/cargo-anvil-adoption/SKILL.md"
-checksum = "sha256:2b772f0f50cdbc35625d6f1f0930b16526550cb0cd5950fa5ca0b03b19eb685a"
+checksum = "sha256:e28e83d6c7042f9121fcb2da5c225f27a17c18635218354111f020750e9171f0"
 
 [[file]]
 path = ".github/skills/code-review/SKILL.md"
-checksum = "sha256:c154374898a13bd2de5f549191b4909ecbf910079c4b944036311bdb3fc219e4"
+checksum = "sha256:4914600e37ac1715df38ed357b4a50001d5cc0b03f2eb6cf8d569c79fa89ef09"
 
 [[file]]
 path = ".github/skills/code-review/test-review.md"
@@ -69,7 +69,7 @@ checksum = "sha256:0a5175097db63c01ef0933a3b48fa55c485a7f92de504037b2f2a93e6376e
 
 [[file]]
 path = ".github/workflows/anvil-pr-impl.yml"
-checksum = "sha256:970dc323271d2b9334c046b0b031b2fbff5815fb20d040968280fcb486ca3b80"
+checksum = "sha256:5e22d2d87d829baac2e3e2d9c8221b56efbb217a0943410326a0df63eea3c6e7"
 
 [[file]]
 path = ".github/workflows/anvil-pr.yml"
@@ -106,7 +106,7 @@ checksum = "sha256:ca8525b428792d61f89754ceebb71bf59a9b8a89adb317e7e9c1062094b9e
 [[region]]
 host = ".anvil/container/Dockerfile"
 id = "anvil-container-tools"
-checksum = "sha256:853ec71d70d5e4e76594f2bb31c823c6829fd89cf8d2775feb49c49dd9309ce6"
+checksum = "sha256:251e51f5ab62cd1c414e1854aafe881ed154b09b153adef60444db2dfa6cf07b"
 
 [[region]]
 host = ".delta.toml"
@@ -132,6 +132,11 @@ checksum = "sha256:ade16a15a1ecfbe6a8f98aca044266f570a7e658bef51f4b3f6e23d8ebd14
 host = "Cargo.toml"
 id = "anvil-workspace-rustdoc-lints"
 checksum = "sha256:5040c38d64a80ddedc2c51d25881841a1670de77e68bbd14b67ac66fd0062091"
+
+[[region]]
+host = "Cargo.toml"
+id = "anvil-workspace-spellotron"
+checksum = "sha256:bc9ef67f098e988084bbd49c106ce91eb4be916a7cc3eefd6c0b33e1d991480d"
 
 [[region]]
 host = "Justfile"
@@ -234,11 +239,6 @@ id = "anvil-lints"
 checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
 
 [[region]]
-host = "crates/cargo-spellcheck-helper/Cargo.toml"
-id = "anvil-lints"
-checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
-
-[[region]]
 host = "crates/cargo-spellotron-engine/Cargo.toml"
 id = "anvil-lints"
 checksum = "sha256:2dd7c0f21339fd17092b8dedfe924aa86732c3520baab84f914c2d8f4103ac40"
@@ -317,18 +317,3 @@ checksum = "sha256:920e1e1fed8cf6ac2173cb489d19153d167e806d26fdb73c8b91b7ddf44d0
 host = "rustfmt.toml"
 id = "anvil-rustfmt"
 checksum = "sha256:a5fa17aad0a3fa7876bff7f22265ad5611f5727aa46243bb5f39e63c9139dff4"
-
-[[region]]
-host = "spellcheck.toml"
-id = "anvil-spellcheck-hunspell"
-checksum = "sha256:7adc3dda03a0ea2f5d34c826e6f8f8940b7659d3ade4a939d7c83aaff698418f"
-
-[[region]]
-host = "spellcheck.toml"
-id = "anvil-spellcheck-quirks"
-checksum = "sha256:1a3c6aae0ff88f8b81d96b8ebea5580173ec87b91f020b11c7c6b7ad4b168c33"
-
-[[region]]
-host = "spellcheck.toml"
-id = "anvil-spellcheck-root"
-checksum = "sha256:fa2a5eb89b1bf9a8631b7c44b6dcbc2b863b0cdee6548f17aa2b8e44cd989276"

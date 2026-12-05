@@ -284,7 +284,7 @@ fn allowed_names(configured: Option<&Item>, scope: &str) -> Result<BTreeSet<Stri
 /// The values of a configured array, or none when the key is absent.
 ///
 /// A present value of any other type is an error rather than a silent empty
-/// list: a mis-typed key that behaves like an absent one is indistinguishable
+/// list: a mistyped key that behaves like an absent one is indistinguishable
 /// from configuration that does not work.
 fn array_of<'a>(configured: Option<&'a Item>, scope: &str, key: &str) -> Result<impl Iterator<Item = &'a Value>> {
     let array = match configured {

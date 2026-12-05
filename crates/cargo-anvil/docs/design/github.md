@@ -110,9 +110,8 @@ dedicated MSRV group uses the root MSRV and skips when none is declared.
 
 Setup expects rustup proxies on `PATH`, bootstraps cargo-binstall and Just, and
 installs the selected group's tools and public toolchains. Custom/path
-toolchains remain the runner owner's responsibility. GitHub-hosted Linux setup
-installs `libclang-dev` for spellcheck groups; self-hosted runners must provision
-system dependencies themselves.
+toolchains remain the runner owner's responsibility. Self-hosted runners must
+provision system dependencies themselves.
 
 The cargo-binstall action receives up to three outer attempts with bounded
 delays. Any action failure is retryable, including HTTP responses that the

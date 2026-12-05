@@ -1168,7 +1168,7 @@ fn supervise(
 
                 // Asked before the ceiling is turned into a verdict, because the harness's own
                 // report is the more useful of the two: a named test is somewhere a reader can go,
-                // and a memory verdict that pre-empted it would leave them with a number and no
+                // and a memory verdict that preempted it would leave them with a number and no
                 // idea which of the suite's tests to open.
                 let (verdict, usage) = settle_collected(under_nextest, active, code, &collected, usage);
 

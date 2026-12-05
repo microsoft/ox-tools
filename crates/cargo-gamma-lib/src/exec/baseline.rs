@@ -1096,7 +1096,7 @@ mod tests {
             measure_within(&work, &mut binaries, Duration::from_secs(30), MemoryRequest::default(), 1).expect("the baseline must pass");
 
         // The per-binary baseline is what apportions each mutant's budget, so it has to be
-        // written back rather than merely totalled.
+        // written back rather than merely totaled.
         assert_eq!(baseline.tests, Some(3));
         assert_eq!(binaries[0].tests, Some(3));
         assert!(binaries[0].baseline > Duration::ZERO);
@@ -1656,7 +1656,7 @@ mod tests {
         let baseline = measure_within(&work, &mut binaries, Duration::from_secs(30), request, 1).expect("the baseline must pass");
 
         // A ceiling is derived per binary, so the per-binary figure has to be written back and not
-        // merely totalled; a run that only kept the total would bound every binary by the largest.
+        // merely totaled; a run that only kept the total would bound every binary by the largest.
         assert!(binaries[0].peak.is_some(), "{:?}", binaries[0].peak);
         assert_eq!(baseline.peak, binaries[0].peak);
     }

@@ -30,7 +30,7 @@ use crate::plan::{Plan, PlanItem, Target};
 use crate::region::upsert_region;
 use crate::region::{
     CommentSyntax, HostScanner, MarkerRepair, RegionPlacement, find_region, legacy_lint_region_id, lint_region_placement,
-    raw_marker_line_present, remove_region, xml_comment_scan_failed, xml_document_root,
+    metadata_region_placement, raw_marker_line_present, remove_region, xml_comment_scan_failed, xml_document_root,
 };
 use crate::workspace::{self, Workspace};
 
@@ -1800,21 +1800,11 @@ fn composed_placement(order: &[&str], scaffold: &str, id: &str, text: Option<&st
 }
 
 fn region_placement(region_id: &str, syntax: CommentSyntax, current: Option<&str>) -> Result<RegionPlacement, String> {
-    if syntax == CommentSyntax::Hash && matches!(region_id, DELTA_REGION_ID | "anvil-spellcheck-root") {
+    if syntax == CommentSyntax::Hash && region_id == DELTA_REGION_ID {
         return Ok(RegionPlacement::Start);
     }
     if syntax == CommentSyntax::Hash
-        && matches!(region_id, "anvil-spellcheck-hunspell" | "anvil-spellcheck-quirks")
-        && let Some(old) = current.and_then(|text| find_region(text, "anvil-spellcheck", CommentSyntax::Hash).ok().flatten())
-        && crate::region::ends_in_toml_table(old.body_str(), &["Hunspell", "quirks"])
-    {
-        // Install the replacement tables before retiring the combined block:
-        // its trailing user settings must still follow Hunspell.quirks. An
-        // empty block establishes no table context; append replacements instead.
-        return Ok(RegionPlacement::At(old.start_line.start));
-    }
-    if syntax == CommentSyntax::Hash
-        && let Some(placement) = lint_region_placement(region_id, current)
+        && let Some(placement) = lint_region_placement(region_id, current).or_else(|| metadata_region_placement(region_id, current))
     {
         return Ok(placement);
     }
@@ -3148,20 +3138,6 @@ mod tests {
         }
         let error = region_placement("survivor", CommentSyntax::Xml, Some("<root>\n</other>\n")).unwrap_err();
         assert_eq!(error, "the XML host closes `other` while `root` is still open");
-        let text = "# >>> anvil-managed: anvil-spellcheck\n[Hunspell.quirks]\n# <<< anvil-managed: anvil-spellcheck\n";
-        for id in ["anvil-spellcheck-hunspell", "anvil-spellcheck-quirks", "other"] {
-            for syntax in [CommentSyntax::Hash, CommentSyntax::SlashSlash] {
-                assert_eq!(
-                    region_placement(id, syntax, Some(text)).unwrap(),
-                    if syntax == CommentSyntax::Hash && id != "other" {
-                        RegionPlacement::At(0)
-                    } else {
-                        RegionPlacement::End
-                    },
-                    "{id} {syntax:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -6555,7 +6531,7 @@ mod tests {
         let source = "[plugins]\ndefault = [\n# >>> anvil-managed: orphan\n\"user\",\n# <<< anvil-managed: orphan\n]\n";
         let neighbor = RegionSpec {
             host: HostSelector::Path("config.toml".to_owned()),
-            id: RegionId::new("anvil-spellcheck-root"),
+            id: RegionId::new(DELTA_REGION_ID),
             body: "[plugins]\nmode = true\n".to_owned(),
             syntax: CommentSyntax::Hash,
         };
@@ -7531,7 +7507,6 @@ mod tests {
             "deny.toml",
             "rustfmt.toml",
             ".delta.toml",
-            "spellcheck.toml",
             "clippy.toml",
         ] {
             assert!(tmp.path().join(expected).is_file(), "expected '{expected}' after update");
@@ -7542,6 +7517,7 @@ mod tests {
             "anvil-workspace-rust-lints",
             "anvil-workspace-rustdoc-lints",
             "anvil-workspace-clippy-lints",
+            "anvil-workspace-spellotron",
         ] {
             assert!(root_manifest.contains(&format!("# >>> anvil-managed: {region}")));
         }
@@ -8046,7 +8022,7 @@ mod tests {
 
     #[test]
     fn xml_region_ids_that_match_toml_special_cases_still_insert_inside_root() {
-        for id in ["anvil-rust-lints", "anvil-delta", "anvil-spellcheck-root"] {
+        for id in ["anvil-rust-lints", "anvil-delta"] {
             assert_eq!(
                 region_placement(id, CommentSyntax::Xml, Some("<Project>\n</Project>\n")),
                 Ok(RegionPlacement::At("<Project>\n".len()))
@@ -8436,100 +8412,6 @@ mod tests {
             assert_eq!(run_update(&next, &local_only(), tmp.path()).unwrap().plan.refusals().len(), 0);
             assert!(!Manifest::load(tmp.path()).unwrap().regions.keys().any(|key| key.id == "old"));
             assert!(!run_update(&next, &local_only(), tmp.path()).unwrap().plan.has_changes());
-        }
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem")]
-    #[test]
-    fn shipped_spellcheck_split_migrates_and_adopts_matching_root_settings() {
-        let header = "# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT License.\n";
-        let body = [
-            include_str!("../templates/regions/spellcheck.toml"),
-            include_str!("../templates/regions/spellcheck-hunspell.toml"),
-            include_str!("../templates/regions/spellcheck-quirks.toml"),
-        ]
-        .join("\n");
-        for (managed, newline) in [(true, "\n"), (true, "\r\n"), (false, "\n")] {
-            let tmp = empty_workspace();
-            if managed {
-                let old = one_region_catalog("spellcheck.toml", "anvil-spellcheck", &body);
-                run_update(&old, &local_only(), tmp.path()).unwrap();
-            } else {
-                write(&tmp.path().join("spellcheck.toml"), &body);
-            }
-            let path = tmp.path().join("spellcheck.toml");
-            let input = format!(
-                "{header}{}\n# repository quirks\nallow_dashes = true\n",
-                fs::read_to_string(&path).unwrap()
-            )
-            .replace("\r\n", "\n")
-            .replace('\n', newline);
-            write(&path, &input);
-            let before = input.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(before["Hunspell"]["quirks"]["allow_dashes"].as_bool(), Some(true));
-            let catalog = Catalog::anvil();
-            let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-            assert!(outcome.plan.refusals().is_empty(), "{:?}", outcome.plan.refusals());
-            let output = fs::read_to_string(tmp.path().join("spellcheck.toml")).unwrap();
-            assert!(output.starts_with(&header.replace('\n', newline)), "{output}");
-            assert_eq!(output.matches("Copyright (c) Microsoft Corporation.").count(), 1);
-            assert!(find_region(&output, "anvil-spellcheck", CommentSyntax::Hash).unwrap().is_none());
-            let parsed = output.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(parsed["dev_comments"].as_bool(), Some(false));
-            assert_eq!(parsed["skip_readme"].as_bool(), Some(false));
-            assert!(parsed["Hunspell"]["quirks"].is_table());
-            assert_eq!(
-                parsed["Hunspell"]["quirks"].get("allow_dashes").and_then(toml_edit::Item::as_bool),
-                before["Hunspell"]["quirks"]["allow_dashes"].as_bool()
-            );
-            assert!(!parsed.contains_key("allow_dashes"));
-            assert!(output.contains("# repository quirks"));
-            if newline == "\r\n" {
-                assert!(!output.replace("\r\n", "").contains('\n'));
-            }
-            assert!(!run_update(&catalog, &local_only(), tmp.path()).unwrap().plan.has_changes());
-        }
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem")]
-    #[test]
-    fn empty_spellcheck_retirement_preserves_conflicting_user_root_settings() {
-        for body in ["", " \t\n"] {
-            let tmp = empty_workspace();
-            let path = tmp.path().join("spellcheck.toml");
-            let old = one_region_catalog("spellcheck.toml", "anvil-spellcheck", "[Hunspell.quirks]\n");
-            run_update(&old, &local_only(), tmp.path()).unwrap();
-            let input = format!(
-                "{}dev_comments = true\n",
-                upsert_region("", "anvil-spellcheck", body, CommentSyntax::Hash).unwrap()
-            );
-            write(&path, &input);
-            let before = input.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(before["dev_comments"].as_bool(), Some(true));
-            let catalog = Catalog::anvil();
-            for pass in 0..2 {
-                let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-                assert_eq!(outcome.plan.refusals().len(), 1);
-                assert!(outcome.plan.refusals()[0].contains("anvil-spellcheck-root"));
-                if pass == 1 {
-                    assert!(!outcome.plan.has_changes());
-                }
-                let output = fs::read_to_string(&path).unwrap();
-                let parsed = output.parse::<toml_edit::DocumentMut>().unwrap();
-                assert_eq!(
-                    parsed.get("dev_comments").and_then(toml_edit::Item::as_bool),
-                    before["dev_comments"].as_bool()
-                );
-                assert!(parsed["Hunspell"].get("dev_comments").is_none());
-                assert!(parsed["Hunspell"]["quirks"].get("dev_comments").is_none());
-                assert!(
-                    !Manifest::load(tmp.path())
-                        .unwrap()
-                        .regions
-                        .keys()
-                        .any(|key| key.id == "anvil-spellcheck")
-                );
-            }
         }
     }
 
