@@ -2554,17 +2554,28 @@ fn preserve_git_version_configuration(
 
 fn ensure_git_reference_format(source: &Utf8Path, operations: &mut impl GitMetadataOperations) -> Result<()> {
     let mut command = clean_git_command();
-    command.arg("-C").arg(source).args(["rev-parse", "--show-ref-format"]);
-    match operations.run_git(&mut command, "resolve reference format", source)?.as_slice() {
-        b"files\n" => Ok(()),
-        b"reftable\n" => Err(error!(
+    command
+        .arg("-C")
+        .arg(source)
+        .args(["config", "--local", "--no-includes", "--null", "--list"]);
+    let output = operations.run_git(&mut command, "resolve reference format", source)?;
+    let configuration = std::str::from_utf8(&output)
+        .map_err(|cause| error!("Git repository configuration for `{source}` is not UTF-8").caused_by(cause))?;
+    let format = configuration
+        .split_terminator('\0')
+        .filter_map(|record| record.strip_prefix("extensions.refstorage\n"))
+        .next_back()
+        .unwrap_or("files");
+    match format {
+        "files" => Ok(()),
+        "reftable" => Err(error!(
             "Git repository `{source}` uses reftable references, whose HEAD file cannot preserve the selected scratch revision. \
              Use a checkout with Git's files reference format, retaining the required local commits and index state, before running cargo-gamma."
         )
         .usage()),
         _ => Err(error!(
-            "Git could not identify a supported reference format for `{source}`. \
-             Use Git with `rev-parse --show-ref-format` support before running cargo-gamma."
+            "Git repository `{source}` uses unsupported reference format `{format}`. \
+             Use a checkout with Git's files reference format before running cargo-gamma."
         )
         .usage()),
     }
@@ -5229,7 +5240,7 @@ pub(super) mod tests {
         git_path_output: Option<Vec<u8>>,
         configured_path_output: Vec<u8>,
         configured_bool_output: Vec<u8>,
-        reference_format: Vec<u8>,
+        reference_configuration: Vec<u8>,
         configuration: Vec<u8>,
         existing_paths: std::collections::HashSet<Utf8PathBuf>,
         split_indexes: Vec<Utf8PathBuf>,
@@ -5270,8 +5281,8 @@ pub(super) mod tests {
                 return Err(error!("scripted Git metadata discovery failure"));
             }
             self.commands.push(arguments.clone());
-            if arguments.iter().any(|argument| argument == "--show-ref-format") {
-                Ok(self.reference_format.clone())
+            if operation == "resolve reference format" {
+                Ok(self.reference_configuration.clone())
             } else if arguments.iter().any(|argument| argument == "rev-parse") {
                 if let Some(output) = self.git_path_output.take() {
                     return Ok(output);
@@ -5368,7 +5379,7 @@ pub(super) mod tests {
             ]
             .into(),
             split_indexes: vec![git_directory.join("sharedindex.fixture")],
-            reference_format: b"files\n".to_vec(),
+            reference_configuration: b"core.repositoryformatversion\n0\0".to_vec(),
             ..ScriptedGitMetadataOperations::default()
         }
     }
@@ -5378,24 +5389,30 @@ pub(super) mod tests {
         let source = absolute(Utf8Path::new("source"));
         let scratch = Utf8Path::new("scratch");
         let workspace = scratch.join("workspace");
-        for format in ["files", "reftable", "unknown"] {
+        for format in [None, Some("files"), Some("reftable"), Some("unknown")] {
             let mut operations = scripted_git_metadata_operations(&source, &source.join(".git"));
-            operations.reference_format = format!("{format}\n").into_bytes();
-            operations.configuration = if format == "files" {
+            operations.reference_configuration = format.map_or_else(
+                || b"core.repositoryformatversion\n0\0".to_vec(),
+                |format| {
+                    format!("core.repositoryformatversion\n1\0extensions.refstorage\nreftable\0extensions.refstorage\n{format}\0")
+                        .into_bytes()
+                },
+            );
+            operations.configuration = if format.is_none() || format == Some("files") {
                 b"global\0extensions.refstorage\nreftable\0".to_vec()
             } else {
                 b"local\0extensions.refstorage\nreftable\0".to_vec()
             };
             let result = prepare_git_metadata_with(&source, scratch, &workspace, &mut operations);
-            if format == "files" {
+            if format.is_none() || format == Some("files") {
                 result.unwrap();
                 assert!(operations.published_pointer.is_some());
             } else {
                 let failure = result.expect_err("a backend-specific dummy HEAD must not become a usable scratch revision");
-                let guidance = if format == "reftable" {
+                let guidance = if format == Some("reftable") {
                     "files reference format"
                 } else {
-                    "rev-parse --show-ref-format"
+                    "reference format"
                 };
                 assert!(failure.message().contains(guidance), "{failure}");
                 assert!(operations.published_repository.is_none());
@@ -5403,6 +5420,11 @@ pub(super) mod tests {
                 assert_eq!(operations.copied_files, []);
             }
         }
+        let mut operations = scripted_git_metadata_operations(&source, &source.join(".git"));
+        operations.reference_configuration = vec![0xff];
+        let failure = prepare_git_metadata_with(&source, scratch, &workspace, &mut operations).unwrap_err();
+        assert!(failure.message().contains("not UTF-8"), "{failure}");
+        assert!(operations.published_pointer.is_none());
     }
 
     #[test]
@@ -8366,9 +8388,37 @@ pub(super) mod tests {
         let root = Utf8Path::from_path(directory.path()).unwrap();
         let source = root.join("r");
         let target = root.join("t");
-        let head = initialize_git_build_fixture(&source, &target);
-        git_output(&source, &["refs", "migrate", "--ref-format=reftable"]);
-        assert_eq!(git_output(&source, &["rev-parse", "--show-ref-format"]).stdout, b"reftable\n");
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='reftable-fixture'\nversion='0.0.0'\nedition='2024'\n[workspace]\n",
+                ),
+                ("src/lib.rs", "pub fn present() {}\n"),
+            ],
+        );
+        git_output(&source, &["init", "--quiet", "--template=", "--ref-format=reftable"]);
+        git_output(&source, &["add", "."]);
+        git_output(
+            &source,
+            &[
+                "-c",
+                "user.name=cargo-gamma test",
+                "-c",
+                "user.email=cargo-gamma@example.invalid",
+                "commit",
+                "--quiet",
+                "--no-gpg-sign",
+                "-m",
+                "fixture",
+            ],
+        );
+        let head = String::from_utf8(git_output(&source, &["rev-parse", "HEAD"]).stdout).unwrap();
+        assert_eq!(
+            git_output(&source, &["config", "--local", "--get", "extensions.refStorage"]).stdout,
+            b"reftable\n"
+        );
         let source_state = git_source_state(&source);
         let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
             .expect_err("reftable must be refused before its dummy HEAD can break version-aware builds");
@@ -8379,7 +8429,7 @@ pub(super) mod tests {
             String::from_utf8(git_output(&source, &["rev-parse", "HEAD"]).stdout)
                 .unwrap()
                 .trim(),
-            head,
+            head.trim(),
             "the source retains its usable logical revision"
         );
     }
@@ -8740,7 +8790,10 @@ fn scratch_git_write() {
             ),
         )
         .unwrap();
-        assert_eq!(git_output(&source, &["rev-parse", "--show-ref-format"]).stdout, b"files\n");
+        assert_eq!(
+            git_output(&source, &["config", "--local", "--get", "core.repositoryformatversion"]).stdout,
+            b"0\n"
+        );
         let template = home.join("template");
         fs::create_dir(&template).unwrap();
         git_output(

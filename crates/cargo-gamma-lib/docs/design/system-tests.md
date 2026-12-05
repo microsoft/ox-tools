@@ -49,8 +49,11 @@ The boundary comprises:
 - A supplied reference-backend case rejects reftable before metadata publication.
   An ignored global `refStorage` entry must not reject a files-backed checkout;
   the conditional-global native fixture proves its version-aware builds remain valid.
-  An owned native checkout migrated to reftable must return actionable refusal
+  An owned native checkout initialized with `git init --ref-format=reftable`
+  must return actionable refusal
   while its source index, refs and logical HEAD remain unchanged.
+  This native fixture requires reftable initialization support, not `git refs migrate`;
+  ordinary files-backed preparation continues to support Ubuntu 24.04's Git 2.43.
 - A focused native preparation regression also builds with empty and missing
   configured attributes files, preserving Git's attribute observations and
   source metadata after successful scratch writes.
