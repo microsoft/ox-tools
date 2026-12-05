@@ -70,6 +70,9 @@ campaign subprocess environment. This keeps the regression mandatory in cold
 MSRV jobs without changing installed tools or global `PATH`. Tool restoration
 may need registry/download access; failure fails the test and reports installer
 output, never skips it. The generated consumer remains dependency-free/offline.
+Fixture Git commands and campaign subprocesses clear inherited repository-local
+Git variables; fixture commits disable signing so caller indexes and developer
+signing credentials are not part of the test.
 
 The new build-acceptance target requires the non-default `system-tests`
 feature, which enables the unsupported `internals` test facade:
