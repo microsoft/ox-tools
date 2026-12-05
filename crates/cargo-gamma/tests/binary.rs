@@ -175,3 +175,123 @@ fn the_compiler_wrapper_caps_warnings_after_ancestor_target_flags_without_losing
         .unwrap();
     assert!(capped.status.success(), "{}", String::from_utf8_lossy(&capped.stderr));
 }
+
+#[test]
+#[cfg(feature = "system-tests")]
+fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports() {
+    use std::fs;
+
+    use cargo_gamma_lib::internals::discover::Hints;
+    use cargo_gamma_lib::internals::elements::Report;
+
+    let directory = private_system_tempdir("gamma-stale-hint-");
+    let root = directory.path();
+    let retained = "#[test]\nfn b_retained() { assert_eq!(subject::add_one(2), 3); }\n";
+    let deleted = "#[test]\nfn a_deleted() { assert_eq!(subject::add_one(2), 3); }\n";
+    let renamed = "#[test]\nfn a_renamed() { assert_eq!(subject::add_one(2), 3); }\n";
+    write_project(
+        root,
+        &[
+            ("src/lib.rs", "pub fn add_one(n: u32) -> u32 { n + 1 }\n"),
+            ("tests/checks.rs", &format!("{deleted}{retained}")),
+            (".gitignore", "/target/\n/cache-*/\n/artifacts-*/\n/gamma-hints.yaml\n"),
+        ],
+    );
+    for arguments in [
+        vec!["init", "--quiet"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Copilot fixture",
+            "-c",
+            "user.email=223556219+Copilot@users.noreply.github.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "test: seed stale hint fixture",
+            "-m",
+            "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+        ],
+    ] {
+        let output = Command::new("git").current_dir(root).args(arguments).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    let command = |case: &str, operation: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-gamma"));
+        command
+            .current_dir(root)
+            .arg(operation)
+            .args(["--dir"])
+            .arg(root)
+            .arg("--cache-dir")
+            .arg(root.join(format!("cache-{case}")))
+            .args(["--color", "never"])
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("RUSTC_WRAPPER", "")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS");
+        command
+    };
+    let campaign = |case: &str, filter: Option<&str>, killers: &[&str]| {
+        let artifacts = root.join(format!("artifacts-{case}"));
+        let mut command = command(case, "run");
+        command
+            .args([
+                "--nextest",
+                "--mutators",
+                "arith.add_to_sub",
+                "--jobs",
+                "1",
+                "--min-score",
+                "0",
+                "--progress",
+                "never",
+                "--artifact-dir",
+            ])
+            .arg(&artifacts);
+        if let Some(filter) = filter {
+            command.args(["--", filter]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(code(&output), EXIT_OK, "{case}: {}", String::from_utf8_lossy(&output.stderr));
+        let report: Report = serde_json::from_slice(&fs::read(artifacts.join("gamma-report.json")).unwrap()).unwrap();
+        let mutants = report.files.values().flat_map(|file| &file.mutants).collect::<Vec<_>>();
+        assert_eq!(mutants.len(), 1, "{case}: the fixture selects exactly one arithmetic mutant");
+        let mutant = mutants[0];
+        assert_eq!(mutant.status, "Killed", "{case}: the empty probe must not fabricate a survivor");
+        assert!(
+            killers.iter().any(|test| mutant.status_reason.as_deref() == Some(format!("failed `{test}`").as_str())),
+            "{case}: a currently present test must decide the mutant: {:?}",
+            mutant.status_reason
+        );
+    };
+
+    campaign("seed", Some("a_deleted"), &["a_deleted"]);
+    let promotion = command("seed", "hints").output().unwrap();
+    assert_eq!(code(&promotion), EXIT_OK, "{}", String::from_utf8_lossy(&promotion.stderr));
+    let hints_path = root.join("gamma-hints.yaml");
+    let original = fs::read_to_string(&hints_path).unwrap();
+    let hints = Hints::load(root.to_str().unwrap().as_ref());
+    assert_eq!(hints.probes().len(), 1);
+    assert!(hints.probes().values().all(|killer| killer.test == "a_deleted"));
+    assert!(!hints.generalized().is_empty(), "promotion must also seed inferred probes");
+
+    fs::write(root.join("tests/checks.rs"), retained).unwrap();
+    campaign("exact-deleted", None, &["b_retained"]);
+
+    let (header, files) = original.split_once("\nfiles:\n").unwrap();
+    let (_, generalized) = files.split_once("\ngeneralized:\n").unwrap();
+    fs::write(&hints_path, format!("{header}\nfiles: []\ngeneralized:\n{generalized}")).unwrap();
+    let inferred = Hints::load(root.to_str().unwrap().as_ref());
+    assert!(inferred.probes().is_empty(), "the inferred-only case must not retain exact hints");
+    assert!(!inferred.generalized().is_empty());
+    fs::write(root.join("tests/checks.rs"), format!("{renamed}{retained}")).unwrap();
+    campaign("inferred-renamed", None, &["a_renamed", "b_retained"]);
+
+    fs::remove_file(hints_path).unwrap();
+    fs::write(root.join("tests/checks.rs"), retained).unwrap();
+    campaign("unhinted", None, &["b_retained"]);
+}
