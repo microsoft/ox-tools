@@ -301,7 +301,11 @@ fn commit_stale_hint_fixture(root: &std::path::Path) {
             "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
         ],
     ] {
-        let output = Command::new("git").current_dir(root).args(arguments).output().unwrap();
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(arguments)
+            .output()
+            .expect("Git must be available to commit the fixture before promoting hints");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 }
@@ -345,7 +349,10 @@ fn stale_hint_nextest_path(root: &std::path::Path) -> std::ffi::OsString {
     assert!(installed.status.success(), "fixture-owned nextest 0.9.150 restoration failed");
     let bin = root.join("bin");
     let executable = bin.join(format!("cargo-nextest{}", std::env::consts::EXE_SUFFIX));
-    let version = Command::new(executable).args(["nextest", "--version"]).output().unwrap();
+    let version = Command::new(executable)
+        .args(["nextest", "--version"])
+        .output()
+        .expect("successful installation must produce a runnable fixture-owned nextest binary");
     assert!(
         version.status.success() && String::from_utf8_lossy(&version.stdout).contains("cargo-nextest 0.9.150"),
         "restored nextest is not usable: {}",
