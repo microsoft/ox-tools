@@ -47,6 +47,8 @@ The boundary comprises:
   in-repository explicit caches retain usable metadata after settled teardown and repeat the write
   isolation check after synchronizing with refreshed source inputs.
 - A supplied reference-backend case rejects reftable before metadata publication.
+  An ignored global `refStorage` entry must not reject a files-backed checkout;
+  the conditional-global native fixture proves its version-aware builds remain valid.
   An owned native checkout migrated to reftable must return actionable refusal
   while its source index, refs and logical HEAD remain unchanged.
 - A focused native preparation regression also builds with empty and missing
