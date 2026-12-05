@@ -38,6 +38,7 @@ rallocator = { workspace = true }
 cargo-gamma-attrs = { workspace = true }
 cargo-gamma-lib = { workspace = true, features = ["internals"] }
 clap = { workspace = true }
+serde_json = { workspace = true }
 
 # >>> anvil-managed: anvil-lints
 [lints]
