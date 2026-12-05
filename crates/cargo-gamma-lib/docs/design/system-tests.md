@@ -40,6 +40,8 @@ The boundary comprises:
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
   feature of the same name.
+- The stale-hint nextest campaign in that target also requires `system-tests`;
+  it executes the current binary, promoted hints and live-test report assertions.
 
 The generator's ordinary regressions remain in `tests/project.rs`. Their
 subject is materialization itself: the temporary directory is the output
@@ -60,6 +62,18 @@ prerequisite. An empty registry cache is a guarantee for the generated
 consumer, not for bootstrapping the whole product from an empty cache.
 Unavailable compiler infrastructure fails the system check; it is not
 accepted as a diagnostic rejection or silently replaced by a mock.
+
+The stale-hint campaign reuses a usable nextest runner on `PATH`. If absent,
+it restores nextest 0.9.150 with locked Cargo installation into separate
+fixture-owned tool and build storage, then prepends that runner only to its
+campaign subprocess environment. This keeps the regression mandatory in cold
+MSRV jobs without changing installed tools or global `PATH`. Tool restoration
+may need registry/download access; failure fails the test and reports installer
+output, never skips it. The generated consumer remains dependency-free/offline.
+Fixture Git commands and campaign subprocesses clear inherited repository-local
+Git variables. Fixture initialization disables templates and selects a private
+empty hooks path, and commits disable signing, so caller hooks, indexes and
+developer signing credentials are not part of the test.
 
 The new build-acceptance target requires the non-default `system-tests`
 feature, which enables the unsupported `internals` test facade:
