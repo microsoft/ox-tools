@@ -37,6 +37,68 @@ The boundary comprises:
 - The native cache-generation acceptance case in `tests/discovery/source_generations.rs`
   requires `system-tests` because it invokes Cargo metadata. Its supplied-source
   generation checks remain ordinary tests.
+- `exec::workspace::tests::git_metadata_private_mirror_preserves_version_inputs_and_source_state`
+  requires `system-tests` and native Git/Cargo. It uses an owned checkout and linked
+  worktree, staged and unstaged version inputs, tags, and split-index state. The
+  real build must observe those inputs, including source-local abbreviation and
+  newline/attribute settings, including a configured `.git`-relative attributes
+  file; successful scratch `git add` and ref updates must
+  leave the source index and refs unchanged. Default, external explicit and
+  in-repository explicit caches retain usable metadata after settled teardown and repeat the write
+  isolation check after synchronizing with refreshed source inputs.
+- A supplied reference-backend case rejects reftable before metadata publication.
+  An ignored global `refStorage` entry must not reject a files-backed checkout;
+  the conditional-global native fixture proves its version-aware builds remain valid.
+  An owned native checkout initialized with `git init --ref-format=reftable`
+  must return actionable refusal
+  while its source index, refs and logical HEAD remain unchanged.
+  This native fixture requires reftable initialization support, not `git refs migrate`;
+  ordinary files-backed preparation continues to support Ubuntu 24.04's Git 2.43.
+- A focused native preparation regression also builds with empty and missing
+  configured attributes files, preserving Git's attribute observations and
+  source metadata after successful scratch writes.
+- A child with an owned global Git configuration exercises a source-specific
+  conditional include. Preparation preserves its abbreviated version and CRLF
+  dirtiness observations, and a real build and scratch writes succeed without
+  changing source metadata or the parent process's configuration. The condition
+  uses Git's resolved directory so Windows short-path aliases select it correctly.
+  Its relative Cargo home contains a forced source-index override that must be
+  refused before building; removing it restores successful version-aware builds
+  and private scratch writes even though the caller and child directories differ.
+- A child with empty `CARGO_HOME` uses an owned platform home outside the source
+  and scratch ancestors. Its default Cargo configuration must refuse source-index
+  routing; removing that entry restores version-aware builds and private writes.
+- Native preparation cases preserve optional configured exclusions and accept
+  Git's effective false promisor flags, including overridden earlier values.
+  A test-child write case restores source routing through captured environment
+  data and proves that the shared launch boundary still isolates scratch writes.
+- An owned fixture requires native `cargo-nextest`, captures build-script Git
+  overrides in binaries-only metadata, then uses the production replay path. Its tests retain an unrelated
+  runtime input and successfully write the private index and refs without changing
+  source metadata. Supplied metadata cases cover cleanup and malformed inputs;
+  malformed listings return preparation errors before publishing metadata or a runner.
+- A forced Cargo `[env].GIT_INDEX_FILE` is refused before a build. Removing that
+  override lets an owned build script read the selected version and successfully
+  stage scratch bytes and update a scratch ref without changing source metadata.
+  The conditional-global fixture covers empty and populated Git templates.
+  Source info files work without template-created directories, while template-only
+  attributes and exclusions cannot change version inputs or prevent scratch writes.
+  Native non-Git link publication and Git helper diagnostics require `system-tests`.
+- The in-process Git metadata policy tests inject selected-worktree discovery,
+  Git command results, filesystem checks, and private-file publication failures;
+  they invoke no native Git or Cargo subprocess. A command-environment test also
+  verifies that ambient Git storage-routing variables, `GIT_CONFIG` and `GIT_CONFIG_*`
+  overrides, including case-insensitive Windows aliases, cannot redirect the
+  private workspace metadata. Cargo include-parser cases supply both file bytes
+  and path identities in memory, including aliases forming an include cycle.
+  They retain later overrides after repeated or unrecognized include entries
+  and propagate non-absence read and identity failures. The owned preparation
+  fixture also requires included-file errors to return without panicking;
+  private-file copying reports a blocked destination parent without changing it.
+  An injected Cargo-home case distinguishes `HOME` from Windows `USERPROFILE`
+  and retains nonempty explicit `CARGO_HOME` precedence, using the platform home
+  for empty or unset values. A supplied relative-home case
+  requires scanning the configuration selected from the Cargo child's directory.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
   feature of the same name.
@@ -78,6 +140,13 @@ The existing Anvil native tests/coverage and runtime-analysis jobs provision
 the compiler and run all features. They therefore retain the real acceptance
 cases after this target split. No ordinary production/default feature gains
 test helpers or a compiler dependency.
+
+This repository's `.anvil/setup.just` also installs and validates its existing
+pinned `cargo-nextest` for MSRV tests, which enable `system-tests`. This is a
+prerequisite for both differential and full mutation baselines as well, so those
+setup and validation recipes include it rather than relying on another job's
+tool cache. These are repository-specific owned-file customizations, not a shared catalog change;
+future Anvil setup proposals must retain that fixture prerequisite.
 
 ## Immutable inputs and owned outputs
 

@@ -149,9 +149,11 @@ execution values are not validated on resume, but unknown top-level configuratio
 keys are rejected. Use `--dir` and, if necessary,
 `--cache-dir` to identify the existing campaign.
 
-Prepared snapshot schema version 3 rejects older reachability- or kill-confirmation-policy snapshots;
-their settled no-coverage verdicts cannot be safely reused. Start a fresh
-campaign instead of resuming those snapshots.
+Prepared snapshot schema version 4 rejects older snapshots, including version 3,
+because their prepared workspace may refer to live source Git metadata.
+Start a fresh campaign without `--resume-testing` to regenerate private metadata;
+published results are preserved. Earlier reachability- and kill-confirmation-policy
+snapshots remain incompatible.
 
 Resume reports an error if the campaign did not reach testing, already published
 its completed ledger, or has incompatible or corrupt state. When tests remain
@@ -298,6 +300,11 @@ metadata, build-script environment and `OUT_DIR`, integration-test `CARGO_BIN_EX
 selected Cargo/rustup toolchain, the package working directory, and executable and dynamic-library
 search paths. With `--nextest`, cargo-gamma supplies the Cargo context and nextest adds its
 runner-specific `NEXTEST_*` variables.
+
+Direct and nextest children discard Git storage/configuration overrides, such as
+`GIT_INDEX_FILE` and `GIT_CONFIG`, so Git uses private scratch metadata. Routing
+entries in Cargo's `[env]` configuration are rejected; remove the named entry
+before retrying.
 
 ## Exit status
 

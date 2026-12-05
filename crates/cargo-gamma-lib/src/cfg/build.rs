@@ -40,6 +40,56 @@ pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
     rustc_wrapper_chain_using(root, |name| env::var_os(name), &Environment::ambient())
 }
 
+/// Cargo child-environment names and their declaring files, including included configuration.
+pub(crate) fn cargo_config_environment(root: &Utf8Path) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    cargo_config_environment_in(
+        CargoConfig::load(root, &Environment::ambient(), &read_file),
+        &read_file,
+        &crate::paths::physical,
+    )
+}
+
+fn cargo_config_environment_in(
+    config: CargoConfig,
+    read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+    identity: &impl Fn(&Utf8Path) -> crate::Result<Utf8PathBuf>,
+) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    let mut pending = std::collections::VecDeque::from(config.tables);
+    let mut visited = crate::HashSet::default();
+    let mut variables = Vec::new();
+    while let Some((table, origin)) = pending.pop_front() {
+        if let Some(environment) = table.get("env").and_then(Value::as_table) {
+            variables.extend(environment.keys().map(|name| (name.clone(), origin.clone())));
+        }
+        let Some(includes) = table.get("include").and_then(Value::as_array) else {
+            continue;
+        };
+        for include in includes {
+            let Some(path) = include.as_str().or_else(|| include.get("path").and_then(Value::as_str)) else {
+                continue;
+            };
+            let path = origin.with_file_name(path);
+            let optional = include.get("optional").and_then(Value::as_bool) == Some(true);
+            let bytes = match read(&path) {
+                Ok(bytes) => bytes,
+                Err(cause) if optional && cause.kind() == io::ErrorKind::NotFound => continue,
+                Err(cause) => {
+                    return Err(crate::error::error!("could not read included Cargo configuration `{path}`").caused_by(cause));
+                }
+            };
+            if !visited.insert(identity(&path)?) {
+                continue;
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|cause| crate::error::error!("included Cargo configuration `{path}` is not UTF-8").caused_by(cause))?;
+            let table = toml::from_str(text)
+                .map_err(|cause| crate::error::error!("could not parse included Cargo configuration `{path}`").caused_by(cause))?;
+            pending.push_back((table, path));
+        }
+    }
+    Ok(variables)
+}
+
 fn rustc_wrapper_chain_using(
     root: &Utf8Path,
     get: impl FnMut(&str) -> Option<std::ffi::OsString>,
@@ -395,12 +445,15 @@ impl Environment {
     /// name this cannot know in advance: `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` names its own triple,
     /// and the triple in force is not settled until the configuration has been read.
     fn read(mut get: impl FnMut(&str) -> Result<String, env::VarError>, names: impl IntoIterator<Item = String>) -> Self {
-        let home = get("CARGO_HOME").ok().map(Utf8PathBuf::from).or_else(|| {
-            get("HOME")
-                .or_else(|_absent| get("USERPROFILE"))
-                .ok()
-                .map(|home| Utf8PathBuf::from(home).join(".cargo"))
-        });
+        #[cfg(windows)]
+        let home_key = "USERPROFILE";
+        #[cfg(not(windows))]
+        let home_key = "HOME";
+        let home = get("CARGO_HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(Utf8PathBuf::from)
+            .or_else(|| get(home_key).ok().map(|home| Utf8PathBuf::from(home).join(".cargo")));
 
         let target = get("CARGO_BUILD_TARGET").ok();
         let encoded_rustflags = get("CARGO_ENCODED_RUSTFLAGS").ok();
@@ -458,8 +511,8 @@ impl CargoConfig {
             at = directory.parent();
         }
 
-        if let Some(home) = environment.cargo_home.as_ref()
-            && !cargo_home_was_walked(dir, home)
+        if let Some(home) = environment.cargo_home.as_ref().map(|home| dir.join(home))
+            && !cargo_home_was_walked(dir, &home)
         {
             for name in ["config", "config.toml"] {
                 let path = home.join(name);
@@ -1257,6 +1310,225 @@ mod tests {
     }
 
     #[test]
+    fn git_metadata_cargo_environment_includes_workspace_ancestors_and_cargo_home() {
+        let (mut files, root) = tree(&[
+            (
+                "member/.cargo/config.toml",
+                "[env]\nGIT_INDEX_FILE = { value = 'source-index', force = true }\n",
+            ),
+            (".cargo/config", "[env]\nGIT_DIR = 'source-git'\n"),
+            (".cargo/config.toml", "[env]\nIGNORED = 'legacy-config-wins'\n"),
+            ("home/config.toml", "[env]\nGIT_CONFIG_COUNT = '1'\n"),
+        ]);
+        let environment = Environment {
+            cargo_home: Some(root.join("home")),
+            ..Environment::default()
+        };
+        files.write("/.cargo/config.toml".into(), "[env]\nKEEP = 'ancestor'\n");
+        let variables = cargo_config_environment_in(
+            CargoConfig::load(&root.join("member"), &environment, &|path| files.read(path)),
+            &|path| files.read(path),
+            &|_| panic!("configuration without includes needs no path identity"),
+        )
+        .unwrap();
+        assert_eq!(
+            variables,
+            [
+                ("GIT_INDEX_FILE".into(), root.join("member/.cargo/config.toml")),
+                ("GIT_DIR".into(), root.join(".cargo/config")),
+                ("KEEP".into(), "/.cargo/config.toml".into()),
+                ("GIT_CONFIG_COUNT".into(), root.join("home/config.toml")),
+            ]
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_uses_platform_home_and_explicit_override() {
+        let (files, root) = tree(&[
+            ("home/.cargo/config.toml", "[env]\nGIT_CONFIG = 'home-config'\n"),
+            ("profile/.cargo/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+            ("explicit/config.toml", "[env]\nKEEP = 'explicit-home'\n"),
+        ]);
+        let explicit_home = root.join("explicit");
+        for cargo_home in [None, Some(""), Some(explicit_home.as_str())] {
+            let environment = Environment::read(
+                |name| {
+                    match name {
+                        "CARGO_HOME" => cargo_home.map(Utf8PathBuf::from),
+                        "HOME" => Some(root.join("home")),
+                        "USERPROFILE" => Some(root.join("profile")),
+                        _ => None,
+                    }
+                    .map(Utf8PathBuf::into_string)
+                    .ok_or(env::VarError::NotPresent)
+                },
+                [],
+            );
+            let variables = cargo_config_environment_in(
+                CargoConfig::load(&root.join("workspace"), &environment, &files.reader()),
+                &files.reader(),
+                &|_| panic!("configuration without includes needs no path identity"),
+            )
+            .unwrap();
+            let (name, path) = if cargo_home == Some(explicit_home.as_str()) {
+                ("KEEP", "explicit/config.toml")
+            } else if cfg!(windows) {
+                ("GIT_INDEX_FILE", "profile/.cargo/config.toml")
+            } else {
+                ("GIT_CONFIG", "home/.cargo/config.toml")
+            };
+            assert_eq!(variables, [(name.to_owned(), root.join(path))]);
+        }
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_resolves_relative_home_from_child_directory() {
+        let (files, root) = tree(&[
+            ("cargo-home/config.toml", "[env]\nKEEP = 'caller-config'\n"),
+            ("child/cargo-home/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+        ]);
+        let environment = Environment::read(
+            |name| {
+                if name == "CARGO_HOME" {
+                    Ok("cargo-home".to_owned())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            },
+            [],
+        );
+        let variables = cargo_config_environment_in(
+            CargoConfig::load(&root.join("child"), &environment, &files.reader()),
+            &files.reader(),
+            &|_| panic!("configuration without includes needs no path identity"),
+        )
+        .unwrap();
+        assert_eq!(
+            variables,
+            [("GIT_INDEX_FILE".into(), root.join("child/cargo-home/config.toml"))],
+            "the scan must see the home Cargo loads from its child directory, not the caller"
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_checks_included_inputs_and_stops_cycles() {
+        let (_, root) = tree(&[]);
+        let origin = root.join("config.toml");
+        let included = root.join("included.toml");
+        let alias = root.join("alias.toml");
+        let load = |text: &str, bytes: Option<&[u8]>| {
+            let files = Files(
+                bytes
+                    .into_iter()
+                    .flat_map(|bytes| [(included.clone(), bytes.to_vec()), (alias.clone(), bytes.to_vec())])
+                    .collect(),
+            );
+            let reads = std::cell::Cell::new(0);
+            cargo_config_environment_in(
+                CargoConfig {
+                    tables: vec![(toml::from_str(text).unwrap(), origin.clone())],
+                    ..CargoConfig::default()
+                },
+                &|path| {
+                    reads.set(reads.get() + 1);
+                    if reads.get() > 4 {
+                        return Err(io::Error::other(
+                            "include traversal did not terminate within the supplied read budget",
+                        ));
+                    }
+                    files.read(path)
+                },
+                &|path| {
+                    assert!(path == included || path == alias, "unexpected identity lookup: {path}");
+                    Ok(included.clone())
+                },
+            )
+        };
+        let failure = load("include = ['included.toml']", None).unwrap_err();
+        assert!(
+            failure.message().contains("could not read included Cargo configuration"),
+            "{failure}"
+        );
+        let failure = load("include = ['included.toml']", Some(&[0xff])).unwrap_err();
+        assert!(failure.message().contains("not UTF-8"), "{failure}");
+        let failure = load("include = ['included.toml']", Some(b"invalid [toml")).unwrap_err();
+        assert!(
+            failure.message().contains("could not parse included Cargo configuration"),
+            "{failure}"
+        );
+        assert_eq!(
+            load(
+                "include = [{ path = 'missing.toml', optional = true }, { path = 'included.toml' }]",
+                Some(b"include = ['alias.toml']\n[env]\nGIT_CONFIG = 'source-config'\n")
+            )
+            .unwrap(),
+            [("GIT_CONFIG".into(), included)]
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_checks_later_includes_after_unknown_and_repeated_entries() {
+        let (files, root) = tree(&[
+            ("first.toml", "[env]\nKEEP = 'version-input'\n"),
+            ("last.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+        ]);
+        let config = CargoConfig {
+            tables: vec![(
+                toml::from_str("include = [false, 'first.toml', 'first.toml', 'last.toml']").unwrap(),
+                root.join("config.toml"),
+            )],
+            ..CargoConfig::default()
+        };
+        let variables = cargo_config_environment_in(config, &files.reader(), &|path| Ok(path.to_owned())).unwrap();
+        assert_eq!(
+            variables,
+            [
+                ("KEEP".into(), root.join("first.toml")),
+                ("GIT_INDEX_FILE".into(), root.join("last.toml")),
+            ],
+            "an unrecognized or already visited entry must not hide a later storage override"
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_propagates_optional_read_and_identity_failures() {
+        let (_, root) = tree(&[]);
+        let included = root.join("included.toml");
+        for fail_read in [true, false] {
+            let config = CargoConfig {
+                tables: vec![(
+                    toml::from_str("include = [{ path = 'included.toml', optional = true }]").unwrap(),
+                    root.join("config.toml"),
+                )],
+                ..CargoConfig::default()
+            };
+            let failure = cargo_config_environment_in(
+                config,
+                &|path| {
+                    assert_eq!(path, included);
+                    if fail_read {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture read denial"))
+                    } else {
+                        Ok(b"[env]\nGIT_DIR = 'source-git'\n".to_vec())
+                    }
+                },
+                &|path| {
+                    assert!(!fail_read, "a failed read must not resolve identity");
+                    assert_eq!(path, included);
+                    Err(crate::error::error!("fixture identity failure"))
+                },
+            )
+            .expect_err("optional includes may ignore absence, not read or identity failures");
+            let expected = if fail_read {
+                "could not read included Cargo configuration"
+            } else {
+                "fixture identity failure"
+            };
+            assert!(failure.message().contains(expected), "{failure}");
+        }
+    }
+
+    #[test]
     fn survivor_nested_lookup_and_explicit_codegen_predicate_names_do_not_guess_missing_values() {
         let table: Table = toml::from_str("[build]\ntarget = 'host'\n").unwrap();
         assert!(lookup(&table, &[]).is_none());
@@ -1280,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_names_and_home_fallbacks_are_read_exactly() {
+    fn git_metadata_environment_names_and_home_fallbacks_are_read_exactly() {
         let values = std::collections::HashMap::from([
             ("HOME", "home"),
             ("USERPROFILE", "profile"),
@@ -1302,14 +1574,17 @@ mod tests {
             asked,
             [
                 "CARGO_HOME",
-                "HOME",
+                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
                 "CARGO_BUILD_TARGET",
                 "CARGO_ENCODED_RUSTFLAGS",
                 "RUSTFLAGS",
                 "CARGO_BUILD_RUSTFLAGS",
             ]
         );
-        assert_eq!(environment.cargo_home.as_deref(), Some(Utf8Path::new("home/.cargo")));
+        assert_eq!(
+            environment.cargo_home.as_deref(),
+            Some(Utf8Path::new(if cfg!(windows) { "profile/.cargo" } else { "home/.cargo" }))
+        );
         assert_eq!(environment.target.as_deref(), Some("target"));
         assert_eq!(environment.encoded_rustflags.as_deref(), Some("encoded"));
         assert_eq!(environment.rustflags.as_deref(), Some("plain"));
@@ -1323,7 +1598,10 @@ mod tests {
             },
             [],
         );
-        assert_eq!(profile.cargo_home.as_deref(), Some(Utf8Path::new("profile/.cargo")));
+        assert_eq!(
+            profile.cargo_home.as_deref(),
+            cfg!(windows).then_some(Utf8Path::new("profile/.cargo"))
+        );
     }
 
     fn resolve(files: &Files, root: &Utf8Path, profile: Option<&str>, extra: &[&str]) -> Build {

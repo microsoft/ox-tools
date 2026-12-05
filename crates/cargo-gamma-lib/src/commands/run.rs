@@ -3348,7 +3348,7 @@ mod tests {
             artifacts: &[Value],
         ) -> Value {
             json!({
-                "version": 3, "tool": env!("CARGO_PKG_VERSION"),
+                "version": 4, "tool": env!("CARGO_PKG_VERSION"),
                 "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
                 "plan": plan, "confidences": {}, "session": measured,
                 "oracle": { "packages": ["subject"], "package_local": true, "whole_workspace": false },
@@ -5638,7 +5638,7 @@ mod tests {
     /// checked the score would let a contradicted claim about the suite go unnoticed forever.
     #[test]
     fn a_contradicted_expectation_fails_the_run_and_names_the_mutant() {
-        let dir = workdir("run-contradicted-");
+        let dir = private_system_tempdir("run-contradicted-");
         let root = subject_root(&dir);
         fs::write(
             root.join("src/lib.rs"),
@@ -5674,7 +5674,7 @@ mod tests {
     /// holding does not excuse the other from being checked.
     #[test]
     fn a_run_below_the_minimum_score_fails_the_gate() {
-        let dir = workdir("run-min-score-");
+        let dir = private_system_tempdir("run-min-score-");
         let root = subject_root(&dir);
         // No test asserts anything about `less`, so the survivor is left uncontested and the
         // score comes in at 0%.
@@ -5711,7 +5711,7 @@ mod tests {
     /// tested nothing, and `--min-score 100` passed.
     #[test]
     fn a_diff_with_mnemonic_prefixes_is_still_gated() {
-        let dir = workdir("run-in-diff-mnemonic-");
+        let dir = private_system_tempdir("run-in-diff-mnemonic-");
         let root = subject_root(&dir);
         // Nothing asserts anything about `less`, so the mutant on the changed line survives.
         fs::write(
@@ -5758,7 +5758,7 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_run_with_every_mutant_suppressed_never_builds_and_still_summarizes() {
-        let dir = workdir("run-all-suppressed-");
+        let dir = private_system_tempdir("run-all-suppressed-");
         let root = subject_root(&dir);
         fs::write(
             root.join("src/lib.rs"),
@@ -5793,7 +5793,7 @@ mod tests {
     /// would make the flag indistinguishable from doing nothing.
     #[test]
     fn leak_dirs_reports_where_the_scratch_tree_was_kept() {
-        let dir = workdir("run-leak-dirs-");
+        let dir = private_system_tempdir("run-leak-dirs-");
         let root = subject_root(&dir);
         fs::write(
             root.join("src/lib.rs"),
@@ -5866,7 +5866,7 @@ mod tests {
 
     #[test]
     fn empty_runs_succeed_with_any_gate_combination() {
-        let dir = workdir("run-empty-gated-");
+        let dir = private_system_tempdir("run-empty-gated-");
         let root = subject_root(&dir);
         for (source, exclude_files) in [
             ("pub struct Marker;\n", Vec::new()),
@@ -5939,7 +5939,7 @@ mod tests {
     /// A nonempty population of excluded mutants cannot establish a mutation score.
     #[test]
     fn a_gated_run_whose_population_is_entirely_suppressed_fails() {
-        let dir = workdir("run-suppressed-gated-");
+        let dir = private_system_tempdir("run-suppressed-gated-");
         let root = subject_root(&dir);
         fs::write(
             root.join("src/lib.rs"),
@@ -5974,7 +5974,7 @@ mod tests {
     /// and the exit code still says the run did not succeed.
     #[test]
     fn a_run_whose_build_cannot_converge_still_writes_a_report_and_still_fails() {
-        let dir = workdir("run-unconverged-");
+        let dir = private_system_tempdir("run-unconverged-");
         let root = subject_root(&dir);
 
         // A call to a symbol that does not exist passes `cargo check --tests`, so the preflight
