@@ -444,6 +444,13 @@ mod tests {
             binary_ids(&cleaned).get(Utf8Path::new("/t/subject")).map(String::as_str),
             Some("subject")
         );
+        let only_routing = r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":{"GIT_INDEX_FILE":"source-index"}}}}}"#;
+        let cleaned = private_git_listing(only_routing).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&cleaned).unwrap(),
+            serde_json::json!({"rust-build-meta": {"build-script-info": {"subject": {"envs": {}}}}}),
+            "captured routing must also be removed when no unrelated variable is present"
+        );
     }
 
     #[test]
