@@ -451,6 +451,7 @@ impl Environment {
         let home_key = "HOME";
         let home = get("CARGO_HOME")
             .ok()
+            .filter(|home| !home.is_empty())
             .map(Utf8PathBuf::from)
             .or_else(|| get(home_key).ok().map(|home| Utf8PathBuf::from(home).join(".cargo")));
 
@@ -1348,11 +1349,12 @@ mod tests {
             ("profile/.cargo/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
             ("explicit/config.toml", "[env]\nKEEP = 'explicit-home'\n"),
         ]);
-        for explicit in [false, true] {
+        let explicit_home = root.join("explicit");
+        for cargo_home in [None, Some(""), Some(explicit_home.as_str())] {
             let environment = Environment::read(
                 |name| {
                     match name {
-                        "CARGO_HOME" if explicit => Some(root.join("explicit")),
+                        "CARGO_HOME" => cargo_home.map(Utf8PathBuf::from),
                         "HOME" => Some(root.join("home")),
                         "USERPROFILE" => Some(root.join("profile")),
                         _ => None,
@@ -1368,7 +1370,7 @@ mod tests {
                 &|_| panic!("configuration without includes needs no path identity"),
             )
             .unwrap();
-            let (name, path) = if explicit {
+            let (name, path) = if cargo_home == Some(explicit_home.as_str()) {
                 ("KEEP", "explicit/config.toml")
             } else if cfg!(windows) {
                 ("GIT_INDEX_FILE", "profile/.cargo/config.toml")

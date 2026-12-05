@@ -57,6 +57,9 @@ The boundary comprises:
   Its relative Cargo home contains a forced source-index override that must be
   refused before building; removing it restores successful version-aware builds
   and private scratch writes even though the caller and child directories differ.
+- A child with empty `CARGO_HOME` uses an owned platform home outside the source
+  and scratch ancestors. Its default Cargo configuration must refuse source-index
+  routing; removing that entry restores version-aware builds and private writes.
 - Native preparation cases preserve optional configured exclusions and accept
   Git's effective false promisor flags, including overridden earlier values.
   A test-child write case restores source routing through captured environment
@@ -85,7 +88,8 @@ The boundary comprises:
   fixture also requires included-file errors to return without panicking;
   private-file copying reports a blocked destination parent without changing it.
   An injected Cargo-home case distinguishes `HOME` from Windows `USERPROFILE`
-  and retains explicit `CARGO_HOME` precedence. A supplied relative-home case
+  and retains nonempty explicit `CARGO_HOME` precedence, using the platform home
+  for empty or unset values. A supplied relative-home case
   requires scanning the configuration selected from the Cargo child's directory.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's

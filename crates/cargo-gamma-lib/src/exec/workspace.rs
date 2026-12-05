@@ -8564,35 +8564,84 @@ fn scratch_git_write() {
         }
     }
 
+    #[cfg(feature = "system-tests")]
+    fn git_configuration_home(test: &str, cargo_home: &str) -> Option<Utf8PathBuf> {
+        if let Some(home) = env::var_os("GAMMA_GIT_CONFIG_HOME") {
+            return Some(Utf8PathBuf::from_path_buf(home.into()).unwrap());
+        }
+        let directory = private_system_tempdir("git-config-");
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args(["--exact", test, "--nocapture"]);
+        clear_git_storage_overrides(&mut command);
+        let output = command
+            .env("GAMMA_GIT_CONFIG_HOME", directory.path())
+            .env("HOME", directory.path())
+            .env("USERPROFILE", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path())
+            .env("CARGO_HOME", cargo_home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_empty_cargo_home_refuses_source_routing_and_recovers() {
+        let Some(home) = git_configuration_home(
+            "exec::workspace::tests::git_metadata_empty_cargo_home_refuses_source_routing_and_recovers",
+            "",
+        ) else {
+            return;
+        };
+        let directory = private_system_tempdir("git-cargo-home-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        fs::write(source.join("version-input"), "changed version input\n").unwrap();
+        let cargo_home = home.join(".cargo");
+        fs::create_dir(&cargo_home).unwrap();
+        let configuration = cargo_home.join("config.toml");
+        fs::write(
+            &configuration,
+            format!(
+                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+                source.join(".git/index")
+            ),
+        )
+        .unwrap();
+        let source_state = git_source_state(&source);
+        let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect_err("empty Cargo home must use the platform home and refuse source-index routing");
+        assert!(failure.message().contains(configuration.as_str()), "{failure}");
+        assert!(failure.message().contains("[env].GIT_INDEX_FILE"), "{failure}");
+        assert_eq!(git_source_state(&source), source_state);
+
+        fs::write(&configuration, "[env]\nKEEP = 'version-input'\n").unwrap();
+        let expected = git_version_inputs(&source);
+        let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect("removing source routing from the default Cargo home restores version-aware builds");
+        assert_git_version_build(&work, &expected);
+        assert_eq!(git_source_state(&source), source_state);
+        assert_scratch_git_writes_are_private(&work, &source, &head);
+        work.teardown().unwrap();
+    }
+
     #[test]
     #[cfg(feature = "system-tests")]
     fn git_metadata_preparation_preserves_conditional_global_configuration() {
-        let Some(home) = env::var_os("GAMMA_GIT_CONFIG_HOME") else {
-            let directory = private_system_tempdir("git-config-");
-            let mut command = Command::new(env::current_exe().unwrap());
-            command.args([
-                "--exact",
-                "exec::workspace::tests::git_metadata_preparation_preserves_conditional_global_configuration",
-                "--nocapture",
-            ]);
-            clear_git_storage_overrides(&mut command);
-            let output = command
-                .env("GAMMA_GIT_CONFIG_HOME", directory.path())
-                .env("HOME", directory.path())
-                .env("USERPROFILE", directory.path())
-                .env("XDG_CONFIG_HOME", directory.path())
-                .env("CARGO_HOME", "cargo-home")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let Some(home) = git_configuration_home(
+            "exec::workspace::tests::git_metadata_preparation_preserves_conditional_global_configuration",
+            "cargo-home",
+        ) else {
             return;
         };
-        let home = Utf8PathBuf::from_path_buf(home.into()).unwrap();
         let source = home.join("r");
         let target = home.join("t");
         let head = initialize_git_build_fixture(&source, &target);

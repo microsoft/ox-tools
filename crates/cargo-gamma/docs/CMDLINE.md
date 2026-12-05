@@ -301,6 +301,11 @@ selected Cargo/rustup toolchain, the package working directory, and executable a
 search paths. With `--nextest`, cargo-gamma supplies the Cargo context and nextest adds its
 runner-specific `NEXTEST_*` variables.
 
+Direct and nextest children discard Git storage/configuration overrides, such as
+`GIT_INDEX_FILE` and `GIT_CONFIG`, so Git uses private scratch metadata. Routing
+entries in Cargo's `[env]` configuration are rejected; remove the named entry
+before retrying.
+
 ## Exit status
 
 The process status distinguishes a rejected invocation, a completed campaign whose correctness

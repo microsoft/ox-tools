@@ -169,6 +169,7 @@ Cargo and test children also discard ambient or reconstructed Git storage-routin
 and configuration overrides, including `GIT_CONFIG`, so their Git commands follow
 the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]`
 tables, including included files, ancestor and platform-correct Cargo-home configuration.
+An empty or unset `CARGO_HOME` uses the platform's default Cargo home.
 Relative Cargo-home paths are resolved from the Cargo child's scratch directory,
 not the caller's directory: Cargo would otherwise
 restore them after launch-environment cleanup. Remove the named entry before
