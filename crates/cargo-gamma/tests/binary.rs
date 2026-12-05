@@ -286,7 +286,8 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
 #[cfg(feature = "system-tests")]
 fn commit_stale_hint_fixture(root: &std::path::Path) {
     for arguments in [
-        vec!["init", "--quiet"],
+        vec!["init", "--quiet", "--template="],
+        vec!["config", "--local", "core.hooksPath", ".git/fixture-hooks"],
         vec!["add", "."],
         vec![
             "-c",
@@ -360,8 +361,27 @@ fn stale_hint_fixture_git_ignores_inherited_repository_and_signing() {
     };
     let caller_head = git(&caller, &["rev-parse", "HEAD"]);
     let caller_index = std::fs::read(caller.join(".git/index")).unwrap();
+    let template = directory.path().join("template");
+    let hooks = template.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nprintf 'inherited hook ran\\n' > fixture-hook-ran\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let config = directory.path().join("signing.gitconfig");
-    std::fs::write(&config, "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = fixture-missing-signer\n").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = fixture-missing-signer\n\
+             [core]\n\thooksPath = \"{}\"\n[init]\n\ttemplateDir = \"{}\"\n",
+            hooks.display().to_string().replace('\\', "\\\\"),
+            template.display().to_string().replace('\\', "\\\\"),
+        ),
+    )
+    .unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -379,6 +399,14 @@ fn stale_hint_fixture_git_ignores_inherited_repository_and_signing() {
     assert_eq!(git(&fixture, &["ls-tree", "--name-only", "HEAD"]), b"fixture.txt\n");
     assert_eq!(git(&caller, &["rev-parse", "HEAD"]), caller_head);
     assert_eq!(std::fs::read(caller.join(".git/index")).unwrap(), caller_index);
+    assert!(
+        !fixture.join("fixture-hook-ran").exists(),
+        "fixture commits must not execute inherited hooks"
+    );
+    assert!(
+        !fixture.join(".git/hooks/pre-commit").exists(),
+        "fixture init must not copy inherited templates"
+    );
 }
 
 #[cfg(feature = "system-tests")]
