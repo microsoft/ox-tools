@@ -2269,7 +2269,7 @@ fn ensure_cargo_git_environment(variables: impl IntoIterator<Item = (String, Utf
     Ok(())
 }
 
-fn is_git_storage_override(name: &str) -> bool {
+pub(super) fn is_git_storage_override(name: &str) -> bool {
     #[cfg(windows)]
     let normalized = name.to_ascii_uppercase();
     #[cfg(windows)]
@@ -8388,6 +8388,89 @@ pub(super) mod tests {
             assert_eq!(git_output(&work.root, &["config", "core.abbrev"]).stdout, b"17\n");
             assert_eq!(fs::read(source.join(".git/config")).unwrap(), source_config);
         }
+        work.teardown().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_nextest_replay_keeps_captured_writes_private() {
+        let directory = private_system_tempdir("git-nextest-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        let build = fs::read_to_string(source.join("build.rs"))
+            .unwrap()
+            .replace("fn main()", "fn version_inputs()");
+        fs::write(
+            source.join("build.rs"),
+            format!(
+                "{build}\nfn main() {{\nversion_inputs();\n\
+                 println!(\"cargo:rustc-env=KEEP=version-input\");\n\
+                 println!(\"cargo:rustc-env=GIT_INDEX_FILE={{}}\", {:?});\n\
+                 println!(\"cargo:rustc-env=GIT_CONFIG={{}}\", {:?});\n\
+                 }}\n",
+                source.join(".git/index").as_str(),
+                source.join(".git/config").as_str(),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            source.join("src/lib.rs"),
+            r#"#[test]
+fn scratch_git_write() {
+    assert_eq!(std::env::var("KEEP").unwrap(), "version-input");
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new("git").args(arguments).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    std::fs::write("observed-head", run(&["rev-parse", "HEAD"])).unwrap();
+    std::fs::write("scratch-only", "private test input\r\n").unwrap();
+    run(&["add", "scratch-only"]);
+    run(&["update-ref", "refs/heads/nextest-scratch", "HEAD"]);
+}
+"#,
+        )
+        .unwrap();
+        let source_state = git_source_state(&source);
+        let source_config = fs::read(source.join(".git/config")).unwrap();
+        let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
+        let metadata = work.capture_cargo_metadata().unwrap();
+        let listing: serde_json::Value = serde_json::from_str(&work.capture_nextest_list(None, true).unwrap()).unwrap();
+        assert!(
+            listing["rust-build-meta"]["build-script-info"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|script| script["envs"]["GIT_INDEX_FILE"].as_str() == Some(source.join(".git/index").as_str())),
+            "the real nextest capture includes the source-index override"
+        );
+        let entry = listing["rust-binaries"].as_object().unwrap().values().next().unwrap();
+        let binary = crate::testing::test_binary(entry["binary-path"].as_str().unwrap());
+        let harness = Harness::prepare(&work, std::slice::from_ref(&binary), None, true, &metadata).unwrap();
+        let output = harness.command(&work, &binary, &[], false, true).unwrap().output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            git_source_state(&source),
+            source_state,
+            "nextest test writes must not change the source index or refs"
+        );
+        assert_eq!(fs::read(source.join(".git/config")).unwrap(), source_config);
+        assert_eq!(fs::read_to_string(work.root.join("observed-head")).unwrap().trim(), head);
+        assert!(
+            String::from_utf8(git_output(&work.root, &["diff", "--cached", "--name-only"]).stdout)
+                .unwrap()
+                .lines()
+                .any(|name| name == "scratch-only"),
+            "nextest must perform the intended private index write"
+        );
+        assert_eq!(
+            String::from_utf8(git_output(&work.root, &["rev-parse", "refs/heads/nextest-scratch"]).stdout)
+                .unwrap()
+                .trim(),
+            head,
+        );
         work.teardown().unwrap();
     }
 

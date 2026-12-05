@@ -58,6 +58,10 @@ The boundary comprises:
   Git's effective false promisor flags, including overridden earlier values.
   A test-child write case restores source routing through captured environment
   data and proves that the shared launch boundary still isolates scratch writes.
+- An owned fixture requires native `cargo-nextest`, captures build-script Git
+  overrides in binaries-only metadata, then uses the production replay path. Its tests retain an unrelated
+  runtime input and successfully write the private index and refs without changing
+  source metadata. Supplied metadata cases cover cleanup and malformed inputs.
 - A forced Cargo `[env].GIT_INDEX_FILE` is refused before a build. Removing that
   override lets an owned build script read the selected version and successfully
   stage scratch bytes and update a scratch ref without changing source metadata.
@@ -76,6 +80,8 @@ The boundary comprises:
   and propagate non-absence read and identity failures. The owned preparation
   fixture also requires included-file errors to return without panicking;
   private-file copying reports a blocked destination parent without changing it.
+  An injected Cargo-home case distinguishes `HOME` from Windows `USERPROFILE`
+  and retains explicit `CARGO_HOME` precedence.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
   feature of the same name.
