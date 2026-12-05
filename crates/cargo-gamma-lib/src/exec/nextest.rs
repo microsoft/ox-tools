@@ -256,7 +256,6 @@ fn binary_ids(listing: &str) -> HashMap<Utf8PathBuf, String> {
 fn private_git_listing(listing: &str) -> Result<String> {
     let mut message: Value =
         serde_json::from_str(listing).map_err(|cause| error!("could not read nextest binaries metadata").caused_by(cause))?;
-    let mut changed = false;
     if let Some(scripts) = message.pointer_mut("/rust-build-meta/build-script-info") {
         let scripts = scripts
             .as_object_mut()
@@ -266,19 +265,11 @@ fn private_git_listing(listing: &str) -> Result<String> {
                 let environment = environment
                     .as_object_mut()
                     .ok_or_else(|| error!("nextest build-script environment must be an object"))?;
-                environment.retain(|name, _| {
-                    let keep = !super::workspace::is_git_storage_override(name);
-                    changed |= !keep;
-                    keep
-                });
+                environment.retain(|name, _| !super::workspace::is_git_storage_override(name));
             }
         }
     }
-    if changed {
-        serde_json::to_string(&message).map_err(|cause| error!("could not write private nextest binaries metadata").caused_by(cause))
-    } else {
-        Ok(listing.to_owned())
-    }
+    Ok(message.to_string())
 }
 
 /// Turns a binary id into the filterset atom that matches exactly that binary and nothing else.
@@ -462,7 +453,10 @@ mod tests {
             r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":{"KEEP":"input"}}}}}"#,
             r#"{"rust-build-meta":{"build-script-info":{"subject":{}}}}"#,
         ] {
-            assert_eq!(private_git_listing(listing).unwrap(), listing);
+            assert_eq!(
+                serde_json::from_str::<Value>(&private_git_listing(listing).unwrap()).unwrap(),
+                serde_json::from_str::<Value>(listing).unwrap()
+            );
         }
         for (listing, diagnostic) in [
             ("not json", "could not read nextest binaries metadata"),

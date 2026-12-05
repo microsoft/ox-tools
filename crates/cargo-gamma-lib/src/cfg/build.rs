@@ -445,11 +445,14 @@ impl Environment {
     /// name this cannot know in advance: `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` names its own triple,
     /// and the triple in force is not settled until the configuration has been read.
     fn read(mut get: impl FnMut(&str) -> Result<String, env::VarError>, names: impl IntoIterator<Item = String>) -> Self {
-        let home = get("CARGO_HOME").ok().map(Utf8PathBuf::from).or_else(|| {
-            get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .ok()
-                .map(|home| Utf8PathBuf::from(home).join(".cargo"))
-        });
+        #[cfg(windows)]
+        let home_key = "USERPROFILE";
+        #[cfg(not(windows))]
+        let home_key = "HOME";
+        let home = get("CARGO_HOME")
+            .ok()
+            .map(Utf8PathBuf::from)
+            .or_else(|| get(home_key).ok().map(|home| Utf8PathBuf::from(home).join(".cargo")));
 
         let target = get("CARGO_BUILD_TARGET").ok();
         let encoded_rustflags = get("CARGO_ENCODED_RUSTFLAGS").ok();

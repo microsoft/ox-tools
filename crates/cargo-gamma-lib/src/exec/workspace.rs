@@ -6797,6 +6797,33 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn git_metadata_nextest_preparation_returns_invalid_listing_errors_before_publication() {
+        for listing in [
+            "not json",
+            r#"{"rust-build-meta":{"build-script-info":[]}}"#,
+            r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":[]}}}}"#,
+        ] {
+            let directory = private_system_tempdir("nextest-invalid-listing-");
+            let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+            let target = root.join("target");
+            let mut work = Workspace::adopt(root, target.clone());
+            work.cargo_metadata = Some("selected metadata".into());
+            let failure = with_capture_script(
+                |_, label| {
+                    assert_eq!(label, "cargo nextest list");
+                    Ok(capture_success(listing))
+                },
+                || work.arm_nextest(&[], None, false),
+            )
+            .expect_err("malformed nextest metadata must return an error without publishing a runner");
+            assert!(failure.message().contains("nextest"), "{failure}");
+            assert!(work.runner().is_none());
+            assert!(!target.join("nextest-binaries.json").exists());
+            assert!(!target.join("nextest-metadata.json").exists());
+        }
+    }
+
+    #[test]
     fn nextest_preparation_propagates_each_scratch_write_failure_and_rejects_a_missing_binary_after_both_writes() {
         for failure_at in 0..3 {
             let directory = tempfile::tempdir_in(".").unwrap();

@@ -61,7 +61,8 @@ The boundary comprises:
 - An owned fixture requires native `cargo-nextest`, captures build-script Git
   overrides in binaries-only metadata, then uses the production replay path. Its tests retain an unrelated
   runtime input and successfully write the private index and refs without changing
-  source metadata. Supplied metadata cases cover cleanup and malformed inputs.
+  source metadata. Supplied metadata cases cover cleanup and malformed inputs;
+  malformed listings return preparation errors before publishing metadata or a runner.
 - A forced Cargo `[env].GIT_INDEX_FILE` is refused before a build. Removing that
   override lets an owned build script read the selected version and successfully
   stage scratch bytes and update a scratch ref without changing source metadata.
