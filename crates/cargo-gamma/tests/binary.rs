@@ -197,25 +197,7 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
             (".gitignore", "/target/\n/cache-*/\n/artifacts-*/\n/gamma-hints.yaml\n"),
         ],
     );
-    for arguments in [
-        vec!["init", "--quiet"],
-        vec!["add", "."],
-        vec![
-            "-c",
-            "user.name=Copilot fixture",
-            "-c",
-            "user.email=223556219+Copilot@users.noreply.github.com",
-            "commit",
-            "--quiet",
-            "-m",
-            "test: seed stale hint fixture",
-            "-m",
-            "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
-        ],
-    ] {
-        let output = Command::new("git").current_dir(root).args(arguments).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    }
+    commit_stale_hint_fixture(root);
 
     let command = |case: &str, operation: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-gamma"));
@@ -296,4 +278,27 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
     fs::remove_file(hints_path).unwrap();
     fs::write(root.join("tests/checks.rs"), retained).unwrap();
     campaign("unhinted", None, &["b_retained"]);
+}
+
+#[cfg(feature = "system-tests")]
+fn commit_stale_hint_fixture(root: &std::path::Path) {
+    for arguments in [
+        vec!["init", "--quiet"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Copilot fixture",
+            "-c",
+            "user.email=223556219+Copilot@users.noreply.github.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "test: seed stale hint fixture",
+            "-m",
+            "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+        ],
+    ] {
+        let output = Command::new("git").current_dir(root).args(arguments).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
 }

@@ -606,7 +606,7 @@ fn stale_hint_probes_leave_no_pass_or_kill_evidence_but_runner_failures_still_ab
                         Only::One("deleted") if runner_failure => Verdict::Unmetered("runner could not start".into()),
                         Only::One("deleted") => Verdict::Unjudged("the named hint matched no tests".into()),
                         Only::All => Verdict::Failed(Some("retained".into())),
-                        other => panic!("unexpected stale hint selection: {other:?}"),
+                        Only::One(other) => panic!("unexpected stale hint selection: {other:?}"),
                     };
                     BinaryRun {
                         verdict,

@@ -3080,7 +3080,10 @@ mod final_survivor_tests {
                 } else if code == nextest::TEST_RUN_FAILED {
                     assert_eq!(verdict, Verdict::Failed(None));
                 } else if code == nextest::NO_TESTS_RUN && matches!(only, Only::One(_)) {
-                    assert!(matches!(verdict, Verdict::Unjudged(_)), "{verdict:?}");
+                    assert_eq!(
+                        verdict,
+                        Verdict::Unjudged("the hinted test matched no tests under `cargo nextest`".into())
+                    );
                 } else {
                     assert!(matches!(verdict, Verdict::Unmetered(_)), "{verdict:?}");
                 }
