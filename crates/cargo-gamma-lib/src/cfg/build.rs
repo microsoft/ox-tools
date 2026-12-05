@@ -446,8 +446,7 @@ impl Environment {
     /// and the triple in force is not settled until the configuration has been read.
     fn read(mut get: impl FnMut(&str) -> Result<String, env::VarError>, names: impl IntoIterator<Item = String>) -> Self {
         let home = get("CARGO_HOME").ok().map(Utf8PathBuf::from).or_else(|| {
-            get("HOME")
-                .or_else(|_absent| get("USERPROFILE"))
+            get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .ok()
                 .map(|home| Utf8PathBuf::from(home).join(".cargo"))
         });
@@ -1340,6 +1339,44 @@ mod tests {
     }
 
     #[test]
+    fn git_metadata_cargo_environment_uses_platform_home_and_explicit_override() {
+        let (files, root) = tree(&[
+            ("home/.cargo/config.toml", "[env]\nGIT_CONFIG = 'home-config'\n"),
+            ("profile/.cargo/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+            ("explicit/config.toml", "[env]\nKEEP = 'explicit-home'\n"),
+        ]);
+        for explicit in [false, true] {
+            let environment = Environment::read(
+                |name| {
+                    match name {
+                        "CARGO_HOME" if explicit => Some(root.join("explicit")),
+                        "HOME" => Some(root.join("home")),
+                        "USERPROFILE" => Some(root.join("profile")),
+                        _ => None,
+                    }
+                    .map(|path| path.into_string())
+                    .ok_or(env::VarError::NotPresent)
+                },
+                [],
+            );
+            let variables = cargo_config_environment_in(
+                CargoConfig::load(&root.join("workspace"), &environment, &files.reader()),
+                &files.reader(),
+                &|_| panic!("configuration without includes needs no path identity"),
+            )
+            .unwrap();
+            let (name, path) = if explicit {
+                ("KEEP", "explicit/config.toml")
+            } else if cfg!(windows) {
+                ("GIT_INDEX_FILE", "profile/.cargo/config.toml")
+            } else {
+                ("GIT_CONFIG", "home/.cargo/config.toml")
+            };
+            assert_eq!(variables, [(name.to_owned(), root.join(path))]);
+        }
+    }
+
+    #[test]
     fn git_metadata_cargo_environment_checks_included_inputs_and_stops_cycles() {
         let (_, root) = tree(&[]);
         let origin = root.join("config.toml");
@@ -1481,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_names_and_home_fallbacks_are_read_exactly() {
+    fn git_metadata_environment_names_and_home_fallbacks_are_read_exactly() {
         let values = std::collections::HashMap::from([
             ("HOME", "home"),
             ("USERPROFILE", "profile"),
@@ -1503,14 +1540,17 @@ mod tests {
             asked,
             [
                 "CARGO_HOME",
-                "HOME",
+                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
                 "CARGO_BUILD_TARGET",
                 "CARGO_ENCODED_RUSTFLAGS",
                 "RUSTFLAGS",
                 "CARGO_BUILD_RUSTFLAGS",
             ]
         );
-        assert_eq!(environment.cargo_home.as_deref(), Some(Utf8Path::new("home/.cargo")));
+        assert_eq!(
+            environment.cargo_home.as_deref(),
+            Some(Utf8Path::new(if cfg!(windows) { "profile/.cargo" } else { "home/.cargo" }))
+        );
         assert_eq!(environment.target.as_deref(), Some("target"));
         assert_eq!(environment.encoded_rustflags.as_deref(), Some("encoded"));
         assert_eq!(environment.rustflags.as_deref(), Some("plain"));
@@ -1524,7 +1564,10 @@ mod tests {
             },
             [],
         );
-        assert_eq!(profile.cargo_home.as_deref(), Some(Utf8Path::new("profile/.cargo")));
+        assert_eq!(
+            profile.cargo_home.as_deref(),
+            cfg!(windows).then_some(Utf8Path::new("profile/.cargo"))
+        );
     }
 
     fn resolve(files: &Files, root: &Utf8Path, profile: Option<&str>, extra: &[&str]) -> Build {
