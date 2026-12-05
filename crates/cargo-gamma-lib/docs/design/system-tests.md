@@ -46,6 +46,9 @@ The boundary comprises:
   leave the source index and refs unchanged. Default, external explicit and
   in-repository explicit caches retain usable metadata after settled teardown and repeat the write
   isolation check after synchronizing with refreshed source inputs.
+- A supplied reference-backend case rejects reftable before metadata publication.
+  An owned native checkout migrated to reftable must return actionable refusal
+  while its source index, refs and logical HEAD remain unchanged.
 - A focused native preparation regression also builds with empty and missing
   configured attributes files, preserving Git's attribute observations and
   source metadata after successful scratch writes.

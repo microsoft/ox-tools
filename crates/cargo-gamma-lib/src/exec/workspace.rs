@@ -2487,6 +2487,13 @@ fn preserve_git_version_configuration(
             .next()
             .ok_or_else(|| error!("Git returned an incomplete configuration record for `{source}`"))?;
         let (key, value) = record.split_once('\n').unwrap_or((record, "true"));
+        if key == "extensions.refstorage" && value == "reftable" {
+            return Err(error!(
+                "Git repository `{source}` uses reftable references, whose HEAD file cannot preserve the selected scratch revision. \
+                 Use a checkout with Git's files reference format, retaining the required local commits and index state, before running cargo-gamma."
+            )
+            .usage());
+        }
         let requires_promisor = if key == "extensions.partialclone" {
             true
         } else if key.starts_with("remote.") && key.ends_with(".promisor") && checked_promisors.insert(key) {
@@ -5347,6 +5354,29 @@ pub(super) mod tests {
             .into(),
             split_indexes: vec![git_directory.join("sharedindex.fixture")],
             ..ScriptedGitMetadataOperations::default()
+        }
+    }
+
+    #[test]
+    fn git_metadata_policy_refuses_reftable_before_publication() {
+        let source = absolute(Utf8Path::new("source"));
+        let scratch = Utf8Path::new("scratch");
+        let workspace = scratch.join("workspace");
+        for format in ["files", "reftable"] {
+            let mut operations = scripted_git_metadata_operations(&source, &source.join(".git"));
+            operations.configuration = format!("local\0extensions.refstorage\n{format}\0").into_bytes();
+            let result = prepare_git_metadata_with(&source, scratch, &workspace, &mut operations);
+            if format == "files" {
+                result.unwrap();
+                assert!(operations.published_pointer.is_some());
+            } else {
+                let failure = result.expect_err("a backend-specific dummy HEAD must not become a usable scratch revision");
+                assert!(failure.message().contains("reftable"), "{failure}");
+                assert!(failure.message().contains("files reference format"), "{failure}");
+                assert!(operations.published_repository.is_none());
+                assert!(operations.published_pointer.is_none());
+                assert!(operations.copied_files.is_empty());
+            }
         }
     }
 
@@ -8301,6 +8331,31 @@ pub(super) mod tests {
             ],
         );
         assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(&cache), &selected_head);
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_reftable_checkout_is_refused_without_changing_source() {
+        let directory = private_system_tempdir("git-reftable-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        git_output(&source, &["refs", "migrate", "--ref-format=reftable"]);
+        assert_eq!(git_output(&source, &["rev-parse", "--show-ref-format"]).stdout, b"reftable\n");
+        let source_state = git_source_state(&source);
+        let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
+            .expect_err("reftable must be refused before its dummy HEAD can break version-aware builds");
+        assert!(failure.message().contains("reftable"), "{failure}");
+        assert!(failure.message().contains("files reference format"), "{failure}");
+        assert_eq!(git_source_state(&source), source_state);
+        assert_eq!(
+            String::from_utf8(git_output(&source, &["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+            head,
+            "the source retains its usable logical revision"
+        );
     }
 
     #[test]

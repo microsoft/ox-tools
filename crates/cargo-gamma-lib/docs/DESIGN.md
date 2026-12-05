@@ -165,6 +165,9 @@ The mirror is rebuilt under the workspace lock on every preparation, including
 cache reuse, and retained with settled or leaked workspaces for testing resume.
 A workspace below its Git worktree root, a symbolic-link Git marker, or a repository
 requiring object alternates or partial-clone storage is refused before a build.
+Reftable references are also refused before publishing private metadata: their
+backend-specific `HEAD` file does not contain the selected revision. Use a checkout
+with Git's files reference format, retaining required local commits and index state.
 Cargo and test children also discard ambient or reconstructed Git storage-routing
 and configuration overrides, including `GIT_CONFIG`, so their Git commands follow
 the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]`

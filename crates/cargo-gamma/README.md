@@ -425,6 +425,8 @@ Git metadata is private in every cache mode: build scripts retain version inputs
 index/ref writes cannot change source metadata. The Cargo workspace must be the Git worktree
 root; run there rather than from a nested workspace. Git metadata must use a regular `.git`
 directory or Git-created worktree pointer, without object alternates or partial-clone storage.
+Reftable references are refused; use Git's files reference format while retaining required
+local commits and index state.
 Use a self-contained checkout carrying the required local state if these layouts are refused.
 Relocation can still be refused for non-Git VCS metadata. To move only compiler artifacts
 without changing that visibility, leave `--cache-dir` unset and use Cargo’s `CARGO_TARGET_DIR`
