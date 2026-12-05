@@ -205,6 +205,9 @@ pub(super) enum Verdict {
     /// ordinary consequence of the workload rather than a standing fact about the run: the mutants
     /// already judged are still judged, and the ones after it are still judgeable.
     ///
+    /// An empty named nextest probe also reaches this result: a stale or filtered-out test hint
+    /// says nothing about the mutant, and the ordinary remaining sweep still needs to run.
+    ///
     /// Separate from [`Self::Unmetered`] because the response differs. An unmetered run says nothing
     /// further can be trusted and stops; this says one mutant went unjudged, records why against
     /// that mutant, and lets the sweep continue. Conflating them lets one transient `EMFILE` discard
@@ -704,10 +707,11 @@ fn launcher(work: &Workspace, binary: &TestBinary, only: Only<'_>, fail_fast: bo
 /// output. Nextest distinguishes far more, and the distinction matters: a code saying the tests ran
 /// and one failed convicts the mutant, whereas a code saying nextest matched no tests or could not
 /// start is a fact about this run. Crediting the suite with a kill it never made would inflate the
-/// score, so anything nextest does not describe as a test failure stops the run instead.
+/// score. An empty named probe is inconclusive; other runner failures stop the run instead.
 fn settle(
     under_nextest: bool,
     active: Option<u32>,
+    only: Only<'_>,
     code: Option<i32>,
     text: &[u8],
     authoritative: &[u8],
@@ -732,8 +736,13 @@ fn settle(
     match code {
         Some(nextest::TEST_RUN_FAILED) => (Verdict::Failed(nextest::first_failure(&authoritative).map(str::to_owned)), usage),
 
-        // Nothing ran, so nothing decided anything. This is the filterset and the built tree
-        // disagreeing about what exists, which is a fault in the run rather than in the mutant.
+        // A stale or excluded named hint is only a failed guess, not a fault in the whole run.
+        Some(nextest::NO_TESTS_RUN) if matches!(only, Only::One(_)) => (
+            Verdict::Unjudged("the hinted test matched no tests under `cargo nextest`".to_owned()),
+            usage,
+        ),
+
+        // An unexpected empty whole-binary selection still means the run and built tree disagree.
         Some(nextest::NO_TESTS_RUN) => (
             Verdict::Unmetered("`cargo nextest` matched no tests for a binary this run built".to_owned()),
             usage,
@@ -749,11 +758,12 @@ fn settle(
 fn settle_collected(
     under_nextest: bool,
     active: Option<u32>,
+    only: Only<'_>,
     code: Option<i32>,
     collected: &Collected,
     usage: MemoryUsage,
 ) -> (Verdict, MemoryUsage) {
-    settle(under_nextest, active, code, &collected.text, &collected.authoritative, usage)
+    settle(under_nextest, active, only, code, &collected.text, &collected.authoritative, usage)
 }
 
 /// Describes a nextest infrastructure failure without discarding its diagnostic output.
@@ -925,7 +935,7 @@ fn run_with_observation(
     reach: Option<&Utf8Path>,
     mut observe_exit: impl FnMut(&mut ProcessTree) -> io::Result<Option<ExitStatus>>,
 ) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
-    let (active, timeout, stall, request) = (attempt.active, attempt.timeout, attempt.stall, attempt.request);
+    let (timeout, stall, request) = (attempt.timeout, attempt.stall, attempt.request);
 
     let mut command = match configured_launcher(work, binary, attempt) {
         Ok(command) => command,
@@ -979,7 +989,7 @@ fn run_with_observation(
             false,
         ),
     };
-    supervise(&mut supervision, binary, active, under_nextest, request, progress, retain_failure)
+    supervise(&mut supervision, binary, attempt, under_nextest, progress, retain_failure)
 }
 
 fn reader_failure(
@@ -1121,12 +1131,12 @@ impl<T: ContainedProcess, F: FnMut(&mut T) -> io::Result<Option<ExitStatus>>> Su
 fn supervise(
     supervision: &mut impl Supervision,
     binary: &TestBinary,
-    active: Option<u32>,
+    attempt: Attempt<'_>,
     under_nextest: bool,
-    request: MemoryRequest,
     progress: &Mutex<Progress>,
     retain_failure: bool,
 ) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
+    let (active, only, request) = (attempt.active, attempt.only, attempt.request);
     macro_rules! cut_short {
         ($verdict_settled:expr) => {
             match supervision.cut_short($verdict_settled) {
@@ -1170,7 +1180,7 @@ fn supervise(
                 // report is the more useful of the two: a named test is somewhere a reader can go,
                 // and a memory verdict that pre-empted it would leave them with a number and no
                 // idea which of the suite's tests to open.
-                let (verdict, usage) = settle_collected(under_nextest, active, code, &collected, usage);
+                let (verdict, usage) = settle_collected(under_nextest, active, only, code, &collected, usage);
 
                 return (prefer_named(verdict, usage.peak, ceiling), usage, evidence);
             }
@@ -3030,11 +3040,56 @@ mod final_survivor_tests {
         let binary = crate::testing::test_binary("never-launched-successful-harness");
         let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(0))), (false, false));
         supervision.pending = true;
-        let (verdict, _usage, evidence) = supervise(&mut supervision, &binary, None, false, MemoryRequest::default(), &progress, true);
+        let (verdict, _usage, evidence) = supervise(&mut supervision, &binary, baseline_attempt(), false, &progress, true);
         assert_eq!(verdict, Verdict::Passed);
         assert!(evidence.is_none());
         assert_eq!(supervision.waits.get(), 1);
         assert_eq!(supervision.stopped, None);
+    }
+
+    #[test]
+    fn stale_hint_selection_survives_supervision_without_swallowing_runner_or_startup_failures() {
+        let binary = crate::testing::test_binary("never-launched-stale-hint");
+        for only in [Only::All, Only::One("deleted")] {
+            for (code, startup_failure) in [
+                (nextest::NO_TESTS_RUN, false),
+                (nextest::NO_TESTS_RUN, true),
+                (nextest::TEST_RUN_FAILED, false),
+                (101, false),
+            ] {
+                let progress = Mutex::new(Progress::new(Watch::Off));
+                let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(code))), (false, false));
+                supervision.usage.peak = Some(19);
+                if startup_failure {
+                    supervision.output.borrow_mut().as_mut().unwrap().text = gamma_rt::ENVIRONMENT_ERROR_MARKER.to_vec();
+                }
+                let (verdict, usage, evidence) = supervise(
+                    &mut supervision,
+                    &binary,
+                    Attempt {
+                        active: Some(37),
+                        only,
+                        ..baseline_attempt()
+                    },
+                    true,
+                    &progress,
+                    false,
+                );
+                if startup_failure {
+                    assert!(matches!(verdict, Verdict::Unmetered(reason) if reason.contains("startup environment")));
+                } else if code == nextest::TEST_RUN_FAILED {
+                    assert_eq!(verdict, Verdict::Failed(None));
+                } else if code == nextest::NO_TESTS_RUN && matches!(only, Only::One(_)) {
+                    assert!(matches!(verdict, Verdict::Unjudged(_)), "{verdict:?}");
+                } else {
+                    assert!(matches!(verdict, Verdict::Unmetered(_)), "{verdict:?}");
+                }
+                assert_eq!(usage.peak, Some(19));
+                assert!(evidence.is_none());
+                assert!(supervision.collected.get());
+                assert_eq!(supervision.stopped, None);
+            }
+        }
     }
 
     #[test]
@@ -3047,9 +3102,11 @@ mod final_survivor_tests {
                 let (verdict, usage, evidence) = supervise(
                     &mut supervision,
                     &binary,
-                    active,
+                    Attempt {
+                        active,
+                        ..baseline_attempt()
+                    },
                     under_nextest,
-                    MemoryRequest::default(),
                     &progress,
                     false,
                 );
@@ -3099,7 +3156,18 @@ mod final_survivor_tests {
             limit: Some(5),
             ..MemoryRequest::default()
         };
-        let (verdict, usage, _evidence) = supervise(&mut supervision, &binary, Some(37), true, request, &progress, false);
+        let (verdict, usage, _evidence) = supervise(
+            &mut supervision,
+            &binary,
+            Attempt {
+                active: Some(37),
+                request,
+                ..baseline_attempt()
+            },
+            true,
+            &progress,
+            false,
+        );
         assert_eq!(verdict, Verdict::MemoryLimit { peak: Some(7), limit: 5 });
         assert_eq!(usage, supervision.usage);
     }
@@ -3110,7 +3178,7 @@ mod final_survivor_tests {
             let binary = crate::testing::test_binary("startup-evidence");
             let progress = recorded_failures(true);
             let mut supervision = ScriptedSupervision::new(Ok(completed.then(|| exit_status(7))), (false, false));
-            let (verdict, _usage, evidence) = supervise(&mut supervision, &binary, None, false, MemoryRequest::default(), &progress, true);
+            let (verdict, _usage, evidence) = supervise(&mut supervision, &binary, baseline_attempt(), false, &progress, true);
             let Verdict::Unmetered(reason) = verdict else {
                 panic!("startup evidence must take precedence over a native exit or a pending process: {verdict:?}");
             };
@@ -3136,9 +3204,8 @@ mod final_survivor_tests {
             let (verdict, _usage, evidence) = supervise(
                 &mut supervision,
                 &binary,
-                None,
+                baseline_attempt(),
                 false,
-                MemoryRequest::default(),
                 &recorded_failures(false),
                 true,
             );
@@ -3168,9 +3235,8 @@ mod final_survivor_tests {
             let (verdict, _usage, evidence) = supervise(
                 &mut supervision,
                 &binary,
-                None,
+                baseline_attempt(),
                 false,
-                MemoryRequest::default(),
                 &recorded_failures(false),
                 true,
             );
@@ -3438,15 +3504,7 @@ mod final_survivor_tests {
             });
             let notes = crate::notes::Run::new();
             let _scope = crate::notes::enter(Some(&notes));
-            let (verdict, usage, failure) = supervise(
-                &mut supervision,
-                &binary,
-                None,
-                false,
-                MemoryRequest::default(),
-                &progress,
-                retain_failure,
-            );
+            let (verdict, usage, failure) = supervise(&mut supervision, &binary, baseline_attempt(), false, &progress, retain_failure);
             assert_eq!(verdict, Verdict::Failed(None));
             assert_eq!(usage, MemoryUsage::default());
             assert_eq!(
@@ -3627,6 +3685,7 @@ mod final_survivor_tests {
             let (actual, retained) = settle_collected(
                 nextest,
                 active,
+                Only::All,
                 Some(nextest::TEST_LIST_CREATION_FAILED),
                 &collected,
                 MemoryUsage {
@@ -3641,6 +3700,7 @@ mod final_survivor_tests {
         let (actual, _) = settle_collected(
             true,
             None,
+            Only::All,
             Some(nextest::TEST_LIST_CREATION_FAILED),
             &collected,
             MemoryUsage::default(),
@@ -4220,7 +4280,7 @@ mod tests {
     #[test]
     fn nextest_failures_keep_their_classification_and_diagnostic() {
         let usage = MemoryUsage::default();
-        let (verdict, _) = settle(true, Some(7), Some(nextest::NO_TESTS_RUN), b"ignored", b"", usage);
+        let (verdict, _) = settle(true, Some(7), Only::All, Some(nextest::NO_TESTS_RUN), b"ignored", b"", usage);
         assert!(matches!(verdict, Verdict::Unmetered(reason) if reason == "`cargo nextest` matched no tests for a binary this run built"));
 
         let reason = nextest_runner_failure(Some(17), "  useful detail  ");
@@ -4763,6 +4823,7 @@ mod tests {
         let (verdict, _usage) = settle(
             false,
             Some(7),
+            Only::All,
             Some(101),
             &collected.text,
             &collected.authoritative,
@@ -6177,6 +6238,7 @@ mod tests {
         let (verdict, _usage) = settle(
             true,
             Some(7),
+            Only::All,
             Some(nextest::TEST_RUN_FAILED),
             output,
             output,
@@ -6192,6 +6254,7 @@ mod tests {
         let (suspect, _usage) = settle(
             true,
             Some(7),
+            Only::All,
             Some(nextest::TEST_LIST_CREATION_FAILED),
             output,
             output,
@@ -6200,6 +6263,7 @@ mod tests {
         let (baseline, _usage) = settle(
             true,
             None,
+            Only::All,
             Some(nextest::TEST_LIST_CREATION_FAILED),
             output,
             output,
@@ -6216,11 +6280,19 @@ mod tests {
         );
     }
 
-    /// Nextest matching no tests means the filterset and the built tree disagree about what exists.
+    /// Nextest matching no tests in a whole binary means the run and built tree disagree.
     /// Scoring that as a kill would credit the suite with one it never made, so the run stops.
     #[test]
     fn nextest_matching_no_tests_abandons_the_run_rather_than_scoring_it() {
-        let (verdict, _usage) = settle(true, Some(7), Some(nextest::NO_TESTS_RUN), b"", b"", MemoryUsage::default());
+        let (verdict, _usage) = settle(
+            true,
+            Some(7),
+            Only::All,
+            Some(nextest::NO_TESTS_RUN),
+            b"",
+            b"",
+            MemoryUsage::default(),
+        );
 
         assert!(matches!(verdict, Verdict::Unmetered(_)), "{verdict:?}");
     }
@@ -6230,7 +6302,7 @@ mod tests {
     #[test]
     fn a_code_nextest_uses_for_its_own_failures_is_not_a_verdict() {
         for code in [Some(94), Some(101), None] {
-            let (verdict, _usage) = settle(true, Some(7), code, b"", b"", MemoryUsage::default());
+            let (verdict, _usage) = settle(true, Some(7), Only::All, code, b"", b"", MemoryUsage::default());
 
             assert!(matches!(verdict, Verdict::Unmetered(_)), "{code:?} gave {verdict:?}");
         }
@@ -6243,7 +6315,7 @@ mod tests {
         let output = b"test module::case ... FAILED\n";
 
         for code in [Some(nextest::NO_TESTS_RUN), Some(101), None] {
-            let (verdict, _usage) = settle(false, Some(7), code, output, output, MemoryUsage::default());
+            let (verdict, _usage) = settle(false, Some(7), Only::All, code, output, output, MemoryUsage::default());
 
             assert_eq!(verdict, Verdict::Failed(Some("module::case".to_owned())), "{code:?}");
         }
@@ -6258,6 +6330,7 @@ mod tests {
             let (verdict, _usage) = settle(
                 under_nextest,
                 Some(7),
+                Only::All,
                 Some(nextest::TEST_RUN_FAILED),
                 &output,
                 &output,
@@ -6280,6 +6353,7 @@ mod tests {
             let (verdict, _usage) = settle(
                 under_nextest,
                 Some(7),
+                Only::All,
                 Some(nextest::TEST_RUN_FAILED),
                 &output,
                 &output,
@@ -6326,6 +6400,7 @@ mod tests {
         let (verdict, _usage) = settle(
             true,
             Some(7),
+            Only::All,
             Some(nextest::TEST_RUN_FAILED),
             &output,
             &output,

@@ -263,7 +263,9 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
         let mutant = mutants[0];
         assert_eq!(mutant.status, "Killed", "{case}: the empty probe must not fabricate a survivor");
         assert!(
-            killers.iter().any(|test| mutant.status_reason.as_deref() == Some(format!("failed `{test}`").as_str())),
+            killers
+                .iter()
+                .any(|test| mutant.status_reason.as_deref() == Some(format!("failed `{test}`").as_str())),
             "{case}: a currently present test must decide the mutant: {:?}",
             mutant.status_reason
         );
