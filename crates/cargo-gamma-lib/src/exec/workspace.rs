@@ -8581,6 +8581,7 @@ fn scratch_git_write() {
                 .env("HOME", directory.path())
                 .env("USERPROFILE", directory.path())
                 .env("XDG_CONFIG_HOME", directory.path())
+                .env("CARGO_HOME", "cargo-home")
                 .output()
                 .unwrap();
             assert!(
@@ -8626,6 +8627,24 @@ fn scratch_git_write() {
             cache_dir: Some(home.join("c")),
             ..Config::default()
         };
+        let cargo_home = source.join("cargo-home");
+        fs::create_dir(&cargo_home).unwrap();
+        let cargo_configuration = cargo_home.join("config.toml");
+        fs::write(
+            &cargo_configuration,
+            format!(
+                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+                source.join(".git/index")
+            ),
+        )
+        .unwrap();
+        let source_state = git_source_state(&source);
+        let failure = Workspace::prepare(&source, &target, &config, &mut crate::testing::Recorder::default())
+            .expect_err("relative Cargo home must not restore source-index routing from the scratch directory");
+        assert!(failure.message().contains("cargo-home"), "{failure}");
+        assert!(failure.message().contains("[env].GIT_INDEX_FILE"), "{failure}");
+        assert_eq!(git_source_state(&source), source_state);
+        fs::write(&cargo_configuration, "[env]\nKEEP = 'version-input'\n").unwrap();
         for populated in [false, true] {
             if populated {
                 fs::remove_file(source.join(".git/info/attributes")).unwrap();

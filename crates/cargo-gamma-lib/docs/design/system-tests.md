@@ -54,6 +54,9 @@ The boundary comprises:
   dirtiness observations, and a real build and scratch writes succeed without
   changing source metadata or the parent process's configuration. The condition
   uses Git's resolved directory so Windows short-path aliases select it correctly.
+  Its relative Cargo home contains a forced source-index override that must be
+  refused before building; removing it restores successful version-aware builds
+  and private scratch writes even though the caller and child directories differ.
 - Native preparation cases preserve optional configured exclusions and accept
   Git's effective false promisor flags, including overridden earlier values.
   A test-child write case restores source routing through captured environment
@@ -82,7 +85,8 @@ The boundary comprises:
   fixture also requires included-file errors to return without panicking;
   private-file copying reports a blocked destination parent without changing it.
   An injected Cargo-home case distinguishes `HOME` from Windows `USERPROFILE`
-  and retains explicit `CARGO_HOME` precedence.
+  and retains explicit `CARGO_HOME` precedence. A supplied relative-home case
+  requires scanning the configuration selected from the Cargo child's directory.
 - The ancestor-target lint-cap acceptance case in `cargo-gamma/tests/binary.rs`
   requires that crate's `system-tests` feature, which forwards to the library's
   feature of the same name.

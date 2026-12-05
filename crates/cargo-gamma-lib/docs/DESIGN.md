@@ -168,7 +168,9 @@ requiring object alternates or partial-clone storage is refused before a build.
 Cargo and test children also discard ambient or reconstructed Git storage-routing
 and configuration overrides, including `GIT_CONFIG`, so their Git commands follow
 the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]`
-tables, including included files, ancestor and platform-correct Cargo-home configuration: Cargo would otherwise
+tables, including included files, ancestor and platform-correct Cargo-home configuration.
+Relative Cargo-home paths are resolved from the Cargo child's scratch directory,
+not the caller's directory: Cargo would otherwise
 restore them after launch-environment cleanup. Remove the named entry before
 running again. Nextest binaries metadata also removes captured build-script Git
 routing before nextest can restore it in test children; unrelated runtime inputs

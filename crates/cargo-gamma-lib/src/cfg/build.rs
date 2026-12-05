@@ -510,8 +510,8 @@ impl CargoConfig {
             at = directory.parent();
         }
 
-        if let Some(home) = environment.cargo_home.as_ref()
-            && !cargo_home_was_walked(dir, home)
+        if let Some(home) = environment.cargo_home.as_ref().map(|home| dir.join(home))
+            && !cargo_home_was_walked(dir, &home)
         {
             for name in ["config", "config.toml"] {
                 let path = home.join(name);
@@ -1377,6 +1377,35 @@ mod tests {
             };
             assert_eq!(variables, [(name.to_owned(), root.join(path))]);
         }
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_resolves_relative_home_from_child_directory() {
+        let (files, root) = tree(&[
+            ("cargo-home/config.toml", "[env]\nKEEP = 'caller-config'\n"),
+            ("child/cargo-home/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+        ]);
+        let environment = Environment::read(
+            |name| {
+                if name == "CARGO_HOME" {
+                    Ok("cargo-home".to_owned())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            },
+            [],
+        );
+        let variables = cargo_config_environment_in(
+            CargoConfig::load(&root.join("child"), &environment, &files.reader()),
+            &files.reader(),
+            &|_| panic!("configuration without includes needs no path identity"),
+        )
+        .unwrap();
+        assert_eq!(
+            variables,
+            [("GIT_INDEX_FILE".into(), root.join("child/cargo-home/config.toml"))],
+            "the scan must see the home Cargo loads from its child directory, not the caller"
+        );
     }
 
     #[test]
