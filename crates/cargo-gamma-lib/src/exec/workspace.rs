@@ -8616,6 +8616,8 @@ fn scratch_git_write() {
             ),
         )
         .unwrap();
+        // Reading version inputs may refresh Git's index, so do it before the preservation baseline.
+        let expected = git_version_inputs(&source);
         let source_state = git_source_state(&source);
         let failure = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
             .expect_err("empty Cargo home must use the platform home and refuse source-index routing");
@@ -8624,7 +8626,6 @@ fn scratch_git_write() {
         assert_eq!(git_source_state(&source), source_state);
 
         fs::write(&configuration, "[env]\nKEEP = 'version-input'\n").unwrap();
-        let expected = git_version_inputs(&source);
         let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default())
             .expect("removing source routing from the default Cargo home restores version-aware builds");
         assert_git_version_build(&work, &expected);
