@@ -124,6 +124,11 @@ the compiler and run all features. They therefore retain the real acceptance
 cases after this target split. No ordinary production/default feature gains
 test helpers or a compiler dependency.
 
+This repository's `.anvil/setup.just` also installs and validates its existing
+pinned `cargo-nextest` for MSRV tests, which enable `system-tests`. This is a
+repository-specific owned-file customization, not a shared catalog change;
+future Anvil setup proposals must retain that fixture prerequisite.
+
 ## Immutable inputs and owned outputs
 
 Canonical sample inputs are checked-in Rust source literals, manifests,

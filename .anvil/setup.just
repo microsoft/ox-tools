@@ -656,9 +656,10 @@ anvil-miri-tree-borrows-setup installer="install": anvil-component-nightly-miri-
 anvil-miri-tree-borrows-validate-prereqs: anvil-component-nightly-miri-validate-prereqs anvil-component-nightly-rust-src-validate-prereqs anvil-tool-cargo-each-validate-prereqs
 
 # Install the declared public MSRV.
+# Repository-specific: cargo-gamma's system-tests also exercise native nextest replay.
 [group("anvil-setup")]
 [private]
-anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
+anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-nextest-install installer)
     {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
 
 [private]
@@ -668,7 +669,7 @@ _anvil-msrv-test-setup:
 # Validate the MSRV prerequisite without rustup auto-install behavior.
 [group("anvil-setup")]
 [private]
-anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs
+anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
     {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-validate-prereqs
 
 [private]

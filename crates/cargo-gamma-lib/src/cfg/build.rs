@@ -1354,7 +1354,7 @@ mod tests {
                         "USERPROFILE" => Some(root.join("profile")),
                         _ => None,
                     }
-                    .map(|path| path.into_string())
+                    .map(Utf8PathBuf::into_string)
                     .ok_or(env::VarError::NotPresent)
                 },
                 [],
