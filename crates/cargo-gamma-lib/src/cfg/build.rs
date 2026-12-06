@@ -42,11 +42,32 @@ pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
 
 /// Cargo child-environment names and their declaring files, including included configuration.
 pub(crate) fn cargo_config_environment(root: &Utf8Path) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
-    cargo_config_environment_in(
-        CargoConfig::load(root, &Environment::ambient(), &read_file),
-        &read_file,
-        &crate::paths::physical,
+    cargo_config_environment_for(root, &Command::new("cargo"))
+}
+
+pub(crate) fn cargo_config_environment_for(root: &Utf8Path, command: &Command) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    let environment = Environment::read(
+        |name| match command.get_envs().find(|(key, _)| *key == name) {
+            Some((_, Some(value))) => value
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| env::VarError::NotUnicode(value.to_owned())),
+            Some((_, None)) => Err(env::VarError::NotPresent),
+            None => env::var(name),
+        },
+        [],
     )
+    .with_home(env::home_dir)?;
+    cargo_config_environment_at(root, &environment, &read_file, &crate::paths::physical)
+}
+
+fn cargo_config_environment_at(
+    root: &Utf8Path,
+    environment: &Environment,
+    read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+    identity: &impl Fn(&Utf8Path) -> crate::Result<Utf8PathBuf>,
+) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    cargo_config_environment_in(CargoConfig::load(&identity(root)?, environment, read), read, identity)
 }
 
 fn cargo_config_environment_in(
@@ -422,6 +443,17 @@ pub fn with_empty_environment<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 impl Environment {
+    fn with_home(mut self, home: impl FnOnce() -> Option<std::path::PathBuf>) -> crate::Result<Self> {
+        if self.cargo_home.is_none() {
+            self.cargo_home = Some(
+                Utf8PathBuf::from_path_buf(home().ok_or_else(|| crate::error::error!("could not resolve Cargo's user home"))?)
+                    .map_err(|path| crate::error::error!("Cargo's user home `{}` is not UTF-8", path.display()))?
+                    .join(".cargo"),
+            );
+        }
+        Ok(self)
+    }
+
     /// The variable-spelled rustflags for a triple, if the environment sets them.
     fn target_flags(&self, triple: &str) -> Option<&str> {
         self.target_rustflags.get(&variable_component(triple)).map(String::as_str)
@@ -453,7 +485,12 @@ impl Environment {
             .ok()
             .filter(|home| !home.is_empty())
             .map(Utf8PathBuf::from)
-            .or_else(|| get(home_key).ok().map(|home| Utf8PathBuf::from(home).join(".cargo")));
+            .or_else(|| {
+                get(home_key)
+                    .ok()
+                    .filter(|home| !home.is_empty())
+                    .map(|home| Utf8PathBuf::from(home).join(".cargo"))
+            });
 
         let target = get("CARGO_BUILD_TARGET").ok();
         let encoded_rustflags = get("CARGO_ENCODED_RUSTFLAGS").ok();
@@ -1340,6 +1377,53 @@ mod tests {
                 ("GIT_CONFIG_COUNT".into(), root.join("home/config.toml")),
             ]
         );
+    }
+
+    #[test]
+    fn git_metadata_cargo_environment_checks_os_home_and_physical_ancestors() {
+        let (files, root) = tree(&[
+            ("os-home/.cargo/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+            ("real/.cargo/config.toml", "[env]\nGIT_DIR = 'source-git'\n"),
+        ]);
+        let environment = Environment::read(|_| Err(env::VarError::NotPresent), [])
+            .with_home(|| Some(root.join("os-home").into_std_path_buf()))
+            .unwrap();
+        let alias = root.join("alias/cache/workspace");
+        let physical = root.join("real/leaf/cache/workspace");
+        let variables = cargo_config_environment_at(&alias, &environment, &files.reader(), &|path| {
+            assert_eq!(path, alias, "configuration without includes only resolves the working directory");
+            Ok(physical.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            variables,
+            [
+                ("GIT_DIR".into(), root.join("real/.cargo/config.toml")),
+                ("GIT_INDEX_FILE".into(), root.join("os-home/.cargo/config.toml")),
+            ]
+        );
+        assert!(
+            Environment::default()
+                .with_home(|| None)
+                .unwrap_err()
+                .message()
+                .contains("user home"),
+            "an unavailable home must not silently omit configuration"
+        );
+        assert!(
+            cargo_config_environment_at(&alias, &environment, &files.reader(), &|_| Err(crate::error::error!(
+                "alias failure"
+            )))
+            .unwrap_err()
+            .message()
+            .contains("alias failure")
+        );
+        Environment {
+            cargo_home: Some(root.join("explicit")),
+            ..Environment::default()
+        }
+        .with_home(|| panic!("an explicit Cargo home does not need an OS lookup"))
+        .unwrap();
     }
 
     #[test]

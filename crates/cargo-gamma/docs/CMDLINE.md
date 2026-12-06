@@ -305,6 +305,9 @@ Direct and nextest children discard Git storage/configuration overrides, such as
 `GIT_INDEX_FILE` and `GIT_CONFIG`, so Git uses private scratch metadata. Routing
 entries in Cargo's `[env]` configuration are rejected; remove the named entry
 before retrying.
+Compiler children also discard overrides restored by Cargo. Resume refuses
+missing private Git metadata or newly unsafe Cargo configuration with guidance
+to start a fresh campaign; published reports are not deleted.
 
 ## Exit status
 

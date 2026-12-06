@@ -344,7 +344,7 @@ impl TestEnvironment {
 
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn configure(&self, command: &mut Command, binary: &TestBinary) {
-        let _ = command.envs(&self.common);
+        self.configure_common(command);
 
         let Some(package) = self.packages.get(&binary.package_id) else {
             return;
@@ -354,6 +354,10 @@ impl TestEnvironment {
         if self.integration_tests.contains(&binary.path) {
             let _ = command.envs(&package.binary_executables);
         }
+    }
+
+    pub(super) fn configure_common(&self, command: &mut Command) {
+        command.envs(&self.common);
     }
 }
 

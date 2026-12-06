@@ -175,6 +175,9 @@ and configuration overrides, including `GIT_CONFIG`, so their Git commands follo
 the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]`
 tables, including included files, ancestor and platform-correct Cargo-home configuration.
 An empty or unset `CARGO_HOME` uses the platform's default Cargo home.
+When the platform home variable is also absent, native user-home discovery supplies
+the same operating-system fallback as Cargo. Configuration discovery starts at
+the physical scratch directory, so an alias cannot hide an ancestor's settings.
 Relative Cargo-home paths are resolved from the Cargo child's scratch directory,
 not the caller's directory: Cargo would otherwise
 restore them after launch-environment cleanup. Remove the named entry before
@@ -187,6 +190,16 @@ from the source. Remote
 promisor flags use Git's effective boolean conversion; false values and overridden
 earlier values do not require external storage. Other supported VCS markers
 retain their existing visibility and link behavior.
+
+A source without Git metadata cannot use a scratch directory that discovers a
+different enclosing checkout. Choose a cache outside that checkout.
+Compiler launches, including compiler-result replay, discard Cargo-restored Git
+storage overrides before proc macros can write. Resume checks the retained
+private repository's worktree, common directory, object ownership and usable
+revision before recovering the journal; legitimate scratch index/ref edits remain
+permitted. It also checks the saved Cargo home, and nextest rechecks its actual
+launch configuration before each invocation. Missing metadata or newly introduced
+routing requires a fresh campaign without `--resume-testing`; reports are retained.
 
 Every measured campaign, including `--incremental no`, publishes completed
 campaign state and therefore holds the process-held workspace lock for its

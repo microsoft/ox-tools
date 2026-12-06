@@ -68,6 +68,17 @@ The boundary comprises:
 - A child with empty `CARGO_HOME` uses an owned platform home outside the source
   and scratch ancestors. Its default Cargo configuration must refuse source-index
   routing; removing that entry restores version-aware builds and private writes.
+- Supplied configuration discovery checks the native-home fallback and resolves
+  the physical working directory before walking ancestors.
+- An owned non-Git source refuses a cache inside an unrelated checkout without
+  changing that checkout's index or refs; an external cache still builds.
+- An owned compiler fixture executes a proc macro that stages a scratch file.
+  Cargo-restored index/config routing is removed at the compiler/replay boundary,
+  leaving the source index unchanged while the private index records the write.
+- Resume permits legitimate private index/ref writes, but rejects a missing
+  retained repository or new routing in the captured Cargo home. Removing the
+  routing restores version-aware builds and private writes. The same owned
+  fixture checks nextest's effective launch home before it can start.
 - Native preparation cases preserve optional configured exclusions and accept
   Git's effective false promisor flags, including overridden earlier values.
   A test-child write case restores source routing through captured environment

@@ -191,7 +191,7 @@ pub struct Workspace {
 
 /// Persisted launch state, decoded before cache admission or journal recovery.
 #[derive(Debug, serde::Deserialize)]
-struct TestingSnapshot {
+pub(crate) struct TestingSnapshot {
     base: Utf8PathBuf,
     root: Utf8PathBuf,
     target: Utf8PathBuf,
@@ -212,10 +212,12 @@ pub(crate) struct TestingResumeIo<
     S = fn(&Utf8Path, Option<&Utf8Path>) -> Utf8PathBuf,
     C = fn(&Utf8Path, &Utf8Path) -> Result<File>,
     J = fn(&Utf8Path, Option<u64>) -> Result<super::testing_state::TestingJournal>,
+    V = fn(&TestingSnapshot) -> Result<()>,
 > {
     default_scratch: S,
     claim_cache: C,
     open_journal: J,
+    validate: V,
 }
 
 impl TestingResumeIo {
@@ -223,6 +225,7 @@ impl TestingResumeIo {
         default_scratch: gamma_base,
         claim_cache: claim_redirected_cache,
         open_journal: super::testing_state::TestingJournal::open,
+        validate: validate_resumed_workspace,
     };
 }
 
@@ -233,6 +236,7 @@ impl TestingSnapshot {
         base: &Utf8Path,
         default_scratch: impl FnOnce() -> Utf8PathBuf,
         claim_cache: impl FnOnce(&Utf8Path, &Utf8Path) -> Result<C>,
+        validate: impl FnOnce(&Self) -> Result<()>,
         open_journal: impl FnOnce(&Utf8Path) -> Result<J>,
     ) -> Result<(Self, Option<C>, J)> {
         let saved: Self = serde_json::from_value(snapshot)
@@ -262,6 +266,7 @@ impl TestingSnapshot {
         } else {
             None
         };
+        validate(&saved)?;
         let journal = open_journal(base)?;
         Ok((saved, cache_lock, journal))
     }
@@ -702,6 +707,7 @@ impl Workspace {
             impl FnOnce(&Utf8Path, Option<&Utf8Path>) -> Utf8PathBuf,
             impl FnOnce(&Utf8Path, &Utf8Path) -> Result<C>,
             impl FnOnce(&Utf8Path, Option<u64>) -> Result<J>,
+            impl FnOnce(&TestingSnapshot) -> Result<()>,
         >,
     ) -> Result<Self>
     where
@@ -714,6 +720,7 @@ impl Workspace {
             base,
             || (io.default_scratch)(source, None),
             io.claim_cache,
+            io.validate,
             |base| (io.open_journal)(base, Some(valid_bytes)),
         )?;
         Ok(Self {
@@ -2256,7 +2263,7 @@ const GIT_STORAGE_ENV: [&str; 10] = [
     "GIT_CONFIG",
 ];
 
-fn ensure_cargo_git_environment(variables: impl IntoIterator<Item = (String, Utf8PathBuf)>) -> Result<()> {
+pub(super) fn ensure_cargo_git_environment(variables: impl IntoIterator<Item = (String, Utf8PathBuf)>) -> Result<()> {
     for (name, origin) in variables {
         if is_git_storage_override(&name) {
             return Err(error!(
@@ -2369,7 +2376,7 @@ fn prepare_git_metadata_with(
     if !operations.has_git(source)? {
         operations.remove_marker(&workspace_git)?;
         operations.remove_tree(&scratch.join(GIT_METADATA_DIR))?;
-        return Ok(());
+        return ensure_no_ancestor_git_with(workspace, operations);
     }
 
     let repository_root = git_path_with(source, &["rev-parse", "--show-toplevel"], operations)?;
@@ -2446,6 +2453,61 @@ fn prepare_git_metadata_with(
             "{failure}; additionally, could not remove Git metadata staging directory `{stage}`: {cleanup}"
         )),
     }
+}
+
+fn ensure_no_ancestor_git_with(workspace: &Utf8Path, operations: &mut impl GitMetadataOperations) -> Result<()> {
+    if operations.has_git(workspace)? {
+        return Err(error!(
+            "scratch workspace `{workspace}` can discover an enclosing Git checkout instead of private metadata. \
+             Choose a cache directory outside a Git checkout before running cargo-gamma."
+        )
+        .usage());
+    }
+    Ok(())
+}
+
+fn validate_resumed_workspace(saved: &TestingSnapshot) -> Result<()> {
+    let result = (|| {
+        let scratch = saved
+            .root
+            .parent()
+            .ok_or_else(|| error!("prepared workspace has no scratch directory"))?;
+        validate_resumed_git_metadata_with(&saved.root, scratch, &mut NativeGitMetadataOperations)?;
+        let mut command = Command::new("cargo");
+        if let Some(environment) = &saved.test_environment {
+            environment.configure_common(&mut command);
+        }
+        ensure_cargo_git_environment(cfg::cargo_config_environment_for(&saved.root, &command)?)
+    })();
+    result.map_err(|cause| {
+        error!("prepared Git ownership or Cargo configuration is no longer usable; start a new campaign without --resume-testing")
+            .caused_by(cause)
+    })
+}
+
+fn validate_resumed_git_metadata_with(workspace: &Utf8Path, scratch: &Utf8Path, operations: &mut impl GitMetadataOperations) -> Result<()> {
+    if !operations.has_git(workspace)? {
+        return Ok(());
+    }
+    let expected = crate::paths::physical(scratch)?.join(GIT_METADATA_DIR);
+    let directory = git_path_with(workspace, &["rev-parse", "--absolute-git-dir"], operations)?;
+    let common = git_path_with(workspace, &["rev-parse", "--git-common-dir"], operations)?;
+    let root = git_path_with(workspace, &["rev-parse", "--show-toplevel"], operations)?;
+    if crate::paths::physical(&directory)? != expected
+        || crate::paths::physical(&common)? != expected
+        || crate::paths::physical(&root)? != crate::paths::physical(workspace)?
+    {
+        return Err(error!(
+            "prepared workspace `{workspace}` no longer uses its private Git repository `{expected}`"
+        ));
+    }
+    if operations.path_exists(&expected.join("objects/info/alternates"), "prepared Git object alternates")? {
+        return Err(error!("prepared Git repository `{expected}` requires external object storage"));
+    }
+    let mut command = clean_git_command();
+    command.arg("-C").arg(workspace).args(["rev-parse", "--verify", "HEAD"]);
+    operations.run_git(&mut command, "validate the retained scratch revision", workspace)?;
+    Ok(())
 }
 
 fn has_git_marker_with(source: &Utf8Path, mut inspect: impl FnMut(&Path) -> io::Result<bool>) -> Result<bool> {
@@ -2622,7 +2684,7 @@ fn clear_git_storage_overrides(command: &mut Command) {
     clear_git_storage_overrides_from(command, env::vars_os().map(|(name, _)| name));
 }
 
-fn clear_git_storage_overrides_from(command: &mut Command, inherited_names: impl IntoIterator<Item = std::ffi::OsString>) {
+pub(super) fn clear_git_storage_overrides_from(command: &mut Command, inherited_names: impl IntoIterator<Item = std::ffi::OsString>) {
     for name in GIT_STORAGE_ENV {
         command.env_remove(name);
     }
@@ -3956,6 +4018,7 @@ mod testing_resume_tests {
                 None,
                 73,
                 TestingResumeIo {
+                    validate: |_: &TestingSnapshot| Ok(()),
                     default_scratch: |actual_source: &Utf8Path, cache: Option<&Utf8Path>| {
                         assert_eq!(actual_source, source);
                         assert_eq!(cache, None);
@@ -4025,6 +4088,7 @@ mod testing_resume_tests {
                 Utf8Path::new("cache"),
                 || panic!("scheduler validation must precede scratch resolution"),
                 |_, _| panic!("scheduler validation must precede cache admission"),
+                |_| panic!("scheduler validation must precede ownership validation"),
                 |_| panic!("scheduler validation must precede journal recovery"),
             )
             .unwrap_err();
@@ -4046,6 +4110,7 @@ mod testing_resume_tests {
                     None,
                     0,
                     TestingResumeIo {
+                        validate: |_: &TestingSnapshot| Ok(()),
                         default_scratch: |actual_source: &Utf8Path, cache: Option<&Utf8Path>| {
                             assert_eq!(actual_source, Utf8Path::new("source"));
                             assert_eq!(cache, None);
@@ -4089,6 +4154,7 @@ mod testing_resume_tests {
                 None,
                 19,
                 TestingResumeIo {
+                    validate: |_: &TestingSnapshot| panic!("invalid paths must not validate ownership"),
                     default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
                     claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { panic!("invalid paths must not claim a cache") },
                     open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
@@ -4117,6 +4183,7 @@ mod testing_resume_tests {
             None,
             19,
             TestingResumeIo {
+                validate: |_: &TestingSnapshot| panic!("foreign paths must not validate ownership"),
                 default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
                 claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> {
                     panic!("a foreign scratch pair must not claim a cache");
@@ -4143,6 +4210,7 @@ mod testing_resume_tests {
             None,
             19,
             TestingResumeIo {
+                validate: |_: &TestingSnapshot| panic!("malformed state must not validate ownership"),
                 default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| panic!("malformed state must not resolve default scratch"),
                 claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { panic!("malformed state must not claim a cache") },
                 open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
@@ -4168,6 +4236,7 @@ mod testing_resume_tests {
             None,
             19,
             TestingResumeIo {
+                validate: |_: &TestingSnapshot| panic!("missing scratch must not validate ownership"),
                 default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| panic!("missing scratch must not resolve default scratch"),
                 claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { panic!("missing scratch must not claim a cache") },
                 open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
@@ -4190,6 +4259,7 @@ mod testing_resume_tests {
             None,
             19,
             TestingResumeIo {
+                validate: |_: &TestingSnapshot| panic!("rejected cache must not validate ownership"),
                 default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
                 claim_cache: |source: &Utf8Path, actual_base: &Utf8Path| -> Result<Option<File>> {
                     assert_eq!((source, actual_base), (Utf8Path::new("source"), base));
@@ -4234,6 +4304,7 @@ mod testing_resume_tests {
             Lock(&calls, "workspace-drop"),
             19,
             TestingResumeIo {
+                validate: |_: &TestingSnapshot| Ok(()),
                 default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
                 claim_cache: |source: &Utf8Path, actual_base: &Utf8Path| {
                     assert_eq!((source, actual_base), (Utf8Path::new("source"), base));
@@ -5264,9 +5335,12 @@ pub(super) mod tests {
     }
 
     impl GitMetadataOperations for ScriptedGitMetadataOperations {
-        fn has_git(&mut self, _source: &Utf8Path) -> Result<bool> {
+        fn has_git(&mut self, source: &Utf8Path) -> Result<bool> {
             self.record("has_git")?;
-            Ok(!self.markers.is_empty())
+            Ok(self
+                .markers
+                .iter()
+                .any(|marker| source.ancestors().any(|ancestor| ancestor.join(".git") == *marker)))
         }
 
         fn run_git(&mut self, command: &mut Command, operation: &str, _source: &Utf8Path) -> Result<Vec<u8>> {
@@ -5533,10 +5607,10 @@ pub(super) mod tests {
 
         let mut operations = ScriptedGitMetadataOperations::default();
         prepare_git_metadata_with(source, scratch, &workspace, &mut operations).unwrap();
-        assert_eq!(operations.steps, ["has_git", "remove_marker", "remove_tree"]);
+        assert_eq!(operations.steps, ["has_git", "remove_marker", "remove_tree", "has_git"]);
         assert_eq!(operations.removed_paths, [scratch.join(GIT_METADATA_DIR)]);
 
-        for fail_at in 1..=3 {
+        for fail_at in 1..=4 {
             let mut operations = ScriptedGitMetadataOperations {
                 fail_at: Some(fail_at),
                 ..ScriptedGitMetadataOperations::default()
@@ -8374,6 +8448,255 @@ pub(super) mod tests {
             ],
         );
         assert_private_git_metadata_preserves_inputs(&worktree, &target, Some(&cache), &selected_head);
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_no_source_repository_refuses_an_enclosing_cache_checkout() {
+        let directory = private_system_tempdir("git-enclosing-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let enclosing = root.join("enclosing");
+        let target = root.join("t");
+        initialize_git_build_fixture(&enclosing, &target);
+        let source = root.join("source");
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='no-git'\nversion='0.0.0'\nedition='2024'\n[workspace]\n",
+                ),
+                ("src/lib.rs", "pub fn present() {}\n"),
+            ],
+        );
+        let before = git_source_state(&enclosing);
+        let config = Config {
+            cache_dir: Some(enclosing.join("cache")),
+            ..Config::default()
+        };
+        let failure = Workspace::prepare(&source, &target, &config, &mut crate::testing::Recorder::default()).unwrap_err();
+        assert!(failure.message().contains("outside a Git checkout"), "{failure}");
+        assert_eq!(git_source_state(&enclosing), before);
+        let config = Config {
+            cache_dir: Some(root.join("safe-cache")),
+            ..Config::default()
+        };
+        let mut work = Workspace::prepare(&source, &target, &config, &mut crate::testing::Recorder::default()).unwrap();
+        let build = work.cargo().args(["build", "--quiet"]).output().unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        work.teardown().unwrap();
+    }
+
+    #[test]
+    fn git_metadata_resume_policy_requires_owned_paths_and_a_usable_revision() {
+        let scratch = absolute(Utf8Path::new("scratch"));
+        let workspace = scratch.join("workspace");
+        let private = scratch.join(GIT_METADATA_DIR);
+        validate_resumed_git_metadata_with(&workspace, &scratch, &mut ScriptedGitMetadataOperations::default()).unwrap();
+        let mut unreadable = ScriptedGitMetadataOperations {
+            fail_at: Some(1),
+            ..ScriptedGitMetadataOperations::default()
+        };
+        assert!(validate_resumed_git_metadata_with(&workspace, &scratch, &mut unreadable).is_err());
+        for boundary in ["owned", "gitdir", "common", "worktree", "alternates", "revision"] {
+            let mut operations = ScriptedGitMetadataOperations {
+                markers: vec![workspace.join(".git")],
+                git_paths: [
+                    if boundary == "gitdir" {
+                        scratch.join("foreign")
+                    } else {
+                        private.clone()
+                    },
+                    if boundary == "common" {
+                        scratch.join("foreign")
+                    } else {
+                        private.clone()
+                    },
+                    if boundary == "worktree" {
+                        scratch.join("foreign")
+                    } else {
+                        workspace.clone()
+                    },
+                    private.join("HEAD"),
+                ]
+                .into(),
+                ..ScriptedGitMetadataOperations::default()
+            };
+            if boundary == "alternates" {
+                operations.existing_paths.insert(private.join("objects/info/alternates"));
+            }
+            if boundary == "revision" {
+                operations.fail_at = Some(6);
+            }
+            let result = validate_resumed_git_metadata_with(&workspace, &scratch, &mut operations);
+            if boundary == "owned" {
+                result.unwrap();
+            } else {
+                assert!(result.is_err(), "{boundary} must not permit resume");
+            }
+        }
+        let mut operations = ScriptedGitMetadataOperations {
+            markers: vec![scratch.join(".git")],
+            ..ScriptedGitMetadataOperations::default()
+        };
+        assert!(ensure_no_ancestor_git_with(&workspace, &mut operations).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_resume_checks_retained_repository_and_captured_cargo_home() {
+        let directory = private_system_tempdir("git-resume-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        fs::write(source.join("version-input"), "changed version input\n").unwrap();
+        let expected = git_version_inputs(&source);
+        let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
+        let home = root.join("captured-home");
+        fs::create_dir(&home).unwrap();
+        work.test_environment = Some(super::super::test_environment::with_native_queries(
+            [("CARGO_HOME".to_owned(), OsString::from(home.as_str()))].into(),
+            |_| Err(io::Error::other("fixture tool query unavailable")),
+            || TestEnvironment::from_cargo(r#"{"packages":[]}"#, "", &[], &work.root, OsStr::new("cargo")).unwrap(),
+        ));
+        assert_git_version_build(&work, &expected);
+        assert_scratch_git_writes_are_private(&work, &source, &head);
+        let saved = work.testing_snapshot().unwrap();
+        let base = work.base.clone();
+        let scratch = work.root.parent().unwrap().to_owned();
+        work.settle();
+        work.teardown().unwrap();
+        drop(work);
+        let resume = |snapshot: serde_json::Value| {
+            Workspace::resume_testing(
+                &source,
+                &base,
+                snapshot,
+                None,
+                0,
+                TestingResumeIo {
+                    default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| scratch.clone(),
+                    claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { Ok(None) },
+                    validate: validate_resumed_workspace,
+                    open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<super::super::testing_state::TestingJournal>> {
+                        Ok(None)
+                    },
+                },
+            )
+        };
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+                source.join(".git/index")
+            ),
+        )
+        .unwrap();
+        let failure = resume(saved.clone()).unwrap_err();
+        assert!(failure.to_string().contains(home.as_str()), "{failure}");
+        assert!(failure.message().contains("without --resume-testing"), "{failure}");
+        fs::remove_file(home.join("config.toml")).unwrap();
+        let mut restored = resume(saved.clone()).unwrap();
+        let binary = crate::testing::test_binary("fixture");
+        let harness = Harness::fake(&[(binary.path.as_str(), "fixture")]);
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+                source.join(".git/index")
+            ),
+        )
+        .unwrap();
+        let failure = harness.command(&restored, &binary, &[], false, false).unwrap_err();
+        assert!(failure.to_string().contains(home.as_str()), "{failure}");
+        fs::remove_file(home.join("config.toml")).unwrap();
+        harness.command(&restored, &binary, &[], false, false).unwrap();
+        assert_git_version_build(&restored, &expected);
+        assert_scratch_git_writes_are_private(&restored, &source, &head);
+        restored.teardown().unwrap();
+        drop(restored);
+        fs::rename(scratch.join(GIT_METADATA_DIR), scratch.join("retired-git-metadata")).unwrap();
+        let failure = resume(saved).unwrap_err();
+        assert!(failure.message().contains("without --resume-testing"), "{failure}");
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_compiler_rustc_env_writes_stay_private() {
+        let directory = private_system_tempdir("git-compiler-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("r");
+        let target = root.join("t");
+        let head = initialize_git_build_fixture(&source, &target);
+        fs::write(
+            source.join("macro.rs"),
+            r#"extern crate proc_macro;
+#[proc_macro]
+pub fn write_index(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    assert_eq!(std::env::var("KEEP_COMPILER_INPUT").unwrap(), "preserved");
+    std::fs::write("compiler-only", "private compiler write\n").unwrap();
+    let result = std::process::Command::new("git").args(["add", "compiler-only"]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    "pub fn present() {}".parse().unwrap()
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            source.join("consumer.rs"),
+            "extern crate fixture_macro; fixture_macro::write_index!();\n",
+        )
+        .unwrap();
+        let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
+        let library = work.target.join(format!(
+            "{}fixture_macro{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        fs::create_dir_all(&work.target).unwrap();
+        let compiled = Command::new("rustc")
+            .current_dir(&work.root)
+            .args([
+                "--edition=2024",
+                "--crate-type=proc-macro",
+                "--crate-name=fixture_macro",
+                "macro.rs",
+                "-o",
+            ])
+            .arg(&library)
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+        let source_state = git_source_state(&source);
+        let mut compiler = Command::new("rustc");
+        compiler
+            .current_dir(&work.root)
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=consumer",
+                "consumer.rs",
+                "--extern",
+            ])
+            .arg(format!("fixture_macro={library}"))
+            .arg("--out-dir")
+            .arg(&work.target)
+            .env("GIT_INDEX_FILE", source.join(".git/index"))
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.worktree")
+            .env("GIT_CONFIG_VALUE_0", &source)
+            .env("KEEP_COMPILER_INPUT", "preserved");
+        assert_eq!(super::super::rustc_replay::compiler_status(&mut compiler).unwrap(), Some(0));
+        assert!(
+            String::from_utf8(git_output(&work.root, &["diff", "--cached", "--name-only"]).stdout)
+                .unwrap()
+                .lines()
+                .any(|path| path == "compiler-only")
+        );
+        assert_eq!(git_source_state(&source), source_state);
+        assert_scratch_git_writes_are_private(&work, &source, &head);
+        work.teardown().unwrap();
     }
 
     #[test]

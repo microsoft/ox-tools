@@ -159,6 +159,7 @@ impl Harness {
         let _ = command.current_dir(work.root().as_std_path());
         work.inherit_test_cache_home(&mut command);
         work.configure_test_environment(&mut command, binary);
+        super::workspace::ensure_cargo_git_environment(crate::cfg::cargo_config_environment_for(work.root(), &command)?)?;
 
         // Only this binary's tests. The run visits the reachable binaries one at a time and stops
         // at the first that convicts, and letting nextest run all of them would discard both that
