@@ -2568,14 +2568,9 @@ fn ensure_git_reference_format(source: &Utf8Path, operations: &mut impl GitMetad
         .unwrap_or("files");
     match format {
         "files" => Ok(()),
-        "reftable" => Err(error!(
-            "Git repository `{source}` uses reftable references, whose HEAD file cannot preserve the selected scratch revision. \
-             Use a checkout with Git's files reference format, retaining the required local commits and index state, before running cargo-gamma."
-        )
-        .usage()),
         _ => Err(error!(
             "Git repository `{source}` uses unsupported reference format `{format}`. \
-             Use a checkout with Git's files reference format before running cargo-gamma."
+             Use a checkout with Git's files reference format, retaining the required local commits and index state, before running cargo-gamma."
         )
         .usage()),
     }
