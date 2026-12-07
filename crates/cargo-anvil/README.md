@@ -63,9 +63,10 @@ Teammates and CI do not need to install the generator.
 * `just anvil-pr-fast` checks formatting, Clippy lints, documentation,
   dependency policy, and public API types. Use it for quick feedback.
 * `just anvil-pr` runs the full PR tier: the fast checks plus tests, coverage,
-  examples, minimum-Rust-version tests, runtime analysis, fuzzing, and mutation testing.
-* `just anvil-scheduled` checks the whole workspace, including feature
-  combinations, benchmark compilation, and a full mutation campaign.
+  examples, minimum-Rust-version tests, fuzzing, and mutation testing.
+* `just anvil-scheduled` checks the whole workspace, including runtime analysis
+  with Miri, cargo-careful, and Loom, feature combinations, benchmark compilation,
+  and a full mutation campaign.
 
 To reproduce a failure, rerun the `anvil-<check>` recipe named in the output.
 Use `just --list` to discover checks and `just --usage <recipe>` for options.

@@ -28,7 +28,7 @@ install the tools for one check, a group, or the full catalog.
 
 | Tool | What it does or where to configure it |
 |---|---|
-| `cargo-nextest` | Runs test binaries, including [Loom tests](design/checks.md#pr-runtime-analysis). Cargo and rustdoc run documentation tests separately. |
+| `cargo-nextest` | Runs test binaries, including [scheduled Loom tests](design/checks.md#scheduled-runtime-analysis). Cargo and rustdoc run documentation tests separately. |
 | `cargo-llvm-cov` and `cargo-coverage-gate` | Collect coverage and enforce thresholds. Configure the [coverage gate](../../cargo-coverage-gate/README.md) in Cargo metadata. |
 | Miri | Interprets Rust tests to detect undefined behavior. See [package and test exclusions](design/local.md#5-miri-execution-customization). |
 | `cargo-careful` | Runs tests against a debug-instrumented standard library to catch additional runtime errors. |
