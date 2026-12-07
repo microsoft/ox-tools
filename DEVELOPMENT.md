@@ -123,7 +123,7 @@ just anvil-pr
 ```
 
 For documentation-only changes that cannot affect executable behavior, use
-`just anvil-pr-fast`. The fast tier omits tests and coverage, runtime analysis,
-and mutation testing.
+`just anvil-pr-fast`. The fast tier omits tests and coverage, MSRV testing,
+fuzzing, and mutation testing.
 
 PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/) format (e.g., `feat: add validation method`, `fix: resolve memory leak`).

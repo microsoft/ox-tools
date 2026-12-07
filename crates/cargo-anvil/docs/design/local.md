@@ -55,7 +55,7 @@ just anvil-full
 ```
 
 Individual checks compose into groups, then tiers. `anvil-pr-slow` runs the
-test, MSRV, runtime-analysis, fuzzing, and mutation groups sequentially.
+test, MSRV, fuzzing, and mutation groups sequentially.
 CI can run those groups in parallel. Scheduled groups and the scheduled/full
 tiers always cover the full workspace; expensive PR checks use impact scoping.
 Lightweight formatting, manifest sorting, and license-header checks always run

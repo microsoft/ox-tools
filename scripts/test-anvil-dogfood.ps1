@@ -42,7 +42,7 @@
 
 .PARAMETER Tier
     Recipe(s) to run for step 5. Defaults to `anvil-pr`, the full PR tier,
-    which includes mutants and runtime analysis and is measured in tens of
+    which includes mutants and is measured in tens of
     minutes. `anvil-pr-fast` covers the same plumbing more quickly.
 
 .PARAMETER SkipTier
