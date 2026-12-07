@@ -188,6 +188,23 @@ fn markdown_inline_skips_preserve_surrounding_last_bytes_and_raw_unicode() {
         ("a `code `` still code`b", vec!["a", "b"]),
         ("unclosed `é", vec!["unclosed `é"]),
         ("[unfinished](target", vec!["[unfinished](target"]),
+        ("[a](x/a(b) \"teh\")ß", vec!["[a", "ß"]),
+        ("[a](x\\) \"teh\")ß", vec!["[a", "ß"]),
+        ("[a](x(b) teh", vec!["[a](x(b) teh"]),
+        ("[a](x \"Version (\") teh)", vec!["[a", "teh)"]),
+        ("[a](x 'q(')ß", vec!["[a", "ß"]),
+        ("[a](x (t))ß", vec!["[a", "ß"]),
+        ("[a](<x y>)ß", vec!["[a", "ß"]),
+        ("[a](x\\(y)ß", vec!["[a", "ß"]),
+        ("[a]( )ß", vec!["[a", "ß"]),
+        ("[a](<>(t))", vec!["[a](<>(t))"]),
+        ("[a]( x)ß", vec!["[a", "ß"]),
+        ("[a](x 't' )ß", vec!["[a", "ß"]),
+        ("[a](<<>)ß", vec!["[a](<<>)ß"]),
+        ("[a](<x", vec!["[a](<x"]),
+        ("[a](x(y z)", vec!["[a](x(y z)"]),
+        ("[a](x 't' y)", vec!["[a](x 't' y)"]),
+        ("[a](x 't)", vec!["[a](x 't)"]),
         ("é\0x", vec!["é\0x"]),
         ("final字", vec!["final字"]),
     ] {
@@ -472,7 +489,7 @@ mod strings {
 }
 
 mod markdown {
-    use cargo_spellotron_extract::Language;
+    use cargo_spellotron_extract::{Language, extract, markdown_outline};
 
     use super::texts;
 
@@ -582,6 +599,230 @@ mod markdown {
         let source = "see [the docs](https://example.com/qwerasdf) now\n";
 
         assert_eq!(texts(Language::Markdown, source), ["see [the docs", "now"]);
+    }
+
+    #[test]
+    fn html_tags_are_markup_but_the_text_between_them_is_prose() {
+        let source = "Some <img src=\"./logo.svg\" alt=\"Qwer Logo\" width=96/> prose, <b>bold</b> and <a\thref='x'>this</a >.\n";
+
+        assert_eq!(texts(Language::Markdown, source), ["Some", "prose,", "bold", "and", "this", "."]);
+    }
+
+    #[test]
+    fn every_attribute_form_stays_inside_its_tag() {
+        let source = "<a _x=1 :y=\"2\" href = 'z' title= \"\" v=q disabled>text</a>\n";
+
+        assert_eq!(texts(Language::Markdown, source), ["text"]);
+    }
+
+    #[test]
+    fn a_self_closing_tag_ends_at_its_closing_bracket() {
+        assert_eq!(texts(Language::Markdown, "x <hr/>wrod\n"), ["x", "wrod"]);
+    }
+
+    #[test]
+    fn a_backslash_escaped_angle_bracket_opens_no_tag() {
+        assert_eq!(texts(Language::Markdown, "a \\<qiuck> b"), ["a \\<qiuck> b"]);
+        assert_eq!(texts(Language::Markdown, "a \\\\<b>c"), ["a \\\\", "c"]);
+        assert_eq!(texts(Language::Markdown, "a \\\\\\<b>c"), ["a \\\\\\<b>c"]);
+    }
+
+    #[test]
+    fn an_html_block_keeps_the_prose_inside_it() {
+        let source = "<div align=\"center\">\n  <sub>\n\nInside the block.\n\n  </sub>\n<hr/>\n</div>\n";
+
+        assert_eq!(texts(Language::Markdown, source), ["Inside the block."]);
+    }
+
+    #[test]
+    fn an_angle_bracket_that_opens_no_tag_is_prose() {
+        for source in [
+            "a < b and c > d",
+            "<!-- a comment -->",
+            "<1st>",
+            "</a b>",
+            "<a b=>",
+            "<a b=\"unclosed>",
+            "<a b='x'c>",
+            "<img src",
+            "</p/>",
+            "<br/x>",
+            "<b 1x>",
+        ] {
+            assert_eq!(texts(Language::Markdown, source), [source], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn link_reference_definitions_are_skipped_whole() {
+        let source = concat!(
+            "before\n\n",
+            "[__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb\n",
+            "  [lab\\]el]: <qwer asdf.md> \"Qwer title\"\n",
+            "[other]: qwer 'asdf'\n",
+            "[paren]: qwer (asdf)\n",
+            "   [spaceless]:qwer\n",
+            "[a^]: qwer \"a \\\"quoted\\\" title\"\n",
+            "[paren]: a(b(c)d)\n",
+            "[escaped]: a\\(b\n",
+            "[empty]: qwer \"\"\n",
+            "[x]: <>\n",
+            "\n",
+            "after\n",
+            "\n",
+            "[last]: <qwer.md>",
+        );
+
+        assert_eq!(texts(Language::Markdown, source), ["before", "after"]);
+        assert_eq!(texts(Language::Markdown, "[last]: qwer"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_definition_cannot_interrupt_a_paragraph() {
+        assert_eq!(
+            texts(Language::Markdown, "A sentence\n    [Note]: qiuck\n"),
+            ["A sentence", "[Note]: qiuck"]
+        );
+        assert_eq!(
+            texts(Language::Markdown, "A sentence\n[Note]: qiuck\n"),
+            ["A sentence", "[Note]: qiuck"]
+        );
+
+        for opener in [
+            "####### Seven",
+            "#hashtag",
+            "*-*",
+            "-x-",
+            "**",
+            "__",
+            "==",
+            "_a_b_",
+            "qqq",
+            "x -->",
+            "<!-- open",
+        ] {
+            let source = format!("{opener}\n[a]: qwer\n");
+            assert_eq!(texts(Language::Markdown, &source), [opener, "[a]: qwer"], "{source:?}");
+        }
+
+        assert_eq!(texts(Language::Markdown, "Title\n= =\n[a]: qwer\n"), ["Title", "= =", "[a]: qwer"]);
+        assert_eq!(texts(Language::Markdown, "Title\nqqq\n[a]: qwer\n"), ["Title", "qqq", "[a]: qwer"]);
+        assert_eq!(
+            texts(Language::Markdown, "Text\n    ***\n[a]: qwer\n"),
+            ["Text", "***", "[a]: qwer"]
+        );
+        assert_eq!(
+            texts(Language::Markdown, "Text\n    ===\n[a]: qwer\n"),
+            ["Text", "===", "[a]: qwer"]
+        );
+    }
+
+    #[test]
+    fn a_definition_may_open_the_document_or_follow_a_heading_or_a_break() {
+        assert_eq!(texts(Language::Markdown, "[a]: qwer\n"), [] as [&str; 0]);
+
+        for opener in [
+            "Title\n===",
+            "Title\n-",
+            "# Heading",
+            "###### Six",
+            "#",
+            "***",
+            "- - -",
+            "___",
+            "*\t*\t*",
+            "> # Quoted",
+            ">\t# Quoted",
+            "> Title\n> ===",
+            ">\tTitle\n>\t===",
+            "<!-- Links -->",
+            "> Quoted\n>",
+        ] {
+            let source = format!("{opener}\n[a]: qwer\n");
+            let definition = source.len() - "[a]: qwer\n".len();
+            let segments = extract(Language::Markdown, &source);
+
+            assert!(
+                segments.iter().all(|segment| segment.span().end <= definition),
+                "{source:?} gave {segments:?}"
+            );
+        }
+        for (source, heading) in [("Title\n===\n[a]: qwer\n", "Title"), ("> # Quoted\n[a]: qwer\n", "Quoted")] {
+            assert!(
+                texts(Language::Markdown, source).iter().any(|text| text.contains(heading)),
+                "{source:?}"
+            );
+        }
+        assert_eq!(texts(Language::Markdown, "<!-- Links -->\n"), ["<!-- Links -->"]);
+    }
+
+    #[test]
+    fn a_definition_label_may_hold_at_most_999_characters() {
+        let longest = format!("[{}]: qwer\n", "a".repeat(999));
+        let overlong = format!("[{}]: qwer\n", "a".repeat(1000));
+
+        assert_eq!(texts(Language::Markdown, &longest), [] as [&str; 0]);
+        assert_eq!(texts(Language::Markdown, &overlong), [overlong.trim_end()]);
+    }
+
+    #[test]
+    fn the_outline_holds_the_prose_block_starts_and_link_destinations() {
+        let source = concat!(
+            "See [it](<a b.md> \"t\")\n",
+            "and more.\n",
+            "\n",
+            "[label]: docs.md \"title [x](no.md)\"\n",
+            "# Heading\n",
+            "`[code](no.md)`\n",
+        );
+        let outline = markdown_outline(source);
+
+        assert_eq!(outline.prose, extract(Language::Markdown, source));
+        assert_eq!(
+            outline.blocks,
+            [0, source.find("# Heading").expect("heading"), source.find('`').expect("code")]
+        );
+        assert_eq!(
+            outline
+                .links
+                .iter()
+                .map(|link| (link.label.and_then(|label| label.slice(source)), link.destination.slice(source)))
+                .collect::<Vec<_>>(),
+            [(None, Some("a b.md")), (Some("label"), Some("docs.md"))]
+        );
+        assert_eq!(markdown_outline("Text\n# Heading\n").blocks, [0, "Text\n".len()]);
+    }
+
+    #[test]
+    fn bracketed_prose_that_only_looks_like_a_definition_is_still_prose() {
+        for source in [
+            "[^1]: qwer",
+            "[Note]: this is prose.",
+            "[ ]: qwer",
+            "[]: qwer",
+            "[a[b]: qwer",
+            "[unclosed: label",
+            "[label] : spaced",
+            "[later]:",
+            "[label]: <unclosed",
+            "[label]: <a<1>",
+            "[label]: <a.md>qiuck",
+            "[label]: <wrold\\> \"qiuck\"",
+            "[label]: <docs.md>\"qiuck\"",
+            "[label]: qwer \"unclosed",
+            "[label]: qwer \"",
+            "[label]: qwer \"a",
+            "[label]: qwer \"a\\\"",
+            "[label]: qwer \"title\" teh \"more\"",
+            "[label]: qwer (a(b))",
+            "[label]: qwer (a(b)",
+            "[label]: qwer ((",
+            "[label]: wrold(",
+            "[label]: wrold)",
+            "[label]: wr)o(ld",
+        ] {
+            assert_eq!(texts(Language::Markdown, source), [source], "{source:?}");
+        }
     }
 
     #[test]

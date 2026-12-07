@@ -274,7 +274,7 @@ just anvil-pr-fast
 
 The fast tier includes formatting, generated README, spelling, metadata,
 dependency-policy, and static-analysis checks. It deliberately omits tests and
-coverage, runtime analysis, and mutation testing. Generic developer operations
+coverage, MSRV testing, fuzzing, and mutation testing. Generic developer operations
 are also provided by Anvil:
 
 ```shell

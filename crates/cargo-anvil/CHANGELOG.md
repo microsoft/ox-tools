@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-04
+
+- ⚠️ Breaking
+
+  - cargo-anvil: move runtime analysis checks to scheduled builds
+
+- ✨ Features
+
+  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.30.0 changelog after merging main
+  - cargo-anvil: release 0.30.0 and regenerate Anvil artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge branch 'main' into u/sasaares/laughing-enigma
+  - Merge branch 'main' into u/sasaares/laughing-enigma
+
 ## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
