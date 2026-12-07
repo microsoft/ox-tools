@@ -18,6 +18,7 @@
 
 mod extraction;
 mod language;
+mod outline;
 mod scanner;
 mod segment;
 mod suppressions;
@@ -25,6 +26,7 @@ mod syntax;
 
 pub use extraction::{extract, extract_into};
 pub use language::Language;
+pub use outline::{MarkdownLink, MarkdownOutline, markdown_outline};
 pub use segment::{Segment, SegmentKind};
 pub use suppressions::Suppressions;
 

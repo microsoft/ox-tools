@@ -4,7 +4,7 @@
 [package]
 name = "cargo-spellotron-extract"
 description = "Internal source extraction for cargo-spellotron"
-version = "0.1.0"
+version = "0.1.1"
 readme = "README.md"
 keywords = ["cargo", "spellcheck", "spelling"]
 categories = ["development-tools"]

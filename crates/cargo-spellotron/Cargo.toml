@@ -4,7 +4,7 @@
 [package]
 name = "cargo-spellotron"
 description = "A fast spell checker for source code, with automatic fixes and a language server"
-version = "0.1.0"
+version = "0.1.1"
 readme = "README.md"
 keywords = ["cargo", "cargo-plugin", "spellcheck", "spelling", "language-server"]
 categories = [
