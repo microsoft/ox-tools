@@ -36,6 +36,9 @@ const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-w
 /// Embedded body of the scheduled root workflow.
 const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-root-workflow.yml");
 
+/// Embedded body of the Codecov policy configuration.
+const CODECOV_CONFIG: &str = include_str!("../../../templates/github/codecov.yml");
+
 /// Review guidance consumed by GitHub Copilot code review as an agent skill.
 const CODE_REVIEW_SKILL: &str = include_str!("../../../templates/github/code-review-skill.md");
 
@@ -112,6 +115,12 @@ pub fn scheduled_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-scheduled.yml", SCHEDULED_ROOT_WORKFLOW)
 }
 
+/// `codecov.yml` — informative-only Codecov configuration with manual notifications.
+#[must_use]
+pub fn codecov_config() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, "codecov.yml", CODECOV_CONFIG)
+}
+
 /// `.github/skills/code-review/SKILL.md` — review guidance for PR reviewers.
 #[must_use]
 pub fn code_review_skill() -> Artifact {
@@ -137,6 +146,7 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_impl_workflow(),
         pr_root_workflow(),
         scheduled_root_workflow(),
+        codecov_config(),
         code_review_skill(),
         test_review_rules(),
     ]
@@ -178,6 +188,7 @@ mod tests {
                 ".github/workflows/anvil-scheduled-impl.yml",
                 ".github/workflows/anvil-pr.yml",
                 ".github/workflows/anvil-scheduled.yml",
+                "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
                 ".github/skills/code-review/test-review.md",
             ]
