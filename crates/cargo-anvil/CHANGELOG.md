@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-07
+
+- ⚠️ Breaking
+
+  - cargo-anvil: move runtime analysis checks to scheduled builds ([#437](https://github.com/microsoft/ox-tools/pull/437))
+
+- ✨ Features
+
+  - cargo-anvil: add standalone extensible update automation
+  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
+
+- 🐛 Bug Fixes
+
+  - repair cargo-anvil checks and cargo-unused-deps catalog detection ([#402](https://github.com/microsoft/ox-tools/pull/402))
+  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+
 ## [0.30.0] - 2026-12-04
 
 - ⚠️ Breaking

@@ -1,0 +1,22 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+name: anvil-update
+
+# Opt-in root workflow. Runs on manual dispatch by default. Add a `schedule`
+# trigger here when the repository is ready for automated update checks.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  anvil-update:
+    uses: ./.github/workflows/anvil-update-impl.yml
+    # A called workflow cannot elevate beyond its caller, so the root grants
+    # publication scopes while the implementation resets ordinary jobs to read-only
+    # and restores write scopes only on the no-checkout publish job.
+    permissions:
+      contents: write
+      pull-requests: write
+    secrets: inherit
