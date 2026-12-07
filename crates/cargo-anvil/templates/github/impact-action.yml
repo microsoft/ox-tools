@@ -18,7 +18,7 @@ description: |
   cargo-metadata graph.
 outputs:
   unsafe_touched:
-    description: Whether changed Rust files contain non-comment `unsafe`.
+    description: Whether heuristics detected modification of unsafe code or unsafe-adjacent code.
     value: ${{ steps.compute.outputs.unsafe_touched }}
 runs:
   using: composite

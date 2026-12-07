@@ -4,9 +4,11 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Run `anvil-miri` only when impact analysis detected non-comment `unsafe`
-# in changed Rust files (or when impact scoping is disabled).
+# Skip the pull-request Miri group explicitly when `anvil-full` will cover it
+# through scheduled runtime analysis. This check precedes the impact-mode check
+# because unscoped execution otherwise treats every file as touched and would
+# run Miri before the scheduled tier can cover it.
 [private]
 [env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
 _anvil-pr-miri-run touched=(if anvil_impact_mode == "off" { "true" } else { trim(read(anvil_impact_input_dir + "/unsafe-rs-touched")) }) child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }):
-    {{ if touched == "true" { just_executable() + " --justfile " + quote(justfile()) + " --set anvil_impact_override " + child_mode + " anvil-miri" } else { "echo " + quote("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri") } }}
+    {{ if anvil_pr_miri_skip == "true" { "echo " + quote("anvil-pr-miri: skipping in anvil-full (covered by scheduled runtime analysis)") } else if touched == "true" { just_executable() + " --justfile " + quote(justfile()) + " --set anvil_impact_override " + child_mode + " anvil-miri" } else { "echo " + quote("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri") } }}

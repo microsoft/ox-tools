@@ -12,6 +12,8 @@ anvil-pr: anvil-pr-validate-prereqs \
 # Run every scheduled check group across the full workspace.
 [group("anvil")]
 anvil-scheduled: (_anvil-unscoped "scheduled")
+# `_anvil-unscoped` skips `anvil-pr-miri` for `anvil-full`, avoiding duplicate
+# full-workspace Miri coverage from `anvil-pr` and `_anvil-scheduled`.
 # Run both pull-request and scheduled tiers across the full workspace.
 [group("anvil")]
 anvil-full: (_anvil-unscoped "full")

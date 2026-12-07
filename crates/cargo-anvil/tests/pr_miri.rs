@@ -172,13 +172,15 @@ fn unsafe_before_inline_comment_marks_unsafe_true() {
 }
 
 #[test]
-fn renamed_unsafe_rs_file_marks_unsafe_true() {
+fn renamed_unsafe_rs_file_marks_unsafe_false() {
     if !tools_available() {
         return;
     }
     let tmp = git_workspace("pub fn value() -> u8 { unsafe { 1 } }\n");
+    git(tmp.path(), &["config", "diff.renames", "false"]);
     git(tmp.path(), &["mv", "crates/alpha/src/lib.rs", "crates/alpha/src/moved.rs"]);
-    assert!(detect_unsafe(tmp.path()));
+    // A pure file rename is not a logic edit and therefore does not touch unsafe code.
+    assert!(!detect_unsafe(tmp.path()));
 }
 
 #[test]
@@ -205,5 +207,40 @@ fn pr_miri_skips_when_flag_is_false() {
     assert!(
         combined.contains("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri"),
         "expected skip notice:\n{combined}"
+    );
+}
+
+#[test]
+fn pr_miri_skips_when_anvil_pr_miri_skip_is_true_even_with_impact_off() {
+    if !tools_available() {
+        return;
+    }
+    let tmp = git_workspace("pub fn value() -> u8 { 1 }\n");
+
+    let output = Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "anvil_pr_miri_skip",
+            "true",
+            "_anvil-pr-miri-run",
+        ])
+        .current_dir(tmp.path())
+        .env("ANVIL_IMPACT", "off")
+        .env("ANVIL_ROOT_MSRV", "none")
+        .output()
+        .expect("guarded by tools_available() above");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "_anvil-pr-miri-run failed:\n{combined}");
+    assert!(
+        combined.contains("anvil-pr-miri: skipping in anvil-full (covered by scheduled runtime analysis)"),
+        "expected anvil-full skip notice:\n{combined}"
     );
 }

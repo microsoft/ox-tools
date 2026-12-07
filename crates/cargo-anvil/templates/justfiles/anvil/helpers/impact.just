@@ -117,8 +117,9 @@ _anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
 
 # Best-effort heuristic: detect whether changed `.rs` files appear to contain
 # `unsafe` outside `//...` line comments, using a large diff context window in
-# one platform-agnostic `git diff` call. Scheduled runtime analysis remains the
-# full-workspace backstop.
+# one platform-agnostic `git diff` call. Pure file renames without content edits
+# are intentionally ignored. Scheduled runtime analysis remains the full-workspace
+# backstop.
 [private]
-_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --no-renames -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
     {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
