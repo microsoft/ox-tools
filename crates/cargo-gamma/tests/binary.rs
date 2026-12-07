@@ -21,7 +21,7 @@ use std::process::{Command, Output};
 
 use cargo_gamma_lib::internals::commands::{EXIT_OK, EXIT_USAGE};
 #[cfg(feature = "system-tests")]
-use cargo_gamma_lib::testing::private_system_tempdir;
+use cargo_gamma_lib::testing::{clear_git_environment, commit_git_fixture, git_fixture_command, private_system_tempdir};
 use cargo_gamma_lib::testing::{workdir, write_project};
 
 /// Runs the built executable with `arguments` and returns everything the process produced.
@@ -199,10 +199,11 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
             (".gitignore", "/target/\n/cache-*/\n/artifacts-*/\n/gamma-hints.yaml\n"),
         ],
     );
-    commit_stale_hint_fixture(root);
+    commit_git_fixture(root.to_str().expect("the fixture root is UTF-8").as_ref(), ".");
 
     let command = |case: &str, operation: &str| {
-        let mut command = stale_hint_command(env!("CARGO_BIN_EXE_cargo-gamma"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-gamma"));
+        clear_git_environment(&mut command);
         command
             .current_dir(root)
             .arg(operation)
@@ -283,67 +284,12 @@ fn stale_hint_nextest_campaigns_fall_back_to_current_tests_and_publish_reports()
     campaign("unhinted", None, &["b_retained"]);
 }
 
-#[cfg(feature = "system-tests")]
-fn commit_stale_hint_fixture(root: &std::path::Path) {
-    for arguments in [
-        vec!["init", "--quiet", "--template="],
-        vec!["config", "--local", "core.hooksPath", ".git/fixture-hooks"],
-        vec!["add", "."],
-        vec![
-            "-c",
-            "user.name=Copilot fixture",
-            "-c",
-            "user.email=223556219+Copilot@users.noreply.github.com",
-            "commit",
-            "--no-gpg-sign",
-            "--quiet",
-            "-m",
-            "test: seed stale hint fixture",
-            "-m",
-            "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
-        ],
-    ] {
-        let output = stale_hint_command("git")
-            .current_dir(root)
-            .args(arguments)
-            .output()
-            .expect("Git must be available to commit the fixture before promoting hints");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    }
-}
-
-#[cfg(feature = "system-tests")]
-fn stale_hint_command(executable: &str) -> Command {
-    let mut command = Command::new(executable);
-    // Match the private library fixture helper's `git rev-parse --local-env-vars` cleanup.
-    for name in [
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_GRAFT_FILE",
-        "GIT_INDEX_FILE",
-        "GIT_NO_REPLACE_OBJECTS",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_PREFIX",
-        "GIT_SHALLOW_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        command.env_remove(name);
-    }
-    command
-}
-
 #[test]
 #[cfg(feature = "system-tests")]
 fn stale_hint_fixture_git_ignores_inherited_repository_and_signing() {
     const CHILD_ROOT: &str = "CARGO_GAMMA_STALE_HINT_GIT_FIXTURE";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
-        commit_stale_hint_fixture(std::path::Path::new(&root));
+        commit_git_fixture(root.to_str().expect("the child fixture root is UTF-8").as_ref(), ".");
         return;
     }
     let directory = private_system_tempdir("gamma-stale-hint-git-");
@@ -353,9 +299,12 @@ fn stale_hint_fixture_git_ignores_inherited_repository_and_signing() {
     std::fs::create_dir_all(&fixture).unwrap();
     std::fs::write(caller.join("caller.txt"), "caller\n").unwrap();
     std::fs::write(fixture.join("fixture.txt"), "fixture\n").unwrap();
-    commit_stale_hint_fixture(&caller);
+    commit_git_fixture(caller.to_str().expect("the caller fixture root is UTF-8").as_ref(), ".");
     let git = |root: &std::path::Path, args: &[&str]| {
-        let output = stale_hint_command("git").current_dir(root).args(args).output().unwrap();
+        let output = git_fixture_command(root.to_str().expect("the fixture root is UTF-8").as_ref())
+            .args(args)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     };

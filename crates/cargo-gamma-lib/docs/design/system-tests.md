@@ -73,7 +73,8 @@ output, never skips it. The generated consumer remains dependency-free/offline.
 Fixture Git commands and campaign subprocesses clear inherited repository-local
 Git variables. Fixture initialization disables templates and selects a private
 empty hooks path, and commits disable signing, so caller hooks, indexes and
-developer signing credentials are not part of the test.
+developer signing credentials are not part of the test. Unit and integration
+fixtures share this setup through the unsupported `testing` helpers.
 
 The new build-acceptance target requires the non-default `system-tests`
 feature, which enables the unsupported `internals` test facade:

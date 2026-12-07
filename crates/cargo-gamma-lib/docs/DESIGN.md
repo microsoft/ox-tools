@@ -67,8 +67,9 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 - Nextest exit 4 for an exact or inferred named probe is likewise inconclusive:
   a deleted, renamed, or filtered-out test hint establishes neither a pass nor
   a kill. The ordinary sweep continues and publishes its report using current
-  tests. Unexpected whole-binary no-match results and genuine runner failures
-  still abort; intentionally testless whole binaries keep their empty-run allowance.
+  tests. Every whole-binary nextest launch retains `--no-tests pass`, including
+  empty intersections with default filters. Settlement still rejects an explicit
+  whole-binary exit 4 defensively; genuine runner failures continue to abort.
 - Runtime derived selections are called inferred tests. Persisted knowledge
   retains its `generalized` schema and existing checkpoint and diagnostic
   `generalized*` field names for compatibility.
