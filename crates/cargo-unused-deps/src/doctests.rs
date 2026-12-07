@@ -268,6 +268,28 @@ fn gather_package_with(
     create_capture(&capture, create)?;
     let rustdoc = select_rustdoc()?;
 
+    let command = doctest_command(manifest_path, package_spec, target_dir, shim_path, cargo, rustdoc, &capture);
+    let output = run(command).into_app_err("failed to run `cargo test --doc` to collect doctest evidence")?;
+
+    if !output.status.success() {
+        ohno::bail!(
+            "`cargo test --doc` failed while collecting doctest evidence for {capture_name}:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    read_captures(&capture)
+}
+
+fn doctest_command(
+    manifest_path: &Path,
+    package_spec: &str,
+    target_dir: &Path,
+    shim_path: &Path,
+    cargo: OsString,
+    rustdoc: OsString,
+    capture: &Path,
+) -> Command {
     let mut command = Command::new(cargo);
     command
         .arg("test")
@@ -281,19 +303,10 @@ fn gather_package_with(
         .arg(dunce::simplified(target_dir))
         .env("RUSTDOC", shim_path)
         .env(INNER_RUSTDOC_VAR, rustdoc)
-        .env(CAPTURE_VAR, &capture);
+        .env(CAPTURE_VAR, capture);
     // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "dispatch observes only var_os(...).is_some() for this marker and never reads its value")]
     command.env(RUSTDOC_WRAPPER_VAR, "1");
-    let output = run(command).into_app_err("failed to run `cargo test --doc` to collect doctest evidence")?;
-
-    if !output.status.success() {
-        ohno::bail!(
-            "`cargo test --doc` failed while collecting doctest evidence for {capture_name}:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-
-    read_captures(&capture)
+    command
 }
 
 /// Resolve the rustdoc that ships with the active rustc before replacing it.
@@ -675,40 +688,32 @@ mod tests {
     fn doctest_collection_simplifies_windows_cargo_paths_without_changing_capture_path() {
         use std::ffi::OsStr;
 
-        let directory = TempDir::new().expect("the test owns its evidence output directory");
-        let ordinary_target = directory.path().join("doctests");
-        let mut verbatim_target = OsString::from(r"\\?\");
-        verbatim_target.push(ordinary_target.as_os_str());
-        let verbatim_target = Path::new(&verbatim_target);
+        let ordinary_target = Path::new(r"C:\ws\evidence\doctests");
+        let verbatim_target = Path::new(r"\\?\C:\ws\evidence\doctests");
         let capture = verbatim_target.join("doctests-fixture");
 
-        gather_package_with(
+        let command = super::doctest_command(
             Path::new(r"\\?\C:\ws\Cargo.toml"),
             "[f]ixture",
-            "fixture",
             verbatim_target,
             Path::new("shim"),
             "cargo".into(),
-            |path| fs::create_dir(path),
-            || Ok("rustdoc".into()),
-            |command| {
-                let args: Vec<_> = command.get_args().collect();
-                assert!(
-                    args.windows(2)
-                        .any(|pair| pair == [OsStr::new("--manifest-path"), OsStr::new(r"C:\ws\Cargo.toml")])
-                );
-                assert!(
-                    args.windows(2)
-                        .any(|pair| pair == [OsStr::new("--target-dir"), ordinary_target.as_os_str()])
-                );
-                assert_eq!(
-                    command.get_envs().find(|(key, _)| *key == OsStr::new(super::CAPTURE_VAR)),
-                    Some((OsStr::new(super::CAPTURE_VAR), Some(capture.as_os_str())))
-                );
-                Ok(compiler_output(true, "", ""))
-            },
-        )
-        .expect("a successful run can leave the capture directory empty");
+            "rustdoc".into(),
+            &capture,
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("--manifest-path"), OsStr::new(r"C:\ws\Cargo.toml")])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("--target-dir"), ordinary_target.as_os_str()])
+        );
+        assert_eq!(
+            command.get_envs().find(|(key, _)| *key == OsStr::new(super::CAPTURE_VAR)),
+            Some((OsStr::new(super::CAPTURE_VAR), Some(capture.as_os_str())))
+        );
     }
 
     #[test]
