@@ -245,9 +245,19 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled Miri profiles.
+# Run the scheduled Miri group in one child so every profile inherits the
+# exhaustive-input cfg before Cargo evaluates its dependencies.
+anvil_miri_exhaustive_rustflags := trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))
 [private]
-_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
+[no-exit-message]
+[env("ANVIL_IMPACT", "off")]
+[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
+_anvil-scheduled-runtime-analysis:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-runtime-analysis-checks
+
+# Used by the scheduled child to run all Miri profiles.
+[private]
+_anvil-scheduled-runtime-analysis-checks: anvil-scheduled-runtime-analysis-validate-prereqs \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \

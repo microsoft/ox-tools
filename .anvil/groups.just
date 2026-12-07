@@ -77,7 +77,7 @@ anvil-scheduled-advisories: (_anvil-unscoped "scheduled-advisories")
 
 # Run full-workspace Miri profiles on the schedule.
 [group("anvil")]
-anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")
+anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis
 
 # Run full mutation, feature-combination, and benchmark checks.
 [group("anvil")]

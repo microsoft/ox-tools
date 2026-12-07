@@ -2095,7 +2095,7 @@ anvil-scheduled-advisories: (_anvil-unscoped "scheduled-advisories")
 
 # Run full-workspace Miri profiles on the schedule.
 [group("anvil")]
-anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")
+anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis
 
 # Run full mutation, feature-combination, and benchmark checks.
 [group("anvil")]
@@ -2349,9 +2349,19 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled Miri profiles.
+# Run the scheduled Miri group in one child so every profile inherits the
+# exhaustive-input cfg before Cargo evaluates its dependencies.
+anvil_miri_exhaustive_rustflags := trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))
 [private]
-_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
+[no-exit-message]
+[env("ANVIL_IMPACT", "off")]
+[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
+_anvil-scheduled-runtime-analysis:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-runtime-analysis-checks
+
+# Used by the scheduled child to run all Miri profiles.
+[private]
+_anvil-scheduled-runtime-analysis-checks: anvil-scheduled-runtime-analysis-validate-prereqs \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
@@ -4642,14 +4652,14 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
 # `unexpected_cfgs` is on-by-default at warn since Rust 1.80; combined
 # with the catalog's `-D warnings` cloud-workflow policy, any custom cfg name
-# becomes a hard build failure. Pre-declare the cfgs that
-# `cargo llvm-cov` sets so the recommended coverage-exclusion pattern
-# `#[cfg_attr(coverage_nightly, coverage(off))]` works out of the box.
+# becomes a hard build failure. Pre-declare the cfgs that generated checks set
+# so their recommended source patterns work out of the box.
 # Adopters who need additional cfg names take ownership of this one
 # assignment (edit the check-cfg array); anvil's drift detector will
 # emit a `.anvil-proposed` sibling on future catalog bumps so the
 # customization is preserved.
 unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(anvil_miri_exhaustive)',
     'cfg(coverage,coverage_nightly)',
     'cfg(loom)',
     'cfg(miri_race_coverage)',

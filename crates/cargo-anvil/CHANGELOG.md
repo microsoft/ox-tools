@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.29.14] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: add exhaustive scheduled Miri cfg
+  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
+
 ## [0.29.12] - 2026-12-03
 
 - 🐛 Bug Fixes
