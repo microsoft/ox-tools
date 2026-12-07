@@ -125,8 +125,8 @@ jobs:
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
   scheduled-runtime-analysis:
-    # Each OS leg runs all Miri profiles sequentially so they share setup and
-    # artifacts; OS legs run in parallel.
+    # Each OS leg runs all runtime analysis checks (Miri profiles, Careful, and
+    # Loom) sequentially so they share setup and artifacts; OS legs run in parallel.
     strategy:
       fail-fast: false
       matrix:

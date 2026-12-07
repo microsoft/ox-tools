@@ -71,8 +71,7 @@ stages:
     displayName: anvil scheduled-runtime-analysis
     dependsOn: []
     jobs:
-      # OS scope mirrors pr-runtime-analysis: any OS already considered
-      # "worth running miri on" gets the stricter profiles too. ADO
+      # Run all Miri profiles, Careful, and Loom on Linux and Windows. ADO
       # hosted pools don't ship hosted ARM runners; adopters with self-
       # hosted ARM agents override the matrix in their root pipeline.
       - template: steps/job.yml
