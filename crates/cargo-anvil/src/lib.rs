@@ -75,6 +75,11 @@
 //!
 //! ## Configuring checks
 //!
+//! On GitHub, Anvil's coverage gate determines whether coverage passes. Codecov
+//! reports results after all test jobs finish; its project and patch checks are
+//! disabled by default. Editing the generated `codecov.yml` makes the repository
+//! responsible for that file. See [GitHub coverage reporting](https://github.com/microsoft/ox-tools/blob/main/crates/cargo-anvil/docs/design/github.md#coverage).
+//!
 //! Configure the underlying tool rather than editing its generated recipe.
 //! For example, set formatting rules in `rustfmt.toml`, lint levels in `Cargo.toml`,
 //! and dependency license policy in `deny.toml`. Add project terms to `.spelling`,
