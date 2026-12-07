@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.31.0] - 2026-12-07
+## [0.32.0] - 2026-12-07
 
 - ✨ Features
 
@@ -26,6 +26,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: merge main and regenerate 0.31.0
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
   - cargo-anvil: merge main and regenerate 0.30.0
@@ -42,6 +43,12 @@
 
   - cargo-anvil: manage codecov.yml as a standard owned file
   - cargo-anvil: inline Codecov suffix boundary
+
+## [0.31.0] - 2026-12-04
+
+- ✨ Features
+
+  - cargo-anvil: add conditional pr-miri check for unsafe Rust changes
 
 ## [0.30.0] - 2026-12-04
 
