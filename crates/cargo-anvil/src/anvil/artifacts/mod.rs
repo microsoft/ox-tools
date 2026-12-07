@@ -24,6 +24,7 @@ pub mod github;
 pub mod instructions;
 pub mod justfile;
 pub mod region;
+pub mod update;
 
 use crate::catalog::{Artifact, ComposedHost};
 
@@ -59,8 +60,10 @@ pub(crate) fn anvil_artifacts() -> Vec<Artifact> {
     // and the shared-config regions.
     let mut out = vec![
         justfile::entry(),
+        update::script(),
         instructions::cargo_anvil(),
         instructions::adoption_skill(),
+        instructions::update_skill(),
         region::justfile_imports(),
         region::workspace_rust_lints(),
         region::workspace_rustdoc_lints(),
@@ -126,7 +129,11 @@ mod tests {
 
     #[test]
     fn every_github_job_ends_with_failure_safe_disk_diagnostics() {
-        for artifact in [github::pr_impl_workflow(), github::scheduled_impl_workflow()] {
+        for artifact in [
+            github::pr_impl_workflow(),
+            github::scheduled_impl_workflow(),
+            github::update_impl_workflow(),
+        ] {
             let Artifact::OwnedFile(spec) = artifact else {
                 panic!("workflow must be a file")
             };
@@ -286,8 +293,10 @@ mod tests {
 
         let singletons = [
             justfile::entry(),
+            update::script(),
             instructions::cargo_anvil(),
             instructions::adoption_skill(),
+            instructions::update_skill(),
             region::justfile_imports(),
             region::workspace_rust_lints(),
             region::workspace_rustdoc_lints(),
@@ -314,8 +323,10 @@ mod tests {
             github::impact_action(),
             github::pr_impl_workflow(),
             github::scheduled_impl_workflow(),
+            github::update_impl_workflow(),
             github::pr_root_workflow(),
             github::scheduled_root_workflow(),
+            github::update_root_workflow(),
             github::code_review_skill(),
             github::test_review_rules(),
             ado::setup_step(),
@@ -323,6 +334,7 @@ mod tests {
             ado::job_wrapper(),
             ado::pr_stages(),
             ado::scheduled_stages(),
+            ado::update_stages(),
             ado::custom_pr_stages(),
             ado::custom_scheduled_stages(),
             ado::pr_root_pipeline(),
@@ -366,6 +378,7 @@ mod tests {
         const USER_CUSTOMIZABLE: &[&str] = &[
             ".github/workflows/anvil-pr.yml",
             ".github/workflows/anvil-scheduled.yml",
+            ".github/workflows/anvil-update.yml",
             ".pipelines/anvil-pr.yml",
             ".pipelines/anvil-scheduled.yml",
             ".anvil/ado/hooks/before-checks.yml",

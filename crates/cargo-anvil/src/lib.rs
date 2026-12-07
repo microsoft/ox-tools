@@ -90,6 +90,12 @@
 //! cannot be inspected safely. `cargo anvil --force` permits an intentional
 //! switch from another tool built on the cargo-anvil engine.
 //!
+//! Anvil also emits an opt-in automated update runner (`.anvil/update.ps1`),
+//! update skill (`.github/skills/cargo-anvil-update/SKILL.md`), and provider
+//! templates for GitHub Actions and Azure DevOps. The runner derives the
+//! package name from the managing tool in `.anvil/manifest.toml` so derived
+//! catalogs inherit the same update workflow without custom code.
+//!
 //! With the GitHub backend, Anvil also adds its generated workflow and action
 //! files to existing GitHub Actions Dependabot jobs' `exclude-paths`. It preserves
 //! repository settings and updates for repository-owned workflows; it does not

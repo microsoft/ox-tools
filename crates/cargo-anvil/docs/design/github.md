@@ -58,8 +58,41 @@ command text. Local Just runs are unchanged.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
 under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
-The adoption skill and repository-wide Anvil instructions under `.github/`
-are emitted for all backends.
+The adoption skill, update skill, and repository-wide Anvil instructions under
+`.github/` are emitted for all backends.
+
+## Automated Anvil updates
+
+The backend emits `.github/workflows/anvil-update.yml` and the reusable
+`anvil-update-impl.yml`. The root runs only on `workflow_dispatch` by default.
+Add a `schedule` trigger to the root workflow when the repository is ready for
+automatic checks. Repository edits follow the normal owned-file preservation
+flow.
+
+`anvil-update-impl.yml` splits execution into three jobs:
+
+1. `detect` (read-only): checks out the repository without persisted
+   credentials, refuses branches other than the repository default branch, runs
+   `.anvil/update.ps1 -Action detect`, and checks open pull requests targeting
+   the default branch for an exact title match.
+2. `generate` (read-only): runs only when an update is needed and `create_pr`
+   is `true`. Installs the exact target version, runs the managing tool and
+   optional `validation_recipe` (default `anvil-pr-fast`), and uploads the
+   single-commit Git bundle and `result.json`. It never receives `UPDATE_TOKEN`
+   or write permissions.
+3. `publish` (`contents: write`, `pull-requests: write`, no repository
+   checkout): downloads the bundle, verifies in a bare repository that it
+   contains exactly one commit whose parent is `github.sha`, pushes the
+   `anvil/update-<package>-<version>` branch, and opens a draft pull request.
+   It never merges the pull request.
+
+The reusable workflow accepts `linux_runner`, `registry`, `validation_recipe`,
+and `create_pr` inputs, plus optional `CARGO_REGISTRY_TOKEN` and `UPDATE_TOKEN`
+secrets (`UPDATE_TOKEN` defaults to `GITHUB_TOKEN`). It exports `update_needed`,
+`tool`, `package`, `registry`, `current_version`, `latest_version`, `branch`,
+`pr_title`, `pr_number`, `pr_url`, `validation_succeeded`, and `has_proposals`
+outputs so repositories can attach an optional coding agent or custom follow-up
+job in `anvil-update.yml` without modifying the generated implementation.
 
 ## Impact scoping
 

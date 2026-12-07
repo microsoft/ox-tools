@@ -109,3 +109,13 @@ with different catalogs can be distinguished.
 
 The checksum describes generated inputs; it is not permission to overwrite
 repository edits. Per-artifact checksums govern reconciliation.
+
+## Inherited update automation
+
+Downstream catalogs built on `Catalog::anvil()` inherit `.anvil/update.ps1`,
+`.github/skills/cargo-anvil-update/SKILL.md`, and the GitHub and ADO update
+templates automatically. Because the runner reads `tool` and `tool_version`
+from `.anvil/manifest.toml` (or `.anvil.lock`) and derives `cargo-<tool>`, a
+derived tool needs no custom update code unless it wants to replace those
+artifacts via `CatalogBuilder`. Adopting repositories pass only their registry,
+credentials, and optional extension steps.

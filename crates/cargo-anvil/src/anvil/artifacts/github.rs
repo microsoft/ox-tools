@@ -36,6 +36,12 @@ const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-w
 /// Embedded body of the scheduled root workflow.
 const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-root-workflow.yml");
 
+/// Embedded body of the opt-in Anvil update reusable workflow.
+const UPDATE_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/update-impl-workflow.yml");
+
+/// Embedded body of the opt-in Anvil update root workflow.
+const UPDATE_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/update-root-workflow.yml");
+
 /// Review guidance consumed by GitHub Copilot code review as an agent skill.
 const CODE_REVIEW_SKILL: &str = include_str!("../../../templates/github/code-review-skill.md");
 
@@ -112,6 +118,18 @@ pub fn scheduled_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-scheduled.yml", SCHEDULED_ROOT_WORKFLOW)
 }
 
+/// Reusable Anvil update workflow, emitted at `.github/workflows/anvil-update-impl.yml`.
+#[must_use]
+pub fn update_impl_workflow() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-update-impl.yml", UPDATE_IMPL_WORKFLOW)
+}
+
+/// Opt-in Anvil update root workflow, emitted at `.github/workflows/anvil-update.yml`.
+#[must_use]
+pub fn update_root_workflow() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-update.yml", UPDATE_ROOT_WORKFLOW)
+}
+
 /// `.github/skills/code-review/SKILL.md` — review guidance for PR reviewers.
 #[must_use]
 pub fn code_review_skill() -> Artifact {
@@ -137,6 +155,8 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_impl_workflow(),
         pr_root_workflow(),
         scheduled_root_workflow(),
+        update_impl_workflow(),
+        update_root_workflow(),
         code_review_skill(),
         test_review_rules(),
     ]
@@ -178,10 +198,59 @@ mod tests {
                 ".github/workflows/anvil-scheduled-impl.yml",
                 ".github/workflows/anvil-pr.yml",
                 ".github/workflows/anvil-scheduled.yml",
+                ".github/workflows/anvil-update-impl.yml",
+                ".github/workflows/anvil-update.yml",
                 ".github/skills/code-review/SKILL.md",
                 ".github/skills/code-review/test-review.md",
             ]
         );
+    }
+
+    #[test]
+    fn update_root_is_opt_in_manual_dispatch_only() {
+        let Artifact::OwnedFile(spec) = update_root_workflow() else {
+            panic!("update root must be an owned file");
+        };
+        assert_eq!(spec.gate, Some(Backend::GitHub));
+        assert!(spec.body.contains("workflow_dispatch: {}"));
+        assert!(!spec.body.contains("\n  schedule:"));
+        assert!(spec.body.contains("contents: write"));
+        assert!(spec.body.contains("pull-requests: write"));
+    }
+
+    #[test]
+    fn update_impl_isolates_writer_permissions_and_pins_actions() {
+        let Artifact::OwnedFile(spec) = update_impl_workflow() else {
+            panic!("update impl must be an owned file");
+        };
+        assert_eq!(spec.gate, Some(Backend::GitHub));
+        let jobs = spec.body.split_once("\njobs:\n").unwrap().1;
+        let (detect, rest) = jobs.split_once("\n  generate:\n").unwrap();
+        let (generate, publish) = rest.split_once("\n  publish:\n").unwrap();
+
+        // Detect: default-branch guard, shared script, paginated PR dedup.
+        assert!(detect.contains("persist-credentials: false"));
+        assert!(detect.contains("./.anvil/update.ps1 -Action detect"));
+        assert!(detect.contains("refs/heads/$($env:DEFAULT_BRANCH)"));
+        assert!(detect.contains("github.rest.pulls.list"));
+        assert!(!detect.contains("UPDATE_TOKEN"));
+
+        // Generate: read-only, never receives write permissions or UPDATE_TOKEN.
+        assert!(generate.contains("contents: read"));
+        assert!(!generate.contains("contents: write"));
+        assert!(!generate.contains("pull-requests: write"));
+        assert!(!generate.contains("UPDATE_TOKEN"));
+        assert!(generate.contains("./.anvil/update.ps1"));
+        assert!(generate.contains("-Action generate"));
+
+        // Publish: no repo checkout, verifies single-commit bundle, draft PR only.
+        assert!(!publish.contains("actions/checkout"));
+        assert!(publish.contains("contents: write"));
+        assert!(publish.contains("pull-requests: write"));
+        assert!(publish.contains("rev-list --count"));
+        assert!(publish.contains("draft: true"));
+        assert!(!publish.contains("pulls.merge"));
+        assert!(!spec.body.contains("actions/checkout@v"));
     }
 
     #[test]

@@ -41,6 +41,9 @@ const PR_STAGES: &str = include_str!("../../../templates/ado/pr-stages.yml");
 /// Embedded body of the scheduled-tier stages template.
 const SCHEDULED_STAGES: &str = include_str!("../../../templates/ado/scheduled-stages.yml");
 
+/// Embedded body of the opt-in Anvil update stages template.
+const UPDATE_STAGES: &str = include_str!("../../../templates/ado/update-stages.yml");
+
 /// Embedded body of the user-owned PR-tier custom-stages extension stub.
 const CUSTOM_PR_STAGES: &str = include_str!("../../../templates/ado/custom-pr-stages.yml");
 
@@ -193,6 +196,17 @@ pub fn scheduled_stages() -> Artifact {
     Artifact::backend_file(Backend::Ado, ".anvil/ado/scheduled.yml", SCHEDULED_STAGES)
 }
 
+/// Opt-in Anvil update stage template, emitted at `.anvil/ado/update.yml`.
+///
+/// Include this template from `.anvil/ado/custom/scheduled-stages.yml`. By
+/// default it runs standalone `detect`, `generate`, and no-checkout `publish`
+/// jobs; supplying `dispatchSteps` switches to `detect` followed by a
+/// no-checkout `dispatch` job for an external agent.
+#[must_use]
+pub fn update_stages() -> Artifact {
+    Artifact::backend_file(Backend::Ado, ".anvil/ado/update.yml", UPDATE_STAGES)
+}
+
 /// `.anvil/ado/custom/pr-stages.yml` — the repo-owned extension point
 /// for PR-tier stages.
 ///
@@ -250,6 +264,7 @@ pub(crate) fn all() -> Vec<Artifact> {
     }
     out.push(pr_stages());
     out.push(scheduled_stages());
+    out.push(update_stages());
     out.push(custom_pr_stages());
     out.push(custom_scheduled_stages());
     out.push(pr_root_pipeline());
@@ -286,6 +301,7 @@ mod tests {
             [
                 ".anvil/ado/pr.yml",
                 ".anvil/ado/scheduled.yml",
+                ".anvil/ado/update.yml",
                 ".anvil/ado/custom/pr-stages.yml",
                 ".anvil/ado/custom/scheduled-stages.yml",
                 ".pipelines/anvil-pr.yml",
@@ -295,6 +311,50 @@ mod tests {
         ]
         .concat();
         assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn update_stage_isolates_writer_credentials_and_supports_standalone_and_dispatch() {
+        let Artifact::OwnedFile(spec) = update_stages() else {
+            panic!("update stages must be an owned file");
+        };
+        assert_eq!(spec.gate, Some(Backend::Ado));
+        let jobs = spec.body.split_once("\n    jobs:\n").unwrap().1;
+        let (detect, rest) = jobs
+            .split_once("\n      - ${{ if eq(length(parameters.dispatchSteps), 0) }}:\n")
+            .unwrap();
+        let (standalone, dispatch) = rest.split_once("\n      - ${{ else }}:\n").unwrap();
+        let (generate, publish) = standalone.split_once("\n          - job: publish\n").unwrap();
+
+        // Detect: read-only default-branch and duplicate-PR check, no writer hooks.
+        assert!(detect.contains("persistCredentials: false"));
+        assert!(detect.contains("SYSTEM_ACCESSTOKEN"));
+        assert!(detect.contains("./.anvil/update.ps1 -Action detect"));
+        assert!(detect.contains("BUILD_SOURCEBRANCH -cne $defaultBranch"));
+        assert!(detect.contains("searchCriteria.status=active"));
+        assert!(!detect.contains("acquireWriterTokenSteps"));
+        assert!(!detect.contains("dispatchSteps"));
+
+        // Standalone generate: no writer credentials.
+        assert!(generate.contains("persistCredentials: false"));
+        assert!(generate.contains("./.anvil/update.ps1"));
+        assert!(generate.contains("-Action generate"));
+        assert!(!generate.contains("acquireWriterTokenSteps"));
+        assert!(!generate.contains("ANVIL_UPDATE_TOKEN"));
+
+        // Standalone publish: no checkout, verifies single-commit bundle, draft PR only.
+        assert!(publish.contains("- checkout: none"));
+        assert!(publish.contains("acquireWriterTokenSteps"));
+        assert!(publish.contains("afterPublishSteps"));
+        assert!(publish.contains("rev-list --count"));
+        assert!(publish.contains("isDraft = $true"));
+        assert!(!publish.contains("autoCompleteSetBy"));
+
+        // Extension dispatch: no checkout, exposes detected variables.
+        assert!(dispatch.contains("- checkout: none"));
+        assert!(dispatch.contains("dispatchSteps"));
+        assert!(dispatch.contains("ANVIL_UPDATE_TOOL"));
+        assert!(dispatch.contains("ANVIL_UPDATE_LATEST_VERSION"));
     }
 
     #[test]

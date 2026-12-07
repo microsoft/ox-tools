@@ -63,6 +63,48 @@ ADO stages depend on the preceding stage by default. Give custom stages an
 explicit `dependsOn` when they need to wait for several Anvil stages or run
 independently.
 
+### Automated Anvil updates
+
+`.anvil/ado/update.yml` is an opt-in stage template. Include it from
+`.anvil/ado/custom/scheduled-stages.yml` to enable automated update pull
+requests for the managing Anvil-family tool recorded in `.anvil/manifest.toml`
+(or legacy `.anvil.lock`).
+
+The template accepts:
+
+- `linuxPool`: runner pool for update jobs (default `{ vmImage: ubuntu-latest }`).
+- `registry`: optional Cargo registry name; empty uses `crates.io`.
+- `validationRecipe`: Just recipe run after generation (default `anvil-pr-fast`);
+  empty skips validation.
+- `prepareSteps`: optional steps run before detection and generation (for
+  example, Cargo feed authentication).
+- `acquireWriterTokenSteps`: optional steps run in the no-checkout `publish`
+  job to acquire a writer token and set `ANVIL_UPDATE_TOKEN`. If omitted,
+  `publish` falls back to `System.AccessToken`.
+- `afterPublishSteps`: optional steps run in `publish` after the draft pull
+  request is created.
+- `dispatchSteps`: optional extension steps that replace the built-in
+  `generate` and `publish` jobs with a no-checkout `dispatch` job receiving the
+  detected `ANVIL_UPDATE_*` variables.
+
+In standalone mode (the default when `dispatchSteps` is empty), the stage runs
+three jobs:
+
+1. `detect` (read-only): resolves the repository default branch with
+   `System.AccessToken`, refuses other branches, runs
+   `.anvil/update.ps1 -Action detect`, and checks active pull requests for an
+   exact title match.
+2. `generate` (read-only): runs `.anvil/update.ps1 -Action generate` with
+   `persistCredentials: false` and publishes the single-commit Git bundle and
+   `result.json` as a pipeline artifact. Writer credentials are never exposed
+   to this job.
+3. `publish` (`checkout: none`): downloads the bundle, runs
+   `acquireWriterTokenSteps`, verifies in a bare repository that the bundle
+   adds exactly one commit on top of `Build.SourceVersion`, pushes
+   `anvil/update-<package>-<version>`, opens a draft pull request via the Azure
+   DevOps REST API, and runs `afterPublishSteps`. It never merges the pull
+   request.
+
 ### Compliance templates and job wrapper
 
 Anvil emits plain Azure Pipelines YAML. A repository requiring 1ESPT,

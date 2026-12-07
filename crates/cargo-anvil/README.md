@@ -90,6 +90,12 @@ when an update is pending, generated state is inconsistent, or content
 cannot be inspected safely. `cargo anvil --force` permits an intentional
 switch from another tool built on the cargo-anvil engine.
 
+Anvil also emits an opt-in automated update runner (`.anvil/update.ps1`),
+update skill (`.github/skills/cargo-anvil-update/SKILL.md`), and provider
+templates for GitHub Actions and Azure DevOps. The runner derives the
+package name from the managing tool in `.anvil/manifest.toml` so derived
+catalogs inherit the same update workflow without custom code.
+
 With the GitHub backend, Anvil also adds its generated workflow and action
 files to existing GitHub Actions Dependabot jobs’ `exclude-paths`. It preserves
 repository settings and updates for repository-owned workflows; it does not
@@ -473,7 +479,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbj8eNB9klsU4bm2sBZHLp2VIblA_hOvbDWIYbMbFA51Kx7z9hZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbJByM4fJu1WQbgg-pQdSncBobcYb7l60WCIgb_1tP7FCuX4xhZIGDa2NhcmdvLWFudmlsZjAuMzAuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
