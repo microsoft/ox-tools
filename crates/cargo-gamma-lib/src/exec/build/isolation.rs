@@ -1074,17 +1074,11 @@ impl Converger {
                     active.clone_from(chunk);
                     granularity = Self::reduced_chunk_granularity();
 
-                    // #[gamma::skip(stmt.delete_assign, reason = "Only bypasses the first successful-chunk reduced/continue shortcut. active has already become a nonempty disjoint chunk and granularity reset2. Complement iteration skips its own empty complement; any other chunk's complement is exactly active, whose successful proof is cached. That branch restores reduced=true and granularity=max(2-1,2)=2 with no new proof/events/IO. At least two chunks exist because active starts>1 and granularity>=2. Same next iteration/result/cache.", tag = "equivalent")]
-                    reduced =
-                    // #[gamma::skip(assign_value.default, literal.bool_flip, reason = "Only bypasses the first successful-chunk reduced/continue shortcut. active has already become a nonempty disjoint chunk and granularity reset2. Complement iteration skips its own empty complement; any other chunk's complement is exactly active, whose successful proof is cached. That branch restores reduced=true and granularity=max(2-1,2)=2 with no new proof/events/IO. At least two chunks exist because active starts>1 and granularity>=2. Same next iteration/result/cache.", tag = "equivalent")]
-                    true;
+                    reduced = true;
                     break;
                 }
             }
-            if
-            // #[gamma::skip(cond.always_false, reason = "Only bypasses the first successful-chunk reduced/continue shortcut. active has already become a nonempty disjoint chunk and granularity reset2. Complement iteration skips its own empty complement; any other chunk's complement is exactly active, whose successful proof is cached. That branch restores reduced=true and granularity=max(2-1,2)=2 with no new proof/events/IO. At least two chunks exist because active starts>1 and granularity>=2. Same next iteration/result/cache.", tag = "equivalent")]
-            reduced {
-                // #[gamma::skip(loop.delete_continue, reason = "Only bypasses the first successful-chunk reduced/continue shortcut. active has already become a nonempty disjoint chunk and granularity reset2. Complement iteration skips its own empty complement; any other chunk's complement is exactly active, whose successful proof is cached. That branch restores reduced=true and granularity=max(2-1,2)=2 with no new proof/events/IO. At least two chunks exist because active starts>1 and granularity>=2. Same next iteration/result/cache.", tag = "equivalent")]
+            if reduced {
                 continue;
             }
             for chunk in &chunks {
