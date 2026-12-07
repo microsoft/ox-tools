@@ -199,7 +199,9 @@ Compiler launches, including compiler-result replay, discard Cargo-restored Git
 storage overrides before proc macros can write. Resume checks the retained
 private repository's worktree, common directory, object ownership and usable
 revision before recovering the journal; legitimate scratch index/ref edits remain
-permitted. It also checks the saved Cargo home, and nextest rechecks its actual
+permitted. Directory comparisons resolve native aliases, including Windows
+short/long names and case spellings, before checking ownership.
+It also checks the saved Cargo home, and nextest rechecks its actual
 launch configuration before each invocation. Missing metadata or newly introduced
 routing requires a fresh campaign without `--resume-testing`; reports are retained.
 

@@ -2490,12 +2490,13 @@ fn validate_resumed_git_metadata_with(workspace: &Utf8Path, scratch: &Utf8Path, 
         return Ok(());
     }
     let expected = crate::paths::physical(scratch)?.join(GIT_METADATA_DIR);
+    let expected_identity = physical(&expected);
     let directory = git_path_with(workspace, &["rev-parse", "--absolute-git-dir"], operations)?;
     let common = git_path_with(workspace, &["rev-parse", "--git-common-dir"], operations)?;
     let root = git_path_with(workspace, &["rev-parse", "--show-toplevel"], operations)?;
-    if crate::paths::physical(&directory)? != expected
-        || crate::paths::physical(&common)? != expected
-        || crate::paths::physical(&root)? != crate::paths::physical(workspace)?
+    if physical(&crate::paths::physical(&directory)?) != expected_identity
+        || physical(&crate::paths::physical(&common)?) != expected_identity
+        || physical(&crate::paths::physical(&root)?) != physical(&crate::paths::physical(workspace)?)
     {
         return Err(error!(
             "prepared workspace `{workspace}` no longer uses its private Git repository `{expected}`"
@@ -8565,6 +8566,13 @@ pub(super) mod tests {
         let saved = work.testing_snapshot().unwrap();
         let base = work.base.clone();
         let scratch = work.root.parent().unwrap().to_owned();
+        #[cfg(windows)]
+        validate_resumed_git_metadata_with(
+            &work.root,
+            Utf8Path::new(&scratch.as_str().to_ascii_uppercase()),
+            &mut NativeGitMetadataOperations,
+        )
+        .expect("an existing Windows directory's case alias still owns the same private repository");
         work.settle();
         work.teardown().unwrap();
         drop(work);
