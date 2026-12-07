@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-07
+
+- 🧩 Miscellaneous
+
+  - Fix Windows Cargo path spelling in cargo-unused-deps
+
 ## [0.3.1] - 2026-12-01
 
 - 🐛 Bug Fixes
