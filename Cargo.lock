@@ -545,10 +545,13 @@ dependencies = [
 
 [[package]]
 name = "cargo-ark"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
+ "git-conventional",
+ "ohno",
+ "semver",
  "serde_json",
  "tar",
  "tempfile",
@@ -795,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-lib",
  "crossterm",
@@ -805,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-extract",
  "cargo-spellotron-text",
@@ -825,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-text",
  "caseless",
@@ -843,13 +846,14 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "atomicwrites",
  "camino",
  "cargo-spellotron-engine",
  "cargo-spellotron-extract",
  "cargo-spellotron-lsp",
+ "caseless",
  "clap",
  "clap_complete",
  "compact_str",
@@ -879,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "camino",
  "cargo-spellotron-text",
@@ -893,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-text"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -1972,6 +1976,16 @@ dependencies = [
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "git-conventional"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7079e0e98895b810e042ef90b667d8d0a28c172fb3212e777b2d279ec2b29f25"
+dependencies = [
+ "unicase",
+ "winnow 1.0.4",
 ]
 
 [[package]]
@@ -4649,6 +4663,12 @@ name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"
