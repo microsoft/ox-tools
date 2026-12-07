@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
 tool_version = "0.31.0"
-catalog_checksum = "sha256:74a2f30e7eb8068816904188d7912866c57daeac15478b8e36d0aba15bd00d03"
+catalog_checksum = "sha256:0a6ae059fdd95ca291caee1060fd605927f32aa8998cc9ca7b7eddfae981d2b1"
 
 [[file]]
 path = ".anvil/anvil.just"

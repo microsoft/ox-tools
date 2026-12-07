@@ -407,6 +407,8 @@ steps:
     env:
       JUST_VERBOSE: "1"
   - pwsh: |
+      Set-StrictMode -Version Latest
+      $ErrorActionPreference = 'Stop'
       $unsafeTouched = (Get-Content -LiteralPath 'target/anvil/impact/unsafe-rs-touched' -Raw).Trim()
       Write-Host "##vso[task.setvariable variable=unsafe_touched;isOutput=true]$unsafeTouched"
     name: impact_detect
