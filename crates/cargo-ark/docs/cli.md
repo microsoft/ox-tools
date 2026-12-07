@@ -2,19 +2,26 @@
 
 Anvil Release Kit (ARK) provides tools for Rust release workflows through `cargo ark`.
 
-## Release dependency validation
+## Discover and validate release candidates
 
-`cargo ark release-dependencies` checks whether the selected packages build and
-pass their shipped tests from their `.crate` archives. Run it from the workspace
-root with the desired Cargo toolchain selected, and pass the candidates as a JSON
-array on standard input:
+From the workspace root with the desired toolchain selected, compare publishable
+workspace members with a Git revision and save the complete candidate list:
 
 ```sh
-echo '[{"name":"my-crate","new_version":"1.2.0"}]' | cargo ark release-dependencies
+cargo ark release-candidates --base HEAD^ --output target/release-candidates.json
+cargo ark release-dependencies --candidates target/release-candidates.json
 ```
 
-The command runs each package's tests with all features, with no default
-features, and without feature flags (Cargo's default selection).
+Omit `--output` to print the JSON array. Omit `--base` to use `BASE_REF`, the
+CI pull request target, or the default remote branch (`origin/main`, then
+`origin/master`). Each candidate is classified as `new`, `compatible`, or
+`breaking` based on its version transition, not its API.
+
+`release-dependencies` reads the named file, not stdin. It checks whether the
+selected packages build and pass their shipped tests from their `.crate` archives.
+An empty array is a successful no-op. For each candidate, Ark runs tests with
+all features, with no default features, and without feature flags (Cargo's
+default selection).
 It does not discover candidates or publish packages.
 
 ## GitHub release publishing

@@ -20,7 +20,8 @@ clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-
 flate2 = { workspace = true, features = ["zlib-rs"] }
 git-conventional.workspace = true
 ohno = { workspace = true, features = ["app-err"] }
-semver = { workspace = true, features = ["std"] }
+semver = { workspace = true, features = ["serde", "std"] }
+serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 tar.workspace = true
 tempfile.workspace = true

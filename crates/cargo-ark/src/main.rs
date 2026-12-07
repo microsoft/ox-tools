@@ -5,11 +5,12 @@
 #![doc = include_str!("../docs/cli.md")]
 
 mod publish_github_release;
+mod release_candidates;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, Read};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cargo_ark::release_dependencies::{Candidates, CargoInvoker, check};
@@ -27,9 +28,14 @@ struct Cli {
 enum ArkCommand {
     /// Generate release notes from Git history and publish a GitHub release.
     PublishGithubRelease(publish_github_release::Args),
+    /// Discover new and version-bumped publishable packages against a Git baseline.
+    ReleaseCandidates(release_candidates::Args),
     /// Validate release candidates by testing their packaged archives.
     ReleaseDependencies {
-        /// Existing parent directory for release scratch files (defaults to the system temp directory).
+        /// Read the release candidate JSON array from this file.
+        #[arg(long, value_name = "FILE")]
+        candidates: PathBuf,
+        /// Existing scratch parent (defaults to the CI runner's temp directory, then system temp).
         #[arg(long, value_name = "DIR")]
         temp_dir: Option<PathBuf>,
     },
@@ -39,15 +45,17 @@ enum ArkCommand {
 enum CliError {
     Arguments(clap::Error),
     Publish(AppError),
+    Discovery(AppError),
     Validation(Box<dyn std::error::Error>),
 }
 
 fn run_cli(
     mut args: Vec<OsString>,
-    input: impl Read,
+    read: impl FnOnce(&Path) -> io::Result<String>,
     workspace_root: impl FnOnce() -> io::Result<PathBuf>,
     validate: impl FnOnce(Candidates, CargoInvoker) -> Result<(), Box<dyn std::error::Error>>,
     publish: impl FnOnce(&publish_github_release::Args) -> Result<(), AppError>,
+    discover: impl FnOnce(&release_candidates::Args) -> Result<(), AppError>,
 ) -> Result<(), CliError> {
     if args.get(1).is_some_and(|arg| arg == "ark") {
         // #[gamma::skip(literal.int_decrement, reason = "Clap discards argv[0] and has an explicit command name; leaving ark rather than the binary path in argv[0] is equivalent.")]
@@ -55,27 +63,39 @@ fn run_cli(
     }
     match Cli::try_parse_from(args).map_err(CliError::Arguments)?.command {
         ArkCommand::PublishGithubRelease(args) => publish(&args).map_err(CliError::Publish),
-        ArkCommand::ReleaseDependencies { temp_dir } => check_release_dependencies(input, |candidates| {
-            let cargo = CargoInvoker::new(&workspace_root()?, BTreeMap::new(), temp_dir.as_deref())?;
+        ArkCommand::ReleaseCandidates(args) => discover(&args).map_err(CliError::Discovery),
+        ArkCommand::ReleaseDependencies { candidates, temp_dir } => check_release_dependencies(&candidates, read, |candidates| {
+            let cargo = CargoInvoker::new(&workspace_root()?, BTreeMap::new(), temp_dir.or_else(ci_temp_dir).as_deref())?;
             validate(candidates, cargo)
         })
         .map_err(CliError::Validation),
     }
 }
 
+fn ci_temp_dir() -> Option<PathBuf> {
+    ["RUNNER_TEMP", "AGENT_TEMPDIRECTORY"]
+        .into_iter()
+        .find_map(|key| std::env::var_os(key).filter(|dir| !dir.is_empty()).map(PathBuf::from))
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn main() -> ExitCode {
     match run_cli(
         std::env::args_os().collect(),
-        io::stdin(),
+        |path| std::fs::read_to_string(path),
         std::env::current_dir,
         check,
         publish_github_release::run,
+        release_candidates::run,
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Arguments(error)) => error.exit(),
         Err(CliError::Publish(error)) => {
             eprintln!("cargo ark publish-github-release: {error}");
+            ExitCode::FAILURE
+        }
+        Err(CliError::Discovery(error)) => {
+            eprintln!("cargo ark release-candidates: {error}");
             ExitCode::FAILURE
         }
         Err(CliError::Validation(error)) => {
@@ -86,12 +106,12 @@ fn main() -> ExitCode {
 }
 
 fn check_release_dependencies(
-    mut input: impl Read,
+    path: &Path,
+    read: impl FnOnce(&Path) -> io::Result<String>,
     validate: impl FnOnce(Candidates) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut report = String::new();
-    input.read_to_string(&mut report)?;
-    let candidates = Candidates::from_report(&report)?;
+    let report = read(path).map_err(|error| format!("Reading candidate report {}: {error}", path.display()))?;
+    let candidates = Candidates::from_report(&report).map_err(|error| format!("Invalid candidate report {}: {error}", path.display()))?;
     if candidates.is_empty() {
         println!("cargo ark release-dependencies: no release candidates");
         return Ok(());
@@ -102,9 +122,6 @@ fn check_release_dependencies(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-    use std::path::Path;
-
     use super::*;
 
     #[test]
@@ -115,7 +132,7 @@ mod tests {
             let mut called = false;
             run_cli(
                 args,
-                Cursor::new([0xff]),
+                |_| panic!("publishing read a candidate report"),
                 || panic!("publishing attempted validation workspace setup"),
                 |_, _| panic!("publishing attempted dependency validation"),
                 |args| {
@@ -125,6 +142,7 @@ mod tests {
                     called = true;
                     Ok(())
                 },
+                unexpected_discovery,
             )
             .unwrap();
             assert!(called);
@@ -132,7 +150,33 @@ mod tests {
     }
 
     fn unexpected_publish(_: &publish_github_release::Args) -> Result<(), AppError> {
-        panic!("dependency validation attempted GitHub publishing");
+        panic!("unexpected GitHub publishing");
+    }
+
+    fn unexpected_discovery(_: &release_candidates::Args) -> Result<(), AppError> {
+        panic!("unexpected candidate discovery");
+    }
+
+    #[test]
+    fn both_cli_spellings_dispatch_discovery_without_reading_a_report_file() {
+        for prefix in [&["cargo-ark"][..], &["cargo-ark", "ark"]] {
+            let mut args: Vec<_> = prefix.iter().map(OsString::from).collect();
+            args.extend(["release-candidates", "--base", "HEAD^", "--output", "report.json"].map(OsString::from));
+            let error = run_cli(
+                args,
+                |_| panic!("discovery attempted to read a candidate report"),
+                || panic!("discovery attempted validation workspace setup"),
+                |_, _| panic!("discovery attempted validation"),
+                unexpected_publish,
+                |args| {
+                    assert_eq!(args.base.as_deref(), Some("HEAD^"));
+                    assert_eq!(args.output.as_deref(), Some(Path::new("report.json")));
+                    Err(ohno::app_err!("scripted discovery failure"))
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error, CliError::Discovery(error) if error.to_string().contains("scripted discovery failure")));
+        }
     }
 
     #[test]
@@ -142,17 +186,21 @@ mod tests {
         let workspace = tempfile::tempdir_in(scratch_parent.path()).unwrap();
         for prefix in [&["cargo-ark"][..], &["cargo-ark", "ark"]] {
             let mut args: Vec<_> = prefix.iter().map(OsString::from).collect();
-            args.extend(["release-dependencies", "--temp-dir"].map(OsString::from));
+            args.extend(["release-dependencies", "--candidates", "my report.json", "--temp-dir"].map(OsString::from));
             args.push(scratch_parent.path().as_os_str().to_owned());
             let error = run_cli(
                 args,
-                Cursor::new(REPORT),
+                |path| {
+                    assert_eq!(path, Path::new("my report.json"));
+                    Ok(REPORT.to_owned())
+                },
                 || Ok(workspace.path().to_path_buf()),
                 |candidates, _cargo| {
                     assert!(!candidates.is_empty());
                     Err("scripted validation failure".into())
                 },
                 unexpected_publish,
+                unexpected_discovery,
             )
             .unwrap_err();
             assert!(matches!(error, CliError::Validation(error) if error.to_string() == "scripted validation failure"));
@@ -165,10 +213,11 @@ mod tests {
         assert!(matches!(
             run_cli(
                 args.into(),
-                Cursor::new([0xff]),
+                |_| panic!("invalid arguments attempted report input"),
                 || panic!("invalid arguments attempted workspace setup"),
                 |_, _| panic!("invalid arguments attempted validation"),
                 unexpected_publish,
+                unexpected_discovery,
             ),
             Err(CliError::Arguments(error)) if error.kind() == clap::error::ErrorKind::InvalidSubcommand
         ));
@@ -177,44 +226,67 @@ mod tests {
     const REPORT: &str = r#"[{"name":"peer","new_version":"1.0.0"}]"#;
 
     fn release_args() -> Vec<OsString> {
-        ["cargo-ark", "release-dependencies"].map(OsString::from).into()
+        ["cargo-ark", "release-dependencies", "--candidates", "report.json"]
+            .map(OsString::from)
+            .into()
+    }
+
+    #[test]
+    fn validation_requires_a_report_path() {
+        let Err(error) = Cli::try_parse_from(["cargo-ark", "release-dependencies"]) else {
+            panic!("missing --candidates was accepted");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--candidates"));
     }
 
     #[test]
     fn skips_validation_for_an_empty_report() {
         run_cli(
             release_args(),
-            Cursor::new("[]"),
+            |_| Ok("[]".to_owned()),
             || panic!("an empty report attempted workspace setup"),
             |_, _| panic!("an empty report attempted validation"),
             unexpected_publish,
+            unexpected_discovery,
         )
         .unwrap();
     }
 
     #[test]
-    fn rejects_non_utf8_report_input() {
-        let error = check_release_dependencies(Cursor::new([0xff]), |_| panic!("an invalid report attempted validation")).unwrap_err();
-        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::InvalidData);
+    fn reports_the_unreadable_input_path() {
+        let error = check_release_dependencies(
+            Path::new("missing.json"),
+            |_| Err(io::Error::other("read failed")),
+            |_| panic!("an unreadable report attempted validation"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Reading candidate report missing.json: read failed");
     }
 
     #[test]
     fn rejects_an_invalid_report_before_validation() {
-        let error = check_release_dependencies(Cursor::new(r#"[{"name":"peer"}]"#), |_| {
-            panic!("an invalid report attempted validation")
-        })
+        let error = check_release_dependencies(
+            Path::new("bad.json"),
+            |_| Ok(r#"[{"name":"peer"}]"#.to_owned()),
+            |_| panic!("an invalid report attempted validation"),
+        )
         .unwrap_err();
-        assert_eq!(error.to_string(), "candidate is missing its version");
+        assert_eq!(
+            error.to_string(),
+            "Invalid candidate report bad.json: candidate is missing its version"
+        );
     }
 
     #[test]
     fn returns_the_workspace_lookup_error() {
         let error = run_cli(
             release_args(),
-            Cursor::new(REPORT),
+            |_| Ok(REPORT.to_owned()),
             || Err(io::Error::new(io::ErrorKind::NotFound, "workspace directory disappeared")),
             |_, _| panic!("a failed workspace lookup attempted validation"),
             unexpected_publish,
+            unexpected_discovery,
         )
         .unwrap_err();
         assert!(matches!(error, CliError::Validation(error) if error.to_string() == "workspace directory disappeared"));
@@ -229,10 +301,11 @@ mod tests {
         args.extend([OsString::from("--temp-dir"), file.as_os_str().to_owned()]);
         let error = run_cli(
             args,
-            Cursor::new(REPORT),
+            |_| Ok(REPORT.to_owned()),
             || Ok(workspace.path().to_path_buf()),
             |_, _| panic!("a failed Cargo setup attempted validation"),
             unexpected_publish,
+            unexpected_discovery,
         )
         .unwrap_err();
         let context = format!("preparing release scratch directory in {}: ", file.display());
