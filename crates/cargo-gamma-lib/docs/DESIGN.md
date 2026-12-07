@@ -178,6 +178,8 @@ An empty or unset `CARGO_HOME` uses the platform's default Cargo home.
 When the platform home variable is also absent, native user-home discovery supplies
 the same operating-system fallback as Cargo. Configuration discovery starts at
 the physical scratch directory, so an alias cannot hide an ancestor's settings.
+An effective Cargo home that is not UTF-8 is refused with guidance to select a
+UTF-8 `CARGO_HOME`, rather than validating a different directory.
 Relative Cargo-home paths are resolved from the Cargo child's scratch directory,
 not the caller's directory: Cargo would otherwise
 restore them after launch-environment cleanup. Remove the named entry before

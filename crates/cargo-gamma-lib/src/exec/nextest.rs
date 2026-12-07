@@ -412,6 +412,8 @@ mod fuzz {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::error::Error as _;
+
     use super::*;
 
     #[test]
@@ -466,18 +468,24 @@ mod tests {
                 serde_json::from_str::<Value>(listing).unwrap()
             );
         }
+        let failure = private_git_listing("not json").unwrap_err();
+        assert_eq!(failure.message(), "could not read nextest binaries metadata");
+        let cause = failure.source().unwrap().downcast_ref::<serde_json::Error>().unwrap();
+        assert_eq!(cause.classify(), serde_json::error::Category::Syntax);
+        assert_eq!((cause.line(), cause.column()), (1, 2));
         for (listing, diagnostic) in [
-            ("not json", "could not read nextest binaries metadata"),
             (
                 r#"{"rust-build-meta":{"build-script-info":[]}}"#,
-                "build-script metadata must be an object",
+                "nextest build-script metadata must be an object",
             ),
             (
                 r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":[]}}}}"#,
-                "build-script environment must be an object",
+                "nextest build-script environment must be an object",
             ),
         ] {
-            assert!(private_git_listing(listing).unwrap_err().message().contains(diagnostic));
+            let failure = private_git_listing(listing).unwrap_err();
+            assert_eq!(failure.message(), diagnostic);
+            assert!(failure.source().is_none());
         }
     }
 

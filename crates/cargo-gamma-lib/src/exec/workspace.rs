@@ -7432,8 +7432,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn resuming_the_default_all_in_one_cache_retains_only_its_existing_workspace_lock() {
-        let directory = crate::testing::workdir("workspace-parent-default-resume-");
+    fn git_metadata_resuming_the_default_cache_retains_only_its_existing_workspace_lock() {
+        let directory = private_system_tempdir("workspace-parent-default-resume-");
         let source = absolute(Utf8Path::from_path(directory.path()).unwrap());
         let base = gamma_base(&source, None);
         let lock = claim_workspace(&source).unwrap();
@@ -8655,7 +8655,7 @@ pub fn write_index(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             std::env::consts::DLL_SUFFIX
         ));
         fs::create_dir_all(&work.target).unwrap();
-        let compiled = Command::new("rustc")
+        let macro_build = Command::new("rustc")
             .current_dir(&work.root)
             .args([
                 "--edition=2024",
@@ -8667,7 +8667,7 @@ pub fn write_index(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             .arg(&library)
             .output()
             .unwrap();
-        assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+        assert!(macro_build.status.success(), "{}", String::from_utf8_lossy(&macro_build.stderr));
         let source_state = git_source_state(&source);
         let mut compiler = Command::new("rustc");
         compiler

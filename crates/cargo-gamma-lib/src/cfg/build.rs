@@ -46,19 +46,41 @@ pub(crate) fn cargo_config_environment(root: &Utf8Path) -> crate::Result<Vec<(St
 }
 
 pub(crate) fn cargo_config_environment_for(root: &Utf8Path, command: &Command) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
-    let environment = Environment::read(
-        |name| match command.get_envs().find(|(key, _)| *key == name) {
-            Some((_, Some(value))) => value
-                .to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| env::VarError::NotUnicode(value.to_owned())),
-            Some((_, None)) => Err(env::VarError::NotPresent),
-            None => env::var(name),
-        },
-        [],
-    )
-    .with_home(env::home_dir)?;
+    let environment = Environment {
+        cargo_home: Some(cargo_home_with(
+            |name| match command.get_envs().find(|(key, _)| *key == name) {
+                Some((_, value)) => value.map(std::ffi::OsStr::to_owned),
+                None => env::var_os(name),
+            },
+            env::home_dir,
+        )?),
+        ..Environment::default()
+    };
     cargo_config_environment_at(root, &environment, &read_file, &crate::paths::physical)
+}
+
+fn cargo_home_with(
+    mut get: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    home: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> crate::Result<Utf8PathBuf> {
+    let path = if let Some(path) = get("CARGO_HOME").filter(|path| !path.is_empty()) {
+        std::path::PathBuf::from(path)
+    } else {
+        #[cfg(windows)]
+        let key = "USERPROFILE";
+        #[cfg(not(windows))]
+        let key = "HOME";
+        get(key)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(home)
+            .ok_or_else(|| crate::error::error!("could not resolve Cargo's user home"))?
+            .join(".cargo")
+    };
+    Utf8PathBuf::from_path_buf(path).map_err(|path| {
+        crate::error::error!("Cargo home is not UTF-8; select a UTF-8 CARGO_HOME before running cargo-gamma")
+            .caused_by(env::VarError::NotUnicode(path.into_os_string()))
+    })
 }
 
 fn cargo_config_environment_at(
@@ -443,17 +465,6 @@ pub fn with_empty_environment<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 impl Environment {
-    fn with_home(mut self, home: impl FnOnce() -> Option<std::path::PathBuf>) -> crate::Result<Self> {
-        if self.cargo_home.is_none() {
-            self.cargo_home = Some(
-                Utf8PathBuf::from_path_buf(home().ok_or_else(|| crate::error::error!("could not resolve Cargo's user home"))?)
-                    .map_err(|path| crate::error::error!("Cargo's user home `{}` is not UTF-8", path.display()))?
-                    .join(".cargo"),
-            );
-        }
-        Ok(self)
-    }
-
     /// The variable-spelled rustflags for a triple, if the environment sets them.
     fn target_flags(&self, triple: &str) -> Option<&str> {
         self.target_rustflags.get(&variable_component(triple)).map(String::as_str)
@@ -1112,6 +1123,7 @@ fn lookup_bool(config: &CargoConfig, manifest: Option<&Table>, profile: &str, ke
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::cell::Cell;
+    use core::error::Error as _;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
     #[cfg(windows)]
@@ -1385,9 +1397,10 @@ mod tests {
             ("os-home/.cargo/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
             ("real/.cargo/config.toml", "[env]\nGIT_DIR = 'source-git'\n"),
         ]);
-        let environment = Environment::read(|_| Err(env::VarError::NotPresent), [])
-            .with_home(|| Some(root.join("os-home").into_std_path_buf()))
-            .unwrap();
+        let environment = Environment {
+            cargo_home: Some(cargo_home_with(|_| None, || Some(root.join("os-home").into_std_path_buf())).unwrap()),
+            ..Environment::default()
+        };
         let alias = root.join("alias/cache/workspace");
         let physical = root.join("real/leaf/cache/workspace");
         let variables = cargo_config_environment_at(&alias, &environment, &files.reader(), &|path| {
@@ -1402,14 +1415,9 @@ mod tests {
                 ("GIT_INDEX_FILE".into(), root.join("os-home/.cargo/config.toml")),
             ]
         );
-        assert!(
-            Environment::default()
-                .with_home(|| None)
-                .unwrap_err()
-                .message()
-                .contains("user home"),
-            "an unavailable home must not silently omit configuration"
-        );
+        let failure = cargo_home_with(|_| None, || None).unwrap_err();
+        assert_eq!(failure.message(), "could not resolve Cargo's user home");
+        assert!(failure.source().is_none());
         assert!(
             cargo_config_environment_at(&alias, &environment, &files.reader(), &|_| Err(crate::error::error!(
                 "alias failure"
@@ -1418,12 +1426,71 @@ mod tests {
             .message()
             .contains("alias failure")
         );
-        Environment {
-            cargo_home: Some(root.join("explicit")),
-            ..Environment::default()
+        assert_eq!(
+            cargo_home_with(
+                |name| (name == "CARGO_HOME").then(|| root.join("explicit").into_std_path_buf().into_os_string()),
+                || panic!("an explicit Cargo home does not need an OS lookup"),
+            )
+            .unwrap(),
+            root.join("explicit")
+        );
+    }
+
+    #[test]
+    fn git_metadata_cargo_home_refuses_non_unicode_without_falling_back() {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt as _;
+        #[cfg(windows)]
+        let invalid = std::ffi::OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let platform_home = "USERPROFILE";
+        #[cfg(not(windows))]
+        let platform_home = "HOME";
+        for key in ["CARGO_HOME", platform_home] {
+            let mut command = Command::new("not-launched");
+            command.env_remove("CARGO_HOME").env(key, &invalid);
+            let failure = cargo_config_environment_for(Utf8Path::new("not-read"), &command).unwrap_err();
+            assert_eq!(
+                failure.message(),
+                "Cargo home is not UTF-8; select a UTF-8 CARGO_HOME before running cargo-gamma"
+            );
+            let cause = failure.source().unwrap().downcast_ref::<env::VarError>().unwrap();
+            let env::VarError::NotUnicode(path) = cause else {
+                panic!("non-Unicode home must retain its native path");
+            };
+            let expected = if key == "CARGO_HOME" {
+                std::path::PathBuf::from(&invalid)
+            } else {
+                std::path::PathBuf::from(&invalid).join(".cargo")
+            };
+            assert_eq!(path, expected.as_os_str());
         }
-        .with_home(|| panic!("an explicit Cargo home does not need an OS lookup"))
-        .unwrap();
+        let (files, root) = tree(&[("explicit/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n")]);
+        let explicit = root.join("explicit");
+        let environment = Environment {
+            cargo_home: Some(
+                cargo_home_with(
+                    |name| {
+                        Some(if name == "CARGO_HOME" {
+                            explicit.clone().into_std_path_buf().into_os_string()
+                        } else {
+                            invalid.clone()
+                        })
+                    },
+                    || panic!("explicit Cargo home takes precedence"),
+                )
+                .unwrap(),
+            ),
+            ..Environment::default()
+        };
+        assert_eq!(
+            cargo_config_environment_at(&root, &environment, &files.reader(), &|path| Ok(path.to_owned())).unwrap(),
+            [("GIT_INDEX_FILE".into(), explicit.join("config.toml"))]
+        );
     }
 
     #[test]
@@ -1435,19 +1502,21 @@ mod tests {
         ]);
         let explicit_home = root.join("explicit");
         for cargo_home in [None, Some(""), Some(explicit_home.as_str())] {
-            let environment = Environment::read(
-                |name| {
-                    match name {
-                        "CARGO_HOME" => cargo_home.map(Utf8PathBuf::from),
-                        "HOME" => Some(root.join("home")),
-                        "USERPROFILE" => Some(root.join("profile")),
-                        _ => None,
-                    }
-                    .map(Utf8PathBuf::into_string)
-                    .ok_or(env::VarError::NotPresent)
-                },
-                [],
-            );
+            let environment = Environment {
+                cargo_home: Some(
+                    cargo_home_with(
+                        |name| match name {
+                            "CARGO_HOME" => cargo_home.map(Into::into),
+                            "HOME" => Some(root.join("home").into_std_path_buf().into_os_string()),
+                            "USERPROFILE" => Some(root.join("profile").into_std_path_buf().into_os_string()),
+                            _ => panic!("unexpected home variable: {name}"),
+                        },
+                        || panic!("explicit platform home needs no OS lookup"),
+                    )
+                    .unwrap(),
+                ),
+                ..Environment::default()
+            };
             let variables = cargo_config_environment_in(
                 CargoConfig::load(&root.join("workspace"), &environment, &files.reader()),
                 &files.reader(),
@@ -1529,17 +1598,25 @@ mod tests {
             )
         };
         let failure = load("include = ['included.toml']", None).unwrap_err();
-        assert!(
-            failure.message().contains("could not read included Cargo configuration"),
-            "{failure}"
+        assert_eq!(
+            failure.message(),
+            format!("could not read included Cargo configuration `{included}`")
         );
+        let cause = failure.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::NotFound);
         let failure = load("include = ['included.toml']", Some(&[0xff])).unwrap_err();
-        assert!(failure.message().contains("not UTF-8"), "{failure}");
+        assert_eq!(failure.message(), format!("included Cargo configuration `{included}` is not UTF-8"));
+        let cause = failure.source().unwrap().downcast_ref::<std::str::Utf8Error>().unwrap();
+        assert_eq!(cause.valid_up_to(), 0);
+        assert_eq!(cause.error_len(), Some(1));
         let failure = load("include = ['included.toml']", Some(b"invalid [toml")).unwrap_err();
-        assert!(
-            failure.message().contains("could not parse included Cargo configuration"),
-            "{failure}"
+        assert_eq!(
+            failure.message(),
+            format!("could not parse included Cargo configuration `{included}`")
         );
+        let cause = failure.source().unwrap().downcast_ref::<toml::de::Error>().unwrap();
+        assert_eq!(cause.message(), "key with no value, expected `=`");
+        assert_eq!(cause.span(), Some(8..8));
         assert_eq!(
             load(
                 "include = [{ path = 'missing.toml', optional = true }, { path = 'included.toml' }]",
@@ -1603,12 +1680,18 @@ mod tests {
                 },
             )
             .expect_err("optional includes may ignore absence, not read or identity failures");
-            let expected = if fail_read {
-                "could not read included Cargo configuration"
+            if fail_read {
+                assert_eq!(
+                    failure.message(),
+                    format!("could not read included Cargo configuration `{included}`")
+                );
+                let cause = failure.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(cause.to_string(), "fixture read denial");
             } else {
-                "fixture identity failure"
-            };
-            assert!(failure.message().contains(expected), "{failure}");
+                assert_eq!(failure.message(), "fixture identity failure");
+                assert!(failure.source().is_none());
+            }
         }
     }
 
