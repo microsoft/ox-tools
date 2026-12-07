@@ -438,6 +438,11 @@ fn miri_profiles_set_their_distinct_environment() {
     for inherited in [r#"env("MIRIFLAGS", "")"#, r#"env("RUSTFLAGS", "")"#] {
         assert!(checks.contains(inherited), "{checks}");
     }
+    let miri_recipe = checks.lines().find(|line| line.starts_with("_anvil-miri-test ")).unwrap();
+    for variable in ["MIRIFLAGS", "RUSTFLAGS"] {
+        assert!(miri_recipe.contains(&format!("${variable}=(trim(")), "{miri_recipe}");
+        assert!(!checks.contains(&format!("env.{variable}.")), "{checks}");
+    }
     assert!(checks.contains("anvil_miri_race_seed_window"), "{checks}");
     assert!(
         checks.contains("reason=compiler-artifact and profile.test=true and executable"),
