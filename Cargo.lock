@@ -919,6 +919,7 @@ version = "0.3.1"
 dependencies = [
  "cargo_metadata",
  "clap",
+ "dunce",
  "ohno",
  "serde_json",
  "tempfile",

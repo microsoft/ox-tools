@@ -925,7 +925,7 @@ fn write_back_with_fault(
 /// would look like an entry nobody inherits.
 fn members_of(manifest_path: &Path) -> Result<Vec<PathBuf>> {
     let metadata = MetadataCommand::new()
-        .manifest_path(manifest_path)
+        .manifest_path(dunce::simplified(manifest_path))
         .no_deps()
         .exec()
         .into_app_err(format!("failed to enumerate the workspace members of {}", manifest_path.display()))?;
@@ -976,7 +976,10 @@ struct Workspace {
 /// Read every member's declarations, the workspace allow-list, and where to build.
 fn workspace_of(manifest_path: &Path) -> Result<Workspace> {
     workspace_of_with(manifest_path, || {
-        MetadataCommand::new().manifest_path(manifest_path).no_deps().exec()
+        MetadataCommand::new()
+            .manifest_path(dunce::simplified(manifest_path))
+            .no_deps()
+            .exec()
     })
 }
 
