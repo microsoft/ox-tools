@@ -180,6 +180,12 @@ fn unpack(input: impl Read, destination: &Path) -> Result<()> {
     unpack_with_limits(input, destination, MAX_UNPACKED_BYTES, MAX_ENTRIES)
 }
 
+// The tar decoder can reject non-Unicode paths before this portable guard is reached.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn archive_path_text(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| ohno::app_err!("advisory archive paths must be UTF-8"))
+}
+
 /// Unpacks an untrusted gzip-compressed tar stream into a private directory.
 ///
 /// Declared entry sizes are budgeted before any file is written, while the decoder
@@ -210,14 +216,8 @@ pub fn unpack_with_limits(input: impl Read, destination: &Path, max_bytes: u64, 
         }
         // #[gamma::skip(try.propagate_to_unwrap, reason = "On Unix tar 0.4.46 converts path bytes through OsStr/OsString and always returns Ok; non-Unicode path failure is Windows-only.", tag = "equivalent")]
         let path = entry.path()?;
-        #[cfg(windows)]
-        let text = path
-            .to_str()
-            .expect("tar rejects non-Unicode paths on Windows before returning entry.path()");
-        #[cfg(not(windows))]
-        let text = path
-            .to_str()
-            .ok_or_else(|| ohno::app_err!("advisory archive paths must be UTF-8"))?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "On Windows tar rejects non-Unicode paths before this guard; the guard's fallible conversion is tested directly.", tag = "platform")]
+        let text = archive_path_text(&path)?;
         if text.contains(
             // #[gamma::skip(collection.reverse_array, reason = "This pattern is a character membership set; reversing its order cannot change matching.", tag = "equivalent")]
             ['\\', ':'],
@@ -420,6 +420,24 @@ mod tests {
         let error = unpack_with_limits(encoded.finish().unwrap().as_slice(), destination, 1024, 10).unwrap_err();
         assert!(!error.to_string().contains("uncompressed size limit"), "{error}");
         assert_eq!(error.to_string(), "unexpected EOF during skip");
+    }
+
+    #[test]
+    fn archive_path_text_preserves_utf8_paths_and_reports_non_unicode_paths() {
+        assert_eq!(archive_path_text(Path::new("crates/advisory.md")).unwrap(), "crates/advisory.md");
+
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(vec![0xff])
+        };
+        let error = archive_path_text(Path::new(&invalid)).unwrap_err();
+        assert_eq!(error.to_string(), "advisory archive paths must be UTF-8");
     }
 
     #[test]
