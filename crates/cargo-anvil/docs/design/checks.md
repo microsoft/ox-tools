@@ -11,14 +11,14 @@ that floor universally.
 
 | Group | Checks |
 |-------|--------|
-| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), audit, unused-deps, udeps, external-types |
+| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), unused-deps, udeps, external-types |
 | `pr-test` | llvm-cov, doc-test, examples |
 | `pr-msrv` | msrv-test |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
 | `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
-| `scheduled-advisories` | deny, audit, aprz, clippy |
+| `scheduled-advisories` | deny, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
 | `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
@@ -60,7 +60,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `spellcheck` | Checks spelling with cargo-spellcheck and repository configuration. |
 | `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
 | `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
-| `audit` | Checks the lockfile against security advisories. |
+| `audit` | Explicit-only alternative for checking the lockfile against security advisories; not included in default groups. |
 | `unused-deps` | Always checks workspace dependency inheritance; compiler-backed checks for unused/misplaced package dependencies use the required impact tier and include doctest evidence. Check-only by default; local `--fix` removes uninherited workspace catalog entries only. |
 | `udeps` | Checks unused dependencies with all features, both for default targets and for all targets. This catches unused dev-dependencies and regular dependencies used only by tests, benches, or examples. |
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
@@ -202,9 +202,12 @@ before the next one.
 Cargo-deny runs all checks in this scheduled group, including advisories. In
 `pr-fast`, it checks only bans, licenses, and sources. Direct `just anvil-deny`
 runs all checks; `just anvil-deny --advisories false` selects the PR subset.
-`cargo-audit` runs in `pr-fast` and `scheduled-advisories`.
+`cargo-audit` is available only through explicit `just anvil-audit` invocation,
+not through the default groups or their prerequisite setup. Cargo-deny's
+scheduled advisory check provides the default RustSec vulnerability coverage
+without duplicating scans or making newly published advisories block PRs.
 
-`deny`, `audit`, and `aprz` check external policy, vulnerability, and dependency
+`deny` and `aprz` check external policy, vulnerability, and dependency
 risk data; `clippy` checks the selected compiler's lint set. Despite the group
 name, failures are enforcing. APRZ uses `GITHUB_TOKEN` or an authenticated `gh`
 CLI when available. Without either, it warns and proceeds unauthenticated,
