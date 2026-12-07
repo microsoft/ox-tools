@@ -260,8 +260,7 @@ impl SweepDrain<'_> {
 
                     // #[gamma::skip(call_result.default, reason = "This call returns (); default_after performs the original side effects and substitutes only the identical unit value.", tag = "equivalent")]
                     record_package_span(package_spans, plan, &completed);
-                    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after preserves checkpointing, publication, and every other side effect.")]
-                    with_completed_mutant(plan, killers, completed, |mutant, killers| {
+                    let publish = |mutant: &Mutant, killers: &Killers| {
                         if *checkpoint_failed {
                             return;
                         }
@@ -275,7 +274,9 @@ impl SweepDrain<'_> {
                                 scheduler.abandon();
                             }
                         }
-                    });
+                    };
+                    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "This call returns (); default_after preserves checkpointing, publication, and every other side effect.")]
+                    with_completed_mutant(plan, killers, completed, publish);
                 }
             }
         }

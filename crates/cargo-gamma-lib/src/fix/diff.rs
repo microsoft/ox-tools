@@ -200,11 +200,8 @@ fn walk_back<'a>(old: &[&'a str], new: &[&'a str], rounds: &[isize], d: isize) -
             steps.push(Step::Kept(old[index]));
         }
 
-        if
-        // #[gamma::skip(cond.always_false, reason = "At final walk_back round0 the equal-prefix diagonal consumes back to x=y=0 and k0 forces down=true. Without its break, y becomes-1, usize::try_from(y) fails, and no Added step is emitted. This is the final reverse-loop iteration and y is discarded; emitted steps are identical.", tag = "equivalent")]
-        round == 0 {
+        if round == 0 {
             // #[gamma::skip(loop.break_to_continue, reason = "The loop is for round in(0..=d).rev(); round==0 is its final iteration. continue at that exact branch exits the loop exactly as break does, without executing the remaining body.", tag = "equivalent")]
-            // #[gamma::skip(loop.delete_break, reason = "At final walk_back round0 the equal-prefix diagonal consumes back to x=y=0 and k0 forces down=true. Without its break, y becomes-1, usize::try_from(y) fails, and no Added step is emitted. This is the final reverse-loop iteration and y is discarded; emitted steps are identical.", tag = "equivalent")]
             break;
         }
 

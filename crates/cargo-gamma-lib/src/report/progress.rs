@@ -547,9 +547,7 @@ impl Progress {
     }
 
     fn borrowed_with_clock<H: Host>(&mut self, host: &mut H, line: &str, mut clock: impl FnMut() -> Instant) {
-        if
-        // #[gamma::skip(cond.always_false, reason = "Removing the outer disabled guard still invokes draw_borrowed_at, which checks disabled before output/state changes. Extra pure encoding/clock work does not alter the published result.", tag = "equivalent")]
-        !self.enabled {
+        if !self.enabled {
             return;
         }
 
