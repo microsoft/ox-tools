@@ -16,7 +16,8 @@ as the source of truth for local verification.
 - If a recipe reports missing tools or toolchains, run `just anvil-setup`, then
   retry the failed command.
 - The complete tier includes tests, coverage, MSRV testing, fuzzing,
-  and mutation testing, so it can take a long time. When turnaround time
+  mutation testing, and conditional Miri checks (when changed Rust files
+  contain `unsafe`), so it can take a long time. When turnaround time
   matters and this repository has a generated CI backend that will validate
   the current change, offer to run only `just anvil-pr-fast` locally and let
   the pull request checks execute the remaining groups. Make clear that the
