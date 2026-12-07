@@ -4,10 +4,16 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
+# `_anvil-unscoped` sets this for `anvil-full` so `anvil-pr` does not run
+# full-workspace Miri twice, once in its own tier and once in `_anvil-scheduled`.
+# Keeping the setting here also preserves `anvil-full` when a downstream catalog
+# replaces `helpers/groups/pr-miri.just`.
+anvil_pr_miri_skip := ""
+
 # Scheduled and full wrappers pass impact mode through both Just configuration
 # and the process environment before the child evaluates its dependencies.
 [private]
 [no-exit-message]
 [env("ANVIL_IMPACT", "off")]
 _anvil-unscoped name:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-{{ name }}
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off {{ if name == "full" { "--set anvil_pr_miri_skip true" } else { "" } }} _anvil-{{ name }}
