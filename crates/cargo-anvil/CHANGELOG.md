@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: manage Codecov configuration and manual notifications ([#423](https://github.com/microsoft/ox-tools/pull/423))
+  - cargo-anvil: run PR Miri when unsafe Rust code is touched ([#443](https://github.com/microsoft/ox-tools/pull/443))
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default groups
+
 ## [0.32.0] - 2026-12-07
 
 - ✨ Features

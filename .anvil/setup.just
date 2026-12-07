@@ -759,7 +759,6 @@ anvil-pr-fast-setup installer="install": \
     (anvil-spellcheck-setup installer) \
     (anvil-pr-title-setup installer) \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-unused-deps-setup installer) \
     (anvil-udeps-setup installer) \
     (anvil-external-types-setup installer)
@@ -780,7 +779,6 @@ anvil-pr-fast-validate-prereqs: \
     anvil-spellcheck-validate-prereqs \
     anvil-pr-title-validate-prereqs \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-unused-deps-validate-prereqs \
     anvil-udeps-validate-prereqs \
     anvil-external-types-validate-prereqs
@@ -887,7 +885,6 @@ anvil-scheduled-test-validate-prereqs: \
 [private]
 anvil-scheduled-advisories-setup installer="install": \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-aprz-setup installer) \
     (anvil-clippy-setup installer)
 
@@ -895,7 +892,6 @@ anvil-scheduled-advisories-setup installer="install": \
 [private]
 anvil-scheduled-advisories-validate-prereqs: \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-aprz-validate-prereqs \
     anvil-clippy-validate-prereqs
 
