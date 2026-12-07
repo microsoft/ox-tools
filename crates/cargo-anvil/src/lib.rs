@@ -321,6 +321,20 @@
 //! #[cfg_attr(miri, ignore = "spawns a process")]
 //! ```
 //!
+//! Pull-request and direct `anvil-miri` runs do not set
+//! `cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
+//! inputs there. The scheduled runtime-analysis group sets that cfg through
+//! `RUSTFLAGS` for its entire child execution. Standard Miri, Tree Borrows,
+//! strict provenance, and race coverage therefore all inherit exhaustive
+//! adopter inputs, and Cargo fingerprints the mode.
+//!
+//! ```text
+//! #[cfg(anvil_miri_exhaustive)]
+//! let inputs = exhaustive_inputs();
+//! #[cfg(not(anvil_miri_exhaustive))]
+//! let inputs = representative_inputs();
+//! ```
+//!
 //! The scheduled Tree Borrows, strict-provenance, and race-coverage profiles
 //! each define their own cfg so a test can opt out of one profile without
 //! disappearing from the others:

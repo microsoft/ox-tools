@@ -451,6 +451,36 @@ fn miri_profiles_set_their_distinct_environment() {
 }
 
 #[test]
+fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
+    let generated = generated();
+    assert!(
+        generated
+            .groups
+            .contains("anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis")
+    );
+    assert!(
+        generated
+            .helpers
+            .contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#)
+    );
+    assert!(generated.helpers.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
+    assert!(
+        generated.helpers.contains(
+            "_anvil-scheduled-runtime-analysis-checks: anvil-scheduled-runtime-analysis-validate-prereqs \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    anvil-miri-strict-provenance \\\n    anvil-miri-race-coverage"
+        )
+    );
+    assert!(!generated.checks.contains("anvil_miri_exhaustive"));
+    assert!(
+        !cargo_anvil::artifacts::justfile::groups::pr_runtime_analysis()
+            .body()
+            .contains("anvil_miri_exhaustive")
+    );
+
+    let cargo_toml = std::fs::read_to_string(generated.temp.path().join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains("'cfg(anvil_miri_exhaustive)'"));
+}
+
+#[test]
 fn container_context_and_setup_use_all_generated_recipe_files() {
     let generated = generated();
     let root = generated.temp.path();

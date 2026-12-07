@@ -135,7 +135,7 @@ needed; see [toolchain selection](./local.md#the-stable-rust-toolchain).
 
 | Check | Contract |
 |-------|----------|
-| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. |
+| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. Pull-request runs do not set `cfg(anvil_miri_exhaustive)`, so tests can select reduced inputs. |
 | `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. |
 | `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. |
 
@@ -248,7 +248,10 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 ### `scheduled-runtime-analysis`
 
 All Miri profiles cover the full workspace. Profiles run sequentially within
-each platform job; executables within a profile run concurrently.
+each platform job; executables within a profile run concurrently. The group
+sets `cfg(anvil_miri_exhaustive)` through `RUSTFLAGS` for its entire child
+execution, so standard Miri and every specialized profile inherit exhaustive
+adopter inputs. Using compiler flags keeps the mode in Cargo's fingerprint.
 
 | Check | Additional behavior | Per-test exclusion cfg |
 |-------|---------------------|------------------------|
@@ -261,6 +264,16 @@ For example:
 
 ```rust
 #[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
+```
+
+Adopter tests can keep pull-request Miri inputs representative while restoring
+the full input set for every scheduled profile:
+
+```rust
+#[cfg(anvil_miri_exhaustive)]
+let inputs = exhaustive_inputs();
+#[cfg(not(anvil_miri_exhaustive))]
+let inputs = representative_inputs();
 ```
 
 ### `scheduled-exhaustive`
