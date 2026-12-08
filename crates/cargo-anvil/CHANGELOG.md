@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: handle empty encoded Rust flags
   - cargo-anvil: preserve encoded Rust flags
   - cargo-anvil: validate scheduled tools before Miri
   - cargo-anvil: preserve Loom flags in scheduled analysis
