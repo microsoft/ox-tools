@@ -196,7 +196,7 @@ mod tests {
             calls += 1;
             match calls {
                 1 => {
-                    assert!(buffer.is_empty());
+                    assert_eq!(buffer, []);
                     assert_eq!(*size, 0);
                     *size = 6;
                     Err(io::Error::from_raw_os_error(i32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap()))
