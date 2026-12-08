@@ -607,7 +607,8 @@ only the launcher), and the `publish-npm` release job.
 **Publish.** Set `version` in `packaging/npm/package.json` to the release version in the release
 pull request. `publish-npm` checks the version against the tag, embeds the attested archive digests
 as `lib/checksums.json`, validates the package, and runs `npm publish --provenance` through trusted
-publishing. It requires npm 11.5.1 or newer.
+publishing. It selects Node.js using `SPELLOTRON_NPM_PUBLISH_NODE` in
+[`tooling-versions.env`](editors/vscode/tooling-versions.env) and requires npm 11.5.1 or newer.
 
 **Verify.** `npx spellotron --version` prints the release version, and the package page shows the
 provenance statement. The launcher's offline tests run with `npm test` in `packaging/npm`.
@@ -632,7 +633,11 @@ release jobs.
    the `OVSX_PAT` secret of the `release` environment.
 3. Activate the release pipeline.
 
-**Publish.** The unprivileged `package-vscode` job installs the locked dependencies without
+**Publish.** The VS Code build and publisher jobs select the `SPELLOTRON_TOOLING_NODE` major from
+[`tooling-versions.env`](editors/vscode/tooling-versions.env). For local builds, use that major
+with a patch that meets the `engines.node` requirement of
+[locked Mocha](editors/vscode/package-lock.json#L2529-L2558).
+The unprivileged `package-vscode` job installs the locked dependencies without
 lifecycle scripts, compiles the extension, packages `spellotron-<version>.vsix` with `@vscode/vsce`,
 and validates it. The gated `publish-vscode` job publishes that artifact with `vsce publish` and
 `ovsx publish`, using locked publisher CLIs and tokens read from the environment. The extension's
@@ -644,10 +649,14 @@ the server. To build and install it by hand:
 
 ```console
 $ cd spellotron/editors/vscode
-$ npm ci
-$ npx @vscode/vsce package
+$ npm ci --ignore-scripts
+$ npm run package
 $ code --install-extension spellotron-<version>.vsix
 ```
+
+The real-editor tests download the VS Code version from `SPELLOTRON_TEST_EDITOR` in
+[`tooling-versions.env`](editors/vscode/tooling-versions.env) unless `VSCODE_VERSION` overrides it.
+The extension host uses the editor's embedded Node.js, not the external build runtime.
 
 ### Zed
 
