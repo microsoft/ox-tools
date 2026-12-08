@@ -8590,6 +8590,18 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(feature = "system-tests")]
+    fn assert_missing_cargo_include(failure: &crate::error::Error, home: &Utf8Path) {
+        assert_eq!(
+            failure.message(),
+            format!("could not read included Cargo configuration `{}`", home.join("missing.toml"))
+        );
+        assert_eq!(
+            failure.source().unwrap().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
     #[test]
     #[cfg(feature = "system-tests")]
     fn git_metadata_resume_checks_retained_repository_and_captured_cargo_home() {
@@ -8603,6 +8615,10 @@ pub(super) mod tests {
         let mut work = Workspace::prepare(&source, &target, &Config::default(), &mut crate::testing::Recorder::default()).unwrap();
         let home = root.join("captured-home");
         fs::create_dir(&home).unwrap();
+        let routing = format!(
+            "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
+            source.join(".git/index")
+        );
         work.test_environment = Some(super::super::test_environment::with_native_queries(
             [("CARGO_HOME".to_owned(), OsString::from(home.as_str()))].into(),
             |_| Err(io::Error::other("fixture tool query unavailable")),
@@ -8647,22 +8663,8 @@ pub(super) mod tests {
             "prepared Git ownership or Cargo configuration is no longer usable; start a new campaign without --resume-testing"
         );
         let configuration = failure.source().unwrap().downcast_ref::<crate::error::Error>().unwrap();
-        assert_eq!(
-            configuration.message(),
-            format!("could not read included Cargo configuration `{}`", home.join("missing.toml"))
-        );
-        assert_eq!(
-            configuration.source().unwrap().downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::NotFound
-        );
-        fs::write(
-            home.join("config.toml"),
-            format!(
-                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
-                source.join(".git/index")
-            ),
-        )
-        .unwrap();
+        assert_missing_cargo_include(configuration, &home);
+        fs::write(home.join("config.toml"), &routing).unwrap();
         let failure = resume(saved.clone()).unwrap_err();
         assert!(failure.to_string().contains(home.as_str()), "{failure}");
         assert!(failure.message().contains("without --resume-testing"), "{failure}");
@@ -8672,22 +8674,8 @@ pub(super) mod tests {
         let harness = Harness::fake(&[(binary.path.as_str(), "fixture")]);
         fs::write(home.join("config.toml"), "include = ['missing.toml']\n").unwrap();
         let failure = harness.command(&restored, &binary, &[], false, false).unwrap_err();
-        assert_eq!(
-            failure.message(),
-            format!("could not read included Cargo configuration `{}`", home.join("missing.toml"))
-        );
-        assert_eq!(
-            failure.source().unwrap().downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::NotFound
-        );
-        fs::write(
-            home.join("config.toml"),
-            format!(
-                "[env]\nGIT_INDEX_FILE = {{ value = '{}', force = true }}\n",
-                source.join(".git/index")
-            ),
-        )
-        .unwrap();
+        assert_missing_cargo_include(&failure, &home);
+        fs::write(home.join("config.toml"), &routing).unwrap();
         let failure = harness.command(&restored, &binary, &[], false, false).unwrap_err();
         assert!(failure.to_string().contains(home.as_str()), "{failure}");
         fs::remove_file(home.join("config.toml")).unwrap();
