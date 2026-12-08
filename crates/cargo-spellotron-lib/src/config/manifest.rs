@@ -9,11 +9,13 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use super::RawConfig;
 use crate::Error;
+use crate::path::project_ancestors;
 
 /// The name of the Cargo manifest settings may also be written in.
 pub const MANIFEST_NAME: &str = "Cargo.toml";
 
-/// The settings written in the Cargo manifests at and above `directory`, outermost first.
+/// The settings written in the Cargo manifests at and above `directory`, up to the root of the
+/// repository `directory` is in, outermost first.
 ///
 /// A Rust project already has a file that everyone knows how to find and that reviewers already
 /// read, and for a small project one table in it is the whole configuration. Supporting it costs a
@@ -26,24 +28,36 @@ pub const MANIFEST_NAME: &str = "Cargo.toml";
 ///
 /// # Errors
 ///
-/// Fails if a manifest is unreadable or is not valid TOML, or if its `spellotron` table names a
+/// Fails if a repository marker cannot be inspected, a manifest is unreadable or is not valid TOML, or its `spellotron` table names a
 /// setting that does not exist. A manifest with no such table contributes no layer at all, which
 /// is the case for almost every manifest the walk will meet.
 pub fn manifest_layers(directory: &Utf8Path) -> Result<Vec<(Utf8PathBuf, RawConfig)>, Error> {
-    let mut found = Vec::new();
-
-    for ancestor in directory.ancestors() {
-        let path = ancestor.join(MANIFEST_NAME);
-
+    manifest_layers_with(directory, Utf8Path::try_exists, |path| {
         if !path.is_file() {
-            continue;
+            return Ok(None);
         }
 
-        let text = fs::read_to_string(&path).map_err(|source| Error::Io {
+        fs::read_to_string(path).map(Some).map_err(|source| Error::Io {
             operation: crate::IoOperation::Read,
-            path: path.clone(),
+            path: path.to_owned(),
             source,
-        })?;
+        })
+    })
+}
+
+/// [`manifest_layers`], with `read` returning a manifest's text, or `None` where there is none.
+fn manifest_layers_with(
+    directory: &Utf8Path,
+    marker_exists: impl FnMut(&Utf8Path) -> std::io::Result<bool>,
+    mut read: impl FnMut(&Utf8Path) -> Result<Option<String>, Error>,
+) -> Result<Vec<(Utf8PathBuf, RawConfig)>, Error> {
+    let mut found = Vec::new();
+
+    for ancestor in project_ancestors(directory, marker_exists) {
+        let path = ancestor?.join(MANIFEST_NAME);
+        let Some(text) = read(&path)? else {
+            continue;
+        };
 
         for raw in manifest_settings(&path, &text)? {
             found.push((path.clone(), raw));
@@ -90,9 +104,9 @@ struct Tables {
 mod tests {
     use std::fs;
 
-    use camino::Utf8Path;
+    use camino::{Utf8Path, Utf8PathBuf};
 
-    use super::{MANIFEST_NAME, manifest_layers, manifest_settings};
+    use super::{MANIFEST_NAME, manifest_layers, manifest_layers_with, manifest_settings};
     use crate::Error;
     use crate::config::harness::temp;
     use crate::config::{Source, layers_for};
@@ -191,11 +205,50 @@ mod tests {
     }
 
     #[test]
+    fn manifests_above_the_repository_root_are_not_read() {
+        let manifests = [
+            ("outer/Cargo.toml", "[workspace.metadata.spellotron]\noptions.min-length = 6\n"),
+            (
+                "outer/repository/Cargo.toml",
+                "[workspace.metadata.spellotron]\noptions.min-length = 8\n",
+            ),
+        ];
+
+        let layers = manifest_layers_with(
+            Utf8Path::new("outer/repository/crates/member"),
+            |marker: &Utf8Path| Ok(marker == "outer/repository/.git"),
+            |path| {
+                Ok(manifests
+                    .iter()
+                    .find(|(name, _text)| path == *name)
+                    .map(|(_name, text)| (*text).to_owned()))
+            },
+        )
+        .expect("the repository manifest is read");
+
+        let paths: Vec<_> = layers.iter().map(|(path, _raw)| path.clone()).collect();
+        assert_eq!(paths, [Utf8PathBuf::from("outer/repository/Cargo.toml")]);
+    }
+
+    #[test]
     fn a_manifest_with_nothing_to_say_contributes_no_layer() {
         let (_guard, root) = temp();
         fs::write(root.join(MANIFEST_NAME), "[package]\nname = \"thing\"\n").expect("written");
 
         assert!(layers_for(&root).expect("the manifest is read").entries().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_repository_marker_prevents_manifest_lookup() {
+        let start = Utf8Path::new("outer/repository");
+        let error = manifest_layers_with(
+            start,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+            |_| panic!("no manifest may be read after marker inspection fails"),
+        )
+        .expect_err("marker errors must reach the caller");
+        assert!(matches!(error, Error::Io { operation: crate::IoOperation::Read, path, source }
+            if path == start.join(".git") && source.kind() == std::io::ErrorKind::PermissionDenied));
     }
 
     #[test]

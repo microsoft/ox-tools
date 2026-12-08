@@ -10,6 +10,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use super::manifest::manifest_layers;
 use super::user::{user_file, user_words_layer};
 use super::{Layers, RawConfig, Source};
+use crate::path::project_ancestors;
 use crate::{Error, IoOperation};
 
 /// The name a project's configuration file must have.
@@ -45,17 +46,32 @@ pub fn parse(path: &Utf8Path, text: &str) -> Result<RawConfig, Error> {
     })
 }
 
-/// Finds the project configuration file at or above `start`.
+/// Finds the project configuration file at or above `start`, but not above the root of the
+/// repository `start` is in.
 ///
 /// Walking upwards is what makes the tool usable from a subdirectory, which is where people
 /// actually run it. Stopping at the first file found — rather than merging every file on the way
 /// up — keeps the answer to "which file configures this directory?" a single path.
-#[must_use]
-pub fn find_project_file(start: &Utf8Path) -> Option<Utf8PathBuf> {
-    start
-        .ancestors()
-        .map(|directory| directory.join(FILE_NAME))
-        .find(|candidate| candidate.is_file())
+///
+/// # Errors
+///
+/// Returns an error if a repository marker cannot be inspected.
+pub fn find_project_file(start: &Utf8Path) -> Result<Option<Utf8PathBuf>, Error> {
+    find_project_file_with(start, Utf8Path::try_exists, Utf8Path::is_file)
+}
+
+pub(crate) fn find_project_file_with(
+    start: &Utf8Path,
+    marker_exists: impl FnMut(&Utf8Path) -> std::io::Result<bool>,
+    is_file: impl Fn(&Utf8Path) -> bool,
+) -> Result<Option<Utf8PathBuf>, Error> {
+    for directory in project_ancestors(start, marker_exists) {
+        let candidate = directory?.join(FILE_NAME);
+        if is_file(&candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 /// Builds the layer stack for a run starting in `directory`.
@@ -65,8 +81,17 @@ pub fn find_project_file(start: &Utf8Path) -> Option<Utf8PathBuf> {
 ///
 /// # Errors
 ///
-/// Returns an error when a configuration file exists but cannot be read or parsed.
+/// Returns an error when a configuration file exists but cannot be read or parsed, or a repository
+/// marker cannot be inspected.
 pub fn layers_for(directory: &Utf8Path) -> Result<Layers, Error> {
+    layers_with(directory, manifest_layers, find_project_file)
+}
+
+fn layers_with(
+    directory: &Utf8Path,
+    manifest_layers: impl FnOnce(&Utf8Path) -> Result<Vec<(Utf8PathBuf, RawConfig)>, Error>,
+    find_project_file: impl FnOnce(&Utf8Path) -> Result<Option<Utf8PathBuf>, Error>,
+) -> Result<Layers, Error> {
     let mut layers = Layers::new();
 
     if let Some((source, raw)) = user_words_layer() {
@@ -81,7 +106,7 @@ pub fn layers_for(directory: &Utf8Path) -> Result<Layers, Error> {
         layers.push(Source::Manifest(path), raw);
     }
 
-    if let Some(path) = find_project_file(directory) {
+    if let Some(path) = find_project_file(directory)? {
         layers.push(Source::Project(path.clone()), read(&path)?);
     }
 
@@ -105,7 +130,7 @@ mod tests {
 
     use camino::{Utf8Path, Utf8PathBuf};
 
-    use super::{FILE_NAME, find_project_file, layers_for, parse, read, template};
+    use super::{FILE_NAME, find_project_file, find_project_file_with, layers_for, layers_with, parse, read, template};
     use crate::Error;
     use crate::config::harness::temp;
     use crate::config::manifest::MANIFEST_NAME;
@@ -182,7 +207,7 @@ mod tests {
         let path = root.join(FILE_NAME);
         fs::write(&path, "").expect("written");
 
-        assert_eq!(find_project_file(&root), Some(path));
+        assert_eq!(find_project_file(&root).expect("the marker is readable"), Some(path));
     }
 
     #[test]
@@ -194,7 +219,7 @@ mod tests {
         let nested = root.join("crates").join("thing").join("src");
         fs::create_dir_all(&nested).expect("created");
 
-        assert_eq!(find_project_file(&nested), Some(path));
+        assert_eq!(find_project_file(&nested).expect("the marker is readable"), Some(path));
     }
 
     #[test]
@@ -206,7 +231,30 @@ mod tests {
         let nearer = nested.join(FILE_NAME);
         fs::write(&nearer, "").expect("written");
 
-        assert_eq!(find_project_file(&nested), Some(nearer));
+        assert_eq!(find_project_file(&nested).expect("the marker is readable"), Some(nearer));
+    }
+
+    #[test]
+    fn the_search_stops_at_the_repository_root() {
+        // A checkout must not take its file selection from a directory that merely contains it.
+        let start = Utf8Path::new("outer/repository/src");
+        let repository_root = |marker: &Utf8Path| Ok(marker == "outer/repository/.git");
+        let outer_only = |path: &Utf8Path| path == "outer/spellotron.toml";
+        let both = |path: &Utf8Path| path == "outer/spellotron.toml" || path == "outer/repository/spellotron.toml";
+
+        assert_eq!(
+            find_project_file_with(start, repository_root, outer_only).expect("readable markers"),
+            None
+        );
+        assert_eq!(
+            find_project_file_with(start, repository_root, both).expect("readable markers"),
+            Some(Utf8PathBuf::from("outer/repository/spellotron.toml"))
+        );
+        assert_eq!(
+            find_project_file_with(start, |_: &Utf8Path| Ok(false), outer_only).expect("readable markers"),
+            Some(Utf8PathBuf::from("outer/spellotron.toml")),
+            "outside a repository the search continues upwards"
+        );
     }
 
     #[test]
@@ -217,9 +265,43 @@ mod tests {
 
         // The ancestors of a temporary directory are not expected to hold a configuration file,
         // but the check has to be robust to a developer who has one at `/`.
-        let found = find_project_file(&nested);
+        let found = find_project_file(&nested).expect("the marker is readable");
 
         assert_ne!(found, Some(nested.join(FILE_NAME)));
+    }
+
+    #[test]
+    fn an_unreadable_repository_marker_prevents_project_file_lookup() {
+        let start = Utf8Path::new("outer/repository");
+        let error = find_project_file_with(
+            start,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+            |_| panic!("no configuration may be selected after marker inspection fails"),
+        )
+        .expect_err("marker errors must reach the caller");
+        assert!(matches!(error, Error::Io { operation: crate::IoOperation::Read, path, source }
+            if path == start.join(".git") && source.kind() == std::io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn project_discovery_errors_stop_the_layer_stack() {
+        let (_guard, root) = temp();
+        let marker = root.join(".git");
+        let error = layers_with(
+            &root,
+            |_| Ok(Vec::new()),
+            |directory| {
+                assert_eq!(directory, root);
+                Err(Error::Io {
+                    operation: crate::IoOperation::Read,
+                    path: marker.clone(),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                })
+            },
+        )
+        .expect_err("a discovery error must not become a panic or an empty layer stack");
+        assert!(matches!(error, Error::Io { operation: crate::IoOperation::Read, path, source }
+            if path == marker && source.kind() == std::io::ErrorKind::PermissionDenied));
     }
 
     #[test]

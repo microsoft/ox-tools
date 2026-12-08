@@ -58,7 +58,11 @@ The file is TOML and is called `spellotron.toml`.
 
 Put the project's `spellotron.toml` at the root of the project. `spellotron` looks for it in the
 working directory and then in each parent directory, so it behaves the same whether you run it from
-the root or three directories down.
+the root or three directories down. The search stops at the root of the Git repository — the nearest
+directory containing `.git` — so a file in a directory that merely contains your checkout is never
+used. Settings in `Cargo.toml` manifests are found the same way, within the same limit.
+Outside a Git repository, both searches continue to the file-system root. If a `.git` marker
+cannot be inspected, discovery fails instead of continuing into parent directories.
 
 Your own configuration, which applies to every project, lives here:
 
