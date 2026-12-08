@@ -7,7 +7,7 @@
 anvil_miri_exhaustive_rustflags := trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))
 [private]
 [no-exit-message]
-_anvil-scheduled-runtime-analysis:
+_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs
     {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-miri
     {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-careful
     {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-loom

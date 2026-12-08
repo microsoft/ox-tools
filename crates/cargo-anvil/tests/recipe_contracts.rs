@@ -462,7 +462,7 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     assert!(helper.contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#));
     assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
     assert!(helper.contains(
-        "_anvil-scheduled-runtime-analysis:\n    \
+        "_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs\n    \
          {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
          _anvil-scheduled-miri\n    \
          {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
