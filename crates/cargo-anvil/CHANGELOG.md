@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve Miri profile environment across dispatch
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.32.1 and regenerate Miri recipes
+
 ## [0.32.1] - 2026-12-07
 
 - ✨ Features
@@ -11,7 +21,7 @@
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: preserve Miri profile environment across dispatch
+  - cargo-anvil: recover impact analysis with invalid baselines
 
 ## [0.32.0] - 2026-12-07
 
