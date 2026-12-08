@@ -70,6 +70,10 @@ The boundary comprises:
   routing; removing that entry restores version-aware builds and private writes.
 - Supplied configuration discovery checks the native-home fallback and resolves
   the physical working directory before walking ancestors.
+  Cleared captured home variables select the injected OS home, not a distinct
+  parent home; its forced Git-routing entry must be found. A native child with
+  empty home variables supplies an independent oracle for the OS lookup while
+  another owned child gives its parent a different custom home.
 - An owned non-Git source refuses a cache inside an unrelated checkout without
   changing that checkout's index or refs; an external cache still builds.
 - An owned compiler fixture executes a proc macro that stages a scratch file.

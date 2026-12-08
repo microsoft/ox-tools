@@ -18,6 +18,11 @@ crate's dependency graph and must remain dependency-free.
 
 ## Boundaries
 
+- User-home fallback reads the real Unix user's account record or the Windows
+  current-process token's profile directory without consulting `HOME` or
+  `USERPROFILE`. The configuration guard applies the child's environment
+  precedence first; native lookup is used only when those values are absent or
+  empty, without borrowing the parent's different environment or changing it.
 - Unix process groups and Windows job objects provide process-tree control.
   Unix group identifiers less than or equal to one are rejected because
   `killpg` reserves them for special or undefined behavior. On macOS, a group

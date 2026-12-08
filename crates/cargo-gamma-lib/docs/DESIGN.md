@@ -176,7 +176,8 @@ the private pointer. Preparation refuses Git storage overrides in Cargo's `[env]
 tables, including included files, ancestor and platform-correct Cargo-home configuration.
 An empty or unset `CARGO_HOME` uses the platform's default Cargo home.
 When the platform home variable is also absent, native user-home discovery supplies
-the same operating-system fallback as Cargo. Configuration discovery starts at
+the same operating-system fallback as Cargo, independently of parent home variables
+that a captured child environment clears. Configuration discovery starts at
 the physical scratch directory, so an alias cannot hide an ancestor's settings.
 An effective Cargo home that is not UTF-8 is refused with guidance to select a
 UTF-8 `CARGO_HOME`, rather than validating a different directory.

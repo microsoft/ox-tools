@@ -49,6 +49,31 @@ pub(crate) fn cargo_config_environment_for<'a>(
     root: &Utf8Path,
     overrides: impl IntoIterator<Item = (&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>)>,
 ) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    let environment = Environment {
+        cargo_home: Some(effective_cargo_home(overrides)?),
+        ..Environment::default()
+    };
+    cargo_config_environment_at(root, &environment, &read_file, &crate::paths::physical)
+}
+
+fn effective_cargo_home<'a>(
+    overrides: impl IntoIterator<Item = (&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>)>,
+) -> crate::Result<Utf8PathBuf> {
+    cargo_home_for(
+        overrides,
+        |name| env::var_os(name),
+        || {
+            cargo_gamma_unsafe::home::native_home_dir()
+                .map_err(|cause| crate::error::error!("could not resolve Cargo's user home").caused_by(cause))
+        },
+    )
+}
+
+fn cargo_home_for<'a>(
+    overrides: impl IntoIterator<Item = (&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>)>,
+    mut inherited: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    native_home: impl FnOnce() -> crate::Result<std::path::PathBuf>,
+) -> crate::Result<Utf8PathBuf> {
     let overrides: std::collections::BTreeMap<_, _> = overrides
         .into_iter()
         .map(|(name, value)| {
@@ -59,22 +84,18 @@ pub(crate) fn cargo_config_environment_for<'a>(
             (name, value)
         })
         .collect();
-    let environment = Environment {
-        cargo_home: Some(cargo_home_with(
-            |name| match overrides.get(std::ffi::OsStr::new(name)) {
-                Some(value) => value.map(std::ffi::OsStr::to_owned),
-                None => env::var_os(name),
-            },
-            env::home_dir,
-        )?),
-        ..Environment::default()
-    };
-    cargo_config_environment_at(root, &environment, &read_file, &crate::paths::physical)
+    cargo_home_with(
+        |name| match overrides.get(std::ffi::OsStr::new(name)) {
+            Some(value) => value.map(std::ffi::OsStr::to_owned),
+            None => inherited(name),
+        },
+        native_home,
+    )
 }
 
 fn cargo_home_with(
     mut get: impl FnMut(&str) -> Option<std::ffi::OsString>,
-    home: impl FnOnce() -> Option<std::path::PathBuf>,
+    home: impl FnOnce() -> crate::Result<std::path::PathBuf>,
 ) -> crate::Result<Utf8PathBuf> {
     let path = if let Some(path) = get("CARGO_HOME").filter(|path| !path.is_empty()) {
         std::path::PathBuf::from(path)
@@ -86,8 +107,7 @@ fn cargo_home_with(
         get(key)
             .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(home)
-            .ok_or_else(|| crate::error::error!("could not resolve Cargo's user home"))?
+            .map_or_else(home, Ok)?
             .join(".cargo")
     };
     Utf8PathBuf::from_path_buf(path).map_err(|path| {
@@ -1411,7 +1431,7 @@ mod tests {
             ("real/.cargo/config.toml", "[env]\nGIT_DIR = 'source-git'\n"),
         ]);
         let environment = Environment {
-            cargo_home: Some(cargo_home_with(|_| None, || Some(root.join("os-home").into_std_path_buf())).unwrap()),
+            cargo_home: Some(cargo_home_with(|_| None, || Ok(root.join("os-home").into_std_path_buf())).unwrap()),
             ..Environment::default()
         };
         let alias = root.join("alias/cache/workspace");
@@ -1428,7 +1448,7 @@ mod tests {
                 ("GIT_INDEX_FILE".into(), root.join("os-home/.cargo/config.toml")),
             ]
         );
-        let failure = cargo_home_with(|_| None, || None).unwrap_err();
+        let failure = cargo_home_with(|_| None, || Err(crate::error::error!("could not resolve Cargo's user home"))).unwrap_err();
         assert_eq!(failure.message(), "could not resolve Cargo's user home");
         assert!(failure.source().is_none());
         assert!(
@@ -1447,6 +1467,84 @@ mod tests {
             .unwrap(),
             root.join("explicit")
         );
+    }
+
+    #[test]
+    fn git_metadata_cargo_home_overlay_checks_native_home_instead_of_parent_home() {
+        let (files, root) = tree(&[
+            ("parent/.cargo/config.toml", "[env]\nKEEP = 'parent'\n"),
+            ("native/.cargo/config.toml", "[env]\nGIT_INDEX_FILE = 'source-index'\n"),
+        ]);
+        let parent = root.join("parent").into_std_path_buf().into_os_string();
+        let native = root.join("native");
+        #[cfg(windows)]
+        let platform_home = "USERPROFILE";
+        #[cfg(not(windows))]
+        let platform_home = "HOME";
+        for value in [None, Some(std::ffi::OsStr::new(""))] {
+            let overrides = [
+                (std::ffi::OsStr::new("CARGO_HOME"), value),
+                (std::ffi::OsStr::new(platform_home), value),
+            ];
+            let environment = Environment {
+                cargo_home: Some(cargo_home_for(overrides, |_| Some(parent.clone()), || Ok(native.clone().into_std_path_buf())).unwrap()),
+                ..Environment::default()
+            };
+            let variables =
+                cargo_config_environment_at(&root.join("workspace"), &environment, &files.reader(), &|path| Ok(path.to_owned())).unwrap();
+            assert_eq!(variables, [("GIT_INDEX_FILE".into(), native.join(".cargo/config.toml"))]);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn git_metadata_native_home_matches_a_child_with_empty_home_variables() {
+        const MODE: &str = "GAMMA_NATIVE_HOME_PROBE";
+        const OUTPUT: &str = "GAMMA_NATIVE_HOME_OUTPUT";
+        if let Some(mode) = env::var_os(MODE) {
+            let path = if mode == "empty-child" {
+                Utf8PathBuf::from_path_buf(env::home_dir().expect("native child has an OS user home"))
+                    .unwrap()
+                    .join(".cargo")
+            } else {
+                let overrides = [
+                    (std::ffi::OsStr::new("CARGO_HOME"), Some(std::ffi::OsStr::new(""))),
+                    (std::ffi::OsStr::new("HOME"), Some(std::ffi::OsStr::new(""))),
+                    (std::ffi::OsStr::new("USERPROFILE"), Some(std::ffi::OsStr::new(""))),
+                ];
+                effective_cargo_home(overrides).unwrap()
+            };
+            fs::write(env::var_os(OUTPUT).unwrap(), path.as_str()).unwrap();
+            return;
+        }
+        let directory = crate::testing::private_system_tempdir("git-home-overlay-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let custom = root.join("custom-parent");
+        for mode in ["empty-child", "overlay"] {
+            let value = if mode == "empty-child" { "" } else { custom.as_str() };
+            let result = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cfg::build::tests::git_metadata_native_home_matches_a_child_with_empty_home_variables",
+                    "--nocapture",
+                ])
+                .env(MODE, mode)
+                .env(OUTPUT, root.join(mode))
+                .env("CARGO_HOME", "")
+                .env("HOME", value)
+                .env("USERPROFILE", value)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let expected = fs::read_to_string(root.join("empty-child")).unwrap();
+        assert_ne!(expected, custom.join(".cargo").as_str());
+        assert_eq!(fs::read_to_string(root.join("overlay")).unwrap(), expected);
     }
 
     #[test]
