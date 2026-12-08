@@ -1591,18 +1591,29 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & cc -shared -fPIC /workspace/repo/native-probe.c -o /workspace/repo/native-probe.so
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $env:RUSTC_BOOTSTRAP = '1'
-$hostTriple = ((& rustc -vV) | Where-Object { $_.StartsWith('host: ') }).Substring(6)
-$json = (& rustc -Zunstable-options --print target-spec-json --target $hostTriple) -join "`n"
+Push-Location /
+try {
+    $imageRustc = & rustup which rustc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+$hostTriple = ((& $imageRustc -vV) | Where-Object { $_.StartsWith('host: ') }).Substring(6)
+$json = (& $imageRustc -Zunstable-options --print target-spec-json --target $hostTriple) -join "`n"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$target = $json | ConvertFrom-Json -AsHashtable
-$target['default-codegen-backend'] = '/workspace/repo/native-probe.so'
-[IO.File]::WriteAllText('/workspace/repo/probe-target.json', (ConvertTo-Json -InputObject $target -Depth 20))
+[IO.File]::WriteAllText('/workspace/repo/probe-target.json', $json)
+[IO.File]::WriteAllText('/workspace/repo/target-probe.rs', "#![no_core]`n#[no_mangle]`npub extern `"C`" fn target_probe() {}")
+Write-Output "IMAGE_RUSTC:$imageRustc"
 Write-Output "IMAGE_HOST:$hostTriple"
 '@
     $setup = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
         $preparedImage, 'pwsh', '-NoProfile', '-File', '/workspace/repo/setup-probes.ps1')
+    $rustcLine = @($setup.StdOut -split "`r?`n" | Where-Object { $_.StartsWith('IMAGE_RUSTC:') })
     $hostLine = @($setup.StdOut -split "`r?`n" | Where-Object { $_.StartsWith('IMAGE_HOST:') })
-    if ($hostLine.Count -ne 1) { throw 'could not resolve the actual image compiler host' }
+    if ($rustcLine.Count -ne 1 -or $hostLine.Count -ne 1) {
+        throw 'could not resolve the image compiler and host'
+    }
+    $imageRustc = $rustcLine[0].Substring(12)
     $imageHost = $hostLine[0].Substring(11)
     $callbackCases = [ordered]@{
         'build.rustc' = "[build]`nrustc = '/workspace/repo/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
@@ -1621,11 +1632,26 @@ Write-Output "IMAGE_HOST:$hostTriple"
     foreach ($case in $callbackCases.Keys) {
         Write-Fixture $configPath ($baseConfig + "`n" + $callbackCases[$case] + "`n")
         Clear-CompilerQueryCache
-        $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
-            '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
-            $preparedImage, 'cargo', 'fetch', '--locked') -AllowFailure
-        Assert-That "$case has a live uncontrolled callback positive control" `
-            ($control.ExitCode -ne 0 -and "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL'))
+        if ($case.EndsWith('custom target backend')) {
+            # Rust 1.85 ignores default-codegen-backend in JSON; explicitly load
+            # the sentinel while compiling this exact image-generated target.
+            $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
+                '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
+                $preparedImage, $imageRustc, '-Zunstable-options', '--crate-name', 'target_probe',
+                '--crate-type', 'lib', '--target', '/workspace/repo/probe-target.json',
+                '-Zcodegen-backend=/workspace/repo/native-probe.so',
+                '--emit=obj', '-o', '/tmp/target-probe.o', '/workspace/repo/target-probe.rs') -AllowFailure
+            Assert-That "$case has a live uncontrolled image-compiler callback positive control" `
+                ($control.ExitCode -ne 0 -and
+                 "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL')) `
+                "$($control.StdOut)`n$($control.StdErr)"
+        } else {
+            $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
+                '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
+                $preparedImage, 'cargo', 'fetch', '--locked') -AllowFailure
+            Assert-That "$case has a live uncontrolled callback positive control" `
+                ($control.ExitCode -ne 0 -and "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL'))
+        }
         Invoke-PreparedCase "$case cannot execute with preparation credentials" `
             @('pwsh', '-File', '/workspace/repo/assert-prepared.ps1') | Out-Null
         if ($case.StartsWith('build.rustc')) {
