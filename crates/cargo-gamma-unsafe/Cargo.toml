@@ -28,6 +28,8 @@ disable = true
 min-lines-percent = 100.0
 
 [features]
+# Native account/profile lookup requires a provisioned user-home record.
+system-tests = []
 # Selects the dedicated Loom integration target. The scheduler itself is still activated through
 # `RUSTFLAGS="--cfg loom"`.
 loom = []

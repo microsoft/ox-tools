@@ -74,6 +74,9 @@ The boundary comprises:
   parent home; its forced Git-routing entry must be found. A native child with
   empty home variables supplies an independent oracle for the OS lookup while
   another owned child gives its parent a different custom home.
+  The feature also enables the native-home adapter's account/profile smoke
+  test; its ordinary error and buffer-policy tests use supplied responses,
+  including absence, without assuming that any particular uid exists.
 - An owned non-Git source refuses a cache inside an unrelated checkout without
   changing that checkout's index or refs; an external cache still builds.
 - An owned compiler fixture executes a proc macro that stages a scratch file.

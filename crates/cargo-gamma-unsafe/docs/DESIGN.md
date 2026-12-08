@@ -23,6 +23,13 @@ crate's dependency graph and must remain dependency-free.
   `USERPROFILE`. The configuration guard applies the child's environment
   precedence first; native lookup is used only when those values are absent or
   empty, without borrowing the parent's different environment or changing it.
+  Unix lookup copies a NUL-terminated home from a checked slice of its owned
+  scratch buffer, never dereferencing the returned record pointer. Native
+  error codes and buffer-growth failures remain explicit; supplied lookup
+  results cover those paths without changing process credentials. Ordinary
+  tests supply retry, error, absence and returned bytes; only `system-tests`
+  queries the real account/profile database and requires a provisioned user
+  home. The library's existing `system-tests` feature forwards this boundary.
 - Unix process groups and Windows job objects provide process-tree control.
   Unix group identifiers less than or equal to one are rejected because
   `killpg` reserves them for special or undefined behavior. On macOS, a group
