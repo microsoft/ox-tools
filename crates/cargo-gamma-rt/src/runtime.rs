@@ -1242,19 +1242,10 @@ unsafe extern "C" {
 #[inline(never)]
 #[cfg(any(unix, windows))]
 fn note() {
-    if already_noted() {
-        return;
-    }
-
-    // The lease starts before setting the flag. A seal must therefore wait from the instant this
-    // guard makes a site reachable rather than scan past an update that has not landed yet.
-    if begin_recording() {
+    REACH_RECORDERS.note(&REACHED, || {
         #[cfg(test)]
         pause_after_lease();
-
-        REACHED.store(true, Ordering::Relaxed);
-        end_recording();
-    }
+    });
 }
 
 #[inline]
@@ -1287,6 +1278,19 @@ impl RecorderState {
     fn new() -> Self {
         Self {
             value: RecorderAtomicUsize::new(0),
+        }
+    }
+
+    fn note(&self, reached: &AtomicBool, before_update: impl FnOnce()) {
+        if reached.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // The lease precedes the flag update so sealing waits for every admitted observation.
+        if self.begin_recording() {
+            before_update();
+            reached.store(true, Ordering::Relaxed);
+            self.end_recording();
         }
     }
 
@@ -1393,18 +1397,6 @@ const SEALING: usize = 1_usize << (usize::BITS - 1);
 
 #[cfg(any(unix, windows))]
 const RECORDER_MASK: usize = !SEALING;
-
-/// Enters the recording side of the recording/seal protocol.
-#[cfg(any(unix, windows))]
-fn begin_recording() -> bool {
-    REACH_RECORDERS.begin_recording()
-}
-
-/// Leaves the recording side after its flag update is complete.
-#[cfg(any(unix, windows))]
-fn end_recording() {
-    REACH_RECORDERS.end_recording();
-}
 
 /// Closes the protocol once no flag update is in progress.
 #[cfg(any(unix, windows))]
@@ -2902,6 +2894,27 @@ mod tests {
     #[test]
     fn a_failed_reach_registration_never_switches_off_the_mutant() {
         assert_eq!(selection_after_registration(7, true, |_handler| -1), 7);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn reach_observations_are_recorded_once_and_never_after_sealing() {
+        let state = RecorderState::new();
+        let reached = AtomicBool::new(false);
+        state.note(&reached, || {
+            assert_eq!(state.value.load(Ordering::Acquire), 1, "the flag update must hold a recorder lease");
+            assert!(!reached.load(Ordering::Relaxed));
+        });
+        assert!(reached.load(Ordering::Relaxed));
+        assert_eq!(state.value.load(Ordering::Acquire), 0);
+
+        state.note(&reached, || core::panic!("a duplicate observation must not acquire another lease"));
+        assert!(state.begin_seal());
+
+        let unseen = AtomicBool::new(false);
+        state.note(&unseen, || core::panic!("a sealed recorder must not admit another observation"));
+        assert!(!unseen.load(Ordering::Relaxed));
+        assert_eq!(state.value.load(Ordering::Acquire), SEALING);
     }
 
     #[cfg(any(unix, windows))]

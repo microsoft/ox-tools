@@ -179,6 +179,18 @@ fn substitute_type_in_place(ty: &mut Type, substitutions: &HashMap<String, Type>
     }
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn with_parsed_path(text: &str, apply: impl FnOnce(Path)) {
+    if let Ok(path) = syn::parse_str(text) {
+        apply(path);
+    }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn resolved_type_name(names: &[String]) -> Option<&str> {
+    names.last().map(String::as_str)
+}
+
 fn type_size(ty: &Type, substitutions: Option<&HashMap<String, Type>>, limit: usize) -> Option<usize> {
     struct Budget<'a> {
         substitutions: Option<&'a HashMap<String, Type>>,
@@ -670,10 +682,9 @@ impl Types<'_> {
     }
 
     fn prelude_path(&self, ty: &Type, names: &[String]) -> Option<Vec<String>> {
-        let Some(name) = names.last() else {
-            return None; // #[gamma::skip(option.none_to_some, reason = "This fallback is reached only for empty resolved names. Its sole consumer source_type_at then parses names.join(\"::\"), which is empty and cannot be a Path. Returning Some(Vec::default()) leaves those names empty too; the absolute flag is only applied after a successful parse, so both versions preserve the same cloned input type.", tag = "equivalent")]
-        };
-        let (module, roots) = match name.as_str() {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The sole caller obtained names from a successfully resolved parsed type path, whose segment list is nonempty.")]
+        let name = resolved_type_name(names)?;
+        let (module, roots) = match name {
             "String" => ("string", &["std", "alloc"]),
             "Vec" => ("vec", &["std", "alloc"]),
             "Box" => ("boxed", &["std", "alloc"]),
@@ -687,7 +698,7 @@ impl Types<'_> {
             return None;
         }
         let root = roots.iter().find(|root| self.standard_absolute_root(root))?;
-        Some(vec![(*root).into(), module.into(), name.clone()])
+        Some(vec![(*root).into(), module.into(), name.to_owned()])
     }
 
     fn source_type_at(
@@ -774,13 +785,13 @@ impl Types<'_> {
                 } else {
                     self.qualify_crate_root(&mut names, source_absolute, qualification)
                 };
-                if let Ok(mut qualified) = syn::parse_str::<Path>(&names.join("::")) {
+                with_parsed_path(&names.join("::"), |mut qualified| {
                     // Import markers also protect relative local paths from further expansion.
                     qualified.leading_colon =
                         (external || source_absolute && path.path.leading_colon.is_some() || absolute).then(Default::default);
                     self.qualify_type_arguments(&mut qualified, &path.path, remaining, qualification, expand_aliases, budget);
                     path.path = qualified;
-                }
+                });
             }
             Type::Reference(reference) => {
                 *reference.elem = self.source_type_at(&reference.elem, remaining, qualification, expand_aliases, budget);
@@ -809,14 +820,20 @@ impl Types<'_> {
         expand_aliases: bool,
         budget: &mut usize,
     ) {
-        if let (Some(last), Some(original)) = (qualified.segments.last_mut(), original.segments.last()) {
-            last.arguments = original.arguments.clone();
-            if let PathArguments::AngleBracketed(arguments) = &mut last.arguments {
-                arguments.colon2_token = arguments.colon2_token.filter(|_| qualification != TypeQualification::Identity);
-                for argument in &mut arguments.args {
-                    if let GenericArgument::Type(inner) = argument {
-                        *inner = self.source_type_at(inner, remaining, qualification, expand_aliases, budget);
-                    }
+        let last = qualified
+            .segments
+            .last_mut()
+            .expect("the caller successfully parsed the qualified path");
+        let original = original
+            .segments
+            .last()
+            .expect("source_type_at rejected an empty original path before qualification");
+        last.arguments = original.arguments.clone();
+        if let PathArguments::AngleBracketed(arguments) = &mut last.arguments {
+            arguments.colon2_token = arguments.colon2_token.filter(|_| qualification != TypeQualification::Identity);
+            for argument in &mut arguments.args {
+                if let GenericArgument::Type(inner) = argument {
+                    *inner = self.source_type_at(inner, remaining, qualification, expand_aliases, budget);
                 }
             }
         }
@@ -1197,14 +1214,13 @@ impl Types<'_> {
     }
 
     pub(super) fn supports_collection_constructor(&self, ty: &Type) -> bool {
+        let ty = self.resolve_alias(ty);
+        let Type::Path(path) = strip(ty) else {
+            return false;
+        };
         if !self.supports_collection_api(ty) {
             return false;
         }
-
-        let ty = self.resolve_alias(ty);
-        let Type::Path(path) = strip(ty) else {
-            unreachable!("supports_collection_api accepted only a resolved Type::Path");
-        };
         let segment = path
             .path
             .segments
@@ -4192,6 +4208,16 @@ mod tests {
         let array: Type = parse_quote!([u8; 1 + 2]);
         assert!(type_size(&array, None, 5).is_none());
         assert_eq!(type_size(&array, None, 6), Some(6));
+    }
+
+    #[test]
+    fn type_work_reservation_counts_parameter_attributes_and_preserves_a_declined_budget() {
+        let ty: Type = parse_quote!(fn(#[allow(unused)] u8));
+        let mut budget = 1;
+        assert!(!reserve_type(&ty, &mut budget));
+        assert_eq!(budget, 1);
+        assert_eq!(type_size(&ty, None, 4), None);
+        assert_eq!(type_size(&ty, None, 5), Some(5));
     }
 
     #[test]

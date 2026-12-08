@@ -52,17 +52,30 @@ async fn get_repo_core(repo_path: &Path, repo_url: &Url, timeout: Duration) -> R
 }
 
 async fn get_repo_core_with_executable(repo_path: &Path, repo_url: &Url, timeout: Duration, git_executable: &Path) -> Result<RepoStatus> {
+    get_repo_core_with_preparation(repo_path, repo_url, timeout, git_executable, |path| {
+        prepare_cached_repo(path, Path::exists, remove_cached_repo, |message| {
+            log::warn!(target: LOG_TARGET, "{message}");
+        })
+    })
+    .await
+}
+
+async fn get_repo_core_with_preparation(
+    repo_path: &Path,
+    repo_url: &Url,
+    timeout: Duration,
+    git_executable: &Path,
+    prepare: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<RepoStatus> {
     let path_str = path_str(repo_path)?;
 
-    // #[gamma::skip(try.propagate_to_unwrap, tag = "native", reason = "this adapter removes a real corrupt cache directory; prepare_cached_repo tests removal errors through its injected remover without changing host permissions")]
-    if prepare_cached_repo(
-        repo_path,
-        Path::exists,
-        remove_cached_repo,
-        |message| log::warn!(target: LOG_TARGET, "{message}"),
-    )? {
+    if prepare(repo_path)? {
         if let Some(parent) = repo_path.parent() {
-            fs::create_dir_all(parent).into_app_err_with(|| format!("creating directory '{}'", parent.display()))?;
+            fs::create_dir_all(parent).into_app_err_with(
+                // Real directory-creation failures depend on host permissions and filesystem state.
+                #[cfg_attr(coverage_nightly, coverage(off))]
+                || format!("creating directory '{}'", parent.display()),
+            )?;
         }
 
         return clone_repo_with_executable(path_str, repo_url, timeout, git_executable).await;
@@ -348,6 +361,30 @@ mod tests {
     use std::os::windows::process::ExitStatusExt as _;
 
     use jiff::ToSpan;
+
+    #[tokio::test]
+    async fn repository_preparation_failure_stops_before_starting_git() {
+        let path = Path::new("cached-repo");
+        let error = get_repo_core_with_preparation(
+            path,
+            &Url::parse("https://example.test/repo").unwrap(),
+            Duration::from_secs(1),
+            Path::new("never-spawned-git"),
+            |requested| {
+                assert_eq!(requested, path);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "scripted preparation failure",
+                ))
+                .into_app_err("preparing cached repository")
+            },
+        )
+        .await
+        .unwrap_err();
+        let cause = error.find_source::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(cause.to_string(), "scripted preparation failure");
+    }
 
     #[test]
     fn survivor_failed_clone_cleans_only_an_existing_partial_directory() {

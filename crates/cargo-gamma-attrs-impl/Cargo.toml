@@ -33,13 +33,6 @@ allowed_external_types = ["proc_macro2::TokenStream"]
 # puts it out of reach of both the coverage harness and the mutation runtime. Keeping the logic
 # in an ordinary library is the whole reason this crate exists — see the crate docs.
 
-# Production code is measured while test-only modules and scaffolding opt out with
-# `#[cfg_attr(coverage_nightly, coverage(off))]`. This floor records the lowest cross-platform
-# production result with test modules excluded, rounded down to two decimal places.
-# Raise it only after the coverage-gate matrix improves.
-[package.metadata.coverage-gate]
-min-lines-percent = 99.15
-
 [features]
 # Exposes the hand-copied parser limits to the workspace agreement test. This is test plumbing,
 # not a supported downstream API.

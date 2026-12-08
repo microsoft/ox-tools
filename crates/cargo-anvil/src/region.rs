@@ -478,10 +478,9 @@ pub(crate) fn xml_document_root(text: &str) -> Result<Option<XmlRootBounds>, Str
                     root_opening_end = Some(span.end());
                 }
                 stack.push(
-                    // #[gamma::skip(try.propagate_to_unwrap, reason = "The tokenizer always emits ElementStart before ElementEnd::Open; this missing-element error is unreachable.", tag = "equivalent")]
-                    pending.take().ok_or_else(||
-                        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The tokenizer always emits ElementStart before ElementEnd::Open; this missing-element error is unreachable.", tag = "equivalent")]
-                        "the XML tokenizer reported an opening delimiter without an element".to_owned())?,
+                    pending
+                        .take()
+                        .expect("the XML tokenizer emits ElementStart before ElementEnd::Open"),
                 );
             }
             Token::ElementEnd {
@@ -1655,18 +1654,19 @@ fn collect_headed_tables(table: &Table, path: &mut Vec<String>, text: &str, out:
             }
             Item::ArrayOfTables(array) => {
                 for child in array {
-                    if let Some(header) = child.span() {
-                        out.push(HeadedTable {
-                            path: path.clone(),
-                            header: ByteRange {
-                                start: header.start,
-                                end: header.end,
-                            },
-                            array_of_tables: true,
-                            values: TableValues::new(),
-                            entries: Vec::new(),
-                        });
-                    }
+                    let header = child
+                        .span()
+                        .expect("array-of-tables entries in an immutable parsed document retain their spans");
+                    out.push(HeadedTable {
+                        path: path.clone(),
+                        header: ByteRange {
+                            start: header.start,
+                            end: header.end,
+                        },
+                        array_of_tables: true,
+                        values: TableValues::new(),
+                        entries: Vec::new(),
+                    });
                 }
             }
             Item::Value(_) | Item::None => {}

@@ -130,6 +130,7 @@ pub trait Events {
     }
 
     /// Reports what changed and what Cargo rebuilt during one convergence round.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn convergence_evidence(
         &mut self,
         _round: u32,

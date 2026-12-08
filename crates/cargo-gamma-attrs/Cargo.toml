@@ -22,7 +22,7 @@ all-features = true
 
 # This crate only re-exports inert proc macros and has no attributable runtime lines.
 [package.metadata.coverage-gate]
-min-lines-percent = 0.0
+expect-no-coverable-lines = true
 
 # Users write `#[gamma::skip]`, which is an attribute *path*, not a package name, so the
 # lib name is deliberately short: it appears in every instrumented crate.

@@ -112,10 +112,6 @@ impl Cursor {
             }
 
             fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-                // #[gamma::skip(cond.always_false, reason = "The sole caller has just checked the identical immutable function span contains this target.", tag = "equivalent")]
-                if !node.extent().byte_range().contains(&self.target.start) {
-                    return;
-                }
                 // #[gamma::skip(logical.or_remove_left, reason = "Required closed-method namespace evidence independently rejects active functions with unknown declaration attributes.", tag = "equivalent")]
                 if !declaration_attributes(&node.attrs)
                     || node
@@ -325,15 +321,12 @@ impl Cursor {
             reached: false,
         };
         find.visit_file(file);
-        (find.valid && find.reached && find.remaining != 0 && find.context.types.len() <= 64 && find.context.applicable(expression))
+        (find.valid && find.reached && find.remaining != 0 && find.context.types.len() <= 64 && find.context.applicable(outer))
             .then_some(find.context)
     }
 
-    fn applicable(&self, expression: &Expr) -> bool {
-        let mut probe = expression.clone();
-        let Expr::While(outer) = &mut probe else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "The sole caller already established this same expression is a While.", tag = "equivalent")]
-        };
+    fn applicable(&self, expression: &syn::ExprWhile) -> bool {
+        let mut outer = expression.clone();
         if let [_, Stmt::Expr(Expr::If(edge), _)] = outer.body.stmts.as_mut_slice()
             && let [_, Stmt::Expr(Expr::Binary(update), _), _] = edge.then_branch.stmts.as_mut_slice()
             && matches!(update.op, BinOp::AddAssign(_))
@@ -344,6 +337,7 @@ impl Cursor {
         {
             *update.right = syn::parse_quote!(0);
         }
+        let probe = Expr::While(outer);
         self.branch(&probe).is_some() || self.diagonal(&probe).is_some()
     }
 

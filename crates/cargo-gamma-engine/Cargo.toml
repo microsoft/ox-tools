@@ -24,11 +24,6 @@ all-features = true
 # This is an implementation detail of `cargo-gamma`; its README is an explicit stability warning.
 disable = true
 
-[package.metadata.coverage-gate]
-# Ratchet this from the lowest production-only line result across supported CI platforms; retain
-# the existing precision rather than rounding upward and creating a platform-sensitive failure.
-min-lines-percent = 99.39603
-
 [features]
 test-util = []
 

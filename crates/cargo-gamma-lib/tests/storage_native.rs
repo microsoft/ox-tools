@@ -161,7 +161,7 @@ fn recovered_native_workspace_snapshot_round_trips_non_unicode_loader_and_enviro
     let value = native_non_utf8_name();
     let mut work = Workspace::adopt("never-read-snapshot-root".into(), "never-written-snapshot-target".into());
     work.test_set_environment("subject", "OUT_DIR", value.clone());
-    let snapshot = work.test_snapshot_with_native_values(value.clone(), "33554432".into()).unwrap();
+    let snapshot = work.test_snapshot_with_native_values(value.clone(), "33554432".into());
     let (loader, stack) = snapshot_launch(snapshot["launch"].clone()).unwrap();
     assert_eq!(loader, Some(value));
     assert_eq!(stack, "33554432");

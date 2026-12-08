@@ -2,19 +2,15 @@
 
 ## [Unreleased]
 
-## [0.33.0] - 2026-12-08
-
-- ✨ Features
-
-  - cargo-anvil: add exhaustive scheduled Miri cfg
+## [0.32.2] - 2026-12-08
 
 - ✔️ Tasks
 
-  - cargo-anvil: prepare 0.29.14 release
+  - cargo-anvil: release 0.32.1 and regenerate check routing
 
-- 🧩 Miscellaneous
+- 🔄 Continuous Integration
 
-  - Merge origin/main into scheduled exhaustive Miri
+  - cargo-anvil: remove redundant audit from default groups
 
 ## [0.32.1] - 2026-12-07
 

@@ -268,22 +268,7 @@ fn gather_package_with(
     create_capture(&capture, create)?;
     let rustdoc = select_rustdoc()?;
 
-    let mut command = Command::new(cargo);
-    command
-        .arg("test")
-        .arg("--doc")
-        .arg("--manifest-path")
-        .arg(manifest_path)
-        .arg("--package")
-        .arg(package_spec)
-        .arg("--all-features")
-        .arg("--target-dir")
-        .arg(target_dir)
-        .env("RUSTDOC", shim_path)
-        .env(INNER_RUSTDOC_VAR, rustdoc)
-        .env(CAPTURE_VAR, &capture);
-    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "dispatch observes only var_os(...).is_some() for this marker and never reads its value")]
-    command.env(RUSTDOC_WRAPPER_VAR, "1");
+    let command = doctest_command(manifest_path, package_spec, target_dir, shim_path, cargo, rustdoc, &capture);
     let output = run(command).into_app_err("failed to run `cargo test --doc` to collect doctest evidence")?;
 
     if !output.status.success() {
@@ -294,6 +279,34 @@ fn gather_package_with(
     }
 
     read_captures(&capture)
+}
+
+fn doctest_command(
+    manifest_path: &Path,
+    package_spec: &str,
+    target_dir: &Path,
+    shim_path: &Path,
+    cargo: OsString,
+    rustdoc: OsString,
+    capture: &Path,
+) -> Command {
+    let mut command = Command::new(cargo);
+    command
+        .arg("test")
+        .arg("--doc")
+        .arg("--manifest-path")
+        .arg(dunce::simplified(manifest_path))
+        .arg("--package")
+        .arg(package_spec)
+        .arg("--all-features")
+        .arg("--target-dir")
+        .arg(dunce::simplified(target_dir))
+        .env("RUSTDOC", shim_path)
+        .env(INNER_RUSTDOC_VAR, rustdoc)
+        .env(CAPTURE_VAR, capture);
+    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "dispatch observes only var_os(...).is_some() for this marker and never reads its value")]
+    command.env(RUSTDOC_WRAPPER_VAR, "1");
+    command
 }
 
 /// Resolve the rustdoc that ships with the active rustc before replacing it.
@@ -570,8 +583,9 @@ mod tests {
 
     #[test]
     fn doctest_collection_forwards_every_argument_and_error_stage() {
-        let directory = TempDir::new().expect("test workspace exists");
-        let target = directory.path().join("target");
+        let directory = TempDir::new_in(".").expect("test workspace exists in the current directory");
+        let relative_workspace = Path::new(directory.path().file_name().expect("the test workspace has a generated name"));
+        let target = relative_workspace.join("target");
         let error = gather_package_with(
             Path::new("Cargo.toml"),
             "[f]ixture",
@@ -583,7 +597,7 @@ mod tests {
             || Ok("selected-rustdoc".into()),
             |command| {
                 assert_eq!(command.get_program(), "custom-cargo");
-                let expected: Vec<OsString> = [
+                let expected: Vec<_> = [
                     "test",
                     "--doc",
                     "--manifest-path",
@@ -594,13 +608,10 @@ mod tests {
                     "--target-dir",
                 ]
                 .into_iter()
-                .map(OsString::from)
-                .chain([target.as_os_str().to_owned()])
+                .map(std::ffi::OsStr::new)
+                .chain([target.as_os_str()])
                 .collect();
-                assert_eq!(
-                    command.get_args().collect::<Vec<_>>(),
-                    expected.iter().map(OsString::as_os_str).collect::<Vec<_>>()
-                );
+                assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
                 let environment: std::collections::BTreeMap<_, _> = command
                     .get_envs()
                     .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
@@ -670,6 +681,39 @@ mod tests {
             |_| panic!("must not run Cargo"),
         )
         .expect_err("capture clear failure must propagate");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn doctest_collection_simplifies_windows_cargo_paths_without_changing_capture_path() {
+        use std::ffi::OsStr;
+
+        let ordinary_target = Path::new(r"C:\ws\evidence\doctests");
+        let verbatim_target = Path::new(r"\\?\C:\ws\evidence\doctests");
+        let capture = verbatim_target.join("doctests-fixture");
+
+        let command = super::doctest_command(
+            Path::new(r"\\?\C:\ws\Cargo.toml"),
+            "[f]ixture",
+            verbatim_target,
+            Path::new("shim"),
+            "cargo".into(),
+            "rustdoc".into(),
+            &capture,
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("--manifest-path"), OsStr::new(r"C:\ws\Cargo.toml")])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("--target-dir"), ordinary_target.as_os_str()])
+        );
+        assert_eq!(
+            command.get_envs().find(|(key, _)| *key == OsStr::new(super::CAPTURE_VAR)),
+            Some((OsStr::new(super::CAPTURE_VAR), Some(capture.as_os_str())))
+        );
     }
 
     #[test]
