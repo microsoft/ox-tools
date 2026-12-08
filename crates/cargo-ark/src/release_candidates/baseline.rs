@@ -96,7 +96,7 @@ fn baseline_metadata(
 ) -> Result<Option<Metadata>, AppError> {
     match exists {
         Ok(()) => read().map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
         Err(error) => Err(error).into_app_err_with(|| format!("Inspecting baseline manifest {}", manifest.display())),
     }
 }
@@ -206,8 +206,10 @@ mod tests {
     #[test]
     fn only_a_missing_baseline_manifest_means_a_new_workspace() {
         let manifest = Path::new("workspace/Cargo.toml");
-        let missing = baseline_metadata(manifest, Err(io::ErrorKind::NotFound.into()), || panic!("read an absent manifest")).unwrap();
-        assert!(missing.is_none());
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+            let missing = baseline_metadata(manifest, Err(kind.into()), || panic!("read an absent manifest")).unwrap();
+            assert!(missing.is_none(), "{kind}");
+        }
         let error = baseline_metadata(manifest, Err(io::ErrorKind::PermissionDenied.into()), || {
             panic!("read an inaccessible manifest")
         })

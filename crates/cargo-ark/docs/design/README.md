@@ -16,9 +16,10 @@ Ark reads effective Cargo workspace metadata with `--no-deps --locked` in both
 trees using the current toolchain. A nonempty relative `CARGO_HOME` is resolved
 from the invocation directory and used in both trees. The baseline checkout is
 temporary and detached, with Git LFS smudging disabled. A workspace manifest
-absent at the same checkout-relative path means the workspace is new; a
-manifest that exists but cannot be loaded is an error. Discovery and cleanup
-must both succeed before Ark emits a report.
+absent at the same checkout-relative path means the workspace is new, even if
+a file occupied a parent directory's path at the baseline. A manifest that
+exists but cannot be loaded is an error. Discovery and cleanup must both
+succeed before Ark emits a report.
 
 Packages are matched by exact name, even if they moved. Only current
 publishable members (including named-registry packages) are eligible. The JSON
