@@ -460,7 +460,11 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     let helper = helper_artifact.body();
     assert!(group.contains("anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis"));
     assert!(helper.contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#));
+    assert!(helper.contains(
+        r#""--cfg\u{1f}anvil_miri_exhaustive" + if env("CARGO_ENCODED_RUSTFLAGS", "") == "" { "" } else { "\u{1f}" + env("CARGO_ENCODED_RUSTFLAGS") }"#
+    ));
     assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
+    assert!(helper.contains(r#"[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]"#));
     assert!(helper.contains(
         "_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs\n    \
          {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
@@ -470,6 +474,13 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
          {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
          anvil-loom"
     ));
+    assert!(helper.contains(
+        r#"_anvil-scheduled-miri:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if env("CARGO_ENCODED_RUSTFLAGS", "") == "" { "_anvil-scheduled-miri-rustflags" } else { "_anvil-scheduled-miri-encoded-rustflags" } }}"#
+    ));
+    for recipe in ["_anvil-scheduled-miri-rustflags:", "_anvil-scheduled-miri-encoded-rustflags:"] {
+        assert!(helper.contains(recipe));
+    }
     assert!(helper.contains(
         "_anvil-scheduled-miri-checks: \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    \
          anvil-miri-strict-provenance \\\n    anvil-miri-race-coverage"

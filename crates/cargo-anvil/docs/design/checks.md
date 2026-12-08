@@ -222,8 +222,10 @@ All runtime analysis checks cover the full workspace. Checks run sequentially
 within each platform job; executables within a Miri profile run concurrently.
 The group sets `cfg(anvil_miri_exhaustive)` through `RUSTFLAGS` only for the
 Miri child execution. Standard Miri and every specialized Miri profile inherit
-exhaustive adopter inputs. Cargo includes the mode in its fingerprint. Cargo
-Careful and Loom keep their normal compiler environments.
+exhaustive adopter inputs. Cargo includes the mode in its fingerprint. Anvil
+preserves `CARGO_ENCODED_RUSTFLAGS` when it is present. Otherwise, Anvil
+preserves `RUSTFLAGS`. Cargo Careful and Loom keep their normal compiler
+environments.
 
 | Check | Contract | Per-test exclusion cfg |
 |-------|----------|------------------------|

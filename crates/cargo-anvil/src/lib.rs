@@ -335,8 +335,9 @@
 //! inputs there. The scheduled runtime-analysis group sets that cfg through
 //! `RUSTFLAGS` only for its Miri child execution. Standard Miri, Tree Borrows,
 //! strict provenance, and race coverage all inherit exhaustive adopter inputs.
-//! Cargo fingerprints the input mode. Cargo Careful and Loom keep their normal
-//! compiler environments.
+//! Cargo fingerprints the input mode. Anvil preserves `CARGO_ENCODED_RUSTFLAGS`
+//! when it is present. Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful
+//! and Loom keep their normal compiler environments.
 //!
 //! ```text
 //! #[cfg(anvil_miri_exhaustive)]
