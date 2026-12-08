@@ -128,9 +128,19 @@ the lint diagnostics that this tool reads. The wrapper preserves the other JSON 
 and compiler arguments.
 The tool reads the stable Cargo configuration hierarchy for the caller's working
 directory and refuses to replace a file-configured workspace wrapper whose executable
-cannot be chained safely. Each analysis gets a fresh temporary `--target-dir`
-because Cargo does not replay lint diagnostics for cached artifacts; ordinary builds
-stay silent and stale evidence cannot cross invocations.
+cannot be chained safely. Each analysis gets a fresh temporary directory under
+Cargo's configured target directory, with separate `--target-dir` subdirectories
+for plain checks, all-targets checks, and doctests. Cargo does not replay lint
+diagnostics for cached artifacts; ordinary builds stay silent and stale evidence
+cannot cross invocations.
+
+On Windows, the checker removes a verbatim (`\\?\`) prefix from `--manifest-path`
+and the finished `--target-dir` argument only where it can preserve the path's
+meaning. This keeps Cargo metadata and build messages consistent for evidence
+matching and avoids passing needless prefixes to native build tools. Filesystem
+identity, symlink and write checks, and private capture paths are unchanged.
+Paths that require verbatim spelling keep it; downstream tools may still reject
+those paths. Other platforms are unchanged.
 
 Cargo's own lint, below, is exempt from this: it aggregates before reporting, so it can
 sit in a manifest without lying about correct code.

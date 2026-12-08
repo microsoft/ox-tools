@@ -192,7 +192,11 @@ fn gather_with(
     run: impl FnOnce(Command) -> std::io::Result<std::process::Output>,
 ) -> Result<Evidence> {
     let mut command = Command::new(cargo_or_default(environment("CARGO")));
-    command.arg("check").arg("--manifest-path").arg(manifest_path).args(selection);
+    command
+        .arg("check")
+        .arg("--manifest-path")
+        .arg(dunce::simplified(manifest_path))
+        .args(selection);
     let wrapper = setup()?;
     let inner = environment("RUSTC_WORKSPACE_WRAPPER")
         .filter(|value| !value.is_empty())
@@ -211,7 +215,7 @@ fn gather_with(
     command
         .arg("--all-features")
         .arg("--target-dir")
-        .arg(target_dir)
+        .arg(dunce::simplified(target_dir))
         .arg("--message-format=json");
     let output = run(command).into_app_err("failed to run `cargo check` to collect compile evidence")?;
 
@@ -502,6 +506,61 @@ mod campaign_collection_tests {
             status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
             stdout: stdout.to_vec(),
             stderr: stderr.to_vec(),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compile_evidence_uses_safe_windows_cargo_path_spellings() {
+        use std::ffi::OsStr;
+
+        let volume_manifest = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\ws\Cargo.toml";
+        let volume_target = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\ws\evidence\plain";
+        for (manifest, target, all_targets, expected_manifest, expected_target) in [
+            (
+                r"\\?\C:\ws\Cargo.toml",
+                r"\\?\C:\ws\evidence\plain",
+                false,
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\plain",
+            ),
+            (
+                r"\\?\C:\ws\Cargo.toml",
+                r"\\?\C:\ws\evidence\all-targets",
+                true,
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\all-targets",
+            ),
+            (
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\plain",
+                false,
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\plain",
+            ),
+            (volume_manifest, volume_target, false, volume_manifest, volume_target),
+        ] {
+            gather_with(
+                Path::new(manifest),
+                &[],
+                Path::new(target),
+                all_targets,
+                |_| None,
+                || Ok("shim".into()),
+                |command| {
+                    let args: Vec<_> = command.get_args().collect();
+                    assert!(
+                        args.windows(2)
+                            .any(|pair| pair == [OsStr::new("--manifest-path"), OsStr::new(expected_manifest)])
+                    );
+                    assert!(
+                        args.windows(2)
+                            .any(|pair| pair == [OsStr::new("--target-dir"), OsStr::new(expected_target)])
+                    );
+                    Ok(output(true, b"", b""))
+                },
+            )
+            .expect("a successful empty stream is valid");
         }
     }
 
