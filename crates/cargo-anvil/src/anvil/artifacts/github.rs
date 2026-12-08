@@ -36,9 +36,6 @@ const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-w
 /// Embedded body of the scheduled root workflow.
 const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-root-workflow.yml");
 
-/// Embedded body of the opt-in Anvil update reusable workflow.
-const UPDATE_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/update-impl-workflow.yml");
-
 /// Embedded body of the opt-in Anvil update root workflow.
 const UPDATE_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/update-root-workflow.yml");
 
@@ -121,12 +118,6 @@ pub fn scheduled_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-scheduled.yml", SCHEDULED_ROOT_WORKFLOW)
 }
 
-/// Reusable Anvil update workflow, emitted at `.github/workflows/anvil-update-impl.yml`.
-#[must_use]
-pub fn update_impl_workflow() -> Artifact {
-    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-update-impl.yml", UPDATE_IMPL_WORKFLOW)
-}
-
 /// Opt-in Anvil update root workflow, emitted at `.github/workflows/anvil-update.yml`.
 #[must_use]
 pub fn update_root_workflow() -> Artifact {
@@ -164,7 +155,6 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_impl_workflow(),
         pr_root_workflow(),
         scheduled_root_workflow(),
-        update_impl_workflow(),
         update_root_workflow(),
         codecov_config(),
         code_review_skill(),
@@ -208,7 +198,6 @@ mod tests {
                 ".github/workflows/anvil-scheduled-impl.yml",
                 ".github/workflows/anvil-pr.yml",
                 ".github/workflows/anvil-scheduled.yml",
-                ".github/workflows/anvil-update-impl.yml",
                 ".github/workflows/anvil-update.yml",
                 "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
@@ -230,35 +219,22 @@ mod tests {
     }
 
     #[test]
-    fn update_impl_isolates_writer_permissions_and_pins_actions() {
-        let Artifact::OwnedFile(spec) = update_impl_workflow() else {
-            panic!("update impl must be an owned file");
+    fn update_workflow_isolates_generation_from_publication() {
+        let Artifact::OwnedFile(spec) = update_root_workflow() else {
+            panic!("update workflow must be an owned file");
         };
-        assert_eq!(spec.gate, Some(Backend::GitHub));
         let jobs = spec.body.split_once("\njobs:\n").unwrap().1;
-        let (detect, rest) = jobs.split_once("\n  generate:\n").unwrap();
-        let (generate, publish) = rest.split_once("\n  publish:\n").unwrap();
-
-        assert!(detect.contains("persist-credentials: false"));
-        assert!(detect.contains("./.anvil/update.ps1 -Action detect"));
-        assert!(detect.contains("refs/heads/$($env:DEFAULT_BRANCH)"));
-        assert!(detect.contains("github.rest.pulls.list"));
-        assert!(!detect.contains("UPDATE_TOKEN"));
-
-        assert!(generate.contains("contents: read"));
+        let (generate, publish) = jobs.split_once("\n  publish:\n").unwrap();
+        assert!(generate.contains("persist-credentials: false"));
+        assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("git diff --binary"));
         assert!(!generate.contains("contents: write"));
-        assert!(!generate.contains("pull-requests: write"));
-        assert!(!generate.contains("UPDATE_TOKEN"));
-        assert!(generate.contains("./.anvil/update.ps1"));
-        assert!(generate.contains("-Action generate"));
-
-        assert!(!publish.contains("actions/checkout"));
         assert!(publish.contains("contents: write"));
-        assert!(publish.contains("pull-requests: write"));
-        assert!(publish.contains("rev-list --count"));
-        assert!(publish.contains("draft: true"));
-        assert!(!publish.contains("pulls.merge"));
-        assert!(!spec.body.contains("actions/checkout@v"));
+        assert!(publish.contains("git apply --index"));
+        assert!(spec.body.contains("cargo \"$tool\""));
+        assert!(spec.body.contains("gh pr create --draft"));
+        assert!(!spec.body.contains(".ps1"));
+        assert!(!spec.body.contains("pulls.merge"));
     }
 
     #[test]

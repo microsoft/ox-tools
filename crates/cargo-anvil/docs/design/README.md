@@ -65,30 +65,13 @@ another anvil-family tool; it does **not** override content conflicts.
 
 ### Automated updates
 
-Every backend selection emits `.anvil/update.ps1` and
-`.github/skills/cargo-anvil-update/SKILL.md`. Both read `tool` and
-`tool_version` from `.anvil/manifest.toml` (or legacy `.anvil.lock`) and derive
-the Cargo package name as `cargo-<tool>`. Downstream catalogs inherit this
-behavior without adding custom update code.
-
-- `.anvil/update.ps1 -Action detect [-Registry <name>]` runs `cargo info` from
-  an isolated temporary directory (copying `.cargo/config.toml` when present),
-  rejects downgrades, and prints a JSON report with the derived branch name
-  (`anvil/update-cargo-<tool>-<version>`) and pull request title
-  (`chore(anvil): update cargo-<tool> to <version>`).
-- `.anvil/update.ps1 -Action generate` installs the exact target version with
-  `cargo install --locked` into an isolated root, runs `cargo <tool>`, commits
-  generated changes to a single-commit Git bundle (`update.bundle`), optionally
-  runs a validation recipe (`anvil-pr-fast` by default, with `ANVIL_IMPACT=off`),
-  and writes `result.json` including any `.anvil-proposed` files and validation
-  status. Validation failures are recorded rather than blocking draft pull
-  request publication.
-
-Provider templates keep writer credentials out of jobs that run the newly
-downloaded generator or repository code. Publishing verifies the single-commit
-bundle in a bare repository without checking out repository files, pushes only
-the update branch, opens a draft pull request, and never merges it. See
-[GitHub Actions](github.md) and [Azure DevOps](ado.md) for opt-in setup.
+The GitHub workflow and ADO stage template are opt-in. Each installs the current
+tool, queries `cargo search` for `cargo-<tool>`, rejects downgrades and duplicate
+pull requests, installs the exact new version, regenerates, and opens a draft
+pull request when files changed. A read-only generation job uploads a Git patch;
+a separate publication job receives the writer credential and applies the patch
+without running repository code.
+Repositories own their schedule, Cargo authentication, and writer credential.
 
 ## Running checks
 
@@ -145,8 +128,8 @@ Copilot guidance, and repository configuration hosts. The root `Justfile`
 imports `.anvil/anvil.just`, which composes checks, groups, helpers, setup, and
 optional container recipes. Shared files such as `Justfile`, `Cargo.toml`,
 `deny.toml`, and formatting/spelling configuration contain managed regions.
-Agent guidance, the adoption skill, the update skill, and `.anvil/update.ps1`
-are emitted for every backend selection.
+Agent guidance, the adoption skill, and the update skill are emitted for every
+backend selection.
 
 ## Contract reference
 

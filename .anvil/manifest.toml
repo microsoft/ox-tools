@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
 tool_version = "0.32.2"
-catalog_checksum = "sha256:f4f663ad48bb75e7be83441d5b557ecebf02fca7eb062e98f127c55433e7762b"
+catalog_checksum = "sha256:68c0d7ba4025106082fb3d876547245762bccef1458ac589deb43739d8e8584f"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -52,10 +52,6 @@ path = ".anvil/setup.just"
 checksum = "sha256:a2086905b0ee4a4e828192e69734842e75c781e39ef8ae369e97fcc9ca08d947"
 
 [[file]]
-path = ".anvil/update.ps1"
-checksum = "sha256:500ef88b937720b833673cc9303d1555f803b8ae5bcfa364d5130338df1c82a5"
-
-[[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
 checksum = "sha256:fc164cbc72d1386180e58d1cf8daa5e7cfbb2d9b50acaf65dd7de33293f58437"
 
@@ -65,7 +61,7 @@ checksum = "sha256:675c9e23cdec94bdaf1d5e54b6445272ff7e19d9e617a8f2bfdc3fd1e6cc5
 
 [[file]]
 path = ".github/skills/cargo-anvil-update/SKILL.md"
-checksum = "sha256:2befe90b02f73a4de061b0c476430e6521cfefe6ccc5957f3a6c4983958e5cbc"
+checksum = "sha256:ded195aa6079559ec54e1f0302c8f19c9122e0c72e74f8541f6f74df7ffcb7e3"
 
 [[file]]
 path = ".github/skills/code-review/SKILL.md"
@@ -92,12 +88,8 @@ path = ".github/workflows/anvil-scheduled.yml"
 checksum = "sha256:ae85e1c19d0d791dc06dbdc4f8a689997dfc5760c27b90e617101c33428a841e"
 
 [[file]]
-path = ".github/workflows/anvil-update-impl.yml"
-checksum = "sha256:23bcf96d2ad173b0e96b488326a3be1f0b13148913ce2beea054c841653525f6"
-
-[[file]]
 path = ".github/workflows/anvil-update.yml"
-checksum = "sha256:1b67fb644b55362d508efd055d6ab9c73f4255bef2c3c517e3612a76fdf910a4"
+checksum = "sha256:77ec0e9e39d20a65ef03a565bc8aafdf2d9e0b4878e469d2a7333992e4422799"
 
 [[file]]
 path = "codecov.yml"

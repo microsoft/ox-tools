@@ -316,47 +316,23 @@ mod tests {
     }
 
     #[test]
-    fn update_stage_isolates_writer_credentials_and_supports_standalone_and_dispatch() {
+    fn update_stage_isolates_generation_from_publication() {
         let Artifact::OwnedFile(spec) = update_stages() else {
             panic!("update stages must be an owned file");
         };
         assert_eq!(spec.gate, Some(Backend::Ado));
         let jobs = spec.body.split_once("\n    jobs:\n").unwrap().1;
-        let (detect, rest) = jobs
-            .split_once("\n      - ${{ if eq(length(parameters.dispatchSteps), 0) }}:\n")
-            .unwrap();
-        let (standalone, dispatch) = rest.split_once("\n      - ${{ else }}:\n").unwrap();
-        let (generate, publish) = standalone.split_once("\n          - job: publish\n").unwrap();
-
-        // Detect: read-only default-branch and duplicate-PR check, no writer hooks.
-        assert!(detect.contains("persistCredentials: false"));
-        assert!(detect.contains("SYSTEM_ACCESSTOKEN"));
-        assert!(detect.contains("./.anvil/update.ps1 -Action detect"));
-        assert!(detect.contains("BUILD_SOURCEBRANCH -cne $defaultBranch"));
-        assert!(detect.contains("searchCriteria.status=active"));
-        assert!(!detect.contains("acquireWriterTokenSteps"));
-        assert!(!detect.contains("dispatchSteps"));
-
-        // Standalone generate: no writer credentials.
+        let (generate, publish) = jobs.split_once("\n      - job: publish\n").unwrap();
         assert!(generate.contains("persistCredentials: false"));
-        assert!(generate.contains("./.anvil/update.ps1"));
-        assert!(generate.contains("-Action generate"));
-        assert!(!generate.contains("acquireWriterTokenSteps"));
+        assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("git diff --binary"));
         assert!(!generate.contains("ANVIL_UPDATE_TOKEN"));
-
-        // Standalone publish: no checkout, verifies single-commit bundle, draft PR only.
-        assert!(publish.contains("- checkout: none"));
         assert!(publish.contains("acquireWriterTokenSteps"));
-        assert!(publish.contains("afterPublishSteps"));
-        assert!(publish.contains("rev-list --count"));
-        assert!(publish.contains("isDraft = $true"));
-        assert!(!publish.contains("autoCompleteSetBy"));
-
-        // Extension dispatch: no checkout, exposes detected variables.
-        assert!(dispatch.contains("- checkout: none"));
-        assert!(dispatch.contains("dispatchSteps"));
-        assert!(dispatch.contains("ANVIL_UPDATE_TOOL"));
-        assert!(dispatch.contains("ANVIL_UPDATE_LATEST_VERSION"));
+        assert!(publish.contains("git apply --index"));
+        assert!(spec.body.contains("isDraft:true"));
+        assert!(spec.body.contains("publishSteps"));
+        assert!(!spec.body.contains(".ps1"));
+        assert!(!spec.body.contains("autoCompleteSetBy"));
     }
 
     #[test]

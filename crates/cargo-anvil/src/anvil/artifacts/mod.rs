@@ -24,7 +24,6 @@ pub mod github;
 pub mod instructions;
 pub mod justfile;
 pub mod region;
-pub mod update;
 
 use crate::catalog::{Artifact, ComposedHost};
 
@@ -60,7 +59,6 @@ pub(crate) fn anvil_artifacts() -> Vec<Artifact> {
     // and the shared-config regions.
     let mut out = vec![
         justfile::entry(),
-        update::script(),
         instructions::cargo_anvil(),
         instructions::adoption_skill(),
         instructions::update_skill(),
@@ -129,11 +127,7 @@ mod tests {
 
     #[test]
     fn every_github_job_ends_with_failure_safe_disk_diagnostics() {
-        for artifact in [
-            github::pr_impl_workflow(),
-            github::scheduled_impl_workflow(),
-            github::update_impl_workflow(),
-        ] {
+        for artifact in [github::pr_impl_workflow(), github::scheduled_impl_workflow()] {
             let Artifact::OwnedFile(spec) = artifact else {
                 panic!("workflow must be a file")
             };
@@ -294,7 +288,6 @@ mod tests {
 
         let singletons = [
             justfile::entry(),
-            update::script(),
             instructions::cargo_anvil(),
             instructions::adoption_skill(),
             instructions::update_skill(),
@@ -324,7 +317,6 @@ mod tests {
             github::impact_action(),
             github::pr_impl_workflow(),
             github::scheduled_impl_workflow(),
-            github::update_impl_workflow(),
             github::pr_root_workflow(),
             github::scheduled_root_workflow(),
             github::update_root_workflow(),

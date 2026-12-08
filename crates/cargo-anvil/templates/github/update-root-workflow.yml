@@ -2,21 +2,109 @@
 # Licensed under the MIT License.
 name: anvil-update
 
-# Opt-in root workflow. Runs on manual dispatch by default. Add a `schedule`
-# trigger here when the repository is ready for automated update checks.
+# Add a schedule when the repository is ready for automatic updates.
 on:
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
+env:
+  ANVIL_REGISTRY: crates-io
+
 jobs:
-  anvil-update:
-    uses: ./.github/workflows/anvil-update-impl.yml
-    # A called workflow cannot elevate beyond its caller, so the root grants
-    # publication scopes while the implementation resets ordinary jobs to read-only
-    # and restores write scopes only on the no-checkout publish job.
+  generate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_changes: ${{ steps.update.outputs.has_changes }}
+      branch: ${{ steps.update.outputs.branch }}
+      title: ${{ steps.update.outputs.title }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate Anvil update
+        id: update
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] ||
+            { echo "Run this workflow from $DEFAULT_BRANCH." >&2; exit 1; }
+
+          manifest=.anvil/manifest.toml
+          [[ -f "$manifest" ]] || manifest=.anvil.lock
+          tool="$(sed -nE 's/^tool *= *"([^"]+)".*/\1/p' "$manifest")"
+          current="$(sed -nE 's/^tool_version *= *"([^"]+)".*/\1/p' "$manifest")"
+          package="cargo-$tool"
+          search="$(cargo search "$package" --registry "$ANVIL_REGISTRY" --limit 100 --color never)"
+          latest="$(sed -nE "s/^$package = \"([^\"]+)\".*/\1/p" <<<"$search")"
+          [[ -n "$latest" ]] || { echo "Package $package not found." >&2; exit 1; }
+          [[ "$latest" != "$current" ]] || exit 0
+          [[ "$(printf '%s\n' "$current" "$latest" | sort -V | tail -1)" == "$latest" ]] ||
+            { echo "Refusing downgrade $current -> $latest." >&2; exit 1; }
+
+          title="chore(anvil): update $package to $latest"
+          TITLE="$title" gh pr list --state open --base "$DEFAULT_BRANCH" --json title \
+            --jq 'any(.[]; .title == env.TITLE)' | grep -qx false || exit 0
+
+          cargo install --locked --version "=$latest" --registry "$ANVIL_REGISTRY" "$package"
+          cargo "$tool"
+          [[ -n "$(git status --porcelain)" ]] || exit 0
+
+          mkdir -p "$RUNNER_TEMP/anvil-update"
+          git add -N .
+          git diff --binary > "$RUNNER_TEMP/anvil-update/update.patch"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          echo "branch=anvil/update-$package-$latest" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+
+      - name: Upload generated patch
+        if: steps.update.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anvil-update
+          path: ${{ runner.temp }}/anvil-update/update.patch
+          retention-days: 1
+
+  publish:
+    needs: generate
+    if: needs.generate.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
-    secrets: inherit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: anvil-update
+          path: ${{ runner.temp }}/anvil-update
+
+      - name: Open draft pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BRANCH: ${{ needs.generate.outputs.branch }}
+          TITLE: ${{ needs.generate.outputs.title }}
+        run: |
+          set -euo pipefail
+          git apply --index "$RUNNER_TEMP/anvil-update/update.patch"
+          git config user.name "anvil-update[bot]"
+          git config user.email "anvil-update[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -m "$TITLE"
+          git push origin "$BRANCH"
+          gh pr create --draft --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
+            --body "Automated Anvil update. Follow \`.github/skills/cargo-anvil-update/SKILL.md\` for validation or compatibility fixes."

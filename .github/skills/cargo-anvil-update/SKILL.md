@@ -1,6 +1,6 @@
 ---
 name: cargo-anvil-update
-description: Update the Anvil-family tool that owns this repository, reconcile proposals and validation failures, and open a draft pull request.
+description: Finish an automated Anvil-family update pull request.
 license: MIT
 ---
 
@@ -8,15 +8,12 @@ license: MIT
 
 # Update the adopted Anvil tool
 
-Use this skill to update the Anvil-family tool that manages this repository,
-or to continue an automated draft update pull request that left `.anvil-proposed`
-files or validation failures.
+Use this skill when an automated update pull request needs compatibility fixes
+or `.anvil-proposed` reconciliation.
 
 ## Invariants
 
-- Never hardcode `anvil` or assume a specific downstream tool. Always read the
-  managing tool from the repository manifest.
-- Never change a requested target version or downgrade to an older version.
+- Read the managing tool and version from the Anvil manifest.
 - Never overwrite repository-owned customizations silently. Reconcile
   `.anvil-proposed` siblings intentionally.
 - Fix only failures caused by the Anvil update. Do not refactor unrelated code,
@@ -26,21 +23,10 @@ files or validation failures.
 
 ## Procedure
 
-1. Read `.anvil/manifest.toml` (or `.anvil.lock` when `.anvil/manifest.toml`
-   does not exist). If both files exist and differ, stop and report the
-   conflict.
-2. Record `tool` as the Cargo subcommand and `tool_version` as the current
-   version. Derive the Cargo package name as `cargo-<tool>`.
-3. Install the exact requested target version with `cargo install --locked
-   --version "=<target>" cargo-<tool>` (adding `--registry <name>` when a
-   non-default registry is specified).
-4. Run `cargo <tool>` from the repository root. Review the generated diff and
+1. Review the generated diff and
    every `.anvil-proposed` file. Reconcile proposals into the customized files
    when needed, then remove resolved `.anvil-proposed` siblings.
-5. Keep generated output and manual compatibility fixes in separate commits.
-6. Run `cargo <tool> --dry-run` and the repository's required Anvil validation
+2. Keep generated output and manual compatibility fixes in separate commits.
+3. Run `cargo <tool> --dry-run` and the repository's required Anvil validation
    recipes. Fix failures caused by this update and re-run the affected checks.
-7. Push a topic branch and open (or update) a draft pull request targeting the
-   default branch with the requested title. Include the tool name, version
-   change, validation commands run with their results, and any remaining
-   blockers.
+4. Update the draft pull request with validation results and remaining blockers.
