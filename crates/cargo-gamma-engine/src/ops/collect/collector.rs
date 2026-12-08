@@ -118,20 +118,38 @@ fn lifetime_only_arguments(arguments: &PathArguments) -> bool {
     }
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 fn impl_receiver_type(receiver: &syn::Receiver, ty: Type) -> Option<Type> {
-    Some(match &receiver.kind {
-        syn::ReceiverKind::Reference(_, _, mutability) => {
+    with_receiver_type(receiver, |receiver| match receiver {
+        ReceiverType::Reference { mutability, .. } => {
             if mutability.is_some() {
                 syn::parse_quote!(&mut #ty)
             } else {
                 syn::parse_quote!(&#ty)
             }
         }
-        syn::ReceiverKind::Value => ty,
-        syn::ReceiverKind::Typed(_, annotated) => types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)])),
-        _ => return None,
+        ReceiverType::Value => ty,
+        ReceiverType::Typed(annotated) => types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)])),
     })
+}
+
+enum ReceiverType<'a> {
+    Value,
+    Reference {
+        lifetime: &'a Option<syn::Lifetime>,
+        mutability: &'a Option<syn::token::Mut>,
+    },
+    Typed(&'a Type),
+}
+
+// Preserve syn's future-variant fallback while measuring each supported receiver operation.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_receiver_type<T>(receiver: &syn::Receiver, apply: impl FnOnce(ReceiverType<'_>) -> T) -> Option<T> {
+    Some(apply(match &receiver.kind {
+        syn::ReceiverKind::Value => ReceiverType::Value,
+        syn::ReceiverKind::Reference(_, lifetime, mutability) => ReceiverType::Reference { lifetime, mutability },
+        syn::ReceiverKind::Typed(_, ty) => ReceiverType::Typed(ty),
+        _ => return None,
+    }))
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -656,15 +656,20 @@ impl Calls {
             .collect()
     }
 
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn receiver_type(receiver: &syn::Receiver) -> Type {
-        match &receiver.kind {
-            syn::ReceiverKind::Value => syn::parse_quote!(Self),
-            syn::ReceiverKind::Reference(_, lifetime, mutability) => syn::parse_quote!(&#lifetime #mutability Self),
-            syn::ReceiverKind::Typed(_, ty) => (**ty).clone(),
-            _ => syn::parse_quote!(_),
-        }
+        super::with_receiver_type(receiver, |receiver| match receiver {
+            super::ReceiverType::Value => syn::parse_quote!(Self),
+            super::ReceiverType::Reference { lifetime, mutability } => syn::parse_quote!(&#lifetime #mutability Self),
+            super::ReceiverType::Typed(ty) => ty.clone(),
+        })
+        .unwrap_or_else(inferred_receiver_type)
     }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cold]
+fn inferred_receiver_type() -> Type {
+    syn::parse_quote!(_)
 }
 
 /// Collects declarations in their lexical environments and tracks the inventory's completeness.

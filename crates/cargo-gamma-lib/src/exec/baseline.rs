@@ -451,35 +451,50 @@ struct FailureDescription<'a> {
     limit: Option<u64>,
 }
 
+enum FailureKind<'a> {
+    Test(Option<&'a str>),
+    Infrastructure(&'a str),
+    Enumeration(&'a str),
+    Timeout,
+    Stall(Option<&'a str>),
+    MemoryLimit(u64),
+}
+
+// Isolate the impossible passing verdict without hiding the failure-field mappings.
 #[cfg_attr(coverage_nightly, coverage(off))]
+fn failure_kind(verdict: &Verdict) -> FailureKind<'_> {
+    match verdict {
+        Verdict::Failed(test) | Verdict::Flaky(test) => FailureKind::Test(test.as_deref()),
+        Verdict::Unconfirmed(_, reason) => FailureKind::Infrastructure(reason),
+        Verdict::TestEnumerationFailed(reason) => FailureKind::Enumeration(reason),
+        Verdict::TimedOut => FailureKind::Timeout,
+        Verdict::Stalled(test) => FailureKind::Stall(test.as_deref()),
+        Verdict::MemoryLimit { limit, .. } => FailureKind::MemoryLimit(*limit),
+        Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => FailureKind::Infrastructure(reason),
+        Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
+    }
+}
+
 fn failure_description(verdict: &Verdict) -> FailureDescription<'_> {
-    let (kind, test, last_test, reason, limit) = match verdict {
-        Verdict::Failed(test) | Verdict::Flaky(test) => ("testFailure", test.as_deref(), None, None, None),
-        Verdict::Unconfirmed(_, reason) => ("infrastructureFailure", None, None, Some(*reason), None),
-        Verdict::TestEnumerationFailed(reason) => ("enumerationFailure", None, None, Some(reason.as_str()), None),
-        Verdict::TimedOut => (
+    let (kind, test, last_test, reason, limit) = match failure_kind(verdict) {
+        FailureKind::Test(test) => ("testFailure", test, None, None, None),
+        FailureKind::Infrastructure(reason) => ("infrastructureFailure", None, None, Some(reason), None),
+        FailureKind::Enumeration(reason) => ("enumerationFailure", None, None, Some(reason), None),
+        FailureKind::Timeout => (
             "timeout",
             None,
             None,
             Some("the test binary exceeded its baseline time budget"),
             None,
         ),
-        Verdict::Stalled(test) => (
-            "stall",
-            None,
-            test.as_deref(),
-            Some("the test binary stopped reporting progress"),
-            None,
-        ),
-        Verdict::MemoryLimit { limit, .. } => (
+        FailureKind::Stall(test) => ("stall", None, test, Some("the test binary stopped reporting progress"), None),
+        FailureKind::MemoryLimit(limit) => (
             "memoryLimit",
             None,
             None,
             Some("the test workload exceeded its configured baseline memory ceiling"),
-            Some(*limit),
+            Some(limit),
         ),
-        Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => ("infrastructureFailure", None, None, Some(reason.as_str()), None),
-        Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
     };
     FailureDescription {
         kind,
