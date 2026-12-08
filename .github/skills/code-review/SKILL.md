@@ -93,7 +93,7 @@ If a convention is real but only partly applied, say so and scope the request â€
 filing it on five of twenty sites leaves the codebase less consistent than
 before, not more.
 
-## 5. Do not generalise a local pattern past the policy that governs it
+## 5. Do not generalize a local pattern past the policy that governs it
 
 "This entry should also include X, like the others" requires checking *all* the
 others. Two withdrawn comments asked for an exception to be added to a list that

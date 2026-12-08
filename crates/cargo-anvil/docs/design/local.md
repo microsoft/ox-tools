@@ -18,12 +18,9 @@ validation with an older compiler does not make that configuration supported.
 
 Local execution also requires rustup and **just 1.51.0+**. PowerShell 7+
 (`pwsh`) is needed for container commands and as the recipe interpreter on
-Windows. Non-container recipes use
-portable Just logic and Cargo tools. Impact analysis uses cargo-delta. Spellcheck
-dictionary preparation and source-build prerequisite checks use
-`cargo-spellcheck-helper` without PowerShell. Setup installs catalog tools and
-Rust components; install the prerequisites needed by the selected recipes
-before invoking them.
+Windows. Non-container recipes use portable Just logic and Cargo tools. Impact
+analysis uses cargo-delta. Setup installs catalog tools and Rust components;
+install the prerequisites needed by the selected recipes before invoking them.
 
 ## 1. File layout
 
@@ -115,23 +112,12 @@ MSRV group still installs and tests the declared minimum separately.
 
 ### System prerequisites
 
-Spellcheck setup installs the pinned `cargo-spellcheck-helper` before installing
-cargo-spellcheck. Dictionary preparation uses the helper to turn `.spelling`
-into `target/spelling.dic`: missing input yields an empty dictionary; empty
-and ASCII-decimal-only lines are removed; entries are sorted ordinally with
-duplicates retained. Output is atomic UTF-8 with LF line endings.
-
-Building cargo-spellcheck from source requires discoverable libclang and native
-C/C++ build tools, checked by `cargo spellcheck-helper check-source-deps`. On
-Windows, its directory must also be on `PATH`; `LIBCLANG_PATH` alone is
-insufficient. Missing prerequisites produce installation guidance rather than
-an automatic system-package installation. A successful prebuilt installation
-avoids this source dependency, but a source fallback still needs it.
+Spellcheck setup installs the pinned cargo-spellotron. A source build needs a
+C compiler, the same one ordinary Rust linking uses.
 
 Repository-specific native libraries and services must be provisioned by the
-repository's own setup. Generated GitHub Linux spellcheck setup installs
-`libclang-dev`; local and self-hosted environments remain responsible for their
-system packages.
+repository's own setup; local and self-hosted environments remain responsible
+for their system packages.
 
 ### The stable Rust toolchain
 

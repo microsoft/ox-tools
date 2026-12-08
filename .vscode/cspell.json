@@ -5,7 +5,7 @@
     "dictionaryDefinitions": [
         {
             "name": "workspace",
-            "path": "../.spelling",
+            "path": "../words.txt",
             "addWords": true,
         }
     ]

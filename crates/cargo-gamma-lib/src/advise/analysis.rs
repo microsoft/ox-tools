@@ -909,7 +909,7 @@ mod tests {
     }
 
     /// Uncovered mutants never ran a test binary, so counting them would dilute the share below the
-    /// threshold and silence a genuinely mis-calibrated ceiling.
+    /// threshold and silence a genuinely miscalibrated ceiling.
     #[test]
     fn uncovered_mutants_do_not_dilute_the_out_of_memory_share() {
         let mut mutants: Vec<Mutant> = (0..47)
@@ -929,7 +929,7 @@ mod tests {
     }
 
     /// Below the population floor a share is arithmetic rather than evidence: five out of forty-five
-    /// is 11%, but a run that small cannot tell a mis-calibrated ceiling from three hungry sites.
+    /// is 11%, but a run that small cannot tell a miscalibrated ceiling from three hungry sites.
     #[test]
     fn a_small_run_never_indicts_the_ceiling_however_large_the_share() {
         let mut mutants: Vec<Mutant> = (0..44)
