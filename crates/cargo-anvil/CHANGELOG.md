@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-08
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.32.1 and regenerate check routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default groups
+
 ## [0.32.1] - 2026-12-07
 
 - ✨ Features
@@ -9,9 +19,9 @@
   - cargo-anvil: manage Codecov configuration and manual notifications ([#423](https://github.com/microsoft/ox-tools/pull/423))
   - cargo-anvil: run PR Miri when unsafe Rust code is touched ([#443](https://github.com/microsoft/ox-tools/pull/443))
 
-- 🔄 Continuous Integration
+- 🐛 Bug Fixes
 
-  - cargo-anvil: remove redundant audit from default groups
+  - cargo-anvil: recover impact analysis with invalid baselines
 
 ## [0.32.0] - 2026-12-07
 
