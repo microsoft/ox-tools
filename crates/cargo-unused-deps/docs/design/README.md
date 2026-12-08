@@ -513,9 +513,10 @@ library or binary twice under `--all-targets` â€” plainly and with `cfg(test)` â
 saying nothing in the message about which of the two spoke. Attribution is therefore by
 counting, **per target**:
 
-- Identify a target by its package manifest, exact Cargo target kind, and name.
-  A same-named library and binary are separate targets: a diagnostic from one
-  must not hide a dependency used by the other.
+- Identify a target by its package manifest, exact Cargo target kind, name,
+  and source path. The path distinguishes a same-named library and binary
+  even when Cargo reports both as `bin` because the library sets
+  `crate-type = ["bin"]`.
 - Count the units cargo compiled for each target, from its artifact messages.
 - Count how many of them reported each dependency unused.
 - A target *used* a dependency when fewer of its units reported it than had it in
