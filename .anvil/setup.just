@@ -654,9 +654,10 @@ anvil-miri-tree-borrows-setup installer="install": anvil-component-nightly-miri-
 anvil-miri-tree-borrows-validate-prereqs: anvil-component-nightly-miri-validate-prereqs anvil-component-nightly-rust-src-validate-prereqs anvil-tool-cargo-each-validate-prereqs
 
 # Install the declared public MSRV.
+# Repository-specific: cargo-gamma's system-tests also exercise native nextest replay.
 [group("anvil-setup")]
 [private]
-anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
+anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-nextest-install installer)
     {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
 
 [private]
@@ -666,7 +667,7 @@ _anvil-msrv-test-setup:
 # Validate the MSRV prerequisite without rustup auto-install behavior.
 [group("anvil-setup")]
 [private]
-anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs
+anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
     {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-validate-prereqs
 
 [private]
@@ -674,24 +675,25 @@ _anvil-msrv-test-validate-prereqs:
     {{ if workspace_rust_version == "" { "# no declared root MSRV" } else { "rustup run " + quote(workspace_rust_version) + " rustc --version" } }}
 
 # Install prerequisites for the `anvil-mutants-diff` recipe.
+# Repository-specific: instrumented baselines include native nextest replay.
 [group("anvil-setup")]
 [private]
-anvil-mutants-diff-setup installer="install": (anvil-tool-cargo-gamma-install installer) (anvil-tool-cargo-each-install installer)
+anvil-mutants-diff-setup installer="install": (anvil-tool-cargo-gamma-install installer) (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-nextest-install installer)
 
 # Validate prerequisites for the `anvil-mutants-diff` recipe.
 [group("anvil-setup")]
 [private]
-anvil-mutants-diff-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs anvil-tool-cargo-each-validate-prereqs
+anvil-mutants-diff-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
 
 # Install prerequisites for the `anvil-mutants-full` recipe.
 [group("anvil-setup")]
 [private]
-anvil-mutants-full-setup installer="install": (anvil-tool-cargo-gamma-install installer)
+anvil-mutants-full-setup installer="install": (anvil-tool-cargo-gamma-install installer) (anvil-tool-cargo-nextest-install installer)
 
 # Validate prerequisites for the `anvil-mutants-full` recipe.
 [group("anvil-setup")]
 [private]
-anvil-mutants-full-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs
+anvil-mutants-full-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
 
 # PR-title validation is a Just expression; there is no tool to install.
 [group("anvil-setup")]

@@ -20,7 +20,7 @@ use cargo_gamma_lib::internals::parse::SourceFile;
 use cargo_gamma_lib::testing::ci_fixture::mutant;
 use cargo_gamma_lib::testing::workdir;
 #[cfg(feature = "system-tests")]
-use cargo_gamma_lib::testing::{Sink, run, write_project};
+use cargo_gamma_lib::testing::{Sink, private_system_tempdir, run, write_project};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 const FILE: &str = "compiler-exclusions.json";
@@ -28,7 +28,7 @@ const FILE: &str = "compiler-exclusions.json";
 #[cfg(feature = "system-tests")]
 #[test]
 fn a_checked_in_unviable_hint_cannot_hide_a_compilable_survivor_in_a_fresh_campaign() {
-    let directory = workdir("compiler-hint-executed-");
+    let directory = private_system_tempdir("compiler-hint-executed-");
     let base = Utf8Path::from_path(directory.path()).unwrap();
     let root = base.join("subject");
     let source = "pub fn answer() -> bool { true }\n\

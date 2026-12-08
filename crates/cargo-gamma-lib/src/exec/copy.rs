@@ -29,8 +29,8 @@ pub(super) const VCS_DIRS: [&str; 7] = [".git", ".hg", ".bzr", ".svn", "_darcs",
 
 /// The VCS metadata visible from a source or scratch location.
 ///
-/// The copy deliberately omits every [`VCS_DIRS`] entry, so an external scratch location is only
-/// semantically equivalent when it can still find the same metadata through one of its ancestors.
+/// The copy deliberately omits every [`VCS_DIRS`] entry. Non-Git metadata must remain visible
+/// through an ancestor or an exposed link; Git inputs are prepared separately in a private mirror.
 pub(super) fn visible_vcs_metadata(path: &Utf8Path) -> Vec<Utf8PathBuf> {
     let mut found = Vec::new();
     let directory = crate::paths::physical(path).unwrap_or_else(|_unresolved| path.to_path_buf());

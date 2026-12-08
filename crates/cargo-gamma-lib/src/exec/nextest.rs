@@ -116,7 +116,7 @@ impl Harness {
         test_lib: bool,
         metadata: &str,
     ) -> Result<Self> {
-        let listing = work.capture_nextest_list(packages, test_lib)?;
+        let listing = private_git_listing(&work.capture_nextest_list(packages, test_lib)?)?;
         let ids = binary_ids(&listing);
 
         let paths = work.write_scratch(BINARIES_METADATA_FILE, &listing)?;
@@ -159,6 +159,7 @@ impl Harness {
         let _ = command.current_dir(work.root().as_std_path());
         work.inherit_test_cache_home(&mut command);
         work.configure_test_environment(&mut command, binary);
+        super::workspace::ensure_cargo_git_environment(crate::cfg::cargo_config_environment_for(work.root(), command.get_envs())?)?;
 
         // Only this binary's tests. The run visits the reachable binaries one at a time and stops
         // at the first that convicts, and letting nextest run all of them would discard both that
@@ -228,8 +229,8 @@ impl Harness {
 
 /// Reads the path-to-id map out of a nextest binaries listing.
 ///
-/// Everything else in the listing — platforms, build script outputs, target directories — is
-/// nextest's own business and is passed back to it untouched.
+/// Everything else in the listing is nextest's own business, except for captured Git routing
+/// removed by [`private_git_listing`] before nextest can restore it in test children.
 fn binary_ids(listing: &str) -> HashMap<Utf8PathBuf, String> {
     let mut ids = HashMap::default();
 
@@ -251,6 +252,25 @@ fn binary_ids(listing: &str) -> HashMap<Utf8PathBuf, String> {
     }
 
     ids
+}
+
+fn private_git_listing(listing: &str) -> Result<String> {
+    let mut message: Value =
+        serde_json::from_str(listing).map_err(|cause| error!("could not read nextest binaries metadata").caused_by(cause))?;
+    if let Some(scripts) = message.pointer_mut("/rust-build-meta/build-script-info") {
+        let scripts = scripts
+            .as_object_mut()
+            .ok_or_else(|| error!("nextest build-script metadata must be an object"))?;
+        for script in scripts.values_mut() {
+            if let Some(environment) = script.get_mut("envs") {
+                let environment = environment
+                    .as_object_mut()
+                    .ok_or_else(|| error!("nextest build-script environment must be an object"))?;
+                environment.retain(|name, _| !super::workspace::is_git_storage_override(name));
+            }
+        }
+    }
+    Ok(message.to_string())
 }
 
 /// Turns a binary id into the filterset atom that matches exactly that binary and nothing else.
@@ -392,7 +412,82 @@ mod fuzz {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::error::Error as _;
+
     use super::*;
+
+    #[test]
+    fn git_metadata_nextest_listing_removes_routing_without_losing_runtime_inputs() {
+        let listing = serde_json::json!({
+            "rust-binaries": {"subject": {"binary-id": "subject", "binary-path": "/t/subject"}},
+            "rust-build-meta": {
+                "build-script-info": {
+                    "subject": {"envs": {
+                        "GIT_INDEX_FILE": "source-index", "GIT_CONFIG": "source-config",
+                        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree",
+                        "GIT_CONFIG_VALUE_0": "source", "KEEP": "version-input", "GIT_TRACE": "1"
+                    }, "out-dir": "/t/build-output"},
+                    "other": {"envs": {"KEEP_OTHER": "other-input"}}
+                },
+                "target-directory": "/t"
+            }
+        });
+        let mut expected = listing.clone();
+        expected["rust-build-meta"]["build-script-info"]["subject"]["envs"] =
+            serde_json::json!({"KEEP": "version-input", "GIT_TRACE": "1"});
+        #[cfg(windows)]
+        let listing = {
+            let mut listing = listing;
+            listing["rust-build-meta"]["build-script-info"]["other"]["envs"]["git_index_file"] = "source-index".into();
+            listing
+        };
+        let cleaned = private_git_listing(&listing.to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&cleaned).unwrap(), expected);
+        assert_eq!(
+            binary_ids(&cleaned).get(Utf8Path::new("/t/subject")).map(String::as_str),
+            Some("subject")
+        );
+        let only_routing = r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":{"GIT_INDEX_FILE":"source-index"}}}}}"#;
+        let cleaned = private_git_listing(only_routing).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&cleaned).unwrap(),
+            serde_json::json!({"rust-build-meta": {"build-script-info": {"subject": {"envs": {}}}}}),
+            "captured routing must also be removed when no unrelated variable is present"
+        );
+    }
+
+    #[test]
+    fn git_metadata_nextest_listing_preserves_safe_inputs_and_reports_invalid_metadata() {
+        for listing in [
+            r#"{"rust-binaries":{}}"#,
+            r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":{"KEEP":"input"}}}}}"#,
+            r#"{"rust-build-meta":{"build-script-info":{"subject":{}}}}"#,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&private_git_listing(listing).unwrap()).unwrap(),
+                serde_json::from_str::<Value>(listing).unwrap()
+            );
+        }
+        let failure = private_git_listing("not json").unwrap_err();
+        assert_eq!(failure.message(), "could not read nextest binaries metadata");
+        let cause = failure.source().unwrap().downcast_ref::<serde_json::Error>().unwrap();
+        assert_eq!(cause.classify(), serde_json::error::Category::Syntax);
+        assert_eq!((cause.line(), cause.column()), (1, 2));
+        for (listing, diagnostic) in [
+            (
+                r#"{"rust-build-meta":{"build-script-info":[]}}"#,
+                "nextest build-script metadata must be an object",
+            ),
+            (
+                r#"{"rust-build-meta":{"build-script-info":{"subject":{"envs":[]}}}}"#,
+                "nextest build-script environment must be an object",
+            ),
+        ] {
+            let failure = private_git_listing(listing).unwrap_err();
+            assert_eq!(failure.message(), diagnostic);
+            assert!(failure.source().is_none());
+        }
+    }
 
     #[test]
     fn a_listing_yields_the_id_each_binary_is_known_by() {
