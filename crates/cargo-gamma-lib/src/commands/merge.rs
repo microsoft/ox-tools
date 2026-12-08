@@ -78,16 +78,18 @@ fn merge_reports_at<H: Host>(
 
     report_merge(host, args, &merged, styler)?;
 
-    if let Some(report) = merged.report.as_ref() {
-        if let Some(path) = args.json_report.as_ref() {
-            crate::elements::write_json(report, path)?;
-            writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
-        }
+    let report = merged
+        .report
+        .as_ref()
+        .expect("nonempty inputs select a report, and publication validation rejected unpresentable filtered verdicts");
+    if let Some(path) = args.json_report.as_ref() {
+        crate::elements::write_json(report, path)?;
+        writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
+    }
 
-        if let Some(path) = args.html_report.as_ref() {
-            crate::html::write_page(report, path)?;
-            writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
-        }
+    if let Some(path) = args.html_report.as_ref() {
+        crate::html::write_page(report, path)?;
+        writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
     }
 
     let completeness_gate = if args.min_score.is_some() && args.max_flaky.is_some() {
@@ -752,6 +754,7 @@ mod tests {
             (1, "different shard count"),
             (2, "were never run"),
             (3, "still pending"),
+            (4, "2 reports were"),
         ] {
             let mut merged = crate::merge::Merged::default();
             match reason {
@@ -761,6 +764,7 @@ mod tests {
                     merged.shard_count = Some(2);
                     let _ = merged.shards_seen.insert(1);
                 }
+                4 => merged.identity_incompatible.extend(["first".into(), "second".into()]),
                 _ => merged.never_tested = 1,
             }
             let mut host = Sink::default();

@@ -883,6 +883,8 @@ enum ReportAction {
     WindowsFallback(Vec<String>),
 }
 
+// Native launch and host dispatch; supplied-output tests cover report classification.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn run_report(execution: &CollectionExecution<'_>, configuration: FeatureConfiguration, lcov_path: &Path) -> Result<(), AppError> {
     let mut command = report_command(execution, configuration, lcov_path);
     let display = command_display(&command);

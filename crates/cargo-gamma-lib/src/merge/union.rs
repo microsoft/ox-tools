@@ -791,18 +791,19 @@ fn rebuild(
                             name_filtered: verdict.name_filtered,
                         },
                     );
-                    if let Some(sighting) = sightings.get(mutant.id.as_str()) {
-                        newest = newest.max(sighting.started_at);
-                        let _ = provenance.sightings.insert(
-                            mutant.id.to_string(),
-                            SourceProvenance {
-                                started_at: sighting.started_at,
-                                origin: sighting.origin.to_owned(),
-                                lineage: sighting.lineage.to_string(),
-                                name_filtered: sighting.name_filtered,
-                            },
-                        );
-                    }
+                    let sighting = sightings
+                        .get(mutant.id.as_str())
+                        .expect("every retained verdict was inserted alongside a source sighting");
+                    newest = newest.max(sighting.started_at);
+                    let _ = provenance.sightings.insert(
+                        mutant.id.to_string(),
+                        SourceProvenance {
+                            started_at: sighting.started_at,
+                            origin: sighting.origin.to_owned(),
+                            lineage: sighting.lineage.to_string(),
+                            name_filtered: sighting.name_filtered,
+                        },
+                    );
 
                     Some(mutant)
                 })

@@ -2085,16 +2085,21 @@ mod tests {
         app_dependent.baseline = Duration::from_millis(1);
         let mut own = binary("core");
         own.baseline = Duration::from_secs(1);
-        let binaries = vec![app_dependent, own];
+        own.path = "target/a-tests".into();
+        let mut other_own = own.clone();
+        other_own.path = "target/z-tests".into();
+        let binaries = vec![other_own, app_dependent, own];
 
         let reach = Reachability::build(&plan, &binaries, &ANY);
         let ordered = reach.reachable(&plan.mutants[0]).expect("core holds a pending mutant");
 
         assert_eq!(
             ordered.iter().map(|binary| binary.package.as_str()).collect::<Vec<_>>(),
-            ["core", "app"],
+            ["core", "core", "app"],
             "own package first, exactly as order_reachable orders it directly"
         );
+        assert_eq!(ordered[0].path, Utf8Path::new("target/a-tests"));
+        assert_eq!(ordered[1].path, Utf8Path::new("target/z-tests"));
     }
 
     #[test]

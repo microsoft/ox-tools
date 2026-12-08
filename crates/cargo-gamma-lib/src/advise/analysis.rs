@@ -723,6 +723,26 @@ mod tests {
     }
 
     #[test]
+    fn equal_baseline_costs_use_package_and_target_identity_before_truncation() {
+        let mutants = vec![mutant("a.rs", "x", Outcome::Killed, 1)];
+        let binaries = vec![
+            binary("z", "first", 12, None),
+            binary("a", "z", 12, None),
+            binary("a", "a", 12, None),
+            binary("b", "first", 12, None),
+        ];
+        let finding = slow_baseline(&timing(0, 48, 100), &mutants, &binaries).unwrap();
+        assert_eq!(
+            &finding.detail[2..],
+            [
+                "test target `a::a`: 12.0s baseline",
+                "test target `a::z`: 12.0s baseline",
+                "test target `b::first`: 12.0s baseline",
+            ]
+        );
+    }
+
+    #[test]
     fn execution_dominance_under_the_default_profile_suggests_the_gamma_profile() {
         let finding = unoptimized_execution(&timing(10, 5, 100), CargoProfile::Default).expect("execution dominates");
 

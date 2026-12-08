@@ -303,6 +303,7 @@ impl Collector<'_> {
         !self.calls.is_enum(&path, &self.scope_path, self.current_imports()) && !self.types().source_is_enum(&ty)
     }
 
+    #[cfg(test)]
     pub(super) fn standard_constructor_type(&self, call: &syn::ExprCall) -> Option<Type> {
         self.standard_constructor_type_in_scope(call, &self.scope_path)
     }
