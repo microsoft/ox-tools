@@ -172,7 +172,8 @@ impl Collector<'_> {
         };
         let root = self.types().standard_enum_root();
         let replacement = format_compact!("::{root}::ops::ControlFlow::{replacement}(::{root}::default::Default::default())");
-        let explicit_default = if let Some(path) = variant_path(&node.func) {
+        let explicit_default = {
+            let path = variant_path(&node.func).expect("control_flow_variant already accepted this immutable callee path");
             let mut owner = path.path.clone();
             owner.segments.pop();
             let ty = Type::Path(TypePath {
@@ -184,9 +185,6 @@ impl Collector<'_> {
             types
                 .control_flow_payload(&ty, destination)
                 .is_some_and(|payload| types.has_proven_default(&payload))
-        } else {
-            // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The earlier successful control_flow_variant call already required variant_path on this same immutable callee to return Some, so this None branch is unreachable.")]
-            false
         };
         self.emit_at_conditionally(
             mutator,

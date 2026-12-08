@@ -207,6 +207,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_inline_hints_are_preserved() {
+        for attribute in ["#[inline]", "#[inline(never)]", "#[cfg_attr(all(), inline(never))]"] {
+            let text = format!("{attribute} fn f() -> u8 {{ 11 }}");
+            let start = text.find("11").unwrap();
+            let span = start..start + 2;
+            let site = AssignedMutant::from_parts(crate::schema::Ordinal::new(1), &span, "0", crate::ops::collect::Shape::Expr);
+            assert_eq!(Syntax::of(&text).without_forced_inlining(&[&site]), text);
+        }
+    }
+
+    #[test]
     fn inline_hint_selection_respects_both_body_boundaries() {
         let text = "#[inline(always)] fn first() -> u8 { 11 }\nfn second() -> u8 { 22 }";
         let body = text.find('{').unwrap()..text.find('}').unwrap() + 1;

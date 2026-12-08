@@ -65,11 +65,15 @@ would rather not reload the window.
 
 ## Building it
 
-There is no build output in the repository, so the first step is always to fetch the dependencies:
+For local builds, use the `SPELLOTRON_TOOLING_NODE` major from
+[`tooling-versions.env`](tooling-versions.env) and choose a patch that meets the `engines.node`
+requirement of [locked Mocha](package-lock.json#L2529-L2558). The extension host uses the editor's
+embedded Node.js, not this build runtime. There is no build output in the repository, so the first
+step is always to fetch the locked dependencies:
 
 ```console
 $ cd spellotron/editors/vscode
-$ npm install
+$ npm ci --ignore-scripts
 $ npm run compile
 ```
 
@@ -79,11 +83,17 @@ open launches a second window with the extension loaded.
 To build an installable package:
 
 ```console
-$ npx @vscode/vsce package
+$ npm run package
 ```
 
 which writes `spellotron-<version>.vsix`. Install it with **Extensions → ... → Install from VSIX**,
-or with `code --install-extension spellotron-<version>.vsix`.
+or with `code --install-extension spellotron-<version>.vsix`. The tooling versions file,
+editor-test downloads, and scratch workspaces are excluded from the package.
+
+The `test:integration`, `test:vsix`, and `test:glspc` npm scripts download the VS Code version
+specified by `SPELLOTRON_TEST_EDITOR` in [`tooling-versions.env`](tooling-versions.env).
+Set `SPELLOTRON_BIN` to the checker build to test. `VSCODE_VERSION` overrides the downloaded
+editor; choose one whose embedded Node.js supports locked Mocha.
 
 ## Publishing it
 

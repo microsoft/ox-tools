@@ -270,7 +270,6 @@ _anvil-scheduled-test: anvil-scheduled-test-validate-prereqs \
 [private]
 _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-deny \
-    anvil-audit \
     anvil-aprz \
     anvil-clippy
 

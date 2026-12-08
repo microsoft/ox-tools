@@ -134,12 +134,15 @@ fn source_entry_grammar_rejects_effects_mixed_records_inexact_fields_and_custom_
         ("let ready = true;", "let (ready, other) = input;"),
         ("let ready = true;", "let ready;"),
         ("let ready = true;", "let ready = true else { return Err(1); };"),
+        ("struct Search;", "trait Marker {} impl Marker for (u32, u32) {} struct Search;"),
         ("3u32", "3u64"),
         ("3u32", "4294967296u32"),
         ("3u32", "#[custom] 3u32"),
         ("Candidate { ordinal: 3u32 }", "Candidate { ordinal: 3u32, ..unknown }"),
         ("Candidate { ordinal: 3u32 }", "Candidate {}"),
         ("Candidate { ordinal: 3u32 }", "Candidate { ordinal: 3u32, ordinal: 4u32 }"),
+        ("local: 0,", "empty: false,"),
+        ("Candidate { ordinal: 3u32 }", "Candidate { ordinal: true }"),
         ("Candidate { ordinal: 3u32 }", "Candidate { missing: 3u32 }"),
         ("Candidate { ordinal: 3u32 }", "Candidate { #[custom] ordinal: 3u32 }"),
         ("Candidate { ordinal: 3u32 }", "#[custom] Candidate { ordinal: 3u32 }"),
@@ -181,6 +184,7 @@ fn source_entry_grammar_rejects_effects_mixed_records_inexact_fields_and_custom_
         "proofs.local = 32768usize;",
         "proofs.empty = unknown;",
         "proofs.missing = 0usize;",
+        "proofs.0 = 0usize;",
         "missing.local = 0usize;",
         "proofs.local += 1usize;",
         "proofs.results = active;",
@@ -613,7 +617,7 @@ fn borrowed_proof_roots_do_not_supply_missing_cache_or_empty_guard_snapshots() {
             );
         let file = syn::parse_file(&source).unwrap();
         let prefix = CachePrefix::resolve(&file, "Search", "check").unwrap();
-        assert_eq!(prefix.empty_guard().unwrap(), ["proofs", "attributed"]);
+        assert_eq!(prefix.empty_guard().unwrap().as_slice(), ["proofs", "attributed"]);
         let original = target(&file);
         let retry = Retry::new(&file, &original).unwrap();
         assert_eq!(retry.bindings["proofs"], Binding::Opaque);

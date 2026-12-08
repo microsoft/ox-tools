@@ -2,15 +2,27 @@
 
 ## [Unreleased]
 
-## [0.32.2] - 2026-12-08
+## [0.32.3] - 2026-12-08
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
   - cargo-anvil: preserve Miri profile environment across dispatch
 
 - ✔️ Tasks
 
+  - cargo-anvil: merge main and reconcile patch version
   - cargo-anvil: release 0.32.1 and regenerate Miri recipes
+
+## [0.32.2] - 2026-12-08
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.32.1 and regenerate check routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default groups
 
 ## [0.32.1] - 2026-12-07
 

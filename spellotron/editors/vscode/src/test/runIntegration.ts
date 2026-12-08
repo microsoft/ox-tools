@@ -12,6 +12,8 @@ import * as path from "node:path";
 
 import { runTests } from "@vscode/test-electron";
 
+import { editorVersion } from "./editorVersion";
+
 async function main(): Promise<void> {
   const extensionRoot = path.resolve(__dirname, "..", "..");
   const testsRoot = path.resolve(extensionRoot, "..", "tests");
@@ -43,7 +45,7 @@ async function main(): Promise<void> {
     // Pin a genuine Microsoft stable build. The version the update server hands back in some
     // environments is an internal fork whose fork bootstrap throws on SIGPIPE, which a language
     // client trips over; a pinned public build also makes the run reproducible.
-    version: process.env.VSCODE_VERSION ?? "1.96.4",
+    version: editorVersion(),
     extensionDevelopmentPath: extensionRoot,
     extensionTestsPath,
     launchArgs: [
