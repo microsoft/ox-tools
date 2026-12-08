@@ -1,0 +1,125 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+# Include from `.anvil/ado/custom/scheduled-stages.yml`.
+parameters:
+  - name: linuxPool
+    type: object
+    default: { vmImage: ubuntu-latest }
+  - name: registry
+    type: string
+    default: crates-io
+  - name: prepareSteps
+    type: stepList
+    default: []
+  - name: acquireWriterTokenSteps
+    type: stepList
+    default: []
+  - name: publishSteps
+    type: stepList
+    default: []
+
+stages:
+  - stage: anvil_update
+    displayName: anvil update
+    dependsOn: []
+    jobs:
+      - job: generate
+        pool: ${{ parameters.linuxPool }}
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: false
+          - ${{ each step in parameters.prepareSteps }}:
+              - ${{ step }}
+          - bash: |
+              set -euo pipefail
+              manifest=.anvil/manifest.toml
+              [[ -f "$manifest" ]] || manifest=.anvil.lock
+              tool="$(sed -nE 's/^tool *= *"([^"]+)".*/\1/p' "$manifest")"
+              current="$(sed -nE 's/^tool_version *= *"([^"]+)".*/\1/p' "$manifest")"
+              package="cargo-$tool"
+
+              repo_api="$SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECTID/_apis/git/repositories/$BUILD_REPOSITORY_ID"
+              default_branch="$(curl -fsS -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
+                "$repo_api?api-version=7.1" | jq -r .defaultBranch)"
+              [[ "$BUILD_SOURCEBRANCH" == "$default_branch" ]] ||
+                { echo "Run this stage from $default_branch." >&2; exit 1; }
+
+              search="$(cargo search "$package" --registry "$ANVIL_REGISTRY" --limit 100 --color never)"
+              latest="$(sed -nE "s/^$package = \"([^\"]+)\".*/\1/p" <<<"$search")"
+              [[ -n "$latest" ]] || { echo "Package $package not found." >&2; exit 1; }
+              [[ "$latest" != "$current" ]] || exit 0
+              [[ "$(printf '%s\n' "$current" "$latest" | sort -V | tail -1)" == "$latest" ]] ||
+                { echo "Refusing downgrade $current -> $latest." >&2; exit 1; }
+
+              title="chore(anvil): update $package to $latest"
+              target="$(jq -rn --arg value "$default_branch" '$value|@uri')"
+              existing="$(curl -fsS -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
+                "$repo_api/pullrequests?searchCriteria.status=active&searchCriteria.targetRefName=$target&api-version=7.1" |
+                jq --arg title "$title" '[.value[] | select(.title == $title)] | length')"
+              [[ "$existing" == 0 ]] || exit 0
+
+              cargo install --locked --version "=$latest" --registry "$ANVIL_REGISTRY" "$package"
+              cargo "$tool"
+              [[ -n "$(git status --porcelain)" ]] || exit 0
+
+              mkdir -p "$PIPELINE_WORKSPACE/anvil-update"
+              git add -N .
+              git diff --binary > "$PIPELINE_WORKSPACE/anvil-update/update.patch"
+              echo "##vso[task.setvariable variable=hasChanges;isOutput=true]true"
+              echo "##vso[task.setvariable variable=branch;isOutput=true]anvil/update-$package-$latest"
+              echo "##vso[task.setvariable variable=title;isOutput=true]$title"
+            name: update
+            displayName: Generate Anvil update
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              ANVIL_REGISTRY: ${{ parameters.registry }}
+          - task: PublishPipelineArtifact@1
+            displayName: Publish generated patch
+            condition: eq(variables['update.hasChanges'], 'true')
+            inputs:
+              targetPath: $(Pipeline.Workspace)/anvil-update/update.patch
+              artifact: anvil-update
+
+      - job: publish
+        dependsOn: generate
+        condition: eq(dependencies.generate.outputs['update.hasChanges'], 'true')
+        pool: ${{ parameters.linuxPool }}
+        variables:
+          ANVIL_UPDATE_BRANCH: $[ dependencies.generate.outputs['update.branch'] ]
+          ANVIL_UPDATE_TITLE: $[ dependencies.generate.outputs['update.title'] ]
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: false
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifact: anvil-update
+              path: $(Pipeline.Workspace)/anvil-update
+          - ${{ each step in parameters.acquireWriterTokenSteps }}:
+              - ${{ step }}
+          - ${{ if eq(length(parameters.publishSteps), 0) }}:
+              - bash: |
+                  set -euo pipefail
+                  [[ -n "${ANVIL_UPDATE_TOKEN:-}" ]] ||
+                    { echo "acquireWriterTokenSteps must set ANVIL_UPDATE_TOKEN." >&2; exit 1; }
+                  git apply --index "$PIPELINE_WORKSPACE/anvil-update/update.patch"
+                  git config user.name "anvil-update[bot]"
+                  git config user.email "anvil-update[bot]@users.noreply.github.com"
+                  git checkout -b "$ANVIL_UPDATE_BRANCH"
+                  git commit -m "$ANVIL_UPDATE_TITLE"
+                  git -c "http.extraHeader=Authorization: Bearer $ANVIL_UPDATE_TOKEN" \
+                    push "$BUILD_REPOSITORY_URI" "$ANVIL_UPDATE_BRANCH"
+
+                  jq -n --arg source "refs/heads/$ANVIL_UPDATE_BRANCH" \
+                    --arg target "$BUILD_SOURCEBRANCH" --arg title "$ANVIL_UPDATE_TITLE" \
+                    '{sourceRefName:$source,targetRefName:$target,title:$title,isDraft:true}' |
+                    curl -fsS -X POST -H "Authorization: Bearer $ANVIL_UPDATE_TOKEN" \
+                      -H "Content-Type: application/json" --data-binary @- \
+                      "$SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECTID/_apis/git/repositories/$BUILD_REPOSITORY_ID/pullrequests?api-version=7.1"
+                displayName: Open draft Anvil update pull request
+                env:
+                  ANVIL_UPDATE_TOKEN: $(ANVIL_UPDATE_TOKEN)
+          - ${{ else }}:
+              - ${{ each step in parameters.publishSteps }}:
+                  - ${{ step }}

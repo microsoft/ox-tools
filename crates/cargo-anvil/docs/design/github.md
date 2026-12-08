@@ -58,8 +58,21 @@ command text. Local Just runs are unchanged.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
 under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
-The adoption skill and repository-wide Anvil instructions under `.github/`
-are emitted for all backends.
+The adoption skill, update skill, and repository-wide Anvil instructions under
+`.github/` are emitted for all backends.
+
+## Automated Anvil updates
+
+`.github/workflows/anvil-update.yml` runs only on `workflow_dispatch` by
+default; add a schedule when ready. Its read-only `generate` job checks the
+registry, runs the exact newer generator, and uploads a binary Git patch. Its
+write-enabled `publish` job applies that patch without running repository code,
+then pushes a branch and opens a draft pull request.
+
+The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
+Repositories using another registry customize the root workflow to authenticate
+and change that value. The jobs use standard GitHub-hosted tools: Cargo, Bash,
+Git, `jq`, and GitHub CLI.
 
 ## Impact scoping
 

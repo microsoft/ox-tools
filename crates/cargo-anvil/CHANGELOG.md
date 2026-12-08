@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-08
+
+- ✨ Features
+
+  - cargo-anvil: add standalone extensible update automation
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.30.1 and regenerate artifacts
+
 ## [0.32.1] - 2026-12-07
 
 - ✨ Features

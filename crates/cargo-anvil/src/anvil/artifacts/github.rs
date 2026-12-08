@@ -36,6 +36,9 @@ const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-w
 /// Embedded body of the scheduled root workflow.
 const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-root-workflow.yml");
 
+/// Embedded body of the opt-in Anvil update root workflow.
+const UPDATE_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/update-root-workflow.yml");
+
 /// Embedded body of the Codecov policy configuration.
 const CODECOV_CONFIG: &str = include_str!("../../../templates/github/codecov.yml");
 
@@ -115,6 +118,12 @@ pub fn scheduled_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-scheduled.yml", SCHEDULED_ROOT_WORKFLOW)
 }
 
+/// Opt-in Anvil update root workflow, emitted at `.github/workflows/anvil-update.yml`.
+#[must_use]
+pub fn update_root_workflow() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-update.yml", UPDATE_ROOT_WORKFLOW)
+}
+
 /// `codecov.yml` — informative-only Codecov configuration with manual notifications.
 #[must_use]
 pub fn codecov_config() -> Artifact {
@@ -146,6 +155,7 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_impl_workflow(),
         pr_root_workflow(),
         scheduled_root_workflow(),
+        update_root_workflow(),
         codecov_config(),
         code_review_skill(),
         test_review_rules(),
@@ -188,11 +198,43 @@ mod tests {
                 ".github/workflows/anvil-scheduled-impl.yml",
                 ".github/workflows/anvil-pr.yml",
                 ".github/workflows/anvil-scheduled.yml",
+                ".github/workflows/anvil-update.yml",
                 "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
                 ".github/skills/code-review/test-review.md",
             ]
         );
+    }
+
+    #[test]
+    fn update_root_is_opt_in_manual_dispatch_only() {
+        let Artifact::OwnedFile(spec) = update_root_workflow() else {
+            panic!("update root must be an owned file");
+        };
+        assert_eq!(spec.gate, Some(Backend::GitHub));
+        assert!(spec.body.contains("workflow_dispatch: {}"));
+        assert!(!spec.body.contains("\n  schedule:"));
+        assert!(spec.body.contains("contents: write"));
+        assert!(spec.body.contains("pull-requests: write"));
+    }
+
+    #[test]
+    fn update_workflow_isolates_generation_from_publication() {
+        let Artifact::OwnedFile(spec) = update_root_workflow() else {
+            panic!("update workflow must be an owned file");
+        };
+        let jobs = spec.body.split_once("\njobs:\n").unwrap().1;
+        let (generate, publish) = jobs.split_once("\n  publish:\n").unwrap();
+        assert!(generate.contains("persist-credentials: false"));
+        assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("git diff --binary"));
+        assert!(!generate.contains("contents: write"));
+        assert!(publish.contains("contents: write"));
+        assert!(publish.contains("git apply --index"));
+        assert!(spec.body.contains("cargo \"$tool\""));
+        assert!(spec.body.contains("gh pr create --draft"));
+        assert!(!spec.body.contains(".ps1"));
+        assert!(!spec.body.contains("pulls.merge"));
     }
 
     #[test]

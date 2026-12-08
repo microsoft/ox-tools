@@ -90,6 +90,9 @@
 //! cannot be inspected safely. `cargo anvil --force` permits an intentional
 //! switch from another tool built on the cargo-anvil engine.
 //!
+//! Generated GitHub and Azure DevOps templates use Cargo registry metadata to
+//! open opt-in draft updates for the managing Anvil-family tool.
+//!
 //! With the GitHub backend, Anvil also adds its generated workflow and action
 //! files to existing GitHub Actions Dependabot jobs' `exclude-paths`. It preserves
 //! repository settings and updates for repository-owned workflows; it does not
