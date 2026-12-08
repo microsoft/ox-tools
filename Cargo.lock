@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.30.0"
+version = "0.33.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -784,21 +784,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cargo-spellcheck-helper"
-version = "0.1.0"
-dependencies = [
- "cc",
- "clap",
- "elf",
- "glob",
- "hunspell-dictgen",
- "libloading",
- "ohno",
-]
-
-[[package]]
 name = "cargo-spellotron"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-lib",
  "crossterm",
@@ -808,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-extract",
  "cargo-spellotron-text",
@@ -828,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-text",
  "caseless",
@@ -846,13 +833,14 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "atomicwrites",
  "camino",
  "cargo-spellotron-engine",
  "cargo-spellotron-extract",
  "cargo-spellotron-lsp",
+ "caseless",
  "clap",
  "clap_complete",
  "compact_str",
@@ -882,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "camino",
  "cargo-spellotron-text",
@@ -896,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-text"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -914,10 +902,11 @@ dependencies = [
 
 [[package]]
 name = "cargo-unused-deps"
-version = "0.3.1"
+version = "0.3.3"
 dependencies = [
  "cargo_metadata",
  "clap",
+ "dunce",
  "ohno",
  "serde_json",
  "tempfile",
@@ -970,9 +959,9 @@ dependencies = [
 
 [[package]]
 name = "cel"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "044e21070125024b84c8058036de182400bd99212cab3faa4f19566f7733b6dc"
+checksum = "0d7008e7aec1c7ea461e0c670b9d2aaf8fc8049ab10de26647a2065c7c9c5446"
 dependencies = [
  "antlr4rust",
  "chrono",
@@ -1539,12 +1528,6 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
-
-[[package]]
-name = "elf"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55dd888a213fc57e957abf2aa305ee3e8a28dbe05687a251f33b637cd46b0070"
 
 [[package]]
 name = "encode_unicode"
@@ -2612,16 +2595,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3104,9 +3077,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.19"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pkg-config"
@@ -3525,9 +3498,9 @@ dependencies = [
 
 [[package]]
 name = "rust_xlsxwriter"
-version = "0.102.0"
+version = "0.104.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ca3d0e879a578c1313c2800ab0c6c029d38eed18098675e50341a30d32372ed"
+checksum = "ee612c64af12d945f0431952837e0a9fa3693a23d982f1862e975ffff7b24828"
 dependencies = [
  "zip",
 ]
@@ -3931,9 +3904,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

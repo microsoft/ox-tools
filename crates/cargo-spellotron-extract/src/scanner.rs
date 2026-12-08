@@ -4,6 +4,7 @@
 use cargo_spellotron_text::Span;
 use memchr::{memchr, memchr2, memchr3};
 
+use crate::outline::MarkdownLink;
 use crate::segment::{Segment, SegmentKind};
 use crate::syntax::{StringSyntax, Syntax};
 
@@ -18,7 +19,7 @@ pub(crate) fn scan(syntax: &Syntax, source: &str, out: &mut Vec<Segment>) {
 /// Finds every run of checkable text, before fenced code blocks are taken back out.
 fn scan_syntax(syntax: &Syntax, source: &str, out: &mut Vec<Segment>) {
     if syntax.markdown {
-        scan_markdown(source, out);
+        scan_markdown(source, out, &mut Vec::new(), &mut Vec::new());
         return;
     }
 
@@ -471,18 +472,83 @@ fn push_trimmed(source: &str, start: usize, end: usize, kind: SegmentKind, out: 
     out.push(Segment::new(kind, Span::new(from, from.saturating_add(trimmed.len()))));
 }
 
-/// Finds the prose in a Markdown document, skipping fenced blocks, indented code, inline code, and link destinations.
-fn scan_markdown(source: &str, out: &mut Vec<Segment>) {
-    let mut state = Markdown::default();
+/// Finds the prose in a Markdown document, skipping fenced blocks, indented code, inline code, HTML
+/// tags, link destinations, and link reference definitions, and records where its blocks of prose
+/// start and where its links lead.
+pub(crate) fn scan_markdown(source: &str, prose: &mut Vec<Segment>, blocks: &mut Vec<usize>, links: &mut Vec<MarkdownLink>) {
+    let mut state = MarkdownLines::default();
     let mut at = 0usize;
 
     for line in source.split_inclusive('\n') {
-        if state.admits(line) {
-            scan_markdown_line(source, at, line, out);
+        match state.advance(line) {
+            Line::Skipped => {}
+            Line::Definition(definition) => links.push(definition.shifted(at)),
+            Line::Prose { starts_block } => {
+                if starts_block {
+                    blocks.push(at);
+                }
+                scan_markdown_line(source, at, line, prose, links);
+            }
         }
 
         at = at.saturating_add(line.len());
     }
+}
+
+/// What one line of a Markdown document holds.
+enum Line {
+    /// Code, a fence, or a blank line.
+    Skipped,
+
+    /// A link reference definition, with its spans relative to the line.
+    Definition(MarkdownLink),
+
+    /// Text to scan for prose, and whether it opens a new block rather than continuing a paragraph.
+    Prose { starts_block: bool },
+}
+
+/// Whether `line` is a block of its own that a paragraph cannot continue past: an ATX heading, a
+/// thematic break of three or more markers, a one-line HTML comment, or a block-quote line with
+/// nothing after its markers. Block-quote markers before any of these are set aside.
+fn stands_alone(line: &str) -> bool {
+    if indent_width(line) >= INDENTED_CODE {
+        return false;
+    }
+
+    let trimmed = line.trim();
+    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A char-array pattern matches any of its members, so trimming with the same characters in another order removes the same prefix.")]
+    let content = trimmed.trim_start_matches(['>', ' ', '\t']);
+
+    if content.is_empty() || content.starts_with("<!--") && content.ends_with("-->") {
+        return true;
+    }
+
+    let hashes = delimiter_run(content, '#');
+
+    if (1..=6).contains(&hashes) {
+        return content[hashes..].chars().next().is_none_or(char::is_whitespace);
+    }
+
+    let marker = content.chars().next();
+
+    matches!(marker, Some('*' | '-' | '_'))
+        && content
+            .chars()
+            .all(|character| Some(character) == marker || character == ' ' || character == '\t')
+        && content.chars().filter(|&character| Some(character) == marker).count() >= 3
+}
+
+/// Whether `line` underlines the paragraph above it, making that paragraph a heading.
+fn is_underline(line: &str) -> bool {
+    if indent_width(line) >= INDENTED_CODE {
+        return false;
+    }
+
+    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A char-array pattern matches any of its members, so trimming with the same characters in another order removes the same prefix.")]
+    let content = line.trim().trim_start_matches(['>', ' ', '\t']);
+    let marker = content.chars().next();
+
+    matches!(marker, Some('=' | '-')) && content.chars().all(|character| Some(character) == marker)
 }
 
 /// State the Markdown scanner carries between lines.
@@ -506,12 +572,46 @@ impl Default for Markdown {
             false,
             in_list: false,
             after_blank: true,
+
         }
     }
 }
 
+/// The block state of a Markdown document and whether a paragraph is open.
+#[derive(Debug, Default)]
+struct MarkdownLines {
+    blocks: Markdown,
+
+    /// Whether the previous line left a paragraph open, which the next line may continue.
+    in_paragraph: bool,
+}
+
+impl MarkdownLines {
+    /// Advances over `line` and says what it holds.
+    fn advance(&mut self, line: &str) -> Line {
+        if !self.blocks.admits(line) {
+            self.in_paragraph = false;
+            return Line::Skipped;
+        }
+
+        // A definition cannot interrupt a paragraph, so a line that looks like one there is the
+        // paragraph's continuation.
+        if !self.in_paragraph
+            && let Some(definition) = reference_definition(line)
+        {
+            return Line::Definition(definition);
+        }
+
+        let alone = stands_alone(line);
+        let starts_block = alone || !self.in_paragraph;
+        self.in_paragraph = !(alone || self.in_paragraph && is_underline(line));
+
+        Line::Prose { starts_block }
+    }
+}
+
 impl Markdown {
-    /// Advances over `line` and says whether it holds prose.
+    /// Advances the block state over `line` and says whether it may hold prose.
     fn admits(&mut self, line: &str) -> bool {
         let trimmed = line.trim();
 
@@ -733,19 +833,20 @@ const fn continues_across_kinds(syntax: &Syntax, previous: SegmentKind, next: Se
         && matches!(next, SegmentKind::Comment | SegmentKind::DocComment)
 }
 
-/// Records the prose runs in one Markdown line, skipping code spans and link destinations.
+/// Records the prose runs in one Markdown line, skipping code spans, HTML tags, and link
+/// destinations, and records the destinations in `links`.
 ///
 /// A backtick run opens a code span only if a later run of the same length closes it; otherwise
 /// the whole run is literal text, as the Markdown specification has it. Each run's closer is found
 /// up front, so a line of many unmatched runs is not scanned again once per run.
-fn scan_markdown_line(source: &str, base: usize, line: &str, out: &mut Vec<Segment>) {
+fn scan_markdown_line(source: &str, base: usize, line: &str, out: &mut Vec<Segment>, links: &mut Vec<MarkdownLink>) {
     let runs = backtick_runs(line);
     let closers = next_run_of_same_length(&runs);
     let mut next_run = 0usize;
     let mut run_start = 0usize;
     let mut at = 0usize;
 
-    while let Some(offset) = line.as_bytes().get(at..).and_then(|rest| memchr2(b'`', b']', rest)) {
+    while let Some(offset) = line.as_bytes().get(at..).and_then(|rest| memchr3(b'`', b']', b'<', rest)) {
         // #[gamma::skip(arith.add_to_mul, tag = "timeout", reason = "Multiplying the cursor by the offset misplaces the markup byte, so the cursor can stop advancing and the line scan loops forever.")]
         let found = at + offset;
 
@@ -759,12 +860,26 @@ fn scan_markdown_line(source: &str, base: usize, line: &str, out: &mut Vec<Segme
             // #[gamma::skip(arith.add_to_mul, tag = "timeout", reason = "Multiplying the run start by its length can move the resume point backwards, so the line scan revisits the same run forever.")]
             (end_of_closer, found + length)
         } else {
-            let destination = line[found..]
-                .starts_with("](")
-                .then(|| line[found..].find(')').map(|close| found + close + 1))
-                .flatten();
-            // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, tag = "timeout", reason = "Resuming at or before a bracket that starts no link destination finds the same bracket again forever.")]
-            (destination, found + 1)
+            let markup = if line.as_bytes()[found] == b'<' {
+                (!is_escaped(line.as_bytes(), found))
+                    .then(|| html_tag_length(&line.as_bytes()[found..]))
+                    .flatten()
+            } else if let Some(rest) = line[found..].strip_prefix("](")
+                && let Some((destination, close)) = inline_link(rest)
+            {
+                let open = base + found + "](".len();
+                links.push(MarkdownLink {
+                    label: None,
+                    destination: destination.shifted(open),
+                });
+                Some(close + "]()".len())
+            } else {
+                None
+            };
+            // #[gamma::skip(arith.add_to_mul, tag = "timeout", reason = "Multiplying a markup length by a cursor of zero skips to the start of the line, so the line scan finds the same markup again forever.")]
+            let skip_to = markup.map(|length| found + length);
+            // #[gamma::skip(arith.add_to_mul, arith.add_to_sub, literal.int_decrement, tag = "timeout", reason = "Resuming at or before a bracket or angle bracket that starts no link destination or tag finds the same byte again forever.")]
+            (skip_to, found + 1)
         };
 
         if let Some(skip_to) = skip_to {
@@ -815,6 +930,251 @@ fn next_run_of_same_length(runs: &[(usize, usize)]) -> Vec<Option<usize>> {
     closers
 }
 
+/// The length of the HTML open or closing tag at the start of `text`, if one is there and ends on
+/// this line.
+///
+/// A tag is markup throughout, its attribute values included, just as an HTML file's tags are; the
+/// text between two tags is still prose. A `<` that does not open a tag the way the Markdown
+/// specification has it, such as `a < b` or an `<!--` comment, is left as text.
+fn html_tag_length(text: &[u8]) -> Option<usize> {
+    let closing = text.get(1) == Some(&b'/');
+    let mut at = 1 + usize::from(closing);
+
+    if !text.get(at).is_some_and(u8::is_ascii_alphabetic) {
+        // #[gamma::skip(option.none_to_some, tag = "timeout", reason = "A zero-length tag leaves the line scan's cursor on the same angle bracket, so it finds it again forever.")]
+        return None;
+    }
+    at += byte_run(text, at, is_tag_name_byte);
+
+    loop {
+        let spaced = byte_run(text, at, is_space_byte);
+        // #[gamma::skip(assign.add_to_sub, tag = "timeout", reason = "Stepping back over the spaces returns the cursor to an attribute already read, so the tag is parsed again forever.")]
+        at += spaced;
+
+        match text.get(at) {
+            Some(b'>') => return Some(at + 1),
+            Some(b'/') if !closing && text.get(at + 1) == Some(&b'>') => return Some(at + 2),
+            Some(&byte) if !closing && spaced > 0 && (byte.is_ascii_alphabetic() || byte == b'_' || byte == b':') => {
+                at += byte_run(text, at, is_attribute_name_byte);
+                at = attribute_value_end(text, at)?;
+            }
+            // #[gamma::skip(option.none_to_some, tag = "timeout", reason = "A zero-length tag leaves the line scan's cursor on the same angle bracket, so it finds it again forever.")]
+            _ => return None,
+        }
+    }
+}
+
+/// Where an attribute whose name ends at `name_end` ends, past its value if it has one.
+fn attribute_value_end(text: &[u8], name_end: usize) -> Option<usize> {
+    let mut at = name_end + byte_run(text, name_end, is_space_byte);
+
+    if text.get(at) != Some(&b'=') {
+        // The spaces were only a look for `=`: with no value they separate the next attribute,
+        // which the caller reads only after spaces.
+        return Some(name_end);
+    }
+    at += 1;
+    at += byte_run(text, at, is_space_byte);
+
+    if let Some(&quote @ (b'"' | b'\'')) = text.get(at) {
+        let value = at + 1;
+        text.get(value..)
+            .and_then(|rest| memchr(quote, rest))
+            .map(|close| value + close + 1)
+    } else {
+        let length = byte_run(text, at, is_unquoted_value_byte);
+        (length > 0).then_some(at + length)
+    }
+}
+
+/// How many bytes from `from` onwards `accept` admits.
+fn byte_run(text: &[u8], from: usize, accept: fn(u8) -> bool) -> usize {
+    text.iter().skip(from).take_while(|&&byte| accept(byte)).count()
+}
+
+/// Whether the byte at `at` is escaped by an odd run of backslashes before it.
+fn is_escaped(text: &[u8], at: usize) -> bool {
+    text[..at].iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
+}
+
+const fn is_space_byte(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+}
+
+const fn is_tag_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+const fn is_attribute_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
+}
+
+const fn is_unquoted_value_byte(byte: u8) -> bool {
+    !byte.is_ascii_whitespace() && !matches!(byte, b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+}
+
+/// The longest link label, in characters, that Markdown recognizes.
+const MAX_LABEL: usize = 999;
+
+/// Parses `line` as a single-line link reference definition, `[label]: destination "title"`.
+///
+/// The spans are relative to `line`. None of the definition is prose: the label and the
+/// destination are never rendered, and a title is skipped just as an inline link's is. The
+/// definition must be indented by fewer than four columns, its label must be at most 999
+/// characters, its destination and any title must sit on this line, an empty destination must be
+/// written `<>`, and a label opening with `^` is a footnote, whose text is prose. Whether a
+/// paragraph surrounds the line, which would make it a continuation instead, is for the caller to
+/// decide.
+fn reference_definition(line: &str) -> Option<MarkdownLink> {
+    if indent_width(line) >= INDENTED_CODE {
+        return None;
+    }
+    // A tab is at least four columns, so only spaces can lead a definition.
+    let bracket = line.len() - line.trim_start_matches(' ').len();
+    let label_start = bracket + "[".len();
+    let rest = line[bracket..].strip_prefix('[')?;
+    let label_end = label_start + closing_delimiter(rest.as_bytes(), Some(b'['), b']')?;
+    let label = &line[label_start..label_end];
+
+    if label.trim().is_empty() || label.starts_with('^') || label.chars().count() > MAX_LABEL {
+        return None;
+    }
+
+    let target = line[label_end..].strip_prefix("]:")?;
+    let after = target.trim_ascii_start();
+    let start = line.len() - after.len();
+    let (destination, end) = link_destination(line, start)?;
+
+    if destination.is_empty() && !after.starts_with('<') {
+        return None;
+    }
+
+    let title = line
+        .get(end..)
+        .expect("a destination ends at an ASCII delimiter or the end of the line");
+
+    if !title.is_empty() && !title.starts_with(|character: char| character.is_ascii_whitespace()) {
+        return None;
+    }
+
+    is_link_title(title.trim_ascii()).then_some(MarkdownLink {
+        label: Some(Span::new(label_start, label_end)),
+        destination,
+    })
+}
+
+/// The destination of the inline link whose text `rest` follows, starting just after the link's
+/// `(`, and where in `rest` the `)` that closes the link sits.
+///
+/// The link holds an optional destination, written bare or between `<` and `>`, then, after
+/// whitespace, an optional title in double quotes, single quotes, or parentheses. `None` means
+/// `rest` does not close an inline link, so the text is prose.
+fn inline_link(rest: &str) -> Option<(Span, usize)> {
+    let (destination, mut at) = link_destination(rest, rest.len() - rest.trim_ascii_start().len())?;
+
+    let after = rest
+        .get(at..)
+        .expect("a destination ends at an ASCII delimiter or the end of the text");
+    let title = after.trim_ascii_start();
+    at += after.len() - title.len();
+
+    if !title.starts_with(')') {
+        if title.len() == after.len() {
+            return None;
+        }
+        at += link_title_length(title.as_bytes())?;
+        let after = rest.get(at..).expect("a title ends just past its ASCII closing delimiter");
+        at += after.len() - after.trim_ascii_start().len();
+    }
+
+    rest.get(at..)
+        .expect("only ASCII whitespace was skipped after the title")
+        .starts_with(')')
+        .then_some((destination, at))
+}
+
+/// The link destination starting at `at` in `text`, without the `<` and `>` that may surround it,
+/// and where what follows it begins.
+///
+/// A bare destination runs up to ASCII whitespace or an unmatched `)`, and parentheses nest in it;
+/// one between angle brackets may hold spaces but not an unescaped `<`.
+fn link_destination(text: &str, at: usize) -> Option<(Span, usize)> {
+    let body = &text.as_bytes()[at..];
+
+    if let Some(inside) = body.strip_prefix(b"<") {
+        let close = closing_delimiter(inside, Some(b'<'), b'>')?;
+        let start = at + "<".len();
+        return Some((Span::new(start, start + close), start + close + ">".len()));
+    }
+
+    let length = bare_destination_length(body)?;
+    Some((Span::new(at, at + length), at + length))
+}
+
+/// How long the bare link destination opening `text` is: up to ASCII whitespace or an unmatched
+/// `)`, or `None` if a parenthesis inside it is left open.
+///
+/// A backslash escapes only ASCII punctuation, as in Markdown; before anything else it is a
+/// backslash like any other.
+fn bare_destination_length(text: &[u8]) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut bytes = text.iter().enumerate().peekable();
+
+    while let Some((at, &byte)) = bytes.next() {
+        match byte {
+            b'\\' => {
+                _ = bytes.next_if(|(_, next)| next.is_ascii_punctuation());
+            }
+            b'(' => depth += 1,
+            b')' => match depth.checked_sub(1) {
+                Some(outer) => depth = outer,
+                None => return Some(at),
+            },
+            _ if byte.is_ascii_whitespace() => return (depth == 0).then_some(at),
+            _ => {}
+        }
+    }
+
+    (depth == 0).then_some(text.len())
+}
+
+/// Where the first unescaped `close` in `text` sits, unless an unescaped `open` comes first.
+fn closing_delimiter(text: &[u8], open: Option<u8>, close: u8) -> Option<usize> {
+    let mut bytes = text.iter().enumerate();
+
+    while let Some((at, &byte)) = bytes.next() {
+        if byte == b'\\' {
+            _ = bytes.next();
+        } else if byte == close {
+            return Some(at);
+        } else if Some(byte) == open {
+            return None;
+        }
+    }
+
+    None
+}
+
+/// Whether `title` is empty or one quoted or parenthesized link title.
+fn is_link_title(title: &str) -> bool {
+    title.is_empty() || link_title_length(title.as_bytes()) == Some(title.len())
+}
+
+/// How long the quoted or parenthesized link title opening `text` is, delimiters included.
+fn link_title_length(text: &[u8]) -> Option<usize> {
+    let (open, close) = match text.first()? {
+        &quote @ (b'"' | b'\'') => (None, quote),
+        b'(' => (Some(b'('), b')'),
+        _ => {
+            return
+        // #[gamma::skip(option.none_to_some, tag = "equivalent", reason = "A zero length is no title either way: is_link_title compares it with a nonempty title's length, and inline_link then finds the same non-) byte where the title would start and rejects the link.")]
+        None;
+        }
+    };
+
+    closing_delimiter(&text[1..], open, close).map(|end| end + "()".len())
+}
+
 #[cfg(test)]
 mod tests {
     // This crate is otherwise tested through `tests/`, against the promise it makes to a caller.
@@ -825,10 +1185,25 @@ mod tests {
 
     use super::{
         Fence, backtick_runs, char_literal_length, closes_fence, delimiter_run, find_block_end, find_string_end, next_run_of_same_length,
-        next_word, push_trimmed, scan, starts_a_list_item,
+        next_word, push_trimmed, reference_definition, scan, starts_a_list_item,
     };
     use crate::segment::SegmentKind;
     use crate::syntax::{StringSyntax, Syntax};
+
+    #[test]
+    fn a_definition_indented_four_columns_is_not_one() {
+        // Outside a list such a line is code or continues a paragraph before this is asked; inside
+        // one, where indentation counts from the item's content, the line stays checkable prose.
+        assert!(reference_definition("   [a]: b").is_some());
+        assert!(reference_definition("    [a]: b").is_none());
+        assert!(reference_definition("\t[a]: b").is_none());
+    }
+
+    #[test]
+    fn a_definition_title_must_be_set_apart_from_its_destination() {
+        assert!(reference_definition("[a]: <b.md> \"t\"\n").is_some());
+        assert!(reference_definition("[a]: <b.md>\"t\"\n").is_none());
+    }
 
     #[test]
     fn a_block_comment_searched_from_inside_a_character_is_treated_as_unterminated() {

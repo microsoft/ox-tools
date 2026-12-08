@@ -62,6 +62,14 @@ impl Primitive {
         };
         Some(u128::MAX >> (128 - width))
     }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn integer_width(self) -> Option<u8> {
+        match self {
+            Self::Unsigned(width) | Self::Signed(width) => Some(width),
+            Self::Float(_) => None, // #[gamma::skip(option.none_to_some, tag = "equivalent", reason = "The sole caller invokes integer_width only after admitting integer arithmetic; a floating primitive cannot reach this arm.")]
+        }
+    }
 }
 
 /// Abstract loop values: concrete supported scalars, stable symbolic identities, or bounded ranges.
@@ -90,6 +98,14 @@ enum Value {
 }
 
 impl Value {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn into_character(self) -> Option<char> {
+        match self {
+            Self::Char(character) => Some(character),
+            _ => None,
+        }
+    }
+
     /// Keeps untyped literal and arithmetic evidence representable in every supported integer type.
     fn integer(value: u8) -> Option<Self> {
         (value <= 127).then(|| NonZeroU8::new(value).map_or(Self::IntegerZero, Self::IntegerSmall))
@@ -216,18 +232,18 @@ fn place_name(expression: &Expr) -> Option<String> {
 }
 
 /// Associates bounded field-projection identities with the source expressions supplying evidence.
-pub(in super::super) fn projection_sites(expression: &Expr) -> Vec<(String, Expr)> {
-    struct Fields {
-        sites: Vec<(String, Expr)>,
+pub(in super::super) fn projection_sites(expression: &Expr) -> Vec<(String, &syn::ExprField)> {
+    struct Fields<'a> {
+        sites: Vec<(String, &'a syn::ExprField)>,
     }
-    impl<'ast> Visit<'ast> for Fields {
+    impl<'ast> Visit<'ast> for Fields<'ast> {
         fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
             if self.sites.len() == 64 {
                 return;
             }
             let expression = Expr::Field(field.clone());
             if let Some(name) = place_name(&expression) {
-                self.sites.push((name, expression));
+                self.sites.push((name, field));
             }
             visit::visit_expr_field(self, field);
         }
@@ -510,21 +526,17 @@ pub(super) fn proves_with_retry_effects(
         let Some(value @ Value::Symbol(_, Binding::Char)) = machine.eval(scrutinee, None) else {
             return false;
         };
-        let Some(fact) = identity(format_args!("{value:?}")) else {
-            return false; // #[gamma::skip(literal.bool_flip, return_value.default, reason = "The Char selector was already evaluated with the same bounded identity before this check. false is the bool default.", tag = "equivalent")]
-        };
+        let fact = identity(format_args!("{value:?}")).expect("eval already checked this unchanged symbolic selector's identity bound");
         match pattern {
-            Pat::Lit(pattern) => {
-                let Lit::Char(character) = &pattern.lit else { return false }; // #[gamma::skip(literal.bool_flip, return_value.default, reason = "changed_arm already restricts patterns to Char literals, identifiers, and wildcards. false is the bool default.", tag = "equivalent")]
+            SelectorPattern::Literal(character) => {
                 let _prior = machine.facts.insert(fact, Value::Char(character.value()));
             }
-            Pat::Ident(pattern) => {
+            SelectorPattern::Ident(pattern) => {
                 let name = pattern.ident.to_string();
                 let previous = machine.values.insert(name.clone(), value.clone());
                 pattern_binding = Some((name, previous));
             }
-            Pat::Wild(_) => {}
-            _ => return false, // #[gamma::skip(literal.bool_flip, return_value.default, reason = "changed_arm already restricts patterns to Char literals, identifiers, and wildcards. false is the bool default.", tag = "equivalent")]
+            SelectorPattern::Wild => {}
         }
         selector = Some((scrutinee, value));
         (original_body, body)
@@ -631,17 +643,14 @@ pub(super) fn proves_with_retry_effects(
     {
         return false;
     }
-    machine.writes.iter().all(|name| {
-        match (invariant.get(name), machine.values.get(name)) {
-            (Some(before), Some(after)) => ranges::same_invariant(before, after),
-            (None, None) => true,
-            _ => false, // #[gamma::skip(literal.bool_flip, reason = "Successful blocks preserve outer keys and restore or remove temporary keys on both snapshots.", tag = "equivalent")]
-        }
+    machine.writes.iter().all(|name| match invariant.get(name) {
+        Some(before) => machine.values.get(name).is_some_and(|after| ranges::same_invariant(before, after)),
+        None => !machine.values.contains_key(name),
     })
 }
 
 /// Focuses a single edited character-match arm without importing facts from unsupported patterns.
-fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr, &'a Pat, &'a Block, &'a Block)> {
+fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr, SelectorPattern<'a>, &'a Block, &'a Block)> {
     let ([Stmt::Expr(Expr::Match(original), _)], [Stmt::Expr(Expr::Match(mutated), _)]) =
         (original.stmts.as_slice(), mutated.stmts.as_slice())
     else {
@@ -655,12 +664,24 @@ fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr,
         if left.pat != right.pat || !right.attrs.is_empty() {
             return None;
         }
-        if !matches!(&right.pat, Pat::Lit(pattern) if pattern.attrs.is_empty() && matches!(pattern.lit, Lit::Char(_)))
-            && !matches!(&right.pat, Pat::Ident(pattern) if pattern.attrs.is_empty() && pattern.subpat.is_none() && pattern.by_ref.is_none())
-            && !matches!(&right.pat, Pat::Wild(pattern) if pattern.attrs.is_empty())
-        {
-            return None;
-        }
+        let pattern = match &right.pat {
+            // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "Syn parses top-level match-pattern attributes into Arm::attrs, rejected above, not PatLit::attrs.")]
+            Pat::Lit(pattern) if pattern.attrs.is_empty() => {
+                let Lit::Char(character) = &pattern.lit else { return None };
+                SelectorPattern::Literal(character)
+            }
+            Pat::Ident(pattern)
+                if (
+                    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Syn parses top-level match-pattern attributes into Arm::attrs, rejected above, not PatIdent::attrs.")]
+                    pattern.attrs.is_empty() && pattern.subpat.is_none()
+                ) && pattern.by_ref.is_none() =>
+            {
+                SelectorPattern::Ident(pattern)
+            }
+            // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "Syn parses top-level match-pattern attributes into Arm::attrs, rejected above, not PatWild::attrs.")]
+            Pat::Wild(pattern) if pattern.attrs.is_empty() => SelectorPattern::Wild,
+            _ => return None,
+        };
         if left.body == right.body {
             continue;
         }
@@ -672,9 +693,15 @@ fn changed_arm<'a>(original: &'a Block, mutated: &'a Block) -> Option<(&'a Expr,
         if !body.attrs.is_empty() || body.label.is_some() {
             return None;
         }
-        changed = Some((&*mutated.expr, &right.pat, &original_body.block, &body.block));
+        changed = Some((&*mutated.expr, pattern, &original_body.block, &body.block));
     }
     changed
+}
+
+enum SelectorPattern<'a> {
+    Literal(&'a syn::LitChar),
+    Ident(&'a syn::PatIdent),
+    Wild,
 }
 
 /// One proof's mutable abstract state, with borrowed helper evidence and a shared work budget.
@@ -1110,9 +1137,9 @@ impl Machine<'_> {
                 }
                 let index = self.eval(&node.args[0], Some(Binding::Primitive(Primitive::Unsigned(64))))?;
                 let value = Value::Symbol(identity(format_args!("{receiver:?}[{index:?}]"))?, Binding::Char);
-                let Value::Char(character) = self.facts.get(&identity(format_args!("{value:?}"))?)?.clone() else {
-                    return None;
-                };
+                let fact = self.facts.get(&identity(format_args!("{value:?}"))?)?.clone();
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Facts for this VecChar element identity are installed only as Value::Char; missing facts are still rejected by the preceding lookup.")]
+                let character = fact.into_character()?;
                 Some(Value::MaybeChar(character))
             }
             Expr::MethodCall(node) if node.attrs.is_empty() && node.turbofish.is_none() && node.args.len() == 1 => {
@@ -1455,11 +1482,7 @@ mod numeric {
             return Some(value);
         }
         if left.kind() == Binding::Integer && right == Value::IntegerZero && matches!(op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_)) {
-            return match op {
-                BinOp::Add(_) | BinOp::Sub(_) => Some(left),
-                BinOp::Mul(_) => Some(Value::IntegerZero),
-                _ => None,
-            };
+            return Some(if matches!(op, BinOp::Mul(_)) { Value::IntegerZero } else { left });
         }
         if left == Value::IntegerZero && right.kind() == Binding::Integer {
             match op {
@@ -1576,9 +1599,8 @@ mod numeric {
             }
             _ => return None,
         };
-        let (Primitive::Unsigned(width) | Primitive::Signed(width)) = primitive else {
-            return None;
-        };
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The preceding arithmetic dispatch admits only signed or unsigned integer primitives, both of which have an integer width.")]
+        let width = primitive.integer_width()?;
         if matches!(op, BinOp::Shl(_) | BinOp::Shr(_)) && b >= u128::from(width) {
             return None;
         }

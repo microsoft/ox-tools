@@ -373,6 +373,13 @@ knowing because they are what you would otherwise be configuring around:
 * **Text between backticks.** `` `serde_json` `` in a comment is a name, and the person who typed
   the backticks already said so. The same rule covers fenced code blocks, including the ones inside
   `///` documentation examples.
+* **Markdown markup.** HTML tags, attributes and all, are markup, just as they are in an HTML file;
+  the text between two tags is still prose. A link's target and title, and a whole link reference
+  definition — `[label]: target "title"` — are skipped too, while a link's text and a footnote's are
+  checked. Spellotron recognizes a tag or definition only when it ends on the line it starts on.
+  It recognizes a definition only where a new block may start: after a blank line, a heading, a
+  one-line HTML comment, or a thematic break (a horizontal rule such as `***`), but not in the
+  middle of a paragraph. It reads `\<` as an escaped angle bracket rather than a tag.
 * **Identifiers are split, then checked.** `getUserId` is checked as `get`, `User`, and `Id`, so a
   misspelled name is caught rather than skipped — and a misspelled name is the one that survives
   review, because it gets copied instead of corrected.

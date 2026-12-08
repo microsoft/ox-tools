@@ -33,10 +33,10 @@ fn slow_algorithm(data: &[u8]) -> usize {
 }
 ```
 
-Mutation-control macros such as [`macro@skip`][__link1] and [`macro@test_timeout_multiplier`][__link2] expand to
+Mutation-control macros such as [`skip`][__link1] and [`test_timeout_multiplier`][__link2] expand to
 the annotated item unchanged. Those attributes exist so that `cargo-gamma` can see them, and so
 that a typo in a selector list or invalid argument is a compile error in your crate rather than
-a silently ineffective directive. [`macro@resource`][__link3] preserves the annotated test or module and
+a silently ineffective directive. [`resource`][__link3] preserves the annotated test or module and
 also emits a hidden ignored test that lets `cargo-gamma` discover its resource declaration from
 the compiled test harness.
 
@@ -64,7 +64,7 @@ whatever:
 fn scaled(a: i64, b: i64) -> i64 { a * b / 1000 }
 ```
 
-If the crate uses only [`macro@resource`][__link4] on tests, a dev-dependency is enough:
+If the crate uses only [`resource`][__link4] on tests, a dev-dependency is enough:
 
 ```toml
 [dev-dependencies]
@@ -198,7 +198,7 @@ fn caller() -> i64 {
 
 ## The suppression macros
 
-[`macro@skip`][__link5] withdraws mutants. [`macro@expect_survived`][__link6] and [`macro@expect_killed`][__link7] assert
+[`skip`][__link5] withdraws mutants. [`expect_survived`][__link6] and [`expect_killed`][__link7] assert
 the opposite things about them and fail the run when the assertion breaks: the first is a
 ratchet for a known gap, so that closing it is deliberate and visible rather than accidental,
 and the second pins a test whose value someone wants protected from erosion.
@@ -229,7 +229,7 @@ fn in_range(x: i32, low: i32, high: i32) -> bool {
 
 ## Stating a value
 
-[`macro@value`][__link8] states the expression
+[`value`][__link8] states the expression
 `cargo-gamma` substitutes for a function’s body when it mutates the value that function
 returns, in place of the one it would otherwise guess from the return type:
 
@@ -297,7 +297,7 @@ impl Cursor {
 }
 ```
 
-[`macro@value`][__link9] is the exception, and deliberately so: it goes on a function or a method and
+[`value`][__link9] is the exception, and deliberately so: it goes on a function or a method and
 nowhere else, because the expression it states has to type-check as that one signature’s body.
 
 ## Relationship to the comment form
@@ -342,13 +342,14 @@ any particular line.
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-gamma-attrs">source code</a>.
 </sub>
 
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQblLYnJB56AyEbfbb2_t-JneYbibCopPaBtqQbUZoWvxNlBMRhZIGDcWNhcmdvLWdhbW1hLWF0dHJzZTAuOS4wcWNhcmdvX2dhbW1hX2F0dHJz
  [__link0]: https://crates.io/crates/cargo-gamma
- [__link1]: `macro@skip`
- [__link2]: `macro@test_timeout_multiplier`
- [__link3]: `macro@resource`
- [__link4]: `macro@resource`
- [__link5]: `macro@skip`
- [__link6]: `macro@expect_survived`
- [__link7]: `macro@expect_killed`
- [__link8]: `macro@value`
- [__link9]: `macro@value`
+ [__link1]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.skip.html
+ [__link2]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.test_timeout_multiplier.html
+ [__link3]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.resource.html
+ [__link4]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.resource.html
+ [__link5]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.skip.html
+ [__link6]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.expect_survived.html
+ [__link7]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.expect_killed.html
+ [__link8]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.value.html
+ [__link9]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.value.html

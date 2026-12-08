@@ -862,6 +862,17 @@ mod tests {
         assert!(promoted.get(), "the command-finishing helper must honor the promotion request");
     }
 
+    #[test]
+    fn hint_promotion_failure_is_reported_without_replacing_a_campaign_gate_failure() {
+        let mut host = crate::testing::Sink::default();
+        let code = finish_run_command(&mut host, Ok(EXIT_GATE_FAILED), true, Styler::new(false), |_| {
+            Err(crate::error::error!("promotion broke"))
+        })
+        .unwrap();
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert_eq!(host.err, b"error: could not update hints: promotion broke\n");
+    }
+
     /// A crate small enough to enumerate mutants in, with whatever configuration the test needs.
     fn crate_dir(name: &str, config: Option<&str>) -> tempfile::TempDir {
         let (dir, root) = crate::fixtures::crate_dir(name, "pub fn less(a: i32, b: i32) -> bool { a < b }\n");

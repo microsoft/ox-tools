@@ -799,8 +799,8 @@ mod tests {
         ];
         arguments.extend_from_slice(paths);
         let parsed = Check::try_parse_from(arguments).expect("check arguments");
-        let (root, layers) =
-            crate::commands::layers::layers_with(&parsed.common, || None, working).expect("the fixture configuration loads");
+        let (root, layers) = crate::commands::layers::layers_with(&parsed.common, || None, |_| Ok(Vec::new()), working)
+            .expect("the fixture configuration loads");
         let mut host = BufferHost::new();
         let outcome = super::run_with(&mut host, &parsed.args, &root, working, layers, || Ok(None)).expect("the check runs");
 

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::{env, fs};
 
+use cargo_metadata::TargetKind;
 use ohno::{AppError, IntoAppError};
 use toml_edit::DocumentMut;
 
@@ -28,43 +29,39 @@ pub const WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_WRAPPER";
 /// Preserves a caller-provided workspace wrapper behind this tool's wrapper.
 const INNER_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTC_WRAPPER";
 
-/// What a cargo target is, for the purpose of reading its evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TargetKind {
-    /// A library or binary: compiled twice under `--all-targets`, once plainly
-    /// and once with `cfg(test)`.
-    Code,
-
-    /// A test, bench or example target: compiled once, always for development.
-    Development,
-
-    /// A build script.
-    Build,
-}
-
-impl TargetKind {
-    /// Classify a cargo target kind, or `None` for kinds carrying no evidence.
-    fn classify(kind: &str) -> Option<Self> {
-        match kind {
-            "custom-build" => Some(Self::Build),
-            "test" | "bench" | "example" => Some(Self::Development),
-            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" => Some(Self::Code),
-            _ => None,
-        }
-    }
-}
-
 /// One cargo target, which may be compiled as more than one unit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Target {
     /// Manifest of the package the target belongs to.
     manifest_path: PathBuf,
 
-    /// What kind of target it is.
+    /// The exact Cargo kind, since a library and binary can have the same name.
     kind: TargetKind,
 
-    /// The target's name, which distinguishes one binary or test from another.
+    /// The target's name within its Cargo kind.
     name: String,
+
+    /// The source file distinguishes declarations that Cargo reports with the same name and kind.
+    src_path: PathBuf,
+}
+
+impl Target {
+    fn is_code(&self) -> bool {
+        matches!(
+            self.kind,
+            TargetKind::Lib
+                | TargetKind::RLib
+                | TargetKind::DyLib
+                | TargetKind::CDyLib
+                | TargetKind::StaticLib
+                | TargetKind::ProcMacro
+                | TargetKind::Bin
+        )
+    }
+
+    fn is_development(&self) -> bool {
+        matches!(self.kind, TargetKind::Test | TargetKind::Bench | TargetKind::Example)
+    }
 }
 
 /// Which units of a target a dependency was in scope for.
@@ -99,7 +96,8 @@ impl Evidence {
     /// the plain one, so "exactly one report must be the plain unit's" does not
     /// hold.
     pub fn used_by_plain_unit(&self, manifest_path: &Path, name: &str) -> bool {
-        self.targets_of(manifest_path, TargetKind::Code)
+        self.targets_of(manifest_path)
+            .filter(|target| target.is_code())
             .any(|target| self.reports_for(target, name) == 0)
     }
 
@@ -109,7 +107,7 @@ impl Evidence {
     /// exactly when it had the dependency in scope and did not use it, so fewer
     /// reports than in-scope units means some in-scope unit used it.
     pub fn used_by_any_unit(&self, manifest_path: &Path, name: &str, scope: Scope) -> bool {
-        let in_code_target = self.targets_of(manifest_path, TargetKind::Code).any(|target| {
+        let in_code_target = self.targets_of(manifest_path).filter(|target| target.is_code()).any(|target| {
             let units = self.units.get(target).copied().unwrap_or_default();
             let reports = self.reports_for(target, name);
 
@@ -125,27 +123,30 @@ impl Evidence {
         });
 
         in_code_target
-            || self.targets_of(manifest_path, TargetKind::Development).any(|target| {
-                // Test, bench and example targets have both kinds of dependency
-                // in scope for every unit, and are themselves compiled twice
-                // when declared `test = true`.
-                let units = self.units.get(target).copied().unwrap_or_default();
+            || self
+                .targets_of(manifest_path)
+                .filter(|target| target.is_development())
+                .any(|target| {
+                    // Test, bench and example targets have both kinds of dependency
+                    // in scope for every unit, and are themselves compiled twice
+                    // when declared `test = true`.
+                    let units = self.units.get(target).copied().unwrap_or_default();
 
-                self.reports_for(target, name) < units
-            })
+                    self.reports_for(target, name) < units
+                })
     }
 
     /// Whether the build script loaded `name`.
     pub fn used_by_build_script(&self, manifest_path: &Path, name: &str) -> bool {
-        self.targets_of(manifest_path, TargetKind::Build)
+        self.targets_of(manifest_path)
+            .filter(|target| target.kind == TargetKind::CustomBuild)
             .any(|target| self.reports_for(target, name) == 0)
     }
 
-    /// Targets of one kind belonging to a package.
-    fn targets_of<'a>(&'a self, manifest_path: &'a Path, kind: TargetKind) -> impl Iterator<Item = &'a Target> {
-        self.units
-            .keys()
-            .filter(move |target| target.manifest_path == manifest_path && target.kind == kind)
+    /// Only yields targets with at least one `compiler-artifact` message, so zero
+    /// reports can count as use rather than a missing compilation.
+    fn targets_of<'a>(&'a self, manifest_path: &'a Path) -> impl Iterator<Item = &'a Target> {
+        self.units.keys().filter(move |target| target.manifest_path == manifest_path)
     }
 
     /// How many units of `target` reported `name` unused.
@@ -192,7 +193,11 @@ fn gather_with(
     run: impl FnOnce(Command) -> std::io::Result<std::process::Output>,
 ) -> Result<Evidence> {
     let mut command = Command::new(cargo_or_default(environment("CARGO")));
-    command.arg("check").arg("--manifest-path").arg(manifest_path).args(selection);
+    command
+        .arg("check")
+        .arg("--manifest-path")
+        .arg(dunce::simplified(manifest_path))
+        .args(selection);
     let wrapper = setup()?;
     let inner = environment("RUSTC_WORKSPACE_WRAPPER")
         .filter(|value| !value.is_empty())
@@ -211,7 +216,7 @@ fn gather_with(
     command
         .arg("--all-features")
         .arg("--target-dir")
-        .arg(target_dir)
+        .arg(dunce::simplified(target_dir))
         .arg("--message-format=json");
     let output = run(command).into_app_err("failed to run `cargo check` to collect compile evidence")?;
 
@@ -455,13 +460,18 @@ fn parse(stdout: &str) -> Result<Evidence> {
 fn target_of(message: &serde_json::Value) -> Option<Target> {
     let manifest_path = message.get("manifest_path").and_then(serde_json::Value::as_str)?;
     let target = message.get("target")?;
-    let kind = target.get("kind")?.get(0)?.as_str()?;
+    let kind = TargetKind::from(target.get("kind")?.get(0)?.as_str()?);
+    if matches!(kind, TargetKind::Unknown(_)) {
+        return None;
+    }
     let name = target.get("name")?.as_str()?;
+    let src_path = target.get("src_path")?.as_str()?;
 
     Some(Target {
         manifest_path: PathBuf::from(manifest_path),
-        kind: TargetKind::classify(kind)?,
+        kind,
         name: name.to_owned(),
+        src_path: PathBuf::from(src_path),
     })
 }
 
@@ -502,6 +512,61 @@ mod campaign_collection_tests {
             status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
             stdout: stdout.to_vec(),
             stderr: stderr.to_vec(),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compile_evidence_uses_safe_windows_cargo_path_spellings() {
+        use std::ffi::OsStr;
+
+        let volume_manifest = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\ws\Cargo.toml";
+        let volume_target = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\ws\evidence\plain";
+        for (manifest, target, all_targets, expected_manifest, expected_target) in [
+            (
+                r"\\?\C:\ws\Cargo.toml",
+                r"\\?\C:\ws\evidence\plain",
+                false,
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\plain",
+            ),
+            (
+                r"\\?\C:\ws\Cargo.toml",
+                r"\\?\C:\ws\evidence\all-targets",
+                true,
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\all-targets",
+            ),
+            (
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\plain",
+                false,
+                r"C:\ws\Cargo.toml",
+                r"C:\ws\evidence\plain",
+            ),
+            (volume_manifest, volume_target, false, volume_manifest, volume_target),
+        ] {
+            gather_with(
+                Path::new(manifest),
+                &[],
+                Path::new(target),
+                all_targets,
+                |_| None,
+                || Ok("shim".into()),
+                |command| {
+                    let args: Vec<_> = command.get_args().collect();
+                    assert!(
+                        args.windows(2)
+                            .any(|pair| pair == [OsStr::new("--manifest-path"), OsStr::new(expected_manifest)])
+                    );
+                    assert!(
+                        args.windows(2)
+                            .any(|pair| pair == [OsStr::new("--target-dir"), OsStr::new(expected_target)])
+                    );
+                    Ok(output(true, b"", b""))
+                },
+            )
+            .expect("a successful empty stream is valid");
         }
     }
 
@@ -659,7 +724,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        Evidence, Scope, TargetKind, cargo_home_in, cargo_or_default, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics,
+        Evidence, Scope, cargo_home_in, cargo_or_default, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics,
         has_workspace_wrapper_config, parse, reported_name, target_of, wrapper, wrapper_command, wrapper_with,
     };
 
@@ -672,6 +737,8 @@ mod tests {
             serde_json::json!({"manifest_path": "Cargo.toml", "target": {"kind": [false]}}),
             serde_json::json!({"manifest_path": "Cargo.toml", "target": {"kind": ["lib"]}}),
             serde_json::json!({"manifest_path": "Cargo.toml", "target": {"kind": ["lib"], "name": 7}}),
+            serde_json::json!({"manifest_path": "Cargo.toml", "target": {"kind": ["lib"], "name": "fixture"}}),
+            serde_json::json!({"manifest_path": "Cargo.toml", "target": {"kind": ["lib"], "name": "fixture", "src_path": 7}}),
         ] {
             assert!(target_of(&message).is_none(), "{message}");
         }
@@ -697,7 +764,8 @@ mod tests {
     fn ignored_messages_do_not_stop_later_artifacts_and_json_errors_have_context() {
         let evidence = parse(
             "{\"reason\":\"compiler-artifact\"}\n\
-             {\"reason\":\"compiler-artifact\",\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"last\"}}\n",
+             {\"reason\":\"compiler-artifact\",\"manifest_path\":\"Cargo.toml\",\
+              \"target\":{\"kind\":[\"lib\"],\"name\":\"last\",\"src_path\":\"src/lib.rs\"}}\n",
         )
         .expect("missing target fields are ignorable");
         assert_eq!(evidence.units.values().copied().sum::<usize>(), 1);
@@ -739,11 +807,37 @@ mod tests {
     }
 
     #[test]
-    fn target_kinds_are_classified_explicitly() {
-        assert_eq!(TargetKind::classify("custom-build"), Some(TargetKind::Build));
-        assert_eq!(TargetKind::classify("test"), Some(TargetKind::Development));
-        assert_eq!(TargetKind::classify("lib"), Some(TargetKind::Code));
-        assert_eq!(TargetKind::classify("unknown"), None);
+    fn cargo_target_kinds_select_the_right_dependency_evidence() {
+        let manifest = Path::new("Cargo.toml");
+        for (kind, plain, development, build) in [
+            ("lib", true, false, false),
+            ("rlib", true, false, false),
+            ("dylib", true, false, false),
+            ("cdylib", true, false, false),
+            ("staticlib", true, false, false),
+            ("proc-macro", true, false, false),
+            ("bin", true, false, false),
+            ("test", false, true, false),
+            ("bench", false, true, false),
+            ("example", false, true, false),
+            ("custom-build", false, false, true),
+            ("unknown", false, false, false),
+        ] {
+            let artifact = serde_json::json!({
+                "reason": "compiler-artifact",
+                "manifest_path": "Cargo.toml",
+                "target": {"kind": [kind], "name": "fixture", "src_path": "src/lib.rs"},
+            });
+            let evidence = parse(&artifact.to_string()).expect("valid Cargo artifact JSON");
+
+            assert_eq!(evidence.used_by_plain_unit(manifest, "dep"), plain, "{kind}");
+            assert_eq!(
+                evidence.used_by_any_unit(manifest, "dep", Scope::DevelopmentOnly),
+                development,
+                "{kind}"
+            );
+            assert_eq!(evidence.used_by_build_script(manifest, "dep"), build, "{kind}");
+        }
     }
 
     #[test]
@@ -830,8 +924,10 @@ mod tests {
         use std::os::windows::process::ExitStatusExt as _;
 
         const MESSAGES: &str = concat!(
-            "{\"reason\":\"compiler-artifact\",\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"bin\"],\"name\":\"fixture\"}}\n",
-            "{\"reason\":\"compiler-message\",\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"bin\"],\"name\":\"fixture\"},",
+            "{\"reason\":\"compiler-artifact\",\"manifest_path\":\"Cargo.toml\",",
+            "\"target\":{\"kind\":[\"bin\"],\"name\":\"fixture\",\"src_path\":\"src/main.rs\"}}\n",
+            "{\"reason\":\"compiler-message\",\"manifest_path\":\"Cargo.toml\",",
+            "\"target\":{\"kind\":[\"bin\"],\"name\":\"fixture\",\"src_path\":\"src/main.rs\"},",
             "\"message\":{\"code\":{\"code\":\"unused_crate_dependencies\"},\"message\":\"extern crate `dead` is unused\"}}\n"
         );
         for notification in ["unused-externs", "unused-externs-silent"] {
@@ -941,9 +1037,9 @@ mod tests {
         let evidence = parse(
             "not json\n\
              {\"reason\":\"compiler-artifact\",\"manifest_path\":\"Cargo.toml\",\
-             \"target\":{\"kind\":[\"unknown\"],\"name\":\"fixture\"}}\n\
+             \"target\":{\"kind\":[\"unknown\"],\"name\":\"fixture\",\"src_path\":\"src/lib.rs\"}}\n\
              {\"reason\":\"build-script-executed\",\"manifest_path\":\"Cargo.toml\",\
-             \"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\"}}\n",
+             \"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\",\"src_path\":\"src/lib.rs\"}}\n",
         )
         .expect("unknown target kinds are ignored");
 
@@ -952,7 +1048,7 @@ mod tests {
 
     #[test]
     fn parser_counts_units_and_matching_lint_reports() {
-        let target = "\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\"}";
+        let target = "\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\",\"src_path\":\"src/lib.rs\"}";
         let evidence = parse(&format!(
             "{{\"reason\":\"compiler-artifact\",{target}}}\n\
              {{\"reason\":\"compiler-message\",{target},\"message\":{{\"code\":{{\"code\":\"unused_crate_dependencies\"}},\
@@ -965,8 +1061,54 @@ mod tests {
     }
 
     #[test]
+    fn same_named_library_and_binary_keep_dependency_evidence_separate() {
+        let unit = |kind: &str, src_path: &str, unused: &[&str]| {
+            let target = serde_json::json!({"kind": [kind], "name": "fixture", "src_path": src_path});
+            let mut messages = Vec::new();
+            for name in unused {
+                let diagnostic = serde_json::json!({
+                    "reason": "compiler-message",
+                    "manifest_path": "Cargo.toml",
+                    "target": target,
+                    "message": {
+                        "code": {"code": "unused_crate_dependencies"},
+                        "message": format!("extern crate `{name}` is unused"),
+                    },
+                });
+                messages.push(diagnostic.to_string());
+            }
+            let artifact = serde_json::json!({"reason": "compiler-artifact", "manifest_path": "Cargo.toml", "target": target});
+            messages.push(artifact.to_string());
+            format!("{}\n", messages.join("\n"))
+        };
+        let manifest = Path::new("Cargo.toml");
+        // Cargo reports `bin` for a library declared with `crate-type = ["bin"]`.
+        for lib_kind in ["lib", "bin"] {
+            let plain_lib = unit(lib_kind, "src/lib.rs", &["bin_only", "misplaced", "dead"]);
+            let plain_bin = unit("bin", "src/main.rs", &["lib_only", "misplaced", "dead"]);
+            let test_lib = unit(lib_kind, "src/lib.rs", &["bin_only", "misplaced", "dead", "test_dep"]);
+            let test_bin = unit("bin", "src/main.rs", &["lib_only", "dead"]);
+            let plain = parse(&[plain_lib.as_str(), &plain_bin].concat()).expect("valid default-target evidence");
+            let all = parse(&[plain_lib, plain_bin, test_lib, test_bin].concat()).expect("valid all-target evidence");
+
+            assert!(
+                plain.used_by_plain_unit(manifest, "bin_only"),
+                "the {lib_kind} library's warning must not hide binary use"
+            );
+            assert!(
+                plain.used_by_plain_unit(manifest, "lib_only"),
+                "the binary's warning must not hide use by the {lib_kind} library"
+            );
+            assert!(!plain.used_by_plain_unit(manifest, "misplaced"));
+            assert!(all.used_by_any_unit(manifest, "misplaced", Scope::Always));
+            assert!(!all.used_by_any_unit(manifest, "dead", Scope::Always));
+            assert!(all.used_by_any_unit(manifest, "test_dep", Scope::DevelopmentOnly));
+        }
+    }
+
+    #[test]
     fn development_scope_requires_a_second_code_unit() {
-        let target = "\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\"}";
+        let target = "\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\",\"src_path\":\"src/lib.rs\"}";
         let one = parse(&format!("{{\"reason\":\"compiler-artifact\",{target}}}\n")).expect("one unit is parsed");
         let two = parse(&format!(
             "{{\"reason\":\"compiler-artifact\",{target}}}\n{{\"reason\":\"compiler-artifact\",{target}}}\n"
@@ -979,7 +1121,7 @@ mod tests {
 
     #[test]
     fn unrelated_compiler_messages_are_not_unused_dependency_reports() {
-        let target = "\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\"}";
+        let target = "\"manifest_path\":\"Cargo.toml\",\"target\":{\"kind\":[\"lib\"],\"name\":\"fixture\",\"src_path\":\"src/lib.rs\"}";
         let evidence = parse(&format!(
             "{{\"reason\":\"compiler-artifact\",{target}}}\n\
              {{\"reason\":\"compiler-message\",{target},\"message\":{{\"code\":{{\"code\":\"dead_code\"}},\
@@ -996,7 +1138,7 @@ mod tests {
             &serde_json::json!({
                 "reason": "compiler-message",
                 "manifest_path": "Cargo.toml",
-                "target": {"kind": ["lib"], "name": "fixture"},
+                "target": {"kind": ["lib"], "name": "fixture", "src_path": "src/lib.rs"},
                 "message": {
                     "code": {"code": "unused_crate_dependencies"},
                     "message": "extern crate name is missing its quotes"

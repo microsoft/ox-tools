@@ -204,9 +204,6 @@ impl Effects<'_> {
     }
 }
 
-fn project(arguments: &HashMap<String, String>, path: &[String]) -> Option<String> {
-    let [base, field] = path else {
-        return None; // #[gamma::skip(option.none_to_some, reason = "The only callers supply resolved cache/guard field paths certified to contain exactly base and field.", tag = "equivalent")]
-    };
+fn project(arguments: &HashMap<String, String>, [base, field]: &[String; 2]) -> Option<String> {
     Some(format!("{}.{field}", arguments.get(base)?))
 }

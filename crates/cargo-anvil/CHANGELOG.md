@@ -2,47 +2,100 @@
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-12-02
+## [0.33.0] - 2026-12-08
 
-- ✨ Features
+- ⚠️ Breaking
 
-  - cargo-anvil: isolate authenticated dependency preparation
+  - cargo-anvil: replace cargo-spellcheck with cargo-spellotron 0.1.1; move spellcheck.toml settings and .spelling words into spellotron.toml word-files; use cargo-gamma 0.9.0
 
-- 🐛 Bug Fixes
-
-  - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
-  - cargo-anvil: recognize prebundled binary installer
-  - cargo-anvil: enable list settings in image bootstrap
-  - cargo-anvil: use documented list-to-string conversion
-  - cargo-anvil: join list-valued container arguments
-  - cargo-anvil: reject preparation engine selector overrides
-  - cargo-anvil: inspect regular hard-linked cache files
-  - cargo-anvil: select preparation tools outside workspace overrides
-  - cargo-anvil: inspect preparation output incrementally
-  - cargo-anvil: bound preparation cache inspection memory
-
-- ⚡ Performance
-
-  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+## [0.32.2] - 2026-12-08
 
 - ✔️ Tasks
 
-  - cargo-anvil: reconcile current main Loom catalog
-  - cargo-anvil: reconcile current main formatting release
-  - cargo-anvil: reconcile current main catalog
-  - cargo-anvil: regenerate installer detection artifacts
-  - cargo-anvil: regenerate bootstrap setting artifacts
-  - cargo-anvil: regenerate list conversion artifacts
-  - cargo-anvil: regenerate list argument artifacts
-  - cargo-anvil: reconcile consolidated main catalog
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate reserved engine-control artifacts
-  - cargo-anvil: regenerate regular hard-link inspection artifacts
-  - cargo-anvil: regenerate image tool provenance artifacts
-  - cargo-anvil: regenerate incremental capture artifacts
-  - cargo-anvil: regenerate bounded preparation artifacts
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate the optional preparation catalog
+  - cargo-anvil: release 0.32.1 and regenerate check routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default groups
+
+## [0.32.1] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: manage Codecov configuration and manual notifications ([#423](https://github.com/microsoft/ox-tools/pull/423))
+  - cargo-anvil: run PR Miri when unsafe Rust code is touched ([#443](https://github.com/microsoft/ox-tools/pull/443))
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: recover impact analysis with invalid baselines
+
+## [0.32.0] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: use Codecov manual notification trigger
+  - cargo-anvil: coordinate Codecov notifications
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: check catalog Codecov ownership before workflow guard
+  - cargo-anvil: require built-in PR and scheduled workflows for manual Codecov trigger
+  - cargo-anvil: simplify Codecov suffix preservation
+  - cargo-anvil: replace Codecov flow mappings safely
+  - cargo-anvil: resolve Codecov parent casing
+  - cargo-anvil: harden Codecov policy migration
+  - cargo-anvil: cover Codecov refusal paths
+  - cargo-anvil: reject incomplete Codecov predicates
+  - cargo-anvil: preserve Codecov migration invariants
+  - cargo-anvil: use spellcheck-safe Codecov docs
+  - cargo-anvil: finish Codecov review fixes
+  - cargo-anvil: harden Codecov policy migration
+
+- ✔️ Tasks
+
+  - cargo-anvil: merge main and regenerate 0.31.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: record refusal coverage fix
+  - cargo-anvil: record predicate fixes
+  - cargo-anvil: update 0.30.0 release notes
+  - cargo-anvil: release v0.30.0
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: manage codecov.yml as a standard owned file
+  - cargo-anvil: inline Codecov suffix boundary
+
+## [0.31.0] - 2026-12-04
+
+- ✨ Features
+
+  - cargo-anvil: add conditional pr-miri check for unsafe Rust changes
+
+## [0.30.0] - 2026-12-04
+
+- ⚠️ Breaking
+
+  - cargo-anvil: move runtime analysis checks to scheduled builds
+
+- ✨ Features
+
+  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.30.0 changelog after merging main
+  - cargo-anvil: release 0.30.0 and regenerate Anvil artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge branch 'main' into u/sasaares/laughing-enigma
+  - Merge branch 'main' into u/sasaares/laughing-enigma
 
 ## [0.29.12] - 2026-12-03
 

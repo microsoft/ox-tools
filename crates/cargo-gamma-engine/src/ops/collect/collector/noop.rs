@@ -882,6 +882,7 @@ mod tests {
             ("bool::<u8>::default()", "bool", false),
             ("bool::default()", "bool<u8>", false),
             ("bool::default()", "()", false),
+            ("bool::default()", "(bool)", false),
             ("Option::default()", "Option", true),
             ("Option::<u8>::default()", "Option", true),
             ("Option::default()", "Option<u8>", true),

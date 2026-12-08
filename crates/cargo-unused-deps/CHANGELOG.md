@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-unused-deps: avoid false test-only findings for same-named lib and bin targets
+
+## [0.3.2] - 2026-12-07
+
+- 🧩 Miscellaneous
+
+  - Fix Windows Cargo path spelling in cargo-unused-deps
+
 ## [0.3.1] - 2026-12-01
 
 - 🐛 Bug Fixes

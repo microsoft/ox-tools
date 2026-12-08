@@ -110,6 +110,7 @@ fn measure_baseline_with(
         failed,
         completed,
         |_worker| Ok(()),
+        #[cfg_attr(coverage_nightly, coverage(off))]
         || {},
     )
 }
@@ -442,6 +443,68 @@ fn baseline_failure_error(
     baseline_failure_error_with_limit(work, binary, elapsed, budget, verdict, evidence, MAX_RECORDED_FAILED_TESTS).0
 }
 
+struct FailureDescription<'a> {
+    kind: &'static str,
+    test: Option<&'a str>,
+    last_test: Option<&'a str>,
+    reason: Option<&'a str>,
+    limit: Option<u64>,
+}
+
+enum FailureKind<'a> {
+    Test(Option<&'a str>),
+    Infrastructure(&'a str),
+    Enumeration(&'a str),
+    Timeout,
+    Stall(Option<&'a str>),
+    MemoryLimit(u64),
+}
+
+// Isolate the impossible passing verdict without hiding the failure-field mappings.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn failure_kind(verdict: &Verdict) -> FailureKind<'_> {
+    match verdict {
+        Verdict::Failed(test) | Verdict::Flaky(test) => FailureKind::Test(test.as_deref()),
+        Verdict::Unconfirmed(_, reason) => FailureKind::Infrastructure(reason),
+        Verdict::TestEnumerationFailed(reason) => FailureKind::Enumeration(reason),
+        Verdict::TimedOut => FailureKind::Timeout,
+        Verdict::Stalled(test) => FailureKind::Stall(test.as_deref()),
+        Verdict::MemoryLimit { limit, .. } => FailureKind::MemoryLimit(*limit),
+        Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => FailureKind::Infrastructure(reason),
+        Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
+    }
+}
+
+fn failure_description(verdict: &Verdict) -> FailureDescription<'_> {
+    let (kind, test, last_test, reason, limit) = match failure_kind(verdict) {
+        FailureKind::Test(test) => ("testFailure", test, None, None, None),
+        FailureKind::Infrastructure(reason) => ("infrastructureFailure", None, None, Some(reason), None),
+        FailureKind::Enumeration(reason) => ("enumerationFailure", None, None, Some(reason), None),
+        FailureKind::Timeout => (
+            "timeout",
+            None,
+            None,
+            Some("the test binary exceeded its baseline time budget"),
+            None,
+        ),
+        FailureKind::Stall(test) => ("stall", None, test, Some("the test binary stopped reporting progress"), None),
+        FailureKind::MemoryLimit(limit) => (
+            "memoryLimit",
+            None,
+            None,
+            Some("the test workload exceeded its configured baseline memory ceiling"),
+            Some(limit),
+        ),
+    };
+    FailureDescription {
+        kind,
+        test,
+        last_test,
+        reason,
+        limit,
+    }
+}
+
 fn baseline_failure_error_with_limit(
     work: &Workspace,
     binary: &TestBinary,
@@ -453,34 +516,13 @@ fn baseline_failure_error_with_limit(
 ) -> (Error, usize, usize) {
     let runner = runner_name(work.runner().is_some());
     let directory = working_directory(work, binary);
-    let (kind, test, last_test, reason, limit) = match verdict {
-        Verdict::Failed(test) | Verdict::Flaky(test) => ("testFailure", test.as_deref(), None, None, None),
-        Verdict::Unconfirmed(_, reason) => ("infrastructureFailure", None, None, Some(*reason), None),
-        Verdict::TestEnumerationFailed(reason) => ("enumerationFailure", None, None, Some(reason.as_str()), None),
-        Verdict::TimedOut => (
-            "timeout",
-            None,
-            None,
-            Some("the test binary exceeded its baseline time budget"),
-            None,
-        ),
-        Verdict::Stalled(test) => (
-            "stall",
-            None,
-            test.as_deref(),
-            Some("the test binary stopped reporting progress"),
-            None,
-        ),
-        Verdict::MemoryLimit { limit, .. } => (
-            "memoryLimit",
-            None,
-            None,
-            Some("the test workload exceeded its configured baseline memory ceiling"),
-            Some(*limit),
-        ),
-        Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => ("infrastructureFailure", None, None, Some(reason.as_str()), None),
-        Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
-    };
+    let FailureDescription {
+        kind,
+        test,
+        last_test,
+        reason,
+        limit,
+    } = failure_description(verdict);
 
     let peak = match verdict {
         Verdict::MemoryLimit { peak, .. } => *peak,
@@ -1096,7 +1138,7 @@ mod tests {
             measure_within(&work, &mut binaries, Duration::from_secs(30), MemoryRequest::default(), 1).expect("the baseline must pass");
 
         // The per-binary baseline is what apportions each mutant's budget, so it has to be
-        // written back rather than merely totalled.
+        // written back rather than merely totaled.
         assert_eq!(baseline.tests, Some(3));
         assert_eq!(binaries[0].tests, Some(3));
         assert!(binaries[0].baseline > Duration::ZERO);
@@ -1656,7 +1698,7 @@ mod tests {
         let baseline = measure_within(&work, &mut binaries, Duration::from_secs(30), request, 1).expect("the baseline must pass");
 
         // A ceiling is derived per binary, so the per-binary figure has to be written back and not
-        // merely totalled; a run that only kept the total would bound every binary by the largest.
+        // merely totaled; a run that only kept the total would bound every binary by the largest.
         assert!(binaries[0].peak.is_some(), "{:?}", binaries[0].peak);
         assert_eq!(baseline.peak, binaries[0].peak);
     }

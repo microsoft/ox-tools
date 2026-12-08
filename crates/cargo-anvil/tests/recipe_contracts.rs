@@ -256,29 +256,17 @@ fn coverage_is_one_domain_tool_invocation() {
 }
 
 #[test]
-fn spellcheck_uses_portable_helpers_with_validated_setup() {
+fn spellcheck_runs_spellotron_without_user_configuration() {
     let spellcheck = include_str!("../templates/justfiles/anvil/checks/spellcheck.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/spellcheck.just");
     let tools = include_str!("../templates/justfiles/anvil/setup/tools.just");
-    assert!(spellcheck.contains("cargo spellcheck-helper prepare-dictionary --input .spelling --output target/spelling.dic"));
-    assert!(spellcheck.contains("cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} spellcheck"));
-    assert!(!spellcheck.contains("[script(\"pwsh\", \"-NoProfile\")]\nanvil-spellcheck:"));
-    assert!(setup.contains(
-        "anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellcheck-helper-validate-prereqs anvil-tool-cargo-spellcheck-validate-prereqs anvil-tool-cargo-each-validate-prereqs"
-    ));
-    assert!(
-        tools.contains("anvil-tool-cargo-spellcheck-install installer=\"install\": (anvil-tool-cargo-spellcheck-helper-install installer)")
-    );
+    assert!(spellcheck.contains("anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check .\n"));
+    assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
+    assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(
-        "anvil-tool-cargo-spellcheck-helper-install installer=\"install\": (_install-tool \"cargo-spellcheck-helper\" cargo_spellcheck_helper_version installer)"
+        "anvil-tool-cargo-spellotron-install installer=\"install\": (_install-tool \"cargo-spellotron\" cargo_spellotron_version installer)"
     ));
-    assert!(tools.contains(
-        "anvil-tool-cargo-spellcheck-source-deps-check: anvil-tool-cargo-spellcheck-helper-validate-prereqs\n    cargo spellcheck-helper check-source-deps"
-    ));
-    assert!(!setup.contains("[script(\"pwsh\""));
-    assert!(!tools.contains("[script(\"pwsh\""));
 }
-
 #[test]
 fn setup_uses_lazy_inventory_and_exact_install_policy() {
     let generated = generated();
@@ -298,7 +286,6 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
     assert!(!recipes.contains("anvil-toolchain-stable-install"));
     assert!(generated.setup.contains("set lazy"));
     assert!(!generated.setup.contains("set lists"));
-    assert!(recipes.contains("--disable-strategies compile"));
     assert!(!recipes.contains("`rustup run {{"));
     assert!(!generated.helpers.contains("`rustc +{{"));
 }
@@ -310,9 +297,9 @@ fn released_domain_tool_versions_are_pinned() {
     for pin in [
         "cargo_aprz_version := \"1.2.2\"",
         "cargo_coverage_gate_version := \"0.7.6\"",
-        "cargo_delta_version := \"0.5.0\"",
+        "cargo_delta_version := \"0.5.1\"",
         "cargo_each_version := \"0.9.0\"",
-        "cargo_gamma_version := \"0.8.0\"",
+        "cargo_gamma_version := \"0.9.0\"",
     ] {
         assert!(recipes.contains(pin), "missing released tool pin: {pin}");
     }

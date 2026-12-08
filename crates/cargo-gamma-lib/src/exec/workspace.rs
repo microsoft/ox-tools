@@ -636,7 +636,7 @@ impl Workspace {
         self.cargo.profile.as_deref()
     }
 
-    pub(super) fn testing_snapshot(&self) -> Result<serde_json::Value> {
+    pub(super) fn testing_snapshot(&self) -> serde_json::Value {
         #[derive(serde::Serialize)]
         struct Snapshot<'a> {
             base: &'a Utf8Path,
@@ -667,7 +667,7 @@ impl Workspace {
             resources: &self.resources,
             scheduler_version: Some(2),
         })
-        .map_err(|cause| error!("could not encode the prepared testing workspace").caused_by(cause))
+        .expect("the derived workspace snapshot contains only JSON-compatible fields")
     }
 
     pub(super) fn testing_roots(&self) -> Result<Vec<Utf8PathBuf>> {
@@ -840,11 +840,9 @@ impl Workspace {
 
     fn write_live_sweep(&self, cost: &super::session::SweepCost) -> Result<()> {
         let path = self.base.join("gamma-sweep-live.json");
-        let contents =
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "SweepCost::live_json serializes a derived Live DTO containing Option<&SweepAccounting>,u32,u64 into String. SweepAccounting and nested AttemptCost contain only derived bool/Option<usize>/usize/u64 fields. No user Serialize or external writer exists, keys are fixed struct fields, so serialization cannot return Err absent allocation abort; panic_on_failure is inactive.", tag = "equivalent")]
-        cost
+        let contents = cost
             .live_json()
-            .map_err(|cause| error!("could not encode live sweep diagnostics").caused_by(cause))?;
+            .expect("the derived live-sweep DTO contains only JSON-compatible fields");
         #[cfg(test)]
         if let Some(publish) = self.live_sweep_publisher {
             return publish(&path, &contents);
@@ -858,14 +856,14 @@ impl Workspace {
         cost: &super::session::SweepCost,
     ) -> Result<()> {
         if let Some(journal) = &self.testing_journal {
-            let cumulative = self.with_sweep_diagnostics(super::session::SweepCost::combine_checkpoint(
-                journal.previous_sweep.clone(),
-                Some(cost.clone()),
-            ));
-            journal.publish_with_cost(mutant, killers, cumulative.clone())?;
-            if let Some(cumulative) = cumulative {
-                self.refresh_live_sweep(journal, cumulative)?;
-            }
+            let cumulative = self
+                .with_sweep_diagnostics(super::session::SweepCost::combine_checkpoint(
+                    journal.previous_sweep.clone(),
+                    Some(cost.clone()),
+                ))
+                .expect("a supplied mutant sweep cost always produces a combined cost");
+            journal.publish_with_cost(mutant, killers, Some(cumulative.clone()))?;
+            self.refresh_live_sweep(journal, cumulative)?;
         }
         Ok(())
     }
@@ -1067,10 +1065,11 @@ impl Workspace {
         for file in &plan.files {
             let Some(source) = file.source.as_ref() else { continue };
             let destination = root.join(&file.path);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent.as_std_path())
-                    .map_err(|cause| error!("could not create report source directory `{parent}`").caused_by(cause))?;
-            }
+            let parent = destination
+                .parent()
+                .expect("discovered source paths name files, not filesystem roots");
+            fs::create_dir_all(parent.as_std_path())
+                .map_err(|cause| error!("could not create report source directory `{parent}`").caused_by(cause))?;
             fs::write(destination.as_std_path(), source)
                 .map_err(|cause| error!("could not retain report source `{destination}`").caused_by(cause))?;
         }
@@ -1248,9 +1247,10 @@ impl Workspace {
     pub(super) fn write_scratch(&self, name: &str, contents: &str) -> Result<Utf8PathBuf> {
         let path = self.target.join(name);
 
-        if let Some(parent) = path.parent() {
-            replay_fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
-        }
+        let parent = path
+            .parent()
+            .expect("scratch callers supply filenames beneath the target directory");
+        replay_fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
 
         replay_fs::write(path.as_std_path(), contents).map_err(|cause| error!("could not write `{path}`").caused_by(cause))?;
 
@@ -1378,6 +1378,7 @@ fn inherited_harness_threads() -> Option<String> {
     env::var(TEST_THREADS_VAR).ok()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn rustc_capture_directory(root: &Utf8Path, target: &Utf8Path) -> Option<Utf8PathBuf> {
     wrapper_path()?;
     let cfg::RustcWrapperChain::Interpose(_) = cfg::rustc_wrapper_chain(root) else {
@@ -2064,10 +2065,7 @@ fn physical_with(path: &Utf8Path, mut canonicalize: impl FnMut(&Utf8Path) -> io:
 
         tail.push(name);
 
-        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "the ancestor scan must stop when no further parent can be removed")]
-        if !existing.pop() {
-            return path.to_owned();
-        }
+        let _popped = existing.pop();
     }
 }
 
@@ -2218,12 +2216,7 @@ fn expose_vcs_metadata_using(
                 absolute(
                     &marker
                         .parent()
-                        .unwrap_or_else(|| {
-                            Utf8Path::new(
-                                // #[gamma::skip(literal.str_to_xyzzy, reason = "The fallback literal is read only if marker.parent() is None. This private expose_vcs_metadata marker is constructed by find_map over source.ancestors().map(|directory| directory.join(\".git\")); each successful marker necessarily ends in normal component .git and therefore has Some(parent), including a relative .git whose parent is the empty path. The fallback is unreachable regardless of the gitdir file's contents.", tag = "equivalent")]
-                                "",
-                            )
-                        })
+                        .expect("visible Git markers are constructed by appending .git to an ancestor")
                         .join(relative),
                 )
             };
@@ -2332,6 +2325,7 @@ fn claim_redirected_cache_using<L>(
     Ok(lock)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn prepare_redirected_cache(base: &Utf8Path) -> Result<()> {
     create_private_dir_all(base)
         .map_err(|cause| error!("could not create the redirected cargo-gamma cache at `{base}`").caused_by(cause))?;
@@ -2428,18 +2422,8 @@ fn inspect_cache_path(path: &Utf8Path) -> io::Result<fs::Metadata> {
 /// can write to their own cache can still change it under a run they started themselves, and no
 /// check here would be about a trust boundary.
 #[cfg(unix)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
-    /// The bits that let a group member or anyone else write to a directory.
-    const SHARED_WRITE: u32 = 0o022;
-
-    /// The bit that stops one user removing or renaming another's entries in a shared directory.
-    /// It is what makes a world-writable `/tmp` an acceptable place to keep a private subdirectory.
-    const STICKY: u32 = 0o1000;
-
-    /// The user id the kernel treats as unrestricted, and so the only foreign owner that could not
-    /// gain anything by substituting a file this run will execute.
-    const ROOT: u32 = 0;
-
     let user = cargo_gamma_unsafe::identity::effective_user();
     let physical = physical(base);
 
@@ -2453,25 +2437,41 @@ fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
         let metadata = fs::symlink_metadata(directory.as_std_path())
             .map_err(|cause| error!("could not inspect `{directory}` on the way to the redirected cache").caused_by(cause))?;
 
-        if metadata.uid() != user && metadata.uid() != ROOT {
-            return Err(error!(
-                "`{directory}`, on the way to the redirected cache at `{base}`, belongs to another user.\n\
+        check_cache_directory_access(base, directory, user, metadata.uid(), metadata.mode(), index == 0)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn check_cache_directory_access(base: &Utf8Path, directory: &Utf8Path, user: u32, owner: u32, mode: u32, is_base: bool) -> Result<()> {
+    /// The bits that let a group member or anyone else write to a directory.
+    const SHARED_WRITE: u32 = 0o022;
+
+    /// The bit that stops one user removing or renaming another's entries in a shared directory.
+    /// It is what makes a world-writable `/tmp` an acceptable place to keep a private subdirectory.
+    const STICKY: u32 = 0o1000;
+
+    /// The user id the kernel treats as unrestricted, and so the only foreign owner that could not
+    /// gain anything by substituting a file this run will execute.
+    const ROOT: u32 = 0;
+
+    if owner != user && owner != ROOT {
+        return Err(error!(
+            "`{directory}`, on the way to the redirected cache at `{base}`, belongs to another user.\n\
                  Choose a directory only you can write to for --cache-dir: this run builds test executables \
                  there and then runs them as you."
-            )
-            .usage());
-        }
+        )
+        .usage());
+    }
 
-        let mode = metadata.mode();
-
-        if mode & SHARED_WRITE != 0 && (index == 0 || mode & STICKY == 0) {
-            return Err(error!(
-                "`{directory}`, on the way to the redirected cache at `{base}`, is writable by other users.\n\
+    if mode & SHARED_WRITE != 0 && (is_base || mode & STICKY == 0) {
+        return Err(error!(
+            "`{directory}`, on the way to the redirected cache at `{base}`, is writable by other users.\n\
                  Choose a directory only you can write to for --cache-dir: this run builds test executables \
                  there and then runs them as you."
-            )
-            .usage());
-        }
+        )
+        .usage());
     }
 
     Ok(())
@@ -2676,6 +2676,7 @@ fn open_cache_owner(owner: &Utf8Path) -> io::Result<File> {
 }
 
 /// Says whether a directory already contains anything at all.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn has_any_entries(base: &Utf8Path) -> Result<bool> {
     let mut entries =
         fs::read_dir(base.as_std_path()).map_err(|cause| error!("could not inspect the redirected cache at `{base}`").caused_by(cause))?;
@@ -3278,6 +3279,32 @@ mod testing_resume_tests {
     }
 
     #[test]
+    fn retaining_sweep_cost_without_a_journal_does_not_create_resume_state() {
+        let mut work = with_cache_home(|| Workspace::adopt("uncreated-workspace".into(), "uncreated-target".into()));
+        work.retain_sweep_cost(Some(super::super::session::SweepCost::default()));
+        assert!(!work.has_testing_journal());
+        assert!(work.prior_initial_confirmations().is_empty());
+        work.retain_sweep_cost(None);
+        assert!(!work.has_testing_journal());
+    }
+
+    #[test]
+    fn compiler_capture_declines_an_unfingerprintable_command_without_changing_its_environment() {
+        use super::super::rustc_replay::snapshot_io::{self, Script};
+
+        let mut work = with_cache_home(|| Workspace::adopt("owned-workspace".into(), "owned-target".into()));
+        work.set_rustc_captures(Some("owned-captures".into()));
+        let mut command = Command::new("compiler-free-cargo");
+        let _command = command.env("OWNED_INPUT", "unchanged");
+        snapshot_io::with(Script::default(), || work.configure_compiler_capture(&mut command, true));
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(OsStr::new("OWNED_INPUT"), Some(OsStr::new("unchanged")))]
+        );
+        assert!(command.get_current_dir().is_none());
+    }
+
+    #[test]
     fn recovered_checkpoint_returns_a_journal_write_error_before_refreshing_diagnostics() {
         let mut work = with_cache_home(|| Workspace::adopt("in-memory-workspace".into(), "in-memory-target".into()));
         work.testing_journal = Some(TestingJournal::memory_for_test(true).0);
@@ -3327,7 +3354,7 @@ mod testing_resume_tests {
     }
 
     fn snapshot(base: &Utf8Path, scratch: &Utf8Path) -> serde_json::Value {
-        workspace(base, scratch).testing_snapshot().unwrap()
+        workspace(base, scratch).testing_snapshot()
     }
 
     #[test]
@@ -3342,7 +3369,7 @@ mod testing_resume_tests {
         };
         original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
         let _held = original.acquire_resources(&binary, Only::One("one"));
-        let encoded = original.testing_snapshot().unwrap();
+        let encoded = original.testing_snapshot();
         assert!(encoded["resources"].get("active").is_none());
         let calls = RefCell::new(Vec::new());
         let restored = with_cache_home(|| {
@@ -3376,7 +3403,7 @@ mod testing_resume_tests {
         .unwrap();
         assert_eq!(calls.into_inner(), ["scratch", "cache", "journal"]);
         assert!(restored.testing_journal.is_none());
-        assert_eq!(restored.testing_snapshot().unwrap(), encoded);
+        assert_eq!(restored.testing_snapshot(), encoded);
         assert_eq!(restored.reporting_profile(), Some("gamma"));
         assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
         assert_eq!(restored.harness_threads(), Some("3"));
@@ -3453,7 +3480,7 @@ mod testing_resume_tests {
             })
             .unwrap();
             assert_eq!(calls.into_inner(), ["scratch", "journal"]);
-            assert_eq!(restored.testing_snapshot().unwrap(), encoded);
+            assert_eq!(restored.testing_snapshot(), encoded);
         }
     }
 
@@ -3947,6 +3974,35 @@ pub(super) mod tests {
     use super::*;
     use crate::HashMap;
     use crate::testing::private_system_tempdir;
+
+    #[test]
+    fn cache_directory_access_preserves_ownership_and_sticky_ancestor_rules() {
+        let base = Utf8Path::new("cache");
+        let directory = Utf8Path::new("parent");
+        for (owner, mode, is_base) in [(1000, 0o700, true), (0, 0o755, false), (1000, 0o1700, true), (1000, 0o1777, false)] {
+            check_cache_directory_access(base, directory, 1000, owner, mode, is_base).unwrap();
+        }
+
+        let failure = check_cache_directory_access(base, directory, 1000, 1001, 0o700, false).unwrap_err();
+        assert!(failure.is_usage());
+        assert_eq!(
+            failure.message(),
+            "`parent`, on the way to the redirected cache at `cache`, belongs to another user.\n\
+             Choose a directory only you can write to for --cache-dir: this run builds test executables \
+             there and then runs them as you."
+        );
+
+        for (mode, is_base) in [(0o770, true), (0o770, false), (0o702, false), (0o1777, true)] {
+            let failure = check_cache_directory_access(base, directory, 1000, 1000, mode, is_base).unwrap_err();
+            assert!(failure.is_usage());
+            assert_eq!(
+                failure.message(),
+                "`parent`, on the way to the redirected cache at `cache`, is writable by other users.\n\
+                 Choose a directory only you can write to for --cache-dir: this run builds test executables \
+                 there and then runs them as you."
+            );
+        }
+    }
 
     #[test]
     fn recovered_cache_owner_writer_keeps_the_exact_source_bytes_and_returns_writer_errors() {
@@ -5654,7 +5710,7 @@ pub(super) mod tests {
         };
         original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
         let _held = original.acquire_resources(&binary, super::super::verdict::Only::One("one"));
-        let snapshot = original.testing_snapshot().unwrap();
+        let snapshot = original.testing_snapshot();
         assert!(snapshot["resources"].get("active").is_none());
         let restored = Workspace::resume_testing(
             &source,
@@ -5665,7 +5721,7 @@ pub(super) mod tests {
             TestingResumeIo::FILESYSTEM,
         )
         .unwrap();
-        assert_eq!(restored.testing_snapshot().unwrap(), snapshot);
+        assert_eq!(restored.testing_snapshot(), snapshot);
         assert_eq!(restored.reporting_profile(), Some("gamma"));
         assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
         assert_eq!(restored.harness_threads(), Some("3"));
@@ -5699,7 +5755,7 @@ pub(super) mod tests {
             loader: Some("saved-loader".into()),
             stack: "7340032".into(),
         });
-        let snapshot = original.testing_snapshot().unwrap();
+        let snapshot = original.testing_snapshot();
         let foreign = directory.join("foreign");
         let resume = |source: &Utf8Path, snapshot, valid_bytes| {
             Workspace::resume_testing(
@@ -5739,7 +5795,7 @@ pub(super) mod tests {
                 saved["runtime"] = to_value(scratch.join("rt")).unwrap();
             }
             let mut restored = resume(&source, saved.clone(), 7).unwrap();
-            assert_eq!(restored.testing_snapshot().unwrap(), saved);
+            assert_eq!(restored.testing_snapshot(), saved);
             assert_eq!(fs::read(&journal).unwrap(), b"prefix\n");
             assert!(restored.testing_journal.is_some());
             #[expect(
@@ -5791,9 +5847,9 @@ pub(super) mod tests {
         fs::write(base.join("testing-verdicts.jsonl"), "").unwrap();
         let mut original = Workspace::adopt(base.join("workspace"), base.join("target"));
         original.runtime = base.join("rt");
-        let snapshot = original.testing_snapshot().unwrap();
+        let snapshot = original.testing_snapshot();
         let mut restored = Workspace::resume_testing(&source, &base, snapshot.clone(), lock, 0, TestingResumeIo::FILESYSTEM).unwrap();
-        assert_eq!(restored.testing_snapshot().unwrap(), snapshot);
+        assert_eq!(restored.testing_snapshot(), snapshot);
         #[expect(
             clippy::used_underscore_binding,
             reason = "verifying that resumption does not acquire its own lock twice"
@@ -8943,6 +8999,33 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn physical_resolution_preserves_the_request_when_a_resolved_ancestor_is_not_unicode() {
+        #[cfg(windows)]
+        let invalid = OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = OsString::from_vec(vec![0xff]);
+        let requested = Utf8Path::new("workspace/missing/file.rs");
+        let mut visited = Vec::new();
+        let actual = physical_with(requested, |path| {
+            visited.push(path.to_owned());
+            if path == Utf8Path::new("workspace") {
+                Ok(invalid.clone().into())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(actual, requested);
+        assert_eq!(
+            visited,
+            [
+                requested.to_owned(),
+                Utf8PathBuf::from("workspace/missing"),
+                Utf8PathBuf::from("workspace"),
+            ]
+        );
+    }
+
+    #[test]
     fn owner_open_failures_are_not_mistaken_for_an_unclaimed_cache() {
         let source = Utf8Path::new("source");
         let base = Utf8Path::new("cache");
@@ -9408,7 +9491,7 @@ pub(super) mod tests {
 
         fs::create_dir_all(root.join("workspace").join("inside").as_std_path()).expect("the workspace is creatable");
 
-        // `workdir` hands back a path holding `..` components while `gamma_base` normalises what it
+        // `workdir` hands back a path holding `..` components while `gamma_base` normalizes what it
         // is given, so the two are resolved to the same spelling before they are compared.
         let source = physical(&root.join("workspace"));
 

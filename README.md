@@ -34,7 +34,6 @@ These are the crates built out of this repo:
 - [`cargo-ensure-no-test-features`](./crates/cargo-ensure-no-test-features/README.md) - A Cargo subcommand that rejects test-only feature requests in publishable workspace packages
 - [`cargo-gamma`](./crates/cargo-gamma/README.md) - Fast mutation testing for Rust
 - [`cargo-heather`](./crates/cargo-heather/README.md) - A cargo subcommand to validate license headers in Rust, TOML, PowerShell, Just, and env source files
-- [`cargo-spellcheck-helper`](./crates/cargo-spellcheck-helper/README.md) - Portable dictionary preparation and source prerequisite checks for cargo-spellcheck
 - [`cargo-spellotron`](./crates/cargo-spellotron/README.md) - A fast spell checker for source code, with automatic fixes and a language server
 - [`cargo-unique-target-names`](./crates/cargo-unique-target-names/README.md) - A cargo subcommand that detects workspace targets which uplift to the same build artifact
 - [`cargo-unused-deps`](./crates/cargo-unused-deps/README.md) - A Cargo subcommand that finds unused and misplaced dependencies
@@ -274,7 +273,7 @@ just anvil-pr-fast
 
 The fast tier includes formatting, generated README, spelling, metadata,
 dependency-policy, and static-analysis checks. It deliberately omits tests and
-coverage, runtime analysis, and mutation testing. Generic developer operations
+coverage, MSRV testing, fuzzing, and mutation testing. Generic developer operations
 are also provided by Anvil:
 
 ```shell
@@ -355,9 +354,9 @@ These focused operations are not substitutes for either verification tier.
   dependencies.
 
 - **Dependency Validation**. We use [`cargo-deny`](https://crates.io/crates/cargo-deny) to ensure our dependencies
-  satisfy bans, license, and source policies in `pr-fast`, and [`cargo-audit`](https://crates.io/crates/cargo-audit)
-  to check for known vulnerabilities. In `scheduled-advisories`, cargo-deny also checks advisories;
-  cargo-audit runs in both groups.
+  satisfy bans, license, and source policies in `pr-fast`. In `scheduled-advisories`, cargo-deny also
+  checks advisories for known vulnerabilities. [`cargo-audit`](https://crates.io/crates/cargo-audit)
+  remains available through explicit `just anvil-audit` invocation, not the default groups.
 
 - **PR Title**. Every PR submitted to this repo must follow
   the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
@@ -367,7 +366,8 @@ These focused operations are not substitutes for either verification tier.
   the [`.cargo-heather.toml`](./.cargo-heather.toml) file at the repo root and validated by the in-repo
   [`cargo-heather`](./crates/cargo-heather) tool.
 
-- **Spell Checking**. We use [cargo-spellcheck](https://crates.io/crates/cargo-spellcheck) to help our docs have fewer typos.
+- **Spell Checking**. We use [`cargo-spellotron`](./crates/cargo-spellotron/README.md) to catch typos in our code,
+  comments, and docs. Project-specific terms live in [`words.txt`](./words.txt).
 
 - **README Content**. We use [`cargo-doc2readme`](https://crates.io/crates/cargo-doc2readme) to ensure each crate's `README.md`
   file matches the crate's current crate-level documentation.

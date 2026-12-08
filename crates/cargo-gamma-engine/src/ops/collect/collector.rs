@@ -97,6 +97,68 @@ fn saturating_ordinal(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
+fn compare_identity_sites(
+    (left_key, left_span): &(u128, Range<usize>),
+    (right_key, right_span): &(u128, Range<usize>),
+) -> core::cmp::Ordering {
+    left_key
+        .cmp(right_key)
+        .then_with(|| left_span.start.cmp(&right_span.start))
+        .then_with(|| left_span.end.cmp(&right_span.end))
+}
+
+fn lifetime_only_arguments(arguments: &PathArguments) -> bool {
+    match arguments {
+        PathArguments::None => true,
+        PathArguments::AngleBracketed(arguments) => arguments
+            .args
+            .iter()
+            .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
+        PathArguments::Parenthesized(_) => false,
+    }
+}
+
+fn impl_receiver_type(receiver: &syn::Receiver, ty: Type) -> Option<Type> {
+    with_receiver_type(receiver, |receiver| match receiver {
+        ReceiverType::Reference { mutability, .. } => {
+            if mutability.is_some() {
+                syn::parse_quote!(&mut #ty)
+            } else {
+                syn::parse_quote!(&#ty)
+            }
+        }
+        ReceiverType::Value => ty,
+        ReceiverType::Typed(annotated) => types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)])),
+    })
+}
+
+enum ReceiverType<'a> {
+    Value,
+    Reference {
+        lifetime: &'a Option<syn::Lifetime>,
+        mutability: &'a Option<syn::token::Mut>,
+    },
+    Typed(&'a Type),
+}
+
+// Preserve syn's future-variant fallback while measuring each supported receiver operation.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_receiver_type<T>(receiver: &syn::Receiver, apply: impl FnOnce(ReceiverType<'_>) -> T) -> Option<T> {
+    Some(apply(match &receiver.kind {
+        syn::ReceiverKind::Value => ReceiverType::Value,
+        syn::ReceiverKind::Reference(_, lifetime, mutability) => ReceiverType::Reference { lifetime, mutability },
+        syn::ReceiverKind::Typed(_, ty) => ReceiverType::Typed(ty),
+        _ => return None,
+    }))
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_source_slices(source: &str, [before, after]: [Range<usize>; 2], apply: impl FnOnce(&str, &str)) {
+    if let (Some(before), Some(after)) = (source.get(before), source.get(after)) {
+        apply(before, after);
+    }
+}
+
 type ScopedType<'a> = (&'a Type, &'a ScopePath, &'a HashMap<String, Option<Vec<String>>>);
 
 struct ReceiverFacts<'a> {
@@ -546,12 +608,7 @@ impl<'a> Collector<'a> {
     /// Consumes the collector, returning what it found.
     pub(super) fn finish(mut self) -> Vec<Candidate> {
         let mut sites = self.identity_sites.into_keys().collect::<Vec<_>>();
-        sites.sort_by(|(left_key, left_span), (right_key, right_span)| {
-            left_key
-                .cmp(right_key)
-                .then_with(|| left_span.start.cmp(&right_span.start))
-                .then_with(|| left_span.end.cmp(&right_span.end))
-        });
+        sites.sort_by(compare_identity_sites);
         let mut occurrences = HashMap::<u128, u32>::default();
         let mut reserved = HashMap::default();
         for (key, span) in sites {
@@ -847,15 +904,11 @@ impl<'a> Collector<'a> {
             }
             let _prior = bindings.insert(name.clone(), kind);
         }
-        for (name, site) in resource::projection_sites(expression) {
+        for (name, field) in resource::projection_sites(expression) {
             let root =
             // #[gamma::skip(try.propagate_to_unwrap, reason = "str::split yields at least one component even for the empty string. A source-parsed Type::Path has at least one path segment. Neither Option can be None at these sites.", tag = "equivalent")]
             name.split('.').next()?;
             let Some(binding) = self.binding_types.get(root).filter(|binding| binding.resource_trusted) else {
-                continue;
-            };
-            let Expr::Field(field) = site else {
-                // #[gamma::skip(loop.continue_to_break, reason = "projection_sites constructs every returned site explicitly as Expr::Field and preserves source-preorder. The non-Field continue is unreachable for every producer result.", tag = "equivalent")]
                 continue;
             };
             if !matches!(&*field.base, Expr::Path(path) if path.path.is_ident(root)) {
@@ -951,20 +1004,7 @@ impl<'a> Collector<'a> {
             // Published scope maps already inherit block aliases and expand or poison cycles.
             if let Some(alias) = self.scope_aliases.get(scope).and_then(|aliases| aliases.get(&first)) {
                 let alias = alias.as_ref()?;
-                if !alias.parameters.is_empty()
-                    || !match &path.path.segments[0].arguments {
-                        PathArguments::None => true,
-                        PathArguments::AngleBracketed(arguments) => arguments
-                            .args
-                            .iter()
-                            .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
-                        PathArguments::Parenthesized(_) =>
-                        // #[gamma::skip(literal.bool_flip, reason = "Parenthesized arguments cannot be parsed as a Type::Path here; callable trait syntax is a TraitObject instead.", tag = "equivalent")]
-                        {
-                            false
-                        }
-                    }
-                {
+                if !alias.parameters.is_empty() || !lifetime_only_arguments(&path.path.segments[0].arguments) {
                     return None;
                 }
                 return self.resource_binding_with(&alias.target, scope, on_scope);
@@ -1616,22 +1656,23 @@ impl<'a> Collector<'a> {
                 |next| (span.start, next.start),
             );
 
-            if let (Some(before), Some(after)) = (
-                text.get(..from.saturating_sub(items.start)),
-                text.get(to.saturating_sub(items.start)..),
-            ) {
-                let replacement = format_compact!("{head}{before}{after}{tail}");
-                let ordinal = saturating_ordinal(index);
+            with_source_slices(
+                &text,
+                [0..from.saturating_sub(items.start), to.saturating_sub(items.start)..text.len()],
+                |before, after| {
+                    let replacement = format_compact!("{head}{before}{after}{tail}");
+                    let ordinal = saturating_ordinal(index);
 
-                self.emit_at(
-                    "collection.omit_element",
-                    whole.clone(),
-                    replacement,
-                    ordinal,
-                    Shape::Expr,
-                    Confidence::Proven,
-                );
-            }
+                    self.emit_at(
+                        "collection.omit_element",
+                        whole.clone(),
+                        replacement,
+                        ordinal,
+                        Shape::Expr,
+                        Confidence::Proven,
+                    );
+                },
+            );
         }
     }
 
@@ -1659,12 +1700,16 @@ impl<'a> Collector<'a> {
         let spans: Vec<_> = elements.iter().map(|element| element.extent().byte_range()).collect();
         let first = spans.first().expect("the length check guarantees a first element");
         let last = spans.last().expect("the length check guarantees a last element");
-        let (Some(head), Some(tail)) = (
-            self.file.text.get(whole.start..first.start),
-            self.file.text.get(last.end..whole.end),
-        ) else {
-            return;
-        };
+        let head = self
+            .file
+            .text
+            .get(whole.start..first.start)
+            .expect("parsed elements are inside the enclosing source range");
+        let tail = self
+            .file
+            .text
+            .get(last.end..whole.end)
+            .expect("parsed elements are inside the enclosing source range");
         let values = spans
             .iter()
             .rev()
@@ -1858,32 +1903,39 @@ impl<'a> Collector<'a> {
             return;
         }
 
-        if let Some(rewritten) = self.rewrite_part(node.extent(), node.method.span(), replacement) {
+        self.with_rewritten_part(node.extent(), node.method.span(), replacement, |this, rewritten| {
             let shape = if
             // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Every rename_method_as caller passes Expr or IterExpr. For Expr both branches yield Expr; for IterExpr this left conjunct is true. No caller passes another shape.")]
             shape == Shape::IterExpr
-                && self
-                    .inferred_method_type(node, &self.scope_path)
-                    .is_some_and(|ty| self.types().supports_result_api(&ty) || self.types().supports_option_api(&ty))
+                && this
+                    .inferred_method_type(node, &this.scope_path)
+                    .is_some_and(|ty| this.types().supports_result_api(&ty) || this.types().supports_option_api(&ty))
             {
                 Shape::Expr
             } else {
                 shape
             };
-            let confidence = if matches!(mutator, "iter.take_to_skip" | "iter.skip_to_take") && !self.is_iterator_receiver(&node.receiver) {
+            let confidence = if matches!(mutator, "iter.take_to_skip" | "iter.skip_to_take") && !this.is_iterator_receiver(&node.receiver) {
                 Confidence::Optimistic
             } else {
                 Confidence::Proven
             };
-            self.emit_at_conditionally(
+            this.emit_at_conditionally(
                 mutator,
                 node.extent().byte_range(),
                 rewritten,
                 0,
                 shape,
                 confidence,
-                !self.method_substitution_unsupported_for_receiver(node, replacement, receiver),
+                !this.method_substitution_unsupported_for_receiver(node, replacement, receiver),
             );
+        });
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn with_rewritten_part(&mut self, whole: Span, part: Span, replacement: &str, apply: impl FnOnce(&mut Self, CompactString)) {
+        if let Some(rewritten) = self.rewrite_part(whole, part, replacement) {
+            apply(self, rewritten);
         }
     }
 
@@ -2281,9 +2333,12 @@ impl<'a> Collector<'a> {
             return;
         }
         let body_range = body.extent().byte_range();
-        let Some(body_text) = self.file.text.get(body_range).map(str::to_owned) else {
-            return;
-        };
+        let body_text = self
+            .file
+            .text
+            .get(body_range)
+            .expect("the parsed function body is inside its source text")
+            .to_owned();
         let open = body_text.find('{').expect("a parsed block span includes its opening brace");
 
         for (index, input) in sig.inputs.iter().enumerate() {
@@ -3496,13 +3551,18 @@ impl<'a> Collector<'a> {
         type_has_first(types.resolve_alias(ty))
     }
 
-    fn visit_let_else_diverge(&mut self, diverge: &Expr) {
-        let statements_outer = self.undeletable_statements.len();
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn protect_let_else_tail(&mut self, diverge: &Expr) {
         if let Expr::Block(block) = diverge
             && let Some(statement) = active_statements(&block.block, self.cfg).next_back()
         {
             self.undeletable_statements.push(statement.extent().byte_range());
         }
+    }
+
+    fn visit_let_else_diverge(&mut self, diverge: &Expr) {
+        let statements_outer = self.undeletable_statements.len();
+        self.protect_let_else_tail(diverge);
         let loops_outer = self.value_required_loops.len();
         value_position_loop_spans(self.cfg, diverge, &mut self.value_required_loops);
         self.visit_expr(diverge);
@@ -3550,7 +3610,7 @@ impl<'a> Collector<'a> {
             return;
         }
 
-        // Parenthesised because the expression may bind more loosely than the addition, and
+        // Parenthesized because the expression may bind more loosely than the addition, and
         // because the result is spliced into whatever position the original held.
         let unit = if floating { "1.0" } else { "1" };
         let inferred_reduction = needs_expected_numeric_type(self.cfg, expression);
@@ -3930,34 +3990,14 @@ impl<'a> Collector<'a> {
         let outer_resource_iterators = take(&mut self.resource_iterators);
 
         for input in &sig.inputs {
-            if let FnArg::Receiver(receiver) = input {
-                if let Some(ty) = self.impl_self_type.clone() {
-                    let ty = match &receiver.kind {
-                        syn::ReceiverKind::Reference(_, _, mutability) => {
-                            if mutability.is_some() {
-                                syn::parse_quote!(&mut #ty)
-                            } else {
-                                syn::parse_quote!(&#ty)
-                            }
-                        }
-                        syn::ReceiverKind::Value => ty,
-                        syn::ReceiverKind::Typed(_, annotated) => {
-                            types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)]))
-                        }
-                        _ =>
-                        // #[gamma::skip(loop.continue_to_break, reason = "The exact site is the wildcard arm INSIDE the ReceiverKind match, not the later outer receiver continue. The pinned syn 3.0.9 ReceiverKind has exactly Value, Reference, Typed; all are matched above. Its non_exhaustive wildcard is unreachable with this dependency. The old &self method fixture selects Reference and never exercises this site.", tag = "equivalent")]
-                        {
-                            continue;
-                        }
-                    };
-                    self.bind_type_with_trust("self".into(), ty, true);
+            let typed = match input {
+                FnArg::Receiver(receiver) => {
+                    if let Some(ty) = self.impl_self_type.clone().and_then(|ty| impl_receiver_type(receiver, ty)) {
+                        self.bind_type_with_trust("self".into(), ty, true);
+                    }
+                    continue;
                 }
-                // #[gamma::skip(loop.delete_continue, reason = "The receiver arm has already recorded self before its final continue. Removing that continue merely reaches the FnArg::Typed let-else, which continues for the same receiver. With the original receiver continue intact, that let-else cannot fail for any remaining source-parsed argument, so changing its continue to break is inert.", tag = "equivalent")]
-                continue;
-            }
-            let FnArg::Typed(typed) = input else {
-                // #[gamma::skip(loop.continue_to_break, reason = "The receiver arm has already recorded self before its final continue. Removing that continue merely reaches the FnArg::Typed let-else, which continues for the same receiver. With the original receiver continue intact, that let-else cannot fail for any remaining source-parsed argument, so changing its continue to break is inert.", tag = "equivalent")]
-                continue;
+                FnArg::Typed(typed) => typed,
             };
 
             if let Pat::Ident(ident) = &*typed.pat {
@@ -4664,9 +4704,7 @@ fn ident_is_atomic_unsigned(ident: &syn::Ident) -> bool {
 }
 
 fn standard_type_path(path: &syn::Path, imports: &HashMap<String, Option<Vec<String>>>, name: &str, prefix: &[&str]) -> bool {
-    let Some(actual_name) = path.segments.last() else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "A Path parsed from source always contains a segment, so this branch is unreachable.", tag = "equivalent")]
-    };
+    let actual_name = path.segments.last().expect("paths parsed from source contain at least one segment");
     let qualifier_len = path.segments.len() - 1;
 
     (actual_name.ident == name
@@ -4691,9 +4729,10 @@ fn standard_unsigned_argument(callee: &Expr, index: usize, imports: &HashMap<Str
         return false;
     };
     let mut reversed = path.path.segments.iter().rev();
-    let Some(method) = reversed.next().map(|segment| &segment.ident) else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "A Path parsed from source always contains a segment, so this branch is unreachable.", tag = "equivalent")]
-    };
+    let method = &reversed
+        .next()
+        .expect("paths parsed from source contain at least one segment")
+        .ident;
     let Some(ty) = reversed.next().map(|segment| &segment.ident) else {
         return false;
     };

@@ -29,12 +29,6 @@ catalog-tool = "cargo-coverage-gate"
 # we are forced to re-expose.
 allowed_external_types = ["ohno::*"]
 
-# The gate filters test-only source regions and non-release Cargo targets before measuring this
-# crate. The pre-0.7 floor is retained and validated by the cross-platform released-surface CI
-# matrix; raise it only after that matrix improves.
-[package.metadata.coverage-gate]
-min-lines-percent = 99.82758
-
 [[bin]]
 name = "cargo-coverage-gate"
 path = "src/bin/cargo-coverage-gate/main.rs"

@@ -332,7 +332,15 @@ fetched from the network; to check external links, use a dedicated tool such as
 Anchors are matched the way GitHub generates them: from a heading's text, with duplicate headings
 suffixed `-1`, `-2`, and so on, plus any explicit `<a id="…">` or `<a name="…">` in the document. An
 anchor in a link to a file that is not Markdown is not checked. As on GitHub, a `?query` is ignored,
-parentheses inside a target nest (`docs/a(1).md`), and percent-encoding is decoded before comparing.
+parentheses inside a target nest (`docs/a(1).md`), and backslash escapes (`docs/a\(1.md`) and
+percent-encoding are decoded before comparing.
+A link reference definition is checked only when its label is used somewhere in the document's
+prose (outside code, link destinations and titles, and not as an inline link's own text). In a full
+reference only the second label counts: `[Street names][STRASSE]` uses `STRASSE`, not
+`Street names`. Labels match as Markdown matches them, ignoring case by Unicode case folding, so
+that reference selects `[Straße]: streets.md`, and treating each run of whitespace as one space. An
+unused definition renders nothing, and generators such as cargo-doc2readme store data in one. As
+in Markdown, only the first definition of a label counts.
 
 A broken link is reported at the link target, so `spellotron fix` offers to rewrite the target, and
 a [`spellotron:ignore`](#ignore-directives) directive can excuse a link that must stay as it is.
@@ -802,7 +810,9 @@ Views accumulate across layers like `[[overrides]]`. Only values are selected; k
 checked. A selected value is checked only when its `kind` is in [`scope`](#scope), so a value tagged
 `string` is checked only when `string` is in scope, as a string literal in source would be.
 
-`markdown = true` reads a value as Markdown, skipping code spans, fenced blocks, and link targets.
+`markdown = true` reads a value as Markdown, skipping code spans, fenced blocks, HTML tags, link
+targets, and link reference definitions. As in Markdown files, an HTML tag or a definition is
+skipped only when it ends on the line it starts on, and a definition only where a new block starts.
 It applies only where the value is written literally in the file; an escaped or folded value — a
 JSON string containing `\n`, a YAML block scalar — is checked as plain text of its `kind` instead.
 

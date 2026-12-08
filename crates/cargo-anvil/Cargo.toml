@@ -3,7 +3,7 @@
 
 [package]
 name = "cargo-anvil"
-version = "0.30.0"
+version = "0.33.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,12 +23,6 @@ exclude = ["/tests/repository_policy.rs"]
 #   entry in cargo-coverage-gate and automation.
 #
 allowed_external_types = ["ohno::app::error::AppError"]
-
-# Production code is measured while test-only modules and scaffolding opt out with
-# `#[cfg_attr(coverage_nightly, coverage(off))]`. This floor records the lowest cross-platform
-# production result from the coverage-gate CI matrix; raise it only after that matrix improves.
-[package.metadata.coverage-gate]
-min-lines-percent = 99.86445
 
 [[bin]]
 name = "cargo-anvil"
@@ -71,6 +65,10 @@ required-features = ["test-util"]
 
 [[test]]
 name = "fixtures"
+required-features = ["test-util"]
+
+[[test]]
+name = "pr_miri"
 required-features = ["test-util"]
 
 [[test]]

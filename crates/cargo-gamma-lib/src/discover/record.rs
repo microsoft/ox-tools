@@ -1517,9 +1517,7 @@ impl RunRecord {
             file.mutants.retain(|entry| entry.outcome == Outcome::CompileError);
         }
         merged.files.retain(|file| !file.mutants.is_empty());
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "RunRecord serializes only strings, integer/bool fields, sequences, and maps with string keys; its custom serializers also emit only those JSON-compatible values")]
-        let text = serde_json::to_string(&merged)
-            .map_err(|cause| crate::error::error!("could not serialize incomplete compiler learning").caused_by(cause))?;
+        let text = serde_json::to_string(&merged).expect("RunRecord serializers emit only JSON-compatible values");
 
         crate::elements::write(&base.join(INCOMPLETE_FILE), &text)
             .map_err(|cause| crate::error::error!("could not save incomplete compiler learning").caused_by(cause))?;
@@ -1983,9 +1981,7 @@ impl RunRecord {
             .map_err(|failure| crate::error::error!("refusing to overwrite campaign state `{}`", base.join(FILE)).caused_by(failure))?
             .unwrap_or_default();
         let merged = self.absorbing(&earlier, retain_unselected);
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "RunRecord serializes only strings, integer/bool fields, sequences, and maps with string keys; its custom serializers also emit only those JSON-compatible values")]
-        let text = serde_json::to_string(&merged)
-            .map_err(|cause| crate::error::error!("could not serialize completed campaign state").caused_by(cause))?;
+        let text = serde_json::to_string(&merged).expect("RunRecord serializers emit only JSON-compatible values");
 
         match remove(&base.join(INCOMPLETE_FILE)) {
             Ok(()) => {}
@@ -2246,9 +2242,20 @@ pub fn toolchain() -> Option<String> {
 /// The file spelling of the same settings is not here, because it is not in the environment: the
 /// configuration's own `build.rustflags` and target tables reach the key through [`Term::Config`].
 #[must_use]
+#[cfg_attr(coverage_nightly, coverage(off))]
 // #[gamma::skip(all, reason = "Rust flag environment variables are process-global and target-dependent; context hashing is tested with an injected environment")]
 pub fn rustflags() -> Option<String> {
-    let mut targeted: Vec<(String, String)> = env::vars_os()
+    rustflags_in(
+        env::var("CARGO_ENCODED_RUSTFLAGS").ok(),
+        env::var("RUSTFLAGS").ok(),
+        env::var("CARGO_BUILD_RUSTFLAGS").ok(),
+        &targeted_rustflags(env::vars_os()),
+    )
+}
+
+fn targeted_rustflags(variables: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(String, String)> {
+    let mut targeted = variables
+        .into_iter()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
 
@@ -2256,16 +2263,9 @@ pub fn rustflags() -> Option<String> {
                 .then(|| Some((name, value.into_string().ok()?)))
                 .flatten()
         })
-        .collect();
-
+        .collect::<Vec<_>>();
     targeted.sort();
-
-    rustflags_in(
-        env::var("CARGO_ENCODED_RUSTFLAGS").ok(),
-        env::var("RUSTFLAGS").ok(),
-        env::var("CARGO_BUILD_RUSTFLAGS").ok(),
-        &targeted,
-    )
+    targeted
 }
 
 /// Picks the flags out of the three global variables, in the order cargo consults them, and appends
@@ -2685,6 +2685,36 @@ mod tests {
         assert_eq!(
             rustflags_in(Some(String::new()), Some("ignored".to_owned()), None, &[]),
             Some(String::new())
+        );
+    }
+
+    #[test]
+    fn target_rustflags_ignore_non_unicode_values_and_unrelated_names_before_sorting() {
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt as _;
+
+        #[cfg(windows)]
+        let invalid = OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = OsString::from_vec(vec![0xff]);
+        let flags = targeted_rustflags([
+            (invalid.clone(), "ignored".into()),
+            ("CARGO_TARGET_C_RUSTFLAGS".into(), invalid),
+            ("CARGO_TARGET_B_RUSTFLAGS".into(), "--cfg b".into()),
+            ("RUSTFLAGS".into(), "not target specific".into()),
+            ("CARGO_TARGET_A".into(), "not flags".into()),
+            ("A_RUSTFLAGS".into(), "not a target".into()),
+            ("CARGO_TARGET_A_RUSTFLAGS".into(), "--cfg a".into()),
+        ]);
+        assert_eq!(
+            flags,
+            [
+                ("CARGO_TARGET_A_RUSTFLAGS".to_owned(), "--cfg a".to_owned()),
+                ("CARGO_TARGET_B_RUSTFLAGS".to_owned(), "--cfg b".to_owned()),
+            ]
         );
     }
 

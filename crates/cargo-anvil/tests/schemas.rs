@@ -147,9 +147,12 @@ fn just_lists_emitted_recipes() {
         ),
         ("anvil-pr", "# Run every pull-request check group."),
         ("anvil-pr-fast", "# Run pull-request static analysis and repository policy checks."),
+        (
+            "anvil-pr-miri",
+            "# Run pull-request Miri checks when changed Rust files contain `unsafe`.",
+        ),
         ("anvil-pr-msrv", "# Run pull-request compatibility tests under the declared MSRV."),
         ("anvil-pr-mutants", "# Run pull-request mutation testing for changed code."),
-        ("anvil-pr-runtime-analysis", "# Run pull-request Miri, Careful, and Loom checks."),
         ("anvil-pr-slow", "# Run all slow pull-request groups sequentially."),
         ("anvil-pr-test", "# Run pull-request tests, coverage, doctests, and examples."),
         ("anvil-scheduled", "# Run every scheduled check group across the full workspace."),
@@ -163,7 +166,7 @@ fn just_lists_emitted_recipes() {
         ),
         (
             "anvil-scheduled-runtime-analysis",
-            "# Run full-workspace Miri profiles on the schedule.",
+            "# Run full-workspace Miri, Careful, and Loom checks on the schedule.",
         ),
         (
             "anvil-scheduled-test",

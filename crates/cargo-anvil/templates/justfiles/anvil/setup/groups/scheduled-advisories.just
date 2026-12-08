@@ -8,7 +8,6 @@
 [private]
 anvil-scheduled-advisories-setup installer="install": \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-aprz-setup installer) \
     (anvil-clippy-setup installer)
 
@@ -16,6 +15,5 @@ anvil-scheduled-advisories-setup installer="install": \
 [private]
 anvil-scheduled-advisories-validate-prereqs: \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-aprz-validate-prereqs \
     anvil-clippy-validate-prereqs
