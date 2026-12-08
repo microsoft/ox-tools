@@ -199,8 +199,12 @@ The shared base resolver uses `BASE_REF`, then `SYSTEM_PULLREQUEST_TARGETBRANCH`
 (ADO), then `GITHUB_BASE_REF`, then `origin/main`.
 CI target branch names resolve to remote-tracking refs under `origin`.
 The ref and enough history to resolve its merge base must exist locally;
-recipes do not fetch. Git and cargo-delta failures stop the check. A merge base
-without a root workspace manifest selects all current packages.
+recipes do not fetch. Cargo-delta 0.5.1 or newer selects every current workspace
+package in all three impact tiers when baseline Cargo metadata fails, logs a
+warning, and retries the failed baseline snapshot on subsequent invocations
+rather than caching it. A merge base without a root workspace manifest also
+selects all current packages. Current-workspace metadata failures, Git errors,
+and baseline worktree cleanup failures still stop the check.
 
 The current checkout's selected Rust toolchain is also used for metadata in
 delta's temporary baseline worktree, so an older baseline toolchain file does
