@@ -2799,9 +2799,11 @@ fn copy_git_file(source_file: &Utf8Path, destination: &Utf8Path, source: &Utf8Pa
         missing_ok,
         |path| fs::symlink_metadata(path),
         |source_file, destination| {
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            fs::create_dir_all(
+                destination
+                    .parent()
+                    .expect("private Git input destinations append a file name to their repository directory"),
+            )?;
             fs::copy(source_file, destination).map(|_copied| ())
         },
     )
@@ -5270,6 +5272,7 @@ pub(super) mod tests {
 
         ensure_vcs_visibility(&source, &scratch).expect("Git is isolated by its private mirror");
         fs::create_dir(source.join(".hg")).unwrap();
+        ensure_vcs_visibility(&source, &source.join("cache")).expect("an ancestor retains the same non-Git metadata");
         let failure = ensure_vcs_visibility(&source, &scratch).expect_err("hidden non-Git metadata remains unsupported");
         assert!(failure.message().contains("non-Git VCS metadata"), "{failure}");
 
@@ -5970,6 +5973,24 @@ pub(super) mod tests {
                 .expect_err("an unrepresentable attributes path cannot be silently ignored");
             assert!(failure.message().contains(key), "{failure}");
         }
+    }
+
+    #[test]
+    fn git_metadata_native_pointer_publication_preserves_the_write_error() {
+        let directory = private_system_tempdir("git-pointer-error-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let marker = root.join("missing-parent/.git");
+        let mut operations = NativeGitMetadataOperations;
+        let failure = operations.write_pointer(&marker, &root.join("private")).unwrap_err();
+        assert_eq!(failure.message(), format!("could not publish private Git metadata at `{marker}`"));
+        let cause = failure.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::NotFound);
+        assert!(!marker.exists(), "failed publication must not expose a usable pointer");
+        operations.write_pointer(&root.join(".git"), &root.join("private")).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(".git")).unwrap(),
+            format!("gitdir: {}\n", root.join("private"))
+        );
     }
 
     #[test]

@@ -62,11 +62,14 @@ fn effective_cargo_home<'a>(
     cargo_home_for(
         overrides,
         |name| env::var_os(name),
-        || {
-            cargo_gamma_unsafe::home::native_home_dir()
-                .map_err(|cause| crate::error::error!("could not resolve Cargo's user home").caused_by(cause))
-        },
+        || native_cargo_home_with(cargo_gamma_unsafe::home::native_home_dir),
     )
+}
+
+fn native_cargo_home_with(
+    lookup: impl FnOnce() -> Result<std::path::PathBuf, cargo_gamma_unsafe::PlatformError>,
+) -> crate::Result<std::path::PathBuf> {
+    lookup().map_err(|cause| crate::error::error!("could not resolve Cargo's user home").caused_by(cause))
 }
 
 fn cargo_home_for<'a>(
@@ -1467,6 +1470,29 @@ mod tests {
             .unwrap(),
             root.join("explicit")
         );
+    }
+
+    #[test]
+    fn git_metadata_native_home_failure_preserves_platform_and_io_causes() {
+        let failure = native_cargo_home_with(|| {
+            Err(cargo_gamma_unsafe::PlatformError::because_static(
+                cargo_gamma_unsafe::Situation::Refused,
+                "native profile lookup failed",
+                io::Error::new(io::ErrorKind::PermissionDenied, "fixture profile denied"),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(failure.message(), "could not resolve Cargo's user home");
+        let platform = failure
+            .source()
+            .unwrap()
+            .downcast_ref::<cargo_gamma_unsafe::PlatformError>()
+            .unwrap();
+        assert_eq!(platform.situation(), cargo_gamma_unsafe::Situation::Refused);
+        assert_eq!(platform.to_string(), "native profile lookup failed");
+        let cause = platform.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(cause.to_string(), "fixture profile denied");
     }
 
     #[test]
