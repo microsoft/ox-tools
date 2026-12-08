@@ -97,7 +97,7 @@ fn baseline_metadata(
     match exists {
         Ok(()) => read().map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(app_err!("Inspecting baseline manifest {}: {error}", manifest.display())),
+        Err(error) => Err(error).into_app_err_with(|| format!("Inspecting baseline manifest {}", manifest.display())),
     }
 }
 
@@ -213,11 +213,12 @@ mod tests {
         })
         .err()
         .unwrap();
-        assert!(error.to_string().contains("Inspecting baseline manifest workspace/Cargo.toml"));
+        assert_error_operation(&error, "Inspecting baseline manifest workspace/Cargo.toml");
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
         let error = baseline_metadata(manifest, Ok(()), || Err(app_err!("invalid manifest")))
             .err()
             .unwrap();
-        assert!(error.to_string().contains("invalid manifest"));
+        assert_eq!(error.message(), "invalid manifest");
     }
 
     #[test]
