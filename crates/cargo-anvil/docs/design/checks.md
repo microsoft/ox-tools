@@ -203,7 +203,9 @@ Cargo-deny runs all checks in this scheduled group, including advisories. In
 `pr-fast`, it checks only bans, licenses, and sources. Direct `just anvil-deny`
 runs all checks; `just anvil-deny --advisories false` selects the PR subset.
 `cargo-audit` is available only through explicit `just anvil-audit` invocation,
-not through the default groups or their prerequisite setup. Cargo-deny's
+not through the default groups or their prerequisite setup. Whole-catalog
+`just anvil-setup` and `just anvil-validate-prereqs` still install and validate
+its prerequisites; scoped `just anvil-audit-setup` is also callable. Cargo-deny's
 scheduled advisory check provides the default RustSec vulnerability coverage
 without duplicating scans or making newly published advisories block PRs.
 
