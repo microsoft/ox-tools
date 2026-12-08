@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-08
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.32.1 and regenerate check routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default groups
+
 ## [0.32.1] - 2026-12-07
 
 - ✨ Features
