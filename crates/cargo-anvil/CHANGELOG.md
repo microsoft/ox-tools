@@ -7,11 +7,25 @@
 - ✨ Features
 
   - cargo-anvil: add exhaustive scheduled Miri cfg
-  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
 
 - ✔️ Tasks
 
   - cargo-anvil: prepare 0.29.14 release
+
+- 🧩 Miscellaneous
+
+  - Merge origin/main into scheduled exhaustive Miri
+
+## [0.32.1] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: manage Codecov configuration and manual notifications ([#423](https://github.com/microsoft/ox-tools/pull/423))
+  - cargo-anvil: run PR Miri when unsafe Rust code is touched ([#443](https://github.com/microsoft/ox-tools/pull/443))
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: recover impact analysis with invalid baselines
 
 ## [0.32.0] - 2026-12-07
 
