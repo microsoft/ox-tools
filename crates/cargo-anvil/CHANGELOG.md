@@ -2,6 +2,154 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-08
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.32.1 and regenerate check routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default groups
+
+## [0.32.1] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: manage Codecov configuration and manual notifications ([#423](https://github.com/microsoft/ox-tools/pull/423))
+  - cargo-anvil: run PR Miri when unsafe Rust code is touched ([#443](https://github.com/microsoft/ox-tools/pull/443))
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: recover impact analysis with invalid baselines
+
+## [0.32.0] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: use Codecov manual notification trigger
+  - cargo-anvil: coordinate Codecov notifications
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: check catalog Codecov ownership before workflow guard
+  - cargo-anvil: require built-in PR and scheduled workflows for manual Codecov trigger
+  - cargo-anvil: simplify Codecov suffix preservation
+  - cargo-anvil: replace Codecov flow mappings safely
+  - cargo-anvil: resolve Codecov parent casing
+  - cargo-anvil: harden Codecov policy migration
+  - cargo-anvil: cover Codecov refusal paths
+  - cargo-anvil: reject incomplete Codecov predicates
+  - cargo-anvil: preserve Codecov migration invariants
+  - cargo-anvil: use spellcheck-safe Codecov docs
+  - cargo-anvil: finish Codecov review fixes
+  - cargo-anvil: harden Codecov policy migration
+
+- ✔️ Tasks
+
+  - cargo-anvil: merge main and regenerate 0.31.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: record refusal coverage fix
+  - cargo-anvil: record predicate fixes
+  - cargo-anvil: update 0.30.0 release notes
+  - cargo-anvil: release v0.30.0
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: manage codecov.yml as a standard owned file
+  - cargo-anvil: inline Codecov suffix boundary
+
+## [0.31.0] - 2026-12-04
+
+- ✨ Features
+
+  - cargo-anvil: add conditional pr-miri check for unsafe Rust changes
+
+## [0.30.0] - 2026-12-04
+
+- ⚠️ Breaking
+
+  - cargo-anvil: move runtime analysis checks to scheduled builds
+
+- ✨ Features
+
+  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.30.0 changelog after merging main
+  - cargo-anvil: release 0.30.0 and regenerate Anvil artifacts
+
+- 🧩 Miscellaneous
+
+  - Merge branch 'main' into u/sasaares/laughing-enigma
+  - Merge branch 'main' into u/sasaares/laughing-enigma
+
+## [0.29.12] - 2026-12-03
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+  - cargo-anvil: repair container bootstrap and preserve unscoped impact
+
+- 📚 Documentation
+
+  - cargo-anvil: remove obsolete unstable Just requirement
+
+- ✔️ Tasks
+
+  - cargo-anvil: regenerate bootstrap fixes for 0.29.7
+
+- 🧩 Miscellaneous
+
+  - Merge main's container setup repair and regenerate cargo-anvil 0.29.8
+
+## [0.29.11] - 2026-12-02
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: format per package without impact analysis ([#426](https://github.com/microsoft/ox-tools/pull/426))
+
+- ⚡ Performance
+
+  - accelerate runtime analysis and enforce Loom coverage ([#412](https://github.com/microsoft/ox-tools/pull/412))
+
+- 📚 Documentation
+
+  - cargo-anvil: name cargo-audit execution groups
+
+- ✔️ Tasks
+
+  - cargo-anvil: regenerate split deny check artifacts
+  - cargo-anvil: release 0.28.0 and regenerate scheduled deny routing
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: retain advisory-independent deny checks in PRs
+  - cargo-anvil: move cargo-deny to scheduled checks
+
+- 🧩 Miscellaneous
+
+  - Merge main and preserve deny split with Loom runtime improvements
+  - Merge main and preserve deny split with per-package formatting
+  - Merge main and preserve deny split with source-qualified selectors
+  - Merge main and regenerate cargo-anvil 0.29.7 metadata
+  - Merge main and preserve deny split with coverage-gate 0.7.6
+  - Merge main and preserve deny split with workspace-wide checks
+  - Merge main and preserve deny split with test-feature checks
+  - Merge main and preserve deny split with gamma 0.8.0
+  - Merge main and preserve deny split with portable recipes
+  - Merge main and preserve deny split with unused-deps checks
+  - Merge main and preserve deny split with disk diagnostics
+  - Merge main and preserve cargo-deny advisory split
+  - Merge main and reconcile cargo-anvil 0.29.0 catalog
+
 ## [0.29.7] - 2026-12-02
 
 - 🐛 Bug Fixes

@@ -18,8 +18,7 @@ anvil-pr-fast: anvil-pr-fast-validate-prereqs \
     anvil-readme-check \
     anvil-spellcheck \
     anvil-pr-title \
-    anvil-deny \
-    anvil-audit \
+    (anvil-deny "false") \
     anvil-unused-deps \
     anvil-udeps \
     anvil-external-types

@@ -55,7 +55,7 @@ just anvil-full
 ```
 
 Individual checks compose into groups, then tiers. `anvil-pr-slow` runs the
-test, MSRV, runtime-analysis, fuzzing, and mutation groups sequentially.
+test, MSRV, fuzzing, mutation, and conditional Miri groups sequentially.
 CI can run those groups in parallel. Scheduled groups and the scheduled/full
 tiers always cover the full workspace; expensive PR checks use impact scoping.
 Lightweight formatting, manifest sorting, and license-header checks always run
@@ -199,8 +199,12 @@ The shared base resolver uses `BASE_REF`, then `SYSTEM_PULLREQUEST_TARGETBRANCH`
 (ADO), then `GITHUB_BASE_REF`, then `origin/main`.
 CI target branch names resolve to remote-tracking refs under `origin`.
 The ref and enough history to resolve its merge base must exist locally;
-recipes do not fetch. Git and cargo-delta failures stop the check. A merge base
-without a root workspace manifest selects all current packages.
+recipes do not fetch. Cargo-delta 0.5.1 or newer selects every current workspace
+package in all three impact tiers when baseline Cargo metadata fails, logs a
+warning, and retries the failed baseline snapshot on subsequent invocations
+rather than caching it. A merge base without a root workspace manifest also
+selects all current packages. Current-workspace metadata failures, Git errors,
+and baseline worktree cleanup failures still stop the check.
 
 The current checkout's selected Rust toolchain is also used for metadata in
 delta's temporary baseline worktree, so an older baseline toolchain file does
@@ -223,14 +227,16 @@ invocations and the CI artifact path:
 | `modified.packages` | Modified workspace package specifications. |
 | `affected.packages` | Modified packages plus their workspace dependents. |
 | `required.packages` | Affected packages plus their workspace dependencies. |
+| `unsafe-rs-touched` | `true` or `false`: best-effort heuristic indicating whether changed `.rs` files appear to contain `unsafe` (`git diff --find-renames=100% -U99999` against the merge base, stripping diff headers and `//...` line comments; pure `.rs`-to-`.rs` file renames without content edits intentionally do not trigger the flag because renaming a file is not a logic change; scheduled runtime analysis remains the full backstop). |
 
-Each file is directly consumable by cargo-each. An empty file is an explicit
-successful no-op for scoped checks. Dependent recipes start only after all
-three outputs succeed. The local invocation path is known while Just evaluates
-recipe arguments; no selector files, publication copies, or runtime wrappers
-are needed. The invocation id defaults to the Just process id and is inherited
-by nested invocations. Local package files remain until `target/` is cleaned;
-they are not an impact-result cache and are recomputed on each invocation.
+Each package file is directly consumable by cargo-each. An empty file is an
+explicit successful no-op for scoped checks. Dependent recipes start only after
+all impact outputs succeed. The local invocation path is known while Just
+evaluates recipe arguments; no selector files, publication copies, or runtime
+wrappers are needed. The invocation id defaults to the Just process id and is
+inherited by nested invocations. Local impact files remain until `target/` is
+cleaned; they are not an impact-result cache and are recomputed on each
+invocation.
 
 Cargo-each 0.9.0 or newer resolves these portable name/version inputs against
 workspace members. Cargo-facing commands use `{cargo-specs}` in once mode and
@@ -250,9 +256,9 @@ Delete that snapshot directory to force snapshot regeneration.
 
 In consume mode, `ANVIL_IMPACT_INPUT_DIR` selects another read-only cache
 directory, using an absolute path or a path relative to the recipe's working
-directory. All three package files are required. The override is ignored
-outside consume mode. Container execution rejects a consume-mode directory
-override because it names a host path.
+directory. All three package files and `unsafe-rs-touched` are required. The
+override is ignored outside consume mode. Container execution rejects a
+consume-mode directory override because it names a host path.
 
 ## 5. Miri execution customization
 
@@ -333,7 +339,8 @@ runs an excluded example.
 
 For `anvil-miri`, `--package` overrides impact scope, `--test` filters libtest
 names, and `--example` selects one example instead of the test suite.
-`--example` requires `--package`.
+`--example` requires `--package`. Direct `anvil-miri` invocations always run
+Miri; only the `anvil-pr-miri` group gates execution on `unsafe-rs-touched`.
 
 ## 7. No-tooling fallback
 

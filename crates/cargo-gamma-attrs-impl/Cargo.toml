@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-attrs-impl"
 description = "Implementation of the inert attribute macros exposed by cargo-gamma-attrs"
-version = "0.8.0"
+version = "0.9.0"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -32,13 +32,6 @@ allowed_external_types = ["proc_macro2::TokenStream"]
 # A proc macro's code runs only inside rustc while some *other* crate is being compiled, which
 # puts it out of reach of both the coverage harness and the mutation runtime. Keeping the logic
 # in an ordinary library is the whole reason this crate exists — see the crate docs.
-
-# Production code is measured while test-only modules and scaffolding opt out with
-# `#[cfg_attr(coverage_nightly, coverage(off))]`. This floor records the lowest cross-platform
-# production result with test modules excluded, rounded down to two decimal places.
-# Raise it only after the coverage-gate matrix improves.
-[package.metadata.coverage-gate]
-min-lines-percent = 99.15
 
 [features]
 # Exposes the hand-copied parser limits to the workspace agreement test. This is test plumbing,

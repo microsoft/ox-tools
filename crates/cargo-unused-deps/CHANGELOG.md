@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-07
+
+- 🧩 Miscellaneous
+
+  - Fix Windows Cargo path spelling in cargo-unused-deps
+
+## [0.3.1] - 2026-12-01
+
+- 🐛 Bug Fixes
+
+  - cargo-unused-deps: preserve workspace-member catalog paths
+  - cargo-anvil: remove non-container PowerShell dependency ([#409](https://github.com/microsoft/ox-tools/pull/409))
+
 ## [0.3.0] - 2026-11-26
 
 - ✨ Features

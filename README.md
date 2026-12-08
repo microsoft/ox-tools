@@ -35,6 +35,7 @@ These are the crates built out of this repo:
 - [`cargo-gamma`](./crates/cargo-gamma/README.md) - Fast mutation testing for Rust
 - [`cargo-heather`](./crates/cargo-heather/README.md) - A cargo subcommand to validate license headers in Rust, TOML, PowerShell, Just, and env source files
 - [`cargo-spellcheck-helper`](./crates/cargo-spellcheck-helper/README.md) - Portable dictionary preparation and source prerequisite checks for cargo-spellcheck
+- [`cargo-spellotron`](./crates/cargo-spellotron/README.md) - A fast spell checker for source code, with automatic fixes and a language server
 - [`cargo-unique-target-names`](./crates/cargo-unique-target-names/README.md) - A cargo subcommand that detects workspace targets which uplift to the same build artifact
 - [`cargo-unused-deps`](./crates/cargo-unused-deps/README.md) - A Cargo subcommand that finds unused and misplaced dependencies
 - [`hunspell-dictgen`](./crates/hunspell-dictgen/README.md) - Generate deterministic Hunspell dictionaries from human-maintained word lists
@@ -273,7 +274,7 @@ just anvil-pr-fast
 
 The fast tier includes formatting, generated README, spelling, metadata,
 dependency-policy, and static-analysis checks. It deliberately omits tests and
-coverage, runtime analysis, and mutation testing. Generic developer operations
+coverage, MSRV testing, fuzzing, and mutation testing. Generic developer operations
 are also provided by Anvil:
 
 ```shell
@@ -354,7 +355,9 @@ These focused operations are not substitutes for either verification tier.
   dependencies.
 
 - **Dependency Validation**. We use [`cargo-deny`](https://crates.io/crates/cargo-deny) to ensure our dependencies
-  have acceptable licenses and don't contain known vulnerabilities.
+  satisfy bans, license, and source policies in `pr-fast`. In `scheduled-advisories`, cargo-deny also
+  checks advisories for known vulnerabilities. [`cargo-audit`](https://crates.io/crates/cargo-audit)
+  remains available through explicit `just anvil-audit` invocation, not the default groups.
 
 - **PR Title**. Every PR submitted to this repo must follow
   the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)

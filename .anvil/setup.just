@@ -330,7 +330,7 @@ cargo_bolero_version := "0.13.5"
 cargo_careful_version := "0.4.10"
 cargo_check_external_types_version := "0.5.0"
 cargo_coverage_gate_version := "0.7.6"
-cargo_delta_version := "0.5.0"
+cargo_delta_version := "0.5.1"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
 cargo_each_version := "0.9.0"
@@ -390,11 +390,11 @@ anvil-full-validate-prereqs: \
 
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
-anvil-setup installer="install": (anvil-full-setup installer) (anvil-tool-cargo-delta-install installer)
+anvil-setup installer="install": (anvil-full-setup installer) (anvil-audit-setup installer) (anvil-tool-cargo-delta-install installer)
 
 # Validate every tool and component in the anvil catalog.
 [group("anvil-setup")]
-anvil-validate-prereqs: anvil-full-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
 
 # Install prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
@@ -614,8 +614,6 @@ anvil-loom-setup installer="install": (anvil-tool-cargo-each-install installer) 
 [private]
 anvil-loom-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
 
-# --- pr-runtime-analysis members ---
-
 # Install prerequisites and prepare the sysroot for the `anvil-miri` recipe.
 [private]
 anvil-miri-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
@@ -763,7 +761,6 @@ anvil-pr-fast-setup installer="install": \
     (anvil-spellcheck-setup installer) \
     (anvil-pr-title-setup installer) \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-unused-deps-setup installer) \
     (anvil-udeps-setup installer) \
     (anvil-external-types-setup installer)
@@ -784,7 +781,6 @@ anvil-pr-fast-validate-prereqs: \
     anvil-spellcheck-validate-prereqs \
     anvil-pr-title-validate-prereqs \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-unused-deps-validate-prereqs \
     anvil-udeps-validate-prereqs \
     anvil-external-types-validate-prereqs
@@ -806,18 +802,18 @@ anvil-pr-msrv-validate-prereqs: \
 anvil-pr-slow-setup installer="install": \
     (anvil-pr-test-setup installer) \
     (anvil-pr-msrv-setup installer) \
-    (anvil-pr-runtime-analysis-setup installer) \
     (anvil-pr-fuzzing-setup installer) \
-    (anvil-pr-mutants-setup installer)
+    (anvil-pr-mutants-setup installer) \
+    (anvil-pr-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-slow` recipe.
 [private]
 anvil-pr-slow-validate-prereqs: \
     anvil-pr-test-validate-prereqs \
     anvil-pr-msrv-validate-prereqs \
-    anvil-pr-runtime-analysis-validate-prereqs \
     anvil-pr-fuzzing-validate-prereqs \
-    anvil-pr-mutants-validate-prereqs
+    anvil-pr-mutants-validate-prereqs \
+    anvil-pr-miri-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-test` recipe.
 [private]
@@ -834,22 +830,6 @@ anvil-pr-test-validate-prereqs: \
     anvil-llvm-cov-validate-prereqs \
     anvil-doc-test-validate-prereqs \
     anvil-examples-validate-prereqs
-
-# Install prerequisites for the `anvil-pr-runtime-analysis` recipe.
-[private]
-anvil-pr-runtime-analysis-setup installer="install": \
-    (anvil-tool-cargo-delta-install installer) \
-    (anvil-miri-setup installer) \
-    (anvil-careful-setup installer) \
-    (anvil-loom-setup installer)
-
-# Validate prerequisites for the `anvil-pr-runtime-analysis` recipe.
-[private]
-anvil-pr-runtime-analysis-validate-prereqs: \
-    anvil-tool-cargo-delta-validate-prereqs \
-    anvil-miri-validate-prereqs \
-    anvil-careful-validate-prereqs \
-    anvil-loom-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
@@ -873,6 +853,18 @@ anvil-pr-mutants-validate-prereqs: \
     anvil-tool-cargo-delta-validate-prereqs \
     anvil-mutants-diff-validate-prereqs
 
+# Install prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-miri-setup installer)
+
+# Validate prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-validate-prereqs: \
+    anvil-tool-cargo-delta-validate-prereqs \
+    anvil-miri-validate-prereqs
+
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]
 anvil-scheduled-test-setup installer="install": \
@@ -895,7 +887,6 @@ anvil-scheduled-test-validate-prereqs: \
 [private]
 anvil-scheduled-advisories-setup installer="install": \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-aprz-setup installer) \
     (anvil-clippy-setup installer)
 
@@ -903,7 +894,6 @@ anvil-scheduled-advisories-setup installer="install": \
 [private]
 anvil-scheduled-advisories-validate-prereqs: \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-aprz-validate-prereqs \
     anvil-clippy-validate-prereqs
 
@@ -913,7 +903,9 @@ anvil-scheduled-runtime-analysis-setup installer="install": \
     (anvil-miri-setup installer) \
     (anvil-miri-tree-borrows-setup installer) \
     (anvil-miri-strict-provenance-setup installer) \
-    (anvil-miri-race-coverage-setup installer)
+    (anvil-miri-race-coverage-setup installer) \
+    (anvil-careful-setup installer) \
+    (anvil-loom-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
@@ -921,7 +913,9 @@ anvil-scheduled-runtime-analysis-validate-prereqs: \
     anvil-miri-validate-prereqs \
     anvil-miri-tree-borrows-validate-prereqs \
     anvil-miri-strict-provenance-validate-prereqs \
-    anvil-miri-race-coverage-validate-prereqs
+    anvil-miri-race-coverage-validate-prereqs \
+    anvil-careful-validate-prereqs \
+    anvil-loom-validate-prereqs
 
 # Install prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]

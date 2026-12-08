@@ -563,8 +563,8 @@ pub(super) fn literal_values(kind: Kind, ty: &Type) -> Vec<ReplacementValue> {
         ],
 
         Kind::String => vec![
-            proven("fn_value.empty_string", "String::new()"),
-            proven("fn_value.xyzzy_string", "\"xyzzy\".to_owned()"),
+            proven("fn_value.empty_string", format_compact!("{}::new()", type_text(ty))),
+            proven("fn_value.xyzzy_string", format_compact!("{}::from(\"xyzzy\")", type_text(ty))),
         ],
 
         // A `NonZero` cannot hold the zero every other numeric type offers, so the interesting
@@ -666,9 +666,11 @@ pub(super) fn type_argument_values(ty: &Type) -> Vec<&Type> {
         return Vec::new();
     };
 
-    let Some(segment) = path.path.segments.last() else {
-        return Vec::new();
-    };
+    let segment = path
+        .path
+        .segments
+        .last()
+        .expect("paths parsed from source contain at least one segment");
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
         return Vec::new();
     };
@@ -1561,7 +1563,7 @@ mod tests {
                 "String",
                 &[
                     ("fn_value.empty_string", "String::new()"),
-                    ("fn_value.xyzzy_string", "\"xyzzy\".to_owned()"),
+                    ("fn_value.xyzzy_string", "String::from(\"xyzzy\")"),
                 ],
             ),
             (

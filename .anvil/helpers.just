@@ -4,11 +4,19 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Used by scheduled and full wrappers to disable impact scoping before dependencies run.
+# `_anvil-unscoped` sets this for `anvil-full` so `anvil-pr` does not run
+# full-workspace Miri twice, once in its own tier and once in `_anvil-scheduled`.
+# Keeping the setting here also preserves `anvil-full` when a downstream catalog
+# replaces `helpers/groups/pr-miri.just`.
+anvil_pr_miri_skip := ""
+
+# Scheduled and full wrappers pass impact mode through both Just configuration
+# and the process environment before the child evaluates its dependencies.
 [private]
 [no-exit-message]
+[env("ANVIL_IMPACT", "off")]
 _anvil-unscoped name:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-{{ name }}
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off {{ if name == "full" { "--set anvil_pr_miri_skip true" } else { "" } }} _anvil-{{ name }}
 
 anvil_impact_override := ""
 anvil_impact_mode := if anvil_impact_override != "" {
@@ -115,6 +123,20 @@ anvil_msrv_workspace_selection := if workspace_rust_version == "" { "--none" } e
 [private]
 _anvil-impact-consume-file tier file=(anvil_impact_input_dir + "/" + tier + ".packages"):
     {{ if anvil_impact_mode != "consume" { "# no downloaded impact input required" } else if path_exists(file) == "true" { if read(file) == "" { "# empty impact selection: " + tier } else { "# downloaded impact selection: " + tier } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Validate a downloaded boolean impact flag file without recomputing it.
+[private]
+_anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
+    {{ if anvil_impact_mode != "consume" { "# no downloaded impact flag required" } else if path_exists(file) == "true" { if trim(read(file)) == "true" { "# downloaded impact flag: " + name + "=true" } else if trim(read(file)) == "false" { "# downloaded impact flag: " + name + "=false" } else { error("anvil-impact: " + file + " must contain 'true' or 'false'") } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Best-effort heuristic: detect whether changed `.rs` files appear to contain
+# `unsafe` outside `//...` line comments, using a large diff context window in
+# one platform-agnostic `git diff` call. Pure file renames without content edits
+# are intentionally ignored. Scheduled runtime analysis remains the full-workspace
+# backstop.
+[private]
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+    {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
 
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.
 [private]
@@ -226,6 +248,15 @@ _anvil-readme mode: anvil-readme-check-validate-prereqs
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --lib {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and target-kind:bin and not (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --bin {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
 
+# Skip the pull-request Miri group explicitly when `anvil-full` will cover it
+# through scheduled runtime analysis. This check precedes the impact-mode check
+# because unscoped execution otherwise treats every file as touched and would
+# run Miri before the scheduled tier can cover it.
+[private]
+[env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
+_anvil-pr-miri-run touched=(if anvil_impact_mode == "off" { "true" } else { trim(read(anvil_impact_input_dir + "/unsafe-rs-touched")) }) child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }):
+    {{ if anvil_pr_miri_skip == "true" { "echo " + quote("anvil-pr-miri: skipping in anvil-full (covered by scheduled runtime analysis)") } else if touched == "true" { just_executable() + " --justfile " + quote(justfile()) + " --set anvil_impact_override " + child_mode + " anvil-miri" } else { "echo " + quote("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri") } }}
+
 # Used by anvil-scheduled-test to run its full-workspace check fan-out.
 [private]
 _anvil-scheduled-test: anvil-scheduled-test-validate-prereqs \
@@ -239,17 +270,18 @@ _anvil-scheduled-test: anvil-scheduled-test-validate-prereqs \
 [private]
 _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-deny \
-    anvil-audit \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled Miri profiles.
+# Used by anvil-scheduled-runtime-analysis to run all scheduled runtime analysis checks.
 [private]
 _anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
-    anvil-miri-race-coverage
+    anvil-miri-race-coverage \
+    anvil-careful \
+    anvil-loom
 
 # Used by anvil-scheduled-exhaustive to run exhaustive workspace checks.
 [private]

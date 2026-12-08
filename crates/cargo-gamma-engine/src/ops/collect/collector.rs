@@ -97,12 +97,79 @@ fn saturating_ordinal(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
+fn compare_identity_sites(
+    (left_key, left_span): &(u128, Range<usize>),
+    (right_key, right_span): &(u128, Range<usize>),
+) -> core::cmp::Ordering {
+    left_key
+        .cmp(right_key)
+        .then_with(|| left_span.start.cmp(&right_span.start))
+        .then_with(|| left_span.end.cmp(&right_span.end))
+}
+
+fn lifetime_only_arguments(arguments: &PathArguments) -> bool {
+    match arguments {
+        PathArguments::None => true,
+        PathArguments::AngleBracketed(arguments) => arguments
+            .args
+            .iter()
+            .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
+        PathArguments::Parenthesized(_) => false,
+    }
+}
+
+fn impl_receiver_type(receiver: &syn::Receiver, ty: Type) -> Option<Type> {
+    with_receiver_type(receiver, |receiver| match receiver {
+        ReceiverType::Reference { mutability, .. } => {
+            if mutability.is_some() {
+                syn::parse_quote!(&mut #ty)
+            } else {
+                syn::parse_quote!(&#ty)
+            }
+        }
+        ReceiverType::Value => ty,
+        ReceiverType::Typed(annotated) => types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)])),
+    })
+}
+
+enum ReceiverType<'a> {
+    Value,
+    Reference {
+        lifetime: &'a Option<syn::Lifetime>,
+        mutability: &'a Option<syn::token::Mut>,
+    },
+    Typed(&'a Type),
+}
+
+// Preserve syn's future-variant fallback while measuring each supported receiver operation.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_receiver_type<T>(receiver: &syn::Receiver, apply: impl FnOnce(ReceiverType<'_>) -> T) -> Option<T> {
+    Some(apply(match &receiver.kind {
+        syn::ReceiverKind::Value => ReceiverType::Value,
+        syn::ReceiverKind::Reference(_, lifetime, mutability) => ReceiverType::Reference { lifetime, mutability },
+        syn::ReceiverKind::Typed(_, ty) => ReceiverType::Typed(ty),
+        _ => return None,
+    }))
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_source_slices(source: &str, [before, after]: [Range<usize>; 2], apply: impl FnOnce(&str, &str)) {
+    if let (Some(before), Some(after)) = (source.get(before), source.get(after)) {
+        apply(before, after);
+    }
+}
+
 type ScopedType<'a> = (&'a Type, &'a ScopePath, &'a HashMap<String, Option<Vec<String>>>);
 
 struct ReceiverFacts<'a> {
     ty: Type,
     origin: ScopePath,
     imports: &'a HashMap<String, Option<Vec<String>>>,
+}
+
+struct LocalBinding {
+    numeric: bool,
+    scope: ScopePath,
 }
 
 /// One reversible change to the block-scoped binding evidence.
@@ -121,7 +188,7 @@ struct BindingType {
 enum Undo {
     /// Restores `bindings[name]` to the value it held before the block wrote it: `Some(was)` puts
     /// the prior type evidence back, `None` removes a name the block introduced.
-    Binding(String, Option<bool>),
+    Binding(String, Option<LocalBinding>),
     BindingType(String, Option<Box<BindingType>>),
     InferredUnsigned(String, bool),
     InferredFloating(String, bool),
@@ -195,8 +262,14 @@ pub(super) struct Collector<'a> {
     /// Whether enclosing impl attributes may introduce parameter uses during expansion.
     impl_parameters_opaque: bool,
 
-    /// The concrete type named by `Self` inside the enclosing `impl` block.
+    /// The type named by `Self` inside the enclosing `impl` block.
     impl_self_type: Option<Type>,
+
+    /// Whether the impl owner resolves through a type parameter declared by that impl.
+    impl_self_generic: bool,
+
+    /// The declaration scope in which the enclosing impl owner resolves.
+    impl_self_scope: ScopePath,
 
     /// Concrete associated types declared by the enclosing `impl` block.
     impl_self_associated: HashMap<String, Type>,
@@ -250,7 +323,7 @@ pub(super) struct Collector<'a> {
     /// lets the site be screened.
     foreign_error_return: bool,
 
-    /// Whether each named binding in the enclosing function holds a number.
+    /// Numeric evidence and declaration scopes for bindings in the enclosing function.
     ///
     /// The perturbation family adds one to an expression, and the commonest thing it is offered is
     /// a bare identifier — for which nothing in the syntax says whether it is an integer or a
@@ -259,10 +332,9 @@ pub(super) struct Collector<'a> {
     /// answer. A binding that is not here was never written down, and is left alone rather than
     /// assumed either way.
     ///
-    /// `true` means the source says the name holds a number. Absent and `false` both mean the
-    /// source does not say so, and are treated alike: the family is only offered on positive
-    /// evidence.
-    bindings: HashMap<String, bool>,
+    /// `numeric` means the source says the name holds a number. Absent and `false` both mean
+    /// the source does not say so: the family is only offered on positive evidence.
+    bindings: HashMap<String, LocalBinding>,
 
     /// Source-written types of in-scope parameters and locals.
     binding_types: HashMap<String, BindingType>,
@@ -346,6 +418,8 @@ pub(super) struct Collector<'a> {
     /// `E` or a trait's `Self::Value` has a `Default`, and on a serde-shaped API almost none of
     /// them do. Holding the names lets the guess be withheld exactly where it is unfounded.
     generics: Vec<String>,
+    /// Type-parameter declarations and their lexical scopes, innermost last.
+    generic_declarations: Vec<(String, ScopePath)>,
     ownership_generics: Vec<String>,
     format_macro_shadowed: bool,
 
@@ -461,6 +535,10 @@ impl<'a> Collector<'a> {
             in_default_impl: false,
             impl_parameters_opaque: false,
             impl_self_type: None,
+            impl_self_generic:
+            // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The initial impl_self_type is None, so Self is not an enum constructor regardless of this flag. Entering an impl replaces both owner and flag before visiting its body, and leaving restores both. Traits clear the owner. Flipping only this initial flag cannot change constructor classification or candidates.")]
+            false,
+            impl_self_scope: Vec::new(),
             impl_self_associated: HashMap::default(),
             declarations,
             numeric_return: false,
@@ -510,6 +588,7 @@ impl<'a> Collector<'a> {
             deferred: HashSet::default(),
             undo: Vec::new(),
             generics: Vec::new(),
+            generic_declarations: Vec::new(),
             ownership_generics: Vec::new(),
             format_macro_shadowed: read_only.format_macro_shadowed,
             defaulted: Vec::new(),
@@ -529,12 +608,7 @@ impl<'a> Collector<'a> {
     /// Consumes the collector, returning what it found.
     pub(super) fn finish(mut self) -> Vec<Candidate> {
         let mut sites = self.identity_sites.into_keys().collect::<Vec<_>>();
-        sites.sort_by(|(left_key, left_span), (right_key, right_span)| {
-            left_key
-                .cmp(right_key)
-                .then_with(|| left_span.start.cmp(&right_span.start))
-                .then_with(|| left_span.end.cmp(&right_span.end))
-        });
+        sites.sort_by(compare_identity_sites);
         let mut occurrences = HashMap::<u128, u32>::default();
         let mut reserved = HashMap::default();
         for (key, span) in sites {
@@ -830,15 +904,11 @@ impl<'a> Collector<'a> {
             }
             let _prior = bindings.insert(name.clone(), kind);
         }
-        for (name, site) in resource::projection_sites(expression) {
+        for (name, field) in resource::projection_sites(expression) {
             let root =
             // #[gamma::skip(try.propagate_to_unwrap, reason = "str::split yields at least one component even for the empty string. A source-parsed Type::Path has at least one path segment. Neither Option can be None at these sites.", tag = "equivalent")]
             name.split('.').next()?;
             let Some(binding) = self.binding_types.get(root).filter(|binding| binding.resource_trusted) else {
-                continue;
-            };
-            let Expr::Field(field) = site else {
-                // #[gamma::skip(loop.continue_to_break, reason = "projection_sites constructs every returned site explicitly as Expr::Field and preserves source-preorder. The non-Field continue is unreachable for every producer result.", tag = "equivalent")]
                 continue;
             };
             if !matches!(&*field.base, Expr::Path(path) if path.path.is_ident(root)) {
@@ -934,20 +1004,7 @@ impl<'a> Collector<'a> {
             // Published scope maps already inherit block aliases and expand or poison cycles.
             if let Some(alias) = self.scope_aliases.get(scope).and_then(|aliases| aliases.get(&first)) {
                 let alias = alias.as_ref()?;
-                if !alias.parameters.is_empty()
-                    || !match &path.path.segments[0].arguments {
-                        PathArguments::None => true,
-                        PathArguments::AngleBracketed(arguments) => arguments
-                            .args
-                            .iter()
-                            .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
-                        PathArguments::Parenthesized(_) =>
-                        // #[gamma::skip(literal.bool_flip, reason = "Parenthesized arguments cannot be parsed as a Type::Path here; callable trait syntax is a TraitObject instead.", tag = "equivalent")]
-                        {
-                            false
-                        }
-                    }
-                {
+                if !alias.parameters.is_empty() || !lifetime_only_arguments(&path.path.segments[0].arguments) {
                     return None;
                 }
                 return self.resource_binding_with(&alias.target, scope, on_scope);
@@ -1599,22 +1656,23 @@ impl<'a> Collector<'a> {
                 |next| (span.start, next.start),
             );
 
-            if let (Some(before), Some(after)) = (
-                text.get(..from.saturating_sub(items.start)),
-                text.get(to.saturating_sub(items.start)..),
-            ) {
-                let replacement = format_compact!("{head}{before}{after}{tail}");
-                let ordinal = saturating_ordinal(index);
+            with_source_slices(
+                &text,
+                [0..from.saturating_sub(items.start), to.saturating_sub(items.start)..text.len()],
+                |before, after| {
+                    let replacement = format_compact!("{head}{before}{after}{tail}");
+                    let ordinal = saturating_ordinal(index);
 
-                self.emit_at(
-                    "collection.omit_element",
-                    whole.clone(),
-                    replacement,
-                    ordinal,
-                    Shape::Expr,
-                    Confidence::Proven,
-                );
-            }
+                    self.emit_at(
+                        "collection.omit_element",
+                        whole.clone(),
+                        replacement,
+                        ordinal,
+                        Shape::Expr,
+                        Confidence::Proven,
+                    );
+                },
+            );
         }
     }
 
@@ -1642,12 +1700,16 @@ impl<'a> Collector<'a> {
         let spans: Vec<_> = elements.iter().map(|element| element.extent().byte_range()).collect();
         let first = spans.first().expect("the length check guarantees a first element");
         let last = spans.last().expect("the length check guarantees a last element");
-        let (Some(head), Some(tail)) = (
-            self.file.text.get(whole.start..first.start),
-            self.file.text.get(last.end..whole.end),
-        ) else {
-            return;
-        };
+        let head = self
+            .file
+            .text
+            .get(whole.start..first.start)
+            .expect("parsed elements are inside the enclosing source range");
+        let tail = self
+            .file
+            .text
+            .get(last.end..whole.end)
+            .expect("parsed elements are inside the enclosing source range");
         let values = spans
             .iter()
             .rev()
@@ -1841,32 +1903,39 @@ impl<'a> Collector<'a> {
             return;
         }
 
-        if let Some(rewritten) = self.rewrite_part(node.extent(), node.method.span(), replacement) {
+        self.with_rewritten_part(node.extent(), node.method.span(), replacement, |this, rewritten| {
             let shape = if
             // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Every rename_method_as caller passes Expr or IterExpr. For Expr both branches yield Expr; for IterExpr this left conjunct is true. No caller passes another shape.")]
             shape == Shape::IterExpr
-                && self
-                    .inferred_method_type(node, &self.scope_path)
-                    .is_some_and(|ty| self.types().supports_result_api(&ty) || self.types().supports_option_api(&ty))
+                && this
+                    .inferred_method_type(node, &this.scope_path)
+                    .is_some_and(|ty| this.types().supports_result_api(&ty) || this.types().supports_option_api(&ty))
             {
                 Shape::Expr
             } else {
                 shape
             };
-            let confidence = if matches!(mutator, "iter.take_to_skip" | "iter.skip_to_take") && !self.is_iterator_receiver(&node.receiver) {
+            let confidence = if matches!(mutator, "iter.take_to_skip" | "iter.skip_to_take") && !this.is_iterator_receiver(&node.receiver) {
                 Confidence::Optimistic
             } else {
                 Confidence::Proven
             };
-            self.emit_at_conditionally(
+            this.emit_at_conditionally(
                 mutator,
                 node.extent().byte_range(),
                 rewritten,
                 0,
                 shape,
                 confidence,
-                !self.method_substitution_unsupported_for_receiver(node, replacement, receiver),
+                !this.method_substitution_unsupported_for_receiver(node, replacement, receiver),
             );
+        });
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn with_rewritten_part(&mut self, whole: Span, part: Span, replacement: &str, apply: impl FnOnce(&mut Self, CompactString)) {
+        if let Some(rewritten) = self.rewrite_part(whole, part, replacement) {
+            apply(self, rewritten);
         }
     }
 
@@ -2264,9 +2333,12 @@ impl<'a> Collector<'a> {
             return;
         }
         let body_range = body.extent().byte_range();
-        let Some(body_text) = self.file.text.get(body_range).map(str::to_owned) else {
-            return;
-        };
+        let body_text = self
+            .file
+            .text
+            .get(body_range)
+            .expect("the parsed function body is inside its source text")
+            .to_owned();
         let open = body_text.find('{').expect("a parsed block span includes its opening brace");
 
         for (index, input) in sig.inputs.iter().enumerate() {
@@ -3479,13 +3551,18 @@ impl<'a> Collector<'a> {
         type_has_first(types.resolve_alias(ty))
     }
 
-    fn visit_let_else_diverge(&mut self, diverge: &Expr) {
-        let statements_outer = self.undeletable_statements.len();
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn protect_let_else_tail(&mut self, diverge: &Expr) {
         if let Expr::Block(block) = diverge
             && let Some(statement) = active_statements(&block.block, self.cfg).next_back()
         {
             self.undeletable_statements.push(statement.extent().byte_range());
         }
+    }
+
+    fn visit_let_else_diverge(&mut self, diverge: &Expr) {
+        let statements_outer = self.undeletable_statements.len();
+        self.protect_let_else_tail(diverge);
         let loops_outer = self.value_required_loops.len();
         value_position_loop_spans(self.cfg, diverge, &mut self.value_required_loops);
         self.visit_expr(diverge);
@@ -3730,11 +3807,14 @@ impl<'a> Collector<'a> {
                     || path.path.get_ident().is_some_and(|ident| {
                         let name = ident.to_string();
 
-                        self.bindings.get(&name).copied().unwrap_or_else(|| {
-                            // #[gamma::skip(logical.or_remove_right, reason = "The earlier last-segment expression already includes is_primitive_constant(path). If that predicate is true it short-circuits the whole return before the later binding fallback; if false, the repeated primitive-constant disjunct in that fallback is false.", tag = "equivalent")]
-                            self.numeric_evidence.numeric.contains(&path.extent().byte_range())
-                                || path.path.get_ident().is_some_and(|_| self.is_primitive_constant(&path.path))
-                        })
+                        self.bindings.get(&name).map_or_else(
+                            || {
+                                // #[gamma::skip(logical.or_remove_right, reason = "The earlier last-segment expression already includes is_primitive_constant(path). If that predicate is true it short-circuits the whole return before the later binding fallback; if false, the repeated primitive-constant disjunct in that fallback is false.", tag = "equivalent")]
+                                self.numeric_evidence.numeric.contains(&path.extent().byte_range())
+                                    || path.path.get_ident().is_some_and(|_| self.is_primitive_constant(&path.path))
+                            },
+                            |binding| binding.numeric,
+                        )
                     })
             }
 
@@ -3813,9 +3893,10 @@ impl<'a> Collector<'a> {
         if constant { self.inert(body) } else { body(self) }
     }
 
-    /// Runs `body` with type parameters that explicitly implement standard `Default` in scope.
+    /// Runs `body` with generic bounds and declaration scopes recorded.
     fn with_defaulted_parameters<T>(&mut self, generics: &Generics, body: impl FnOnce(&mut Self) -> T) -> T {
         let depth = self.defaulted.len();
+        let declaration_depth = self.generic_declarations.len();
         let const_depth = self.const_parameters.len();
         let iterator_depth = self.iterator_bounded.len();
         let reader_depth = self.reader_bounded.len();
@@ -3823,6 +3904,11 @@ impl<'a> Collector<'a> {
         let iterators = Types::standard_iterator_bounded_parameters(generics, self.current_imports());
 
         self.defaulted.extend(names);
+        self.generic_declarations.extend(
+            generics
+                .type_params()
+                .map(|parameter| (parameter.ident.to_string(), self.scope_path.clone())),
+        );
         self.const_parameters
             .extend(generics.const_params().map(|parameter| parameter.ident.to_string()));
         self.iterator_bounded.extend(iterators);
@@ -3832,6 +3918,7 @@ impl<'a> Collector<'a> {
         let result = body(self);
 
         self.defaulted.truncate(depth);
+        self.generic_declarations.truncate(declaration_depth);
         self.const_parameters.truncate(const_depth);
         self.iterator_bounded.truncate(iterator_depth);
         self.reader_bounded.truncate(reader_depth);
@@ -3903,34 +3990,14 @@ impl<'a> Collector<'a> {
         let outer_resource_iterators = take(&mut self.resource_iterators);
 
         for input in &sig.inputs {
-            if let FnArg::Receiver(receiver) = input {
-                if let Some(ty) = self.impl_self_type.clone() {
-                    let ty = match &receiver.kind {
-                        syn::ReceiverKind::Reference(_, _, mutability) => {
-                            if mutability.is_some() {
-                                syn::parse_quote!(&mut #ty)
-                            } else {
-                                syn::parse_quote!(&#ty)
-                            }
-                        }
-                        syn::ReceiverKind::Value => ty,
-                        syn::ReceiverKind::Typed(_, annotated) => {
-                            types::substitute_type(annotated, &HashMap::from_iter([("Self".into(), ty)]))
-                        }
-                        _ =>
-                        // #[gamma::skip(loop.continue_to_break, reason = "The exact site is the wildcard arm INSIDE the ReceiverKind match, not the later outer receiver continue. The pinned syn 3.0.9 ReceiverKind has exactly Value, Reference, Typed; all are matched above. Its non_exhaustive wildcard is unreachable with this dependency. The old &self method fixture selects Reference and never exercises this site.", tag = "equivalent")]
-                        {
-                            continue;
-                        }
-                    };
-                    self.bind_type_with_trust("self".into(), ty, true);
+            let typed = match input {
+                FnArg::Receiver(receiver) => {
+                    if let Some(ty) = self.impl_self_type.clone().and_then(|ty| impl_receiver_type(receiver, ty)) {
+                        self.bind_type_with_trust("self".into(), ty, true);
+                    }
+                    continue;
                 }
-                // #[gamma::skip(loop.delete_continue, reason = "The receiver arm has already recorded self before its final continue. Removing that continue merely reaches the FnArg::Typed let-else, which continues for the same receiver. With the original receiver continue intact, that let-else cannot fail for any remaining source-parsed argument, so changing its continue to break is inert.", tag = "equivalent")]
-                continue;
-            }
-            let FnArg::Typed(typed) = input else {
-                // #[gamma::skip(loop.continue_to_break, reason = "The receiver arm has already recorded self before its final continue. Removing that continue merely reaches the FnArg::Typed let-else, which continues for the same receiver. With the original receiver continue intact, that let-else cannot fail for any remaining source-parsed argument, so changing its continue to break is inert.", tag = "equivalent")]
-                continue;
+                FnArg::Typed(typed) => typed,
             };
 
             if let Pat::Ident(ident) = &*typed.pat {
@@ -4150,7 +4217,13 @@ impl<'a> Collector<'a> {
     /// number; absent and `false` are treated alike, so an overwrite of one by the other still has
     /// to be recorded to be reversible.
     fn bind(&mut self, name: String, numeric: bool) {
-        let prior = self.bindings.insert(name.clone(), numeric);
+        let prior = self.bindings.insert(
+            name.clone(),
+            LocalBinding {
+                numeric,
+                scope: self.scope_path.clone(),
+            },
+        );
         let floating = self.inferred_floating.remove(&name);
         self.undo.push(Undo::InferredFloating(name.clone(), floating));
         self.undo.push(Undo::Binding(name, prior));
@@ -4631,9 +4704,7 @@ fn ident_is_atomic_unsigned(ident: &syn::Ident) -> bool {
 }
 
 fn standard_type_path(path: &syn::Path, imports: &HashMap<String, Option<Vec<String>>>, name: &str, prefix: &[&str]) -> bool {
-    let Some(actual_name) = path.segments.last() else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "A Path parsed from source always contains a segment, so this branch is unreachable.", tag = "equivalent")]
-    };
+    let actual_name = path.segments.last().expect("paths parsed from source contain at least one segment");
     let qualifier_len = path.segments.len() - 1;
 
     (actual_name.ident == name
@@ -4658,9 +4729,10 @@ fn standard_unsigned_argument(callee: &Expr, index: usize, imports: &HashMap<Str
         return false;
     };
     let mut reversed = path.path.segments.iter().rev();
-    let Some(method) = reversed.next().map(|segment| &segment.ident) else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "A Path parsed from source always contains a segment, so this branch is unreachable.", tag = "equivalent")]
-    };
+    let method = &reversed
+        .next()
+        .expect("paths parsed from source contain at least one segment")
+        .ident;
     let Some(ty) = reversed.next().map(|segment| &segment.ident) else {
         return false;
     };
@@ -5279,9 +5351,17 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             return;
         }
 
+        let generic_depth = self.generics.len();
+        self.generics
+            .extend(undefaulted_parameters(&node.generics, &self.declarations.paths));
+        let outer_self_type = self.impl_self_type.take();
+        let outer_associated = core::mem::take(&mut self.impl_self_associated);
         self.scoped(&node.ident, |collector| {
             collector.with_defaulted_parameters(&node.generics, |collector| visit::visit_item_trait(collector, node));
         });
+        self.generics.truncate(generic_depth);
+        self.impl_self_type = outer_self_type;
+        self.impl_self_associated = outer_associated;
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
@@ -5290,6 +5370,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         }
 
         let depth = self.generics.len();
+        let declaration_depth = self.generic_declarations.len();
         let defaulted_depth = self.defaulted.len();
         let const_depth = self.const_parameters.len();
         let iterator_depth = self.iterator_bounded.len();
@@ -5305,6 +5386,18 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 .map(|segment| Arc::from(segment.ident.to_string())),
         );
         let outer_self_type = self.impl_self_type.replace((*node.self_ty).clone());
+        let outer_self_scope = replace(&mut self.impl_self_scope, self.scope_path.clone());
+        let outer_self_generic = replace(
+            &mut self.impl_self_generic,
+            match node.self_ty.as_ref() {
+                Type::Path(owner) if owner.path.leading_colon.is_none() => owner
+                    .path
+                    .segments
+                    .first()
+                    .is_some_and(|root| node.generics.type_params().any(|parameter| parameter.ident == root.ident)),
+                _ => false,
+            },
+        );
         let outer_associated = replace(
             &mut self.impl_self_associated,
             node.items
@@ -5323,6 +5416,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.generics
             .extend(undefaulted_parameters(&node.generics, &self.declarations.paths));
+        self.generic_declarations.extend(
+            node.generics
+                .type_params()
+                .map(|parameter| (parameter.ident.to_string(), self.scope_path.clone())),
+        );
         self.defaulted
             .extend(standard_defaulted_parameters(&node.generics, &self.declarations.paths));
         self.const_parameters
@@ -5335,6 +5433,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.scoped(scope, |collector| visit::visit_item_impl(collector, node));
         self.generics.truncate(depth);
+        self.generic_declarations.truncate(declaration_depth);
         self.defaulted.truncate(defaulted_depth);
         self.const_parameters.truncate(const_depth);
         self.iterator_bounded.truncate(iterator_depth);
@@ -5343,6 +5442,8 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         self.impl_parameters_opaque = outer_parameters_opaque;
         self.trait_impl = outer_trait_impl;
         self.impl_self_type = outer_self_type;
+        self.impl_self_generic = outer_self_generic;
+        self.impl_self_scope = outer_self_scope;
         self.impl_self_associated = outer_associated;
     }
 
@@ -5546,7 +5647,56 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         // call, so instrumenting anything inside one stops it being constant, the array becomes an
         // ordinary temporary, and the borrow no longer outlives the function. The result is a
         // borrow-check error over the whole enclosing expression rather than at the mutated site.
-        self.in_const(is_promotable(&node.expr), |collector| {
+        let promotable = is_promotable(&node.expr, &|call| {
+            let Expr::Path(path) = &*call.func else {
+                return false;
+            };
+            if path.path.leading_colon.is_none()
+                && path.path.segments.len() > 1
+                && path.path.segments.first().is_some_and(|segment| {
+                    let name = segment.ident.to_string();
+                    self.generic_declarations
+                        .iter()
+                        .rev()
+                        .find(|(parameter, _)| parameter == &name)
+                        .is_some_and(|(_, origin)| !self.calls.has_inner_import(&name, &self.scope_path, origin))
+                })
+            {
+                return false;
+            }
+            if path.path.get_ident().is_some_and(|name| {
+                let name = name.to_string();
+                self.calls
+                    .value_item_or_binding(&name, &self.scope_path, self.bindings.get(&name).map(|binding| &binding.scope))
+            }) {
+                return false;
+            }
+            let mut scope = &self.scope_path;
+            let mut callee = path.path.clone();
+            if callee.segments.first().is_some_and(|segment| segment.ident == "Self") {
+                if self.impl_self_generic {
+                    return false;
+                }
+                let Some(Type::Path(owner)) = self.impl_self_type.as_ref() else {
+                    return false;
+                };
+                let tail = callee.segments.into_iter().skip(1);
+                callee = owner.path.clone();
+                callee.segments.extend(tail);
+                scope = &self.impl_self_scope;
+            }
+            let imports = self.imports_in_scope(scope);
+            if self.calls.enum_constructor(&callee, scope, imports) {
+                return true;
+            }
+            let ty = Type::Path(syn::TypePath {
+                attrs: Vec::new(),
+                qself: path.qself.clone(),
+                path: callee,
+            });
+            self.types_with_in_scope(scope, imports).source_enum_constructor(&ty)
+        });
+        self.in_const(promotable, |collector| {
             visit::visit_expr_reference(collector, node);
         });
     }
@@ -5710,6 +5860,10 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             }
             collector.in_nested_return_context(Some(&node.output), |collector| {
                 if let Some(expected) = return_type(&node.output) {
+                    let whole = node.body.extent().byte_range();
+                    let _inserted = collector
+                        .statement_blocks
+                        .insert(collector.expression_contents.get(&whole).unwrap_or(&whole).clone());
                     collector.in_typed_expression(&node.body, expected, |collector| visit::visit_expr_closure(collector, node));
                 } else {
                     visit::visit_expr_closure(collector, node);

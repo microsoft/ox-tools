@@ -87,7 +87,7 @@ fn publish_record(directory: &Utf8Path, path: &Utf8Path, record: &Record) -> io:
         // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "The caller constructs this path from an owned capture directory and a digest filename.")]
         path
             .file_name()
-            .ok_or_else(|| io::Error::other("replay record has no filename"))?
+            .expect("the caller appends a digest filename to the capture directory")
             .to_owned(),
         source: record.source.clone(),
     };
@@ -619,6 +619,14 @@ struct Unit<'a> {
     runtime: Option<&'a Utf8Path>,
 }
 
+fn extern_header_matches(extension: &str, bytes: &[u8]) -> bool {
+    match extension {
+        "rmeta" => bytes.starts_with(b"rust\0"),
+        "rlib" => bytes.starts_with(b"!<arch>\n"),
+        _ => false,
+    }
+}
+
 impl Unit<'_> {
     fn snapshot(&self, files: &impl Files, stdout: Vec<u8>, stderr: Vec<u8>) -> Option<Record> {
         let snapshot = SnapshotFiles::new(files);
@@ -683,15 +691,7 @@ impl Unit<'_> {
             let stamp = files.stamp(&path)?;
             let bytes = &stamp.prefix[..stamp.length.min(8) as usize];
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "eligible already checked that every extern has an rmeta or rlib extension.")]
-            if !match path.extension()? {
-                "rmeta" => bytes.starts_with(b"rust\0"),
-                "rlib" => {
-                    // #[gamma::skip(string.starts_with_to_ends_with, tag = "equivalent", reason = "The prefix has at most eight bytes and the archive marker has exactly eight; both predicates are equality.")]
-                    bytes.starts_with(b"!<arch>\n")
-                }
-                // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "eligible permits only rmeta and rlib extern extensions, so this wildcard is unreachable.")]
-                _ => false,
-            } {
+            if !extern_header_matches(path.extension()?, bytes) {
                 return None;
             }
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "An absolute extern with an rmeta or rlib filename necessarily has a parent.")]
@@ -1306,9 +1306,11 @@ pub(in crate::exec) mod compiler_campaign_tests {
     const RUNTIME_SOURCE: &[u8] = b"pub fn selected() -> bool { false }";
 
     fn with_unit<T>(with_runtime: bool, operation: impl FnOnce(&Workspace, OwnedUnit, Record) -> T) -> T {
-        let base = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap())
-            .unwrap()
-            .join("nov21-injected-compiler");
+        let base = Utf8PathBuf::from(if cfg!(windows) {
+            r"C:\cargo-gamma-test\nov21-injected-compiler"
+        } else {
+            "/cargo-gamma-test/nov21-injected-compiler"
+        });
         let root = base.join("workspace");
         let target = root.join("target");
         let compiler = base.join("toolchain").join("bin").join("rustc.exe");
@@ -1664,6 +1666,38 @@ pub(in crate::exec) mod compiler_campaign_tests {
             snapshot_io::write(unit.captures.join("unit.json"), serde_json::to_vec(&record).unwrap()).unwrap();
             unit.invocation.externs.push(artifact);
             assert!(unit.borrowed().snapshot(&NativeFiles, Vec::new(), Vec::new()).is_none());
+        });
+    }
+
+    #[test]
+    fn extern_headers_reject_truncation_other_formats_and_unsupported_extensions() {
+        for (extension, bytes, expected) in [
+            ("rmeta", b"rust\0metadata".as_slice(), true),
+            ("rlib", b"!<arch>\narchive".as_slice(), true),
+            ("rmeta", b"rust".as_slice(), false),
+            ("rlib", b"!<arch>".as_slice(), false),
+            ("rmeta", b"!<arch>\narchive".as_slice(), false),
+            ("rlib", b"rust\0metadata".as_slice(), false),
+            ("so", b"rust\0metadata".as_slice(), false),
+        ] {
+            assert_eq!(extern_header_matches(extension, bytes), expected, "{extension}: {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn dependency_outputs_from_one_record_share_the_validated_capture() {
+        with_unit(false, |_, mut unit, mut record| {
+            let metadata = unit.target.join("libsubject-unit.rmeta");
+            let archive = unit.target.join("libsubject-unit.rlib");
+            snapshot_io::write(&archive, b"!<arch>\nsubject").unwrap();
+            record.outputs.push((archive.clone(), digest(&NativeFiles, &archive).unwrap()));
+            publish_record(&unit.captures, &unit.captures.join("unit.json"), &record).unwrap();
+            make_consumer(&mut unit);
+            unit.invocation.externs = vec![metadata.clone(), archive.clone()];
+            let snapshot = unit.borrowed().snapshot(&NativeFiles, Vec::new(), Vec::new()).unwrap();
+            for artifact in [metadata, archive] {
+                assert!(snapshot.inputs.iter().any(|(path, _)| path == &artifact));
+            }
         });
     }
 

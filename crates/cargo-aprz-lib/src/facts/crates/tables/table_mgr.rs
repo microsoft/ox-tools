@@ -115,6 +115,21 @@ macro_rules! define_tables {
                 now: Timestamp,
                 progress: &dyn Progress,
             ) -> Result<Self> {
+                Self::open_tables_from_files_with(
+                    files, max_ttl, now, progress,
+                    |file| file.metadata().map(|metadata| metadata.len()),
+                    map_table_file,
+                )
+            }
+
+            fn open_tables_from_files_with<F>(
+                files: HashMap<&'static str, F>,
+                max_ttl: Duration,
+                now: Timestamp,
+                progress: &dyn Progress,
+                read_size: impl Fn(&F) -> std::io::Result<u64>,
+                map_file: impl Fn(&F, usize) -> Result<mmap_rs::Mmap>,
+            ) -> Result<Self> {
                 const NUM_TABLES: u64 = count_tables!($($field)*);
 
                 let finished_tables = Arc::new(core::sync::atomic::AtomicU64::new(0));
@@ -138,14 +153,14 @@ macro_rules! define_tables {
 
                     $(#[$meta])*
                     // Get file size for the anonymous snapshot.
-                    let metadata = file.metadata()
+                    let size = read_size(file)
                         .into_app_err_with(|| format!("getting metadata for {}", <$type>::TABLE_NAME))?;
                     $(#[$meta])*
                     #[expect(clippy::cast_possible_truncation, reason = "Table files won't exceed usize::MAX on any supported platform")]
-                    let file_size = metadata.len() as usize;
+                    let file_size = size as usize;
 
                     $(#[$meta])*
-                    let mmap = map_table_file(file, file_size)
+                    let mmap = map_file(file, file_size)
                         .into_app_err_with(|| format!("loading {}", <$type>::TABLE_NAME))?;
 
                     $(#[$meta])*
@@ -729,6 +744,7 @@ mod tests {
     use std::time::Duration;
 
     use jiff::Timestamp;
+    use ohno::IntoAppError as _;
     use tempfile::TempDir;
     use url::Url;
     use wiremock::matchers::{header, method, path};
@@ -747,6 +763,60 @@ mod tests {
     type DeterminateCallback = Box<dyn Fn() -> (u64, u64, String) + Send + Sync>;
 
     struct HookGuard;
+
+    #[test]
+    fn table_opening_preserves_metadata_and_mapping_failures() {
+        for metadata_failure in [true, false] {
+            let files = crate::HashMap::from_iter([(CratesTable::TABLE_NAME, 42_u8)]);
+            let mapped = std::cell::Cell::new(false);
+            let error = TableMgr::open_tables_from_files_with(
+                files,
+                Duration::MAX,
+                Timestamp::UNIX_EPOCH,
+                &RecordingProgress::default(),
+                |size| {
+                    if metadata_failure {
+                        Err(IoError::new(ErrorKind::PermissionDenied, "scripted metadata failure"))
+                    } else {
+                        Ok(u64::from(*size))
+                    }
+                },
+                |expected_size, size| {
+                    assert!(!metadata_failure, "metadata failure must stop snapshot loading");
+                    assert_eq!(size, usize::from(*expected_size));
+                    mapped.set(true);
+                    Err(IoError::new(ErrorKind::UnexpectedEof, "scripted mapping failure")).into_app_err("mapping table")
+                },
+            )
+            .unwrap_err();
+            let cause = error.find_source::<IoError>().unwrap();
+            assert_eq!(mapped.get(), !metadata_failure);
+            assert_eq!(
+                cause.kind(),
+                if metadata_failure {
+                    ErrorKind::PermissionDenied
+                } else {
+                    ErrorKind::UnexpectedEof
+                }
+            );
+            assert_eq!(
+                cause.to_string(),
+                if metadata_failure {
+                    "scripted metadata failure"
+                } else {
+                    "scripted mapping failure"
+                }
+            );
+            let display = error.to_string();
+            let expected = if metadata_failure {
+                format!("> getting metadata for {}", CratesTable::TABLE_NAME)
+            } else {
+                format!("> loading {}", CratesTable::TABLE_NAME)
+            };
+            let (context, _) = display.lines().last().unwrap().split_once(" (at ").unwrap();
+            assert_eq!(context, expected);
+        }
+    }
 
     #[derive(Default)]
     struct RecordingProgress {

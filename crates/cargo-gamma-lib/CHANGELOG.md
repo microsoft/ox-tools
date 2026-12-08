@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: keep large mutation schemas compilable ([#430](https://github.com/microsoft/ox-tools/pull/430))
+  - cargo-gamma: isolate configuration tests and shorten test caches ([#405](https://github.com/microsoft/ox-tools/pull/405))
+
+- ✔️ Tasks
+
+  - update Anvil to cargo-gamma 0.8.0 ([#400](https://github.com/microsoft/ox-tools/pull/400))
+
+- Feature
+
+  - introduce cargo-spellotron, an all-Rust spell checker ([#415](https://github.com/microsoft/ox-tools/pull/415))
+
 ## [0.8.0] - 2026-11-24
 
 - ✨ Features

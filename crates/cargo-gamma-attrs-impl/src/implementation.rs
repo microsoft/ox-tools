@@ -117,16 +117,17 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let marker: TokenStream = marker
         .parse()
         .expect("hex-encoded resource and function names always form a valid Rust item");
-    if matches!(target, ResourceTarget::Module) {
-        return marker_inside_module(item.clone(), &marker).unwrap_or_else(|| invalid_resource(ResourceError::ExternalModule, item));
+    match target {
+        ResourceTarget::Module => {
+            marker_inside_module(item.clone(), &marker).unwrap_or_else(|| invalid_resource(ResourceError::ExternalModule, item))
+        }
+        ResourceTarget::Function { marker_attributes, .. } => {
+            let mut output = item;
+            output.extend(marker_attributes);
+            output.extend(marker);
+            output
+        }
     }
-
-    let mut output = item;
-    if let ResourceTarget::Function { marker_attributes, .. } = target {
-        output.extend(marker_attributes);
-    }
-    output.extend(marker);
-    output
 }
 
 fn test_marker_attributes(function: &ItemFn) -> Option<TokenStream> {
@@ -454,7 +455,9 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                         return true;
                     }
 
-                    if matches!(punct.as_char(), ',' | ';') {
+                    let inner_attribute = punct.as_char() == '#'
+                        && matches!(frame.iter.clone().next(), Some(TokenTree::Punct(next)) if next.as_char() == '!');
+                    if matches!(punct.as_char(), ',' | ';') || inner_attribute {
                         frame.links = frame.base;
                         frame.ladders = 0;
                     }
@@ -1017,6 +1020,16 @@ fn error(message: &str) -> TokenStream {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inner_attributes_reset_siblings_but_other_hash_punctuation_keeps_prefix_depth() {
+        for attribute in ["#![a]", "# ![a]", "# /* gap */ ![a]", "# // gap\n ![a]"] {
+            assert!(!exceeds_nesting_limit(&stream(&attribute.repeat(8)), 2), "{attribute}");
+        }
+        for prefix in ["!#[a] ", "!#-[a] "] {
+            assert!(exceeds_nesting_limit(&stream(&prefix.repeat(3)), 2), "{prefix}");
+        }
+    }
 
     #[test]
     fn cumulative_group_and_unary_paths_share_an_exact_budget() {

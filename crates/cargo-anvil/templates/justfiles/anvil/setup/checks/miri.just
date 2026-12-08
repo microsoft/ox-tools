@@ -4,8 +4,6 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# --- pr-runtime-analysis members ---
-
 # Install prerequisites and prepare the sysroot for the `anvil-miri` recipe.
 [private]
 anvil-miri-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)

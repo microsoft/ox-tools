@@ -1,0 +1,630 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: Spellotron distribution
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The cargo-spellotron version tag whose draft release the host release workflow created
+        required: true
+        type: string
+    secrets:
+      VSCE_PAT:
+        description: Visual Studio Marketplace publishing token
+        required: false
+      OVSX_PAT:
+        description: Open VSX publishing token
+        required: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+
+# The release moves through four stages, each with only the authority it needs:
+#
+#   1. `build-assets` compiles the archives with read-only permissions and hands them off as
+#      workflow artifacts.
+#   2. `attest-assets` runs no project or dependency code; it attests the archives and attaches
+#      them to the draft release the host workflow created.
+#   3. `verify-action` downloads, verifies, and unpacks those unpublished assets through the
+#      published Action's own code path.
+#   4. `publish-release` publishes the draft once every asset is present, and only then do the
+#      package channels publish.
+jobs:
+  build-assets:
+    if: startsWith(inputs.tag, 'cargo-spellotron-v')
+    strategy:
+      matrix:
+        include:
+          # `.cargo/config.toml` raises these two targets to x86-64-v3 for the benefit of the
+          # benchmarks. Setting RUSTFLAGS replaces that configuration, so the distributed binaries
+          # start on every x86_64 CPU rather than only on those with AVX2.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            rustflags: -C target-cpu=x86-64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rustflags: -C target-cpu=x86-64
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - name: Require the release tag as the workflow source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            echo "Run the host release workflow from tag $RELEASE_TAG so provenance identifies the release source." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Stage bundled-data license notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir release-notices
+          cp crates/cargo-spellotron-lib/dictionaries/en_US/LICENSE.txt release-notices/dictionary-LICENSE.txt
+          cp crates/cargo-spellotron-lib/corrections/LICENSE.txt release-notices/corrections-LICENSE.txt
+      - name: Report the code-generation flags
+        shell: bash
+        run: echo "RUSTFLAGS='${RUSTFLAGS}'"
+      # The archive is what someone with no Rust toolchain downloads, so it carries the project and
+      # bundled-dictionary licenses, the README, and a checksum for the unfamiliar binary. The
+      # action only builds and packages here: `dry-run` keeps it from touching the release.
+      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+        id: upload
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          bin: spellotron,cargo-spellotron
+          target: ${{ matrix.target }}
+          profile: dist
+          locked: true
+          include: spellotron/LICENSE,crates/cargo-spellotron/README.md,release-notices
+          checksum: sha256
+          # Archive names are part of the published interface: `cargo binstall` derives the URL it
+          # fetches from them, through the metadata in `crates/cargo-spellotron/Cargo.toml`.
+          archive: spellotron-$target
+          dry-run: true
+          dry-run-intended: true
+      - name: Write the archive-specific checksum
+        id: archive
+        shell: bash
+        env:
+          ARCHIVE: ${{ runner.os == 'Windows' && steps.upload.outputs.zip || steps.upload.outputs.tar }}
+          CHECKSUM: ${{ steps.upload.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cp "$CHECKSUM" "${ARCHIVE}.sha256"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            ${{ steps.archive.outputs.archive }}
+            ${{ steps.archive.outputs.archive }}.sha256
+            ${{ steps.upload.outputs.sha256 }}
+          if-no-files-found: error
+
+  attest-assets:
+    needs: [build-assets]
+    environment: release
+    strategy:
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-gnu
+          - aarch64-unknown-linux-musl
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+          - aarch64-pc-windows-msvc
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      # The artifact service verifies the digest recorded when the build job uploaded it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist
+          digest-mismatch: error
+      - name: Check the archive against its checksums
+        id: archive
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ext=tar.gz
+          [[ "$TARGET" == *-windows-* ]] && ext=zip
+          archive="spellotron-${TARGET}.${ext}"
+          expected=$(printf '%s\n' "$archive" "${archive}.sha256" "spellotron-${TARGET}.sha256" | sort)
+          actual=$(find . -type f -printf '%P\n' | sort)
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'unexpected build artifact contents:\n%s\n' "$actual" >&2
+            exit 1
+          fi
+          sha256sum --check --strict "${archive}.sha256"
+          cmp "${archive}.sha256" "spellotron-${TARGET}.sha256"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+      - name: Require an unpublished draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [[ "$draft" != "true" ]]; then
+            echo "release $RELEASE_TAG is already published; assets are attached only to a draft" >&2
+            exit 1
+          fi
+      - name: Attest the release archive
+        id: attest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/${{ steps.archive.outputs.archive }}
+      - name: Write the offline attestation bundle
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" "dist/${ARCHIVE}.sigstore.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attestation-${{ matrix.target }}
+          path: dist/${{ steps.archive.outputs.archive }}.sigstore.json
+          if-no-files-found: error
+      # No `--clobber`: an asset that is already attached stays as it is, and a rerun that would
+      # replace one fails instead.
+      - name: Attach the assets to the draft release
+        shell: bash
+        working-directory: dist
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            "$ARCHIVE" "${ARCHIVE}.sha256" "spellotron-${TARGET}.sha256" "${ARCHIVE}.sigstore.json"
+
+  verify-action:
+    needs: [attest-assets]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: attestation-*
+          merge-multiple: true
+          path: release-assets
+          digest-mismatch: error
+      - name: Locate the unpublished assets
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$PWD/release-assets"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            dir="/$(cygpath -m "$dir")"
+          fi
+          echo "url=file://${dir}" >> "$GITHUB_OUTPUT"
+      - name: Write fixtures
+        shell: bash
+        run: |
+          mkdir -p action-release-test
+          printf '%s\n' '// Nothing is misspelled here.' >action-release-test/clean.rs
+          printf '%s\n' '// A paramter is misspelled here.' >action-release-test/dirty.rs
+      - name: Download, verify, and run the release
+        uses: ./spellotron/action
+        with:
+          version: ${{ inputs.tag }}
+          release_url: ${{ steps.assets.outputs.url }}
+          files: action-release-test/clean.rs
+          isolated: true
+      - name: The release reports findings
+        id: dirty
+        continue-on-error: true
+        uses: ./spellotron/action
+        with:
+          version: ${{ inputs.tag }}
+          release_url: ${{ steps.assets.outputs.url }}
+          files: action-release-test/dirty.rs
+          isolated: true
+      - name: Verify the expected failure
+        if: steps.dirty.outcome != 'failure'
+        shell: bash
+        run: |
+          echo "the release accepted a known misspelling" >&2
+          exit 1
+
+  package-vscode:
+    needs: [build-assets]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.SPELLOTRON_TOOLING_NODE }}
+      # Dependency lifecycle scripts are never run. The only one in the lock file that the
+      # packaging path could need is `@vscode/vsce-sign`'s, which copies a signing binary that
+      # neither `vsce package` nor `vsce publish` uses.
+      - name: Install and build the extension
+        working-directory: spellotron/editors/vscode
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run compile
+      - name: Package the .vsix
+        working-directory: spellotron/editors/vscode
+        run: ./node_modules/.bin/vsce package --out "spellotron-${RELEASE_TAG#cargo-spellotron-v}.vsix"
+      - name: Validate the .vsix
+        run: python3 spellotron/ci/package-vscode.py --vsix "spellotron/editors/vscode/spellotron-${RELEASE_TAG#cargo-spellotron-v}.vsix"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vscode-extension
+          path: spellotron/editors/vscode/spellotron-*.vsix
+          if-no-files-found: error
+
+  publish-release:
+    needs: [attest-assets, verify-action]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require every release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(
+            x86_64-unknown-linux-gnu
+            x86_64-unknown-linux-musl
+            aarch64-unknown-linux-gnu
+            aarch64-unknown-linux-musl
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
+            aarch64-pc-windows-msvc
+          )
+          assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          missing=0
+          for target in "${targets[@]}"; do
+            ext=tar.gz
+            [[ "$target" == *-windows-* ]] && ext=zip
+            archive="spellotron-${target}.${ext}"
+            for name in "$archive" "${archive}.sha256" "${archive}.sigstore.json" "spellotron-${target}.sha256"; do
+              if ! grep -Fxq -- "$name" <<<"$assets"; then
+                echo "the draft release lacks $name" >&2
+                missing=1
+              fi
+            done
+          done
+          if (( missing )); then
+            exit 1
+          fi
+      - name: Publish the release
+        shell: bash
+        run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  publish-pypi:
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # Trusted publishing to PyPI mints a short-lived token from this identity,
+      # so no long-lived PyPI secret is stored.
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: The packaged version matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG#cargo-spellotron-v}"
+          pkg=$(python3 -c "import tomllib; print(tomllib.load(open('spellotron/packaging/pypi/pyproject.toml','rb'))['project']['version'])")
+          if [[ "$tag" != "$pkg" ]]; then
+            echo "pyproject version $pkg does not match tag $tag; bump the PyPI package" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: attestation-*
+          merge-multiple: true
+          path: release-assets
+          digest-mismatch: error
+      # The launcher trusts only the digests embedded here, never the sidecar on the release
+      # page, so they come from archives whose attestations verify.
+      - name: Record the attested archive checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#cargo-spellotron-v}"
+          for archive in release-assets/spellotron-*.tar.gz release-assets/spellotron-*.zip; do
+            sh spellotron/ci/verify-release.sh "$archive" "$version" "${archive}.sigstore.json"
+          done
+          python3 spellotron/ci/release_checksums.py --assets release-assets --version "$version" --out release-checksums.json
+      - name: Build and validate the artifacts
+        run: python3 spellotron/ci/package-pypi.py --outdir dist --checksums release-checksums.json
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: dist
+
+  publish-npm:
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # npm trusted publishing exchanges this identity for a short-lived publish token, and
+      # provenance is attested from it, so no long-lived npm token is stored.
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.SPELLOTRON_NPM_PUBLISH_NODE }}
+          registry-url: https://registry.npmjs.org
+      - name: Require an npm that supports trusted publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(npm --version)
+          if ! node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            process.exit(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))) ? 0 : 1);
+          ' "$version"; then
+            echo "npm $version cannot publish through trusted publishing; 11.5.1 or newer is required" >&2
+            exit 1
+          fi
+      - name: The packaged version matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG#cargo-spellotron-v}"
+          pkg=$(node -p "require('./spellotron/packaging/npm/package.json').version")
+          if [[ "$tag" != "$pkg" ]]; then
+            echo "npm package version $pkg does not match tag $tag; bump the npm package" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: attestation-*
+          merge-multiple: true
+          path: release-assets
+          digest-mismatch: error
+      # The launcher trusts only the digests embedded here, never the sidecar on the release
+      # page, so they come from archives whose attestations verify.
+      - name: Record the attested archive checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#cargo-spellotron-v}"
+          for archive in release-assets/spellotron-*.tar.gz release-assets/spellotron-*.zip; do
+            sh spellotron/ci/verify-release.sh "$archive" "$version" "${archive}.sigstore.json"
+          done
+          python3 spellotron/ci/release_checksums.py --assets release-assets --version "$version" --out release-checksums.json
+      - name: Validate the package
+        run: python3 spellotron/ci/package-npm.py --checksums release-checksums.json
+      - name: Publish to npm
+        working-directory: spellotron/packaging/npm
+        run: npm publish --provenance --access public
+
+  publish-vscode:
+    needs: [package-vscode, publish-release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.SPELLOTRON_TOOLING_NODE }}
+      # Credential-bearing steps never resolve packages dynamically or run dependency lifecycle
+      # scripts: the publisher CLIs come from the lock file, and the extension itself was built
+      # by `package-vscode`, which holds no secret.
+      - name: Install the locked publisher CLIs
+        working-directory: spellotron/editors/vscode
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          test -x node_modules/.bin/vsce || { echo "vsce not installed from lockfile" >&2; exit 1; }
+          test -x node_modules/.bin/ovsx || { echo "ovsx not installed from lockfile" >&2; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vscode-extension
+          path: spellotron/editors/vscode
+          digest-mismatch: error
+      - name: Validate the .vsix
+        run: python3 spellotron/ci/package-vscode.py --vsix "spellotron/editors/vscode/spellotron-${RELEASE_TAG#cargo-spellotron-v}.vsix"
+      - name: Publish to the Visual Studio Marketplace
+        working-directory: spellotron/editors/vscode
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: ./node_modules/.bin/vsce publish --packagePath "spellotron-${RELEASE_TAG#cargo-spellotron-v}.vsix"
+      # `ovsx` reads the token from `OVSX_PAT`, which keeps it out of the process arguments.
+      - name: Publish to Open VSX
+        working-directory: spellotron/editors/vscode
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: ./node_modules/.bin/ovsx publish "spellotron-${RELEASE_TAG#cargo-spellotron-v}.vsix"
+
+  prepare-zed:
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: ./.anvil/github/actions/setup
+        with:
+          group: pr-test
+      # Zed loads the extension as WebAssembly; building it here is what proves
+      # the artifact this release would submit actually compiles.
+      - name: Build the WebAssembly extension
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-wasip2
+          cargo build --manifest-path spellotron/editors/zed/Cargo.toml --release --target wasm32-wasip2 --locked
+      - name: Validate and prepare the submission
+        run: python3 spellotron/ci/package-zed.py --emit-submission zed-extensions-entry.toml
+      # Zed has no direct publish API: the submission is a pull request against
+      # zed-industries/extensions. The prepared entry is published as a build
+      # artifact for a maintainer to open that pull request with.
+      - name: Publish the submission metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zed-extension-submission
+          path: |
+            zed-extensions-entry.toml
+            spellotron/editors/zed/target/wasm32-wasip2/release/*.wasm
+          if-no-files-found: error
+
+  # The image downloads the published archive by its public URL, so it waits for publication.
+  publish-container:
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: The version to fetch, without the leading v
+        id: version
+        shell: bash
+        run: echo "value=${RELEASE_TAG#cargo-spellotron-v}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/microsoft/cargo-spellotron
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.value }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.value }}
+            type=semver,pattern={{major}},value=${{ steps.version.outputs.value }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/microsoft/ox-tools
+      - name: Build and push the multi-architecture image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./spellotron/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+      - name: Attest the published image digest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-name: ghcr.io/microsoft/cargo-spellotron
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

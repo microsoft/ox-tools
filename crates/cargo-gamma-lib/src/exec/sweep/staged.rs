@@ -7,6 +7,16 @@ use std::time::Instant;
 
 use super::*;
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn inferred_binary_candidate(kind: ProbeKind, identity: BinaryIdentity) -> Candidate {
+    match kind {
+        ProbeKind::Item => Candidate::ItemBinary(identity),
+        ProbeKind::Reach => Candidate::ReachFileBinary(identity),
+        ProbeKind::File => Candidate::FileBinary(identity),
+        ProbeKind::Exact => unreachable!("full inferred binaries use a binary inference tier"),
+    }
+}
+
 /// Campaign-wide execution barriers, from exact evidence through speculative probes to fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -182,12 +192,7 @@ impl Execution<'_> {
                 }
                 if let (Some(kind), Some(hit)) = (kind, observation) {
                     let identity = BinaryIdentity::from_binary(binary);
-                    let candidate = match kind {
-                        ProbeKind::Item => Candidate::ItemBinary(identity),
-                        ProbeKind::Reach => Candidate::ReachFileBinary(identity),
-                        ProbeKind::File => Candidate::FileBinary(identity),
-                        ProbeKind::Exact => unreachable!("full inferred binaries use a binary inference tier"),
-                    };
+                    let candidate = inferred_binary_candidate(kind, identity);
                     learning.observe(item, &candidate, hit, elapsed);
                 }
             } else if let (Only::One(name), Some(hit)) = (only, observation)

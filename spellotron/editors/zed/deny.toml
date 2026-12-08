@@ -1,0 +1,33 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Dependency policy for the Zed extension workspace.
+#
+# This is deliberately separate from the root deny.toml because the Zed extension has different
+# dependencies (wasm32-wasip2 target, zed_extension_api). The license policy is the same; the
+# advisory and ban policies are independent.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+[advisories]
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+skip = []

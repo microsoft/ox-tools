@@ -22,6 +22,13 @@
 *.7z filter=lfs diff=lfs merge=lfs -text
 *.tar filter=lfs diff=lfs merge=lfs -text
 
+# Fuzz seeds that exercise CRLF handling must keep their CRLF bytes.
+crates/cargo-spellotron-fuzz/tests/*/corpus/crlf* -text
+
+# Deliberately invalid UTF-8; marking it binary keeps its bytes out of textual
+# diffs, which diff-driven tools such as cargo-gamma require to be UTF-8.
+crates/cargo-spellotron-lib/tests/fixtures/invalid-utf8.patch binary
+
 # We do not expect any of the following to be present in our repo but if they show up
 # we want them to be stored in LFS.
 *.dll filter=lfs diff=lfs merge=lfs -text

@@ -32,9 +32,9 @@ anvil-mutants-full
 anvil-pr
 anvil-pr-fast
 anvil-pr-fuzzing
+anvil-pr-miri
 anvil-pr-msrv
 anvil-pr-mutants
-anvil-pr-runtime-analysis
 anvil-pr-slow
 anvil-pr-test
 anvil-pr-title

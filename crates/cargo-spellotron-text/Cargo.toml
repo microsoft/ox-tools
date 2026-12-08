@@ -1,0 +1,56 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-spellotron-text"
+description = "Internal text primitives for cargo-spellotron"
+version = "0.1.1"
+readme = "README.md"
+keywords = ["cargo", "spellcheck", "spelling"]
+categories = ["development-tools"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-spellotron-text"
+# Test targets are declared explicitly with crate-prefixed names so they stay unique across
+# the workspace.
+autotests = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = ["serde_core::de::Deserialize", "serde_core::ser::Serialize"]
+
+# Every Spellotron crate forbids unsafe code, and the suite's dictionary-backed and
+# filesystem tests more than double the Miri job's duration.
+# Standard, coverage, fuzz, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true, features = ["derive", "rc", "std"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+
+[[test]]
+name = "cargo-spellotron-text-distance"
+path = "tests/distance.rs"
+
+[[test]]
+name = "cargo-spellotron-text-span"
+path = "tests/span.rs"
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

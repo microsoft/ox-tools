@@ -34,6 +34,12 @@ Linux-only. **No ARM jobs are generated.** Self-hosted ARM coverage or other
 matrix changes require customizing the stages templates; an empty pool object
 does not remove a job. Excluding a check does not remove its stage or setup.
 
+Generated steps that invoke Anvil recipes set `JUST_VERBOSE=1` so the pipeline
+log shows which recipes ran, including their dependencies. Just writes recipe
+names and line commands to stderr without adding script-body dumps. The
+PowerShell steps fail on nonzero exit codes, not on stderr output alone. The
+setting does not apply to repository hooks or local runs.
+
 ## Repository extension points
 
 The default job wrapper appends a non-blocking `Report disk usage` step after
@@ -137,8 +143,10 @@ Failure of either impact job blocks the dependent stages.
 Impact preparation fails if its checkout is dirty; only the normal clean cache
 path is eligible for publication.
 
-Successful impact does not skip whole stages: scoped recipes can no-op while
-unscoped checks still run. Scheduled groups run independently over the full
+Successful impact does not skip most stages: scoped recipes can no-op while
+unscoped checks still run. The exception is `pr_miri`, which runs only when `impact` reports
+`unsafe_touched == 'true'` (a best-effort heuristic for changed `.rs` files
+containing `unsafe`; scheduled runtime analysis remains the full backstop). Scheduled groups run independently over the full
 workspace with impact disabled. Cloud impact loads `.delta.toml`, including
 repository-owned parsers, exclusions, and comparison settings; existing
 top-level `trip_wire_patterns` are preserved rather than duplicated.

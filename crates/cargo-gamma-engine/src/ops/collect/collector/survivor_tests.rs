@@ -268,6 +268,8 @@ fn cohort_nonfinal_block_expressions_keep_block_syntax_after_attribute_stripping
     for (input, expected) in [
         (super::Shape::Expr, super::Shape::Block),
         (super::Shape::IterExpr, super::Shape::IterBlock),
+        (super::Shape::Block, super::Shape::Block),
+        (super::Shape::IterBlock, super::Shape::IterBlock),
     ] {
         with_collector(source, |collector| {
             let whole = span(source, "#[allow(unused)] { value() }");
@@ -4515,6 +4517,7 @@ fn expected_numeric_reductions_are_detected_in_each_value_branch_but_not_discard
 fn mandatory_tail_statements_keep_complete_semicolon_statements_in_every_branch() {
     for (source, expected) in [
         ("if flag { call(); } else { other(); }", vec!["call();", "other();"]),
+        ("if flag { call(); }", vec!["call();"]),
         ("if flag { { nested(); } } else { { other(); } }", vec!["nested();", "other();"]),
         ("({ final_call(); })", vec!["final_call();"]),
         ("match flag { true => { one(); }, false => { two(); } }", vec!["one();", "two();"]),
@@ -4544,6 +4547,7 @@ fn reusable_payloads_choose_the_first_compatible_name_and_reach_wrapped_value_br
             ("(None)", 1),
             ("{ None }", 1),
             ("if flag { None } else { None }", 2),
+            ("if flag { None }", 1),
             ("match flag { true => None, false => None }", 2),
             ("Other", 0),
         ] {
@@ -4563,6 +4567,16 @@ fn reusable_payloads_choose_the_first_compatible_name_and_reach_wrapped_value_br
                 assert_eq!(name, "a", "{source}");
             }
         }
+        let source = "if flag { None }";
+        let mut spans = Vec::new();
+        super::admissible_default_spans(
+            &CfgSet::unconditional(),
+            &parse_str(source).unwrap(),
+            &parse_quote!(Option<u8>),
+            &collector.types(),
+            &mut spans,
+        );
+        assert_eq!(spans.iter().map(|range| &source[range.clone()]).collect::<Vec<_>>(), ["None"]);
         let mut spans = Vec::new();
         super::admissible_default_spans(
             &CfgSet::unconditional(),
@@ -5042,7 +5056,7 @@ fn pattern_binding_discards_shadowed_types_and_keeps_unsigned_evidence_and_type_
                 collector.numeric_evidence.unsigned.insert(pattern.span().byte_range());
             }
             collector.bind_pattern(&pattern, None);
-            assert_eq!(collector.bindings.get("value"), Some(&true));
+            assert_eq!(collector.bindings.get("value").map(|binding| binding.numeric), Some(true));
             assert_eq!(collector.inferred_unsigned.contains("value"), unsigned);
             assert!(collector.type_of_place(&parse_quote!(value)).is_none());
         });
@@ -5051,7 +5065,7 @@ fn pattern_binding_discards_shadowed_types_and_keeps_unsigned_evidence_and_type_
         let statement: Stmt = parse_quote!(let value: u16 = 1;);
         let Stmt::Local(local) = statement else { unreachable!() };
         collector.bind_pattern(&local.pat, None);
-        assert_eq!(collector.bindings.get("value"), Some(&true));
+        assert_eq!(collector.bindings.get("value").map(|binding| binding.numeric), Some(true));
         assert_eq!(collector.type_of_place(&parse_quote!(value)), Some(&parse_quote!(u16)));
     });
 }
@@ -5072,7 +5086,11 @@ fn unsupported_patterns_clear_every_nested_binding_without_claiming_numeric_type
             }
             collector.bind_pattern(&pattern, None);
             for name in names {
-                assert_eq!(collector.bindings.get(*name), Some(&false), "{source}: {name}");
+                assert_eq!(
+                    collector.bindings.get(*name).map(|binding| binding.numeric),
+                    Some(false),
+                    "{source}: {name}"
+                );
                 assert!(collector.type_of_place(&parse_str(name).unwrap()).is_none(), "{source}: {name}");
             }
         });
@@ -5339,6 +5357,31 @@ fn closure_payload_inference_selects_method_argument_and_result_branch_without_g
             assert!(collector.closure_inputs.is_empty(), "{source}");
         });
     }
+}
+
+#[test]
+fn nested_closure_payload_inference_restores_the_existing_input_context() {
+    let source = "fn f(option: Option<u8>) { option.map(|value| consume(value)); }";
+    with_collector(source, |collector| {
+        collector.bind_type("option".into(), parse_quote!(Option<u8>));
+        let Item::Fn(function) = &collector.file.ast.items[0] else {
+            unreachable!()
+        };
+        let Stmt::Expr(Expr::MethodCall(call), _) = &function.block.stmts[0] else {
+            unreachable!()
+        };
+        let call = call.clone();
+        let closure = call.args[0].span().byte_range();
+        collector.closure_inputs.insert(closure.clone(), parse_quote!(bool));
+        syn::visit::Visit::visit_expr_method_call(collector, &call);
+        assert_eq!(collector.closure_inputs, HashMap::from_iter([(closure, parse_quote!(bool))]));
+        assert!(
+            collector
+                .candidates
+                .iter()
+                .any(|candidate| { candidate.mutator == "expr.increment" && &source[candidate.span.clone()] == "value" })
+        );
+    });
 }
 
 #[test]

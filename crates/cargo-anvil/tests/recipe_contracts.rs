@@ -102,7 +102,7 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(!generated.groups.lines().any(|line| line.starts_with("_anvil-unscoped ")));
     assert!(!generated.helpers.lines().any(|line| line.starts_with("anvil-impact:")));
     assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-readme ")));
-    assert!(generated.helpers.lines().any(|line| line.starts_with("_anvil-unscoped ")));
+    assert!(generated.helpers.contains("[env(\"ANVIL_IMPACT\", \"off\")]\n_anvil-unscoped "));
     assert!(!generated.checks.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("anvil-clippy-setup"));
     assert!(generated.setup.contains("cargo_delta_version"));
@@ -310,7 +310,7 @@ fn released_domain_tool_versions_are_pinned() {
     for pin in [
         "cargo_aprz_version := \"1.2.2\"",
         "cargo_coverage_gate_version := \"0.7.6\"",
-        "cargo_delta_version := \"0.5.0\"",
+        "cargo_delta_version := \"0.5.1\"",
         "cargo_each_version := \"0.9.0\"",
         "cargo_gamma_version := \"0.8.0\"",
     ] {
