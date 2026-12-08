@@ -543,9 +543,7 @@ impl TestingState {
             confidences: frozen_confidences(plan),
             session: built.session.clone(),
             oracle: built.oracle.clone(),
-            workspace:
-            // #[gamma::skip(try.propagate_to_unwrap, reason = "testing_snapshot is serde_json::to_value of a concrete private Snapshot, with no filesystem operation or fallible user serializer. Its paths/string keys serialize as strings; CargoOptions/Harness are strings, vectors, booleans and string/path-key maps; Resources stores only string/path-key maps, vectors and usize while mutex/condvar are skipped. TestEnvironment encodes OsString maps as vector pairs (not JSON map keys), and Launch's Option<OsString> uses lossless serde native-string representation. scheduler_version is u32 and other options are strings/these DTOs. Thus JSON key and numeric-range errors are impossible for these concrete fields; native non-Unicode loader/environment round-trip is additionally asserted by recovered_native_workspace_snapshot_round_trips_non_unicode_loader_and_environment_values. Allocation exhaustion/panics are not Err paths. panic_on_failure receives Ok on every accepted value.", tag = "equivalent")]
-            built.work.testing_snapshot(),
+            workspace: built.work.testing_snapshot(),
             settings,
             killers,
             record: record.clone(),

@@ -1174,7 +1174,6 @@ impl TraitImplementations<'_> {
 
 /// Validates workspace-scoped trait exclusions before run-scoped filters narrow the population.
 fn validate_trait_exclusions(exclusions: &[String], files: &[TargetFile], cfgs: &Cfgs) -> Result<()> {
-    // #[gamma::skip(cond.always_false, reason = "with no exclusions the full scan still finds no unmatched entry and returns the same success, but wastes parsing work")]
     if exclusions.is_empty() {
         return Ok(());
     }
@@ -4725,6 +4724,11 @@ mod tests {
             assert_eq!(at, 0);
             assert_eq!(failure.message(), "scripted parser failure 0");
         }
+    }
+
+    #[test]
+    fn empty_trait_exclusions_accept_an_empty_workspace() {
+        validate_trait_exclusions(&[], &[], &Cfgs::unconditional()).expect("no exclusions require no implementation evidence");
     }
 
     #[test]

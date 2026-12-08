@@ -176,10 +176,6 @@ const fn fits(bytes: usize) -> bool {
 }
 
 /// The byte length the log would serialize to, without keeping the bytes.
-///
-/// # Errors
-///
-/// Returns an error if the log cannot be serialized.
 fn measure(log: &Log<'_>) -> usize {
     let mut counter = Counted::default();
 
