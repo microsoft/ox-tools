@@ -330,6 +330,20 @@ Tests that cannot run in the interpreter can carry an ordinary ignore:
 #[cfg_attr(miri, ignore = "spawns a process")]
 ```
 
+Pull-request and direct `anvil-miri` runs do not set
+`cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
+inputs there. The scheduled runtime-analysis group sets that cfg through
+`RUSTFLAGS` for its entire child execution. Standard Miri, Tree Borrows,
+strict provenance, and race coverage therefore all inherit exhaustive
+adopter inputs, and Cargo fingerprints the mode.
+
+```text
+#[cfg(anvil_miri_exhaustive)]
+let inputs = exhaustive_inputs();
+#[cfg(not(anvil_miri_exhaustive))]
+let inputs = representative_inputs();
+```
+
 The scheduled Tree Borrows, strict-provenance, and race-coverage profiles
 each define their own cfg so a test can opt out of one profile without
 disappearing from the others:
@@ -482,7 +496,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb1Ryz1hIfLZ4bTNN7h0c5qSYbFLPclxUbol0bgJCMRdblIG1hZIGDa2NhcmdvLWFudmlsZjAuMzIuMmtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbMbFj8FCCC4sbxFYPpF_G8XQbb863GOSbGbUbuhyCGMmnj95hZIGDa2NhcmdvLWFudmlsZjAuMzMuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
@@ -502,14 +516,14 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
  [__link23]: https://crates.io/crates/cargo-gamma
  [__link24]: https://crates.io/crates/cargo-hack
  [__link25]: https://crates.io/crates/cargo-coverage-gate
- [__link26]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/?search=Catalog::anvil
- [__link27]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/?search=Artifact
- [__link28]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/fn.run_app.html
- [__link29]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/?search=update
+ [__link26]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/?search=Catalog::anvil
+ [__link27]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/?search=Artifact
+ [__link28]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/fn.run_app.html
+ [__link29]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/?search=update
  [__link3]: https://crates.io/crates/cargo-each
- [__link30]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/?search=UpdateOptions
- [__link31]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/?search=UpdateIo
- [__link32]: https://docs.rs/cargo-anvil/0.32.2/cargo_anvil/?search=UpdateResult
+ [__link30]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/?search=UpdateOptions
+ [__link31]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/?search=UpdateIo
+ [__link32]: https://docs.rs/cargo-anvil/0.33.0/cargo_anvil/?search=UpdateResult
  [__link4]: https://crates.io/crates/cargo-sort
  [__link5]: https://crates.io/crates/cargo-heather
  [__link6]: https://crates.io/crates/cargo-ensure-no-cyclic-deps

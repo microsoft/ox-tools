@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-08
+
+- ✨ Features
+
+  - cargo-anvil: add exhaustive scheduled Miri cfg
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
+
+- 📚 Documentation
+
+  - cargo-anvil: regenerate README
+
+- ✔️ Tasks
+
+  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
+  - cargo-anvil: prepare 0.29.14 release
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default check groups ([#457](https://github.com/microsoft/ox-tools/pull/457))
+
+- 🧩 Miscellaneous
+
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge origin/main into scheduled exhaustive Miri
+
 ## [0.32.2] - 2026-12-08
 
 - ✔️ Tasks

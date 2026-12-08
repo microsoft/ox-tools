@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.32.2"
-catalog_checksum = "sha256:4bec7c488ed72df4a5fa033441f62327324f1d2a89ed16e40c593401da51e044"
+tool_version = "0.33.0"
+catalog_checksum = "sha256:827115d8d9ac3e941d5035e145d9afb925f10cb9f87ac705a399f222924ece1c"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -41,11 +41,11 @@ checksum = "sha256:957b1ccebc39b2111cb0efe8eeeab442ec515869d5505dcc13b8898df8994
 
 [[file]]
 path = ".anvil/groups.just"
-checksum = "sha256:7da48f675daf6f3b48ca9682b720fc6f87861e2daeb484636f427a5cc81fe915"
+checksum = "sha256:d759ceec116c2c06e1351630051c5ddbb6a81f0b4f469f8d79345250c3ada276"
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:0bb90583bbb1d5d817e5cb34bc0f6858b66cb643f1fec8862d191cbf5afb89ec"
+checksum = "sha256:be6ddcf70bbebb84f1a174344acfb4303da8594634a56f0e4cba1b90bfd091ce"
 
 [[file]]
 path = ".anvil/setup.just"
@@ -130,7 +130,7 @@ checksum = "sha256:cf78b123235b694a8222e499e7ba91729de9325d1de3f5275e58a85880fab
 [[region]]
 host = "Cargo.toml"
 id = "anvil-workspace-rust-lints"
-checksum = "sha256:ade16a15a1ecfbe6a8f98aca044266f570a7e658bef51f4b3f6e23d8ebd14798"
+checksum = "sha256:fff30c15f7e063b80c70911a85f8269c16cb6939f9d2e519be307333813a4030"
 
 [[region]]
 host = "Cargo.toml"
