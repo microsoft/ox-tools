@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::{env, fs};
 
+use cargo_metadata::TargetKind;
 use ohno::{AppError, IntoAppError};
 use toml_edit::DocumentMut;
 
@@ -28,52 +29,6 @@ pub const WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_WRAPPER";
 /// Preserves a caller-provided workspace wrapper behind this tool's wrapper.
 const INNER_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTC_WRAPPER";
 
-/// The exact kind reported for a Cargo target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TargetKind {
-    Lib,
-    Rlib,
-    Dylib,
-    Cdylib,
-    Staticlib,
-    ProcMacro,
-    Bin,
-    Test,
-    Bench,
-    Example,
-    CustomBuild,
-}
-
-impl TargetKind {
-    fn from_cargo_kind(kind: &str) -> Option<Self> {
-        match kind {
-            "lib" => Some(Self::Lib),
-            "rlib" => Some(Self::Rlib),
-            "dylib" => Some(Self::Dylib),
-            "cdylib" => Some(Self::Cdylib),
-            "staticlib" => Some(Self::Staticlib),
-            "proc-macro" => Some(Self::ProcMacro),
-            "bin" => Some(Self::Bin),
-            "test" => Some(Self::Test),
-            "bench" => Some(Self::Bench),
-            "example" => Some(Self::Example),
-            "custom-build" => Some(Self::CustomBuild),
-            _ => None,
-        }
-    }
-
-    fn is_code(self) -> bool {
-        matches!(
-            self,
-            Self::Lib | Self::Rlib | Self::Dylib | Self::Cdylib | Self::Staticlib | Self::ProcMacro | Self::Bin
-        )
-    }
-
-    fn is_development(self) -> bool {
-        matches!(self, Self::Test | Self::Bench | Self::Example)
-    }
-}
-
 /// One cargo target, which may be compiled as more than one unit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Target {
@@ -85,6 +40,25 @@ struct Target {
 
     /// The target's name within its Cargo kind.
     name: String,
+}
+
+impl Target {
+    fn is_code(&self) -> bool {
+        matches!(
+            self.kind,
+            TargetKind::Lib
+                | TargetKind::RLib
+                | TargetKind::DyLib
+                | TargetKind::CDyLib
+                | TargetKind::StaticLib
+                | TargetKind::ProcMacro
+                | TargetKind::Bin
+        )
+    }
+
+    fn is_development(&self) -> bool {
+        matches!(self.kind, TargetKind::Test | TargetKind::Bench | TargetKind::Example)
+    }
 }
 
 /// Which units of a target a dependency was in scope for.
@@ -120,7 +94,7 @@ impl Evidence {
     /// hold.
     pub fn used_by_plain_unit(&self, manifest_path: &Path, name: &str) -> bool {
         self.targets_of(manifest_path)
-            .filter(|target| target.kind.is_code())
+            .filter(|target| target.is_code())
             .any(|target| self.reports_for(target, name) == 0)
     }
 
@@ -130,7 +104,7 @@ impl Evidence {
     /// exactly when it had the dependency in scope and did not use it, so fewer
     /// reports than in-scope units means some in-scope unit used it.
     pub fn used_by_any_unit(&self, manifest_path: &Path, name: &str, scope: Scope) -> bool {
-        let in_code_target = self.targets_of(manifest_path).filter(|target| target.kind.is_code()).any(|target| {
+        let in_code_target = self.targets_of(manifest_path).filter(|target| target.is_code()).any(|target| {
             let units = self.units.get(target).copied().unwrap_or_default();
             let reports = self.reports_for(target, name);
 
@@ -148,7 +122,7 @@ impl Evidence {
         in_code_target
             || self
                 .targets_of(manifest_path)
-                .filter(|target| target.kind.is_development())
+                .filter(|target| target.is_development())
                 .any(|target| {
                     // Test, bench and example targets have both kinds of dependency
                     // in scope for every unit, and are themselves compiled twice
@@ -166,7 +140,8 @@ impl Evidence {
             .any(|target| self.reports_for(target, name) == 0)
     }
 
-    /// Targets belonging to a package.
+    /// Only yields targets with at least one `compiler-artifact` message, so zero
+    /// reports can count as use rather than a missing compilation.
     fn targets_of<'a>(&'a self, manifest_path: &'a Path) -> impl Iterator<Item = &'a Target> {
         self.units.keys().filter(move |target| target.manifest_path == manifest_path)
     }
@@ -482,12 +457,15 @@ fn parse(stdout: &str) -> Result<Evidence> {
 fn target_of(message: &serde_json::Value) -> Option<Target> {
     let manifest_path = message.get("manifest_path").and_then(serde_json::Value::as_str)?;
     let target = message.get("target")?;
-    let kind = target.get("kind")?.get(0)?.as_str()?;
+    let kind = TargetKind::from(target.get("kind")?.get(0)?.as_str()?);
+    if matches!(kind, TargetKind::Unknown(_)) {
+        return None;
+    }
     let name = target.get("name")?.as_str()?;
 
     Some(Target {
         manifest_path: PathBuf::from(manifest_path),
-        kind: TargetKind::from_cargo_kind(kind)?,
+        kind,
         name: name.to_owned(),
     })
 }
