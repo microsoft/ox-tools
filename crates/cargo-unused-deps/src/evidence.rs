@@ -28,29 +28,49 @@ pub const WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_WRAPPER";
 /// Preserves a caller-provided workspace wrapper behind this tool's wrapper.
 const INNER_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTC_WRAPPER";
 
-/// What a cargo target is, for the purpose of reading its evidence.
+/// The exact kind reported for a Cargo target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TargetKind {
-    /// A library or binary: compiled twice under `--all-targets`, once plainly
-    /// and once with `cfg(test)`.
-    Code,
-
-    /// A test, bench or example target: compiled once, always for development.
-    Development,
-
-    /// A build script.
-    Build,
+    Lib,
+    Rlib,
+    Dylib,
+    Cdylib,
+    Staticlib,
+    ProcMacro,
+    Bin,
+    Test,
+    Bench,
+    Example,
+    CustomBuild,
 }
 
 impl TargetKind {
-    /// Classify a cargo target kind, or `None` for kinds carrying no evidence.
-    fn classify(kind: &str) -> Option<Self> {
+    fn from_cargo_kind(kind: &str) -> Option<Self> {
         match kind {
-            "custom-build" => Some(Self::Build),
-            "test" | "bench" | "example" => Some(Self::Development),
-            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" => Some(Self::Code),
+            "lib" => Some(Self::Lib),
+            "rlib" => Some(Self::Rlib),
+            "dylib" => Some(Self::Dylib),
+            "cdylib" => Some(Self::Cdylib),
+            "staticlib" => Some(Self::Staticlib),
+            "proc-macro" => Some(Self::ProcMacro),
+            "bin" => Some(Self::Bin),
+            "test" => Some(Self::Test),
+            "bench" => Some(Self::Bench),
+            "example" => Some(Self::Example),
+            "custom-build" => Some(Self::CustomBuild),
             _ => None,
         }
+    }
+
+    fn is_code(self) -> bool {
+        matches!(
+            self,
+            Self::Lib | Self::Rlib | Self::Dylib | Self::Cdylib | Self::Staticlib | Self::ProcMacro | Self::Bin
+        )
+    }
+
+    fn is_development(self) -> bool {
+        matches!(self, Self::Test | Self::Bench | Self::Example)
     }
 }
 
@@ -60,10 +80,10 @@ struct Target {
     /// Manifest of the package the target belongs to.
     manifest_path: PathBuf,
 
-    /// What kind of target it is.
+    /// The exact Cargo kind, since a library and binary can have the same name.
     kind: TargetKind,
 
-    /// The target's name, which distinguishes one binary or test from another.
+    /// The target's name within its Cargo kind.
     name: String,
 }
 
@@ -99,7 +119,8 @@ impl Evidence {
     /// the plain one, so "exactly one report must be the plain unit's" does not
     /// hold.
     pub fn used_by_plain_unit(&self, manifest_path: &Path, name: &str) -> bool {
-        self.targets_of(manifest_path, TargetKind::Code)
+        self.targets_of(manifest_path)
+            .filter(|target| target.kind.is_code())
             .any(|target| self.reports_for(target, name) == 0)
     }
 
@@ -109,7 +130,7 @@ impl Evidence {
     /// exactly when it had the dependency in scope and did not use it, so fewer
     /// reports than in-scope units means some in-scope unit used it.
     pub fn used_by_any_unit(&self, manifest_path: &Path, name: &str, scope: Scope) -> bool {
-        let in_code_target = self.targets_of(manifest_path, TargetKind::Code).any(|target| {
+        let in_code_target = self.targets_of(manifest_path).filter(|target| target.kind.is_code()).any(|target| {
             let units = self.units.get(target).copied().unwrap_or_default();
             let reports = self.reports_for(target, name);
 
@@ -125,27 +146,29 @@ impl Evidence {
         });
 
         in_code_target
-            || self.targets_of(manifest_path, TargetKind::Development).any(|target| {
-                // Test, bench and example targets have both kinds of dependency
-                // in scope for every unit, and are themselves compiled twice
-                // when declared `test = true`.
-                let units = self.units.get(target).copied().unwrap_or_default();
+            || self
+                .targets_of(manifest_path)
+                .filter(|target| target.kind.is_development())
+                .any(|target| {
+                    // Test, bench and example targets have both kinds of dependency
+                    // in scope for every unit, and are themselves compiled twice
+                    // when declared `test = true`.
+                    let units = self.units.get(target).copied().unwrap_or_default();
 
-                self.reports_for(target, name) < units
-            })
+                    self.reports_for(target, name) < units
+                })
     }
 
     /// Whether the build script loaded `name`.
     pub fn used_by_build_script(&self, manifest_path: &Path, name: &str) -> bool {
-        self.targets_of(manifest_path, TargetKind::Build)
+        self.targets_of(manifest_path)
+            .filter(|target| target.kind == TargetKind::CustomBuild)
             .any(|target| self.reports_for(target, name) == 0)
     }
 
-    /// Targets of one kind belonging to a package.
-    fn targets_of<'a>(&'a self, manifest_path: &'a Path, kind: TargetKind) -> impl Iterator<Item = &'a Target> {
-        self.units
-            .keys()
-            .filter(move |target| target.manifest_path == manifest_path && target.kind == kind)
+    /// Targets belonging to a package.
+    fn targets_of<'a>(&'a self, manifest_path: &'a Path) -> impl Iterator<Item = &'a Target> {
+        self.units.keys().filter(move |target| target.manifest_path == manifest_path)
     }
 
     /// How many units of `target` reported `name` unused.
@@ -464,7 +487,7 @@ fn target_of(message: &serde_json::Value) -> Option<Target> {
 
     Some(Target {
         manifest_path: PathBuf::from(manifest_path),
-        kind: TargetKind::classify(kind)?,
+        kind: TargetKind::from_cargo_kind(kind)?,
         name: name.to_owned(),
     })
 }
@@ -718,7 +741,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        Evidence, Scope, TargetKind, cargo_home_in, cargo_or_default, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics,
+        Evidence, Scope, cargo_home_in, cargo_or_default, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics,
         has_workspace_wrapper_config, parse, reported_name, target_of, wrapper, wrapper_command, wrapper_with,
     };
 
@@ -798,11 +821,37 @@ mod tests {
     }
 
     #[test]
-    fn target_kinds_are_classified_explicitly() {
-        assert_eq!(TargetKind::classify("custom-build"), Some(TargetKind::Build));
-        assert_eq!(TargetKind::classify("test"), Some(TargetKind::Development));
-        assert_eq!(TargetKind::classify("lib"), Some(TargetKind::Code));
-        assert_eq!(TargetKind::classify("unknown"), None);
+    fn cargo_target_kinds_select_the_right_dependency_evidence() {
+        let manifest = Path::new("Cargo.toml");
+        for (kind, plain, development, build) in [
+            ("lib", true, false, false),
+            ("rlib", true, false, false),
+            ("dylib", true, false, false),
+            ("cdylib", true, false, false),
+            ("staticlib", true, false, false),
+            ("proc-macro", true, false, false),
+            ("bin", true, false, false),
+            ("test", false, true, false),
+            ("bench", false, true, false),
+            ("example", false, true, false),
+            ("custom-build", false, false, true),
+            ("unknown", false, false, false),
+        ] {
+            let artifact = serde_json::json!({
+                "reason": "compiler-artifact",
+                "manifest_path": "Cargo.toml",
+                "target": {"kind": [kind], "name": "fixture"},
+            });
+            let evidence = parse(&artifact.to_string()).expect("valid Cargo artifact JSON");
+
+            assert_eq!(evidence.used_by_plain_unit(manifest, "dep"), plain, "{kind}");
+            assert_eq!(
+                evidence.used_by_any_unit(manifest, "dep", Scope::DevelopmentOnly),
+                development,
+                "{kind}"
+            );
+            assert_eq!(evidence.used_by_build_script(manifest, "dep"), build, "{kind}");
+        }
     }
 
     #[test]
@@ -1021,6 +1070,49 @@ mod tests {
 
         assert!(!evidence.units.is_empty());
         assert!(!evidence.used_by_any_unit(Path::new("Cargo.toml"), "unused", Scope::Always));
+    }
+
+    #[test]
+    fn same_named_library_and_binary_keep_dependency_evidence_separate() {
+        let unit = |kind: &str, unused: &[&str]| {
+            let target = serde_json::json!({"kind": [kind], "name": "fixture"});
+            let mut messages = Vec::new();
+            for name in unused {
+                let diagnostic = serde_json::json!({
+                    "reason": "compiler-message",
+                    "manifest_path": "Cargo.toml",
+                    "target": target,
+                    "message": {
+                        "code": {"code": "unused_crate_dependencies"},
+                        "message": format!("extern crate `{name}` is unused"),
+                    },
+                });
+                messages.push(diagnostic.to_string());
+            }
+            let artifact = serde_json::json!({"reason": "compiler-artifact", "manifest_path": "Cargo.toml", "target": target});
+            messages.push(artifact.to_string());
+            format!("{}\n", messages.join("\n"))
+        };
+        let plain_lib = unit("lib", &["bin_only", "misplaced", "dead"]);
+        let plain_bin = unit("bin", &["lib_only", "misplaced", "dead"]);
+        let test_lib = unit("lib", &["bin_only", "misplaced", "dead", "test_dep"]);
+        let test_bin = unit("bin", &["lib_only", "dead"]);
+        let plain = parse(&[plain_lib.as_str(), &plain_bin].concat()).expect("valid default-target evidence");
+        let all = parse(&[plain_lib, plain_bin, test_lib, test_bin].concat()).expect("valid all-target evidence");
+        let manifest = Path::new("Cargo.toml");
+
+        assert!(
+            plain.used_by_plain_unit(manifest, "bin_only"),
+            "the library's warning must not hide binary use"
+        );
+        assert!(
+            plain.used_by_plain_unit(manifest, "lib_only"),
+            "the binary's warning must not hide library use"
+        );
+        assert!(!plain.used_by_plain_unit(manifest, "misplaced"));
+        assert!(all.used_by_any_unit(manifest, "misplaced", Scope::Always));
+        assert!(!all.used_by_any_unit(manifest, "dead", Scope::Always));
+        assert!(all.used_by_any_unit(manifest, "test_dep", Scope::DevelopmentOnly));
     }
 
     #[test]

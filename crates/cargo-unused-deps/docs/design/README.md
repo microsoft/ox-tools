@@ -513,13 +513,14 @@ library or binary twice under `--all-targets` — plainly and with `cfg(test)` �
 saying nothing in the message about which of the two spoke. Attribution is therefore by
 counting, **per target**:
 
+- Identify a target by its package manifest, exact Cargo target kind, and name.
+  A same-named library and binary are separate targets: a diagnostic from one
+  must not hide a dependency used by the other.
 - Count the units cargo compiled for each target, from its artifact messages.
 - Count how many of them reported each dependency unused.
 - A target *used* a dependency when fewer of its units reported it than had it in
-  scope. The test-profile unit compiles a superset of the plain unit's code, so when
-  only one of the two reports, it can only be the plain one — which is exactly the
-  signal that a dependency is used from `#[cfg(test)]` code and belongs in
-  `[dev-dependencies]`.
+  scope. The all-targets count does not tell us whether the plain unit or the
+  `cfg(test)` unit used it.
 
 The rule is the same for every target, because "compiled twice" is not a property of
 libraries. A test, bench or example declared `test = true` is also built plainly and
@@ -552,7 +553,7 @@ is used by the library and reported by the `cfg(test)` unit. Inferring would mov
 production dependency into `[dev-dependencies]`. The tool runs the extra pass instead,
 and a regression test pins the case.
 
-Library use is the second question, asked of every code target. Development use is the
+Production use is the second question, asked of every code target. Use anywhere is the
 first, asked of code targets and of test, bench and example targets alike — those are
 compiled twice as well when declared `test = true`, so the shape of the rule cannot
 depend on the kind of target. A dependency is used if any target says so: the union,
