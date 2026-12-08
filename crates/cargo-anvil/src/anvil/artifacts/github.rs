@@ -42,6 +42,9 @@ const UPDATE_IMPL_WORKFLOW: &str = include_str!("../../../templates/github/updat
 /// Embedded body of the opt-in Anvil update root workflow.
 const UPDATE_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/update-root-workflow.yml");
 
+/// Embedded body of the Codecov policy configuration.
+const CODECOV_CONFIG: &str = include_str!("../../../templates/github/codecov.yml");
+
 /// Review guidance consumed by GitHub Copilot code review as an agent skill.
 const CODE_REVIEW_SKILL: &str = include_str!("../../../templates/github/code-review-skill.md");
 
@@ -130,6 +133,12 @@ pub fn update_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-update.yml", UPDATE_ROOT_WORKFLOW)
 }
 
+/// `codecov.yml` — informative-only Codecov configuration with manual notifications.
+#[must_use]
+pub fn codecov_config() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, "codecov.yml", CODECOV_CONFIG)
+}
+
 /// `.github/skills/code-review/SKILL.md` — review guidance for PR reviewers.
 #[must_use]
 pub fn code_review_skill() -> Artifact {
@@ -157,6 +166,7 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_root_workflow(),
         update_impl_workflow(),
         update_root_workflow(),
+        codecov_config(),
         code_review_skill(),
         test_review_rules(),
     ]
@@ -200,6 +210,7 @@ mod tests {
                 ".github/workflows/anvil-scheduled.yml",
                 ".github/workflows/anvil-update-impl.yml",
                 ".github/workflows/anvil-update.yml",
+                "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
                 ".github/skills/code-review/test-review.md",
             ]
@@ -228,14 +239,12 @@ mod tests {
         let (detect, rest) = jobs.split_once("\n  generate:\n").unwrap();
         let (generate, publish) = rest.split_once("\n  publish:\n").unwrap();
 
-        // Detect: default-branch guard, shared script, paginated PR dedup.
         assert!(detect.contains("persist-credentials: false"));
         assert!(detect.contains("./.anvil/update.ps1 -Action detect"));
         assert!(detect.contains("refs/heads/$($env:DEFAULT_BRANCH)"));
         assert!(detect.contains("github.rest.pulls.list"));
         assert!(!detect.contains("UPDATE_TOKEN"));
 
-        // Generate: read-only, never receives write permissions or UPDATE_TOKEN.
         assert!(generate.contains("contents: read"));
         assert!(!generate.contains("contents: write"));
         assert!(!generate.contains("pull-requests: write"));
@@ -243,7 +252,6 @@ mod tests {
         assert!(generate.contains("./.anvil/update.ps1"));
         assert!(generate.contains("-Action generate"));
 
-        // Publish: no repo checkout, verifies single-commit bundle, draft PR only.
         assert!(!publish.contains("actions/checkout"));
         assert!(publish.contains("contents: write"));
         assert!(publish.contains("pull-requests: write"));

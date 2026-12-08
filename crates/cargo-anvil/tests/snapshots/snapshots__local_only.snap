@@ -29,11 +29,12 @@ alias anvil := anvil-pr
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Compute modified, affected, and required package files with cargo-delta.
+# Compute modified, affected, and required package files with cargo-delta and
+# detect whether changed Rust files contain non-comment `unsafe`.
 [group("anvil")]
 [env("RUSTUP_TOOLCHAIN", anvil_impact_toolchain)]
 [env("GIT_LFS_SKIP_SMUDGE", "1")]
-anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required")
+anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required") (_anvil-impact-consume-flag "unsafe-rs-touched") && _anvil-impact-detect-unsafe
     @{{ anvil_impact_skip_prefix }}{{ if path_exists(".delta.toml") == "true" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --modified --format packages --output {{ quote(anvil_impact_input_dir + "/modified.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --affected --format packages --output {{ quote(anvil_impact_input_dir + "/affected.packages") }}
@@ -1475,6 +1476,8 @@ anvil-pr: anvil-pr-validate-prereqs \
 # Run every scheduled check group across the full workspace.
 [group("anvil")]
 anvil-scheduled: (_anvil-unscoped "scheduled")
+# `_anvil-unscoped` skips `anvil-pr-miri` for `anvil-full`, avoiding duplicate
+# full-workspace Miri coverage from `anvil-pr` and `_anvil-scheduled`.
 # Run both pull-request and scheduled tiers across the full workspace.
 [group("anvil")]
 anvil-full: (_anvil-unscoped "full")
@@ -1505,7 +1508,7 @@ anvil-pr-msrv: anvil-pr-msrv-validate-prereqs anvil-msrv-test
 
 # Run all slow pull-request groups sequentially.
 [group("anvil")]
-anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants
+anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants anvil-pr-miri
 
 # Run pull-request tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -1522,6 +1525,10 @@ anvil-pr-fuzzing: anvil-pr-fuzzing-validate-prereqs \
 # Run pull-request mutation testing for changed code.
 [group("anvil")]
 anvil-pr-mutants: anvil-pr-mutants-validate-prereqs anvil-mutants-diff
+
+# Run pull-request Miri checks when changed Rust files contain `unsafe`.
+[group("anvil")]
+anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact _anvil-pr-miri-run
 
 # Run full-workspace tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -1546,13 +1553,19 @@ anvil-scheduled-exhaustive: (_anvil-unscoped "scheduled-exhaustive")
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
+# `_anvil-unscoped` sets this for `anvil-full` so `anvil-pr` does not run
+# full-workspace Miri twice, once in its own tier and once in `_anvil-scheduled`.
+# Keeping the setting here also preserves `anvil-full` when a downstream catalog
+# replaces `helpers/groups/pr-miri.just`.
+anvil_pr_miri_skip := ""
+
 # Scheduled and full wrappers pass impact mode through both Just configuration
 # and the process environment before the child evaluates its dependencies.
 [private]
 [no-exit-message]
 [env("ANVIL_IMPACT", "off")]
 _anvil-unscoped name:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-{{ name }}
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off {{ if name == "full" { "--set anvil_pr_miri_skip true" } else { "" } }} _anvil-{{ name }}
 
 anvil_impact_override := ""
 anvil_impact_mode := if anvil_impact_override != "" {
@@ -1659,6 +1672,20 @@ anvil_msrv_workspace_selection := if workspace_rust_version == "" { "--none" } e
 [private]
 _anvil-impact-consume-file tier file=(anvil_impact_input_dir + "/" + tier + ".packages"):
     {{ if anvil_impact_mode != "consume" { "# no downloaded impact input required" } else if path_exists(file) == "true" { if read(file) == "" { "# empty impact selection: " + tier } else { "# downloaded impact selection: " + tier } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Validate a downloaded boolean impact flag file without recomputing it.
+[private]
+_anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
+    {{ if anvil_impact_mode != "consume" { "# no downloaded impact flag required" } else if path_exists(file) == "true" { if trim(read(file)) == "true" { "# downloaded impact flag: " + name + "=true" } else if trim(read(file)) == "false" { "# downloaded impact flag: " + name + "=false" } else { error("anvil-impact: " + file + " must contain 'true' or 'false'") } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Best-effort heuristic: detect whether changed `.rs` files appear to contain
+# `unsafe` outside `//...` line comments, using a large diff context window in
+# one platform-agnostic `git diff` call. Pure file renames without content edits
+# are intentionally ignored. Scheduled runtime analysis remains the full-workspace
+# backstop.
+[private]
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+    {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
 
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.
 [private]
@@ -1769,6 +1796,15 @@ anvil_readme_template_arg := if anvil_readme_template == "" {
 _anvil-readme mode: anvil-readme-check-validate-prereqs
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --lib {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and target-kind:bin and not (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --bin {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
+
+# Skip the pull-request Miri group explicitly when `anvil-full` will cover it
+# through scheduled runtime analysis. This check precedes the impact-mode check
+# because unscoped execution otherwise treats every file as touched and would
+# run Miri before the scheduled tier can cover it.
+[private]
+[env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
+_anvil-pr-miri-run touched=(if anvil_impact_mode == "off" { "true" } else { trim(read(anvil_impact_input_dir + "/unsafe-rs-touched")) }) child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }):
+    {{ if anvil_pr_miri_skip == "true" { "echo " + quote("anvil-pr-miri: skipping in anvil-full (covered by scheduled runtime analysis)") } else if touched == "true" { just_executable() + " --justfile " + quote(justfile()) + " --set anvil_impact_override " + child_mode + " anvil-miri" } else { "echo " + quote("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri") } }}
 
 # Used by anvil-scheduled-test to run its full-workspace check fan-out.
 [private]
@@ -2137,7 +2173,7 @@ cargo_bolero_version := "0.13.5"
 cargo_careful_version := "0.4.10"
 cargo_check_external_types_version := "0.5.0"
 cargo_coverage_gate_version := "0.7.6"
-cargo_delta_version := "0.5.0"
+cargo_delta_version := "0.5.1"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
 cargo_each_version := "0.9.0"
@@ -2610,7 +2646,8 @@ anvil-pr-slow-setup installer="install": \
     (anvil-pr-test-setup installer) \
     (anvil-pr-msrv-setup installer) \
     (anvil-pr-fuzzing-setup installer) \
-    (anvil-pr-mutants-setup installer)
+    (anvil-pr-mutants-setup installer) \
+    (anvil-pr-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-slow` recipe.
 [private]
@@ -2618,7 +2655,8 @@ anvil-pr-slow-validate-prereqs: \
     anvil-pr-test-validate-prereqs \
     anvil-pr-msrv-validate-prereqs \
     anvil-pr-fuzzing-validate-prereqs \
-    anvil-pr-mutants-validate-prereqs
+    anvil-pr-mutants-validate-prereqs \
+    anvil-pr-miri-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-test` recipe.
 [private]
@@ -2657,6 +2695,18 @@ anvil-pr-mutants-setup installer="install": \
 anvil-pr-mutants-validate-prereqs: \
     anvil-tool-cargo-delta-validate-prereqs \
     anvil-mutants-diff-validate-prereqs
+
+# Install prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-miri-setup installer)
+
+# Validate prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-validate-prereqs: \
+    anvil-tool-cargo-delta-validate-prereqs \
+    anvil-miri-validate-prereqs
 
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]
@@ -3174,7 +3224,8 @@ as the source of truth for local verification.
 - If a recipe reports missing tools or toolchains, run `just anvil-setup`, then
   retry the failed command.
 - The complete tier includes tests, coverage, MSRV testing, fuzzing,
-  and mutation testing, so it can take a long time. When turnaround time
+  mutation testing, and conditional Miri checks (when changed Rust files
+  contain `unsafe`), so it can take a long time. When turnaround time
   matters and this repository has a generated CI backend that will validate
   the current change, offer to run only `just anvil-pr-fast` locally and let
   the pull request checks execute the remaining groups. Make clear that the
@@ -3322,6 +3373,7 @@ its failures first. Examples:
 - `just anvil-pr-msrv`
 - `just anvil-pr-fuzzing`
 - `just anvil-pr-mutants`
+- `just anvil-pr-miri`
 
 When a check fails, fix the root cause and rerun that specific recipe instead of
 repeating the entire tier. Install missing prerequisites with the matching

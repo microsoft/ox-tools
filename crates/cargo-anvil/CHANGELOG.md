@@ -2,25 +2,74 @@
 
 ## [Unreleased]
 
-## [0.30.1] - 2026-12-07
-
-- ⚠️ Breaking
-
-  - cargo-anvil: move runtime analysis checks to scheduled builds ([#437](https://github.com/microsoft/ox-tools/pull/437))
+## [0.32.2] - 2026-12-08
 
 - ✨ Features
 
   - cargo-anvil: add standalone extensible update automation
-  - cargo-anvil: enable verbose Just logging in CI ([#428](https://github.com/microsoft/ox-tools/pull/428))
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.30.1 and regenerate artifacts
+
+## [0.32.1] - 2026-12-07
+
+- ✨ Features
+
+  - cargo-anvil: manage Codecov configuration and manual notifications ([#423](https://github.com/microsoft/ox-tools/pull/423))
+  - cargo-anvil: run PR Miri when unsafe Rust code is touched ([#443](https://github.com/microsoft/ox-tools/pull/443))
 
 - 🐛 Bug Fixes
 
-  - repair cargo-anvil checks and cargo-unused-deps catalog detection ([#402](https://github.com/microsoft/ox-tools/pull/402))
-  - cargo-anvil: repair generated container setup ([#408](https://github.com/microsoft/ox-tools/pull/408))
+  - cargo-anvil: recover impact analysis with invalid baselines
 
-- 🔄 Continuous Integration
+## [0.32.0] - 2026-12-07
 
-  - cargo-anvil: schedule only cargo-deny advisory checks ([#386](https://github.com/microsoft/ox-tools/pull/386))
+- ✨ Features
+
+  - cargo-anvil: use Codecov manual notification trigger
+  - cargo-anvil: coordinate Codecov notifications
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: check catalog Codecov ownership before workflow guard
+  - cargo-anvil: require built-in PR and scheduled workflows for manual Codecov trigger
+  - cargo-anvil: simplify Codecov suffix preservation
+  - cargo-anvil: replace Codecov flow mappings safely
+  - cargo-anvil: resolve Codecov parent casing
+  - cargo-anvil: harden Codecov policy migration
+  - cargo-anvil: cover Codecov refusal paths
+  - cargo-anvil: reject incomplete Codecov predicates
+  - cargo-anvil: preserve Codecov migration invariants
+  - cargo-anvil: use spellcheck-safe Codecov docs
+  - cargo-anvil: finish Codecov review fixes
+  - cargo-anvil: harden Codecov policy migration
+
+- ✔️ Tasks
+
+  - cargo-anvil: merge main and regenerate 0.31.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: merge main and regenerate 0.30.0
+  - cargo-anvil: record refusal coverage fix
+  - cargo-anvil: record predicate fixes
+  - cargo-anvil: update 0.30.0 release notes
+  - cargo-anvil: release v0.30.0
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: manage codecov.yml as a standard owned file
+  - cargo-anvil: inline Codecov suffix boundary
+
+## [0.31.0] - 2026-12-04
+
+- ✨ Features
+
+  - cargo-anvil: add conditional pr-miri check for unsafe Rust changes
 
 ## [0.30.0] - 2026-12-04
 

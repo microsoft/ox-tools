@@ -117,7 +117,7 @@ saphyr-parser = { version = "0.3.3", default-features = false }
 seatbelt = { version = "0.11.0", default-features = false }
 semver = { version = "1.0.28", default-features = false }
 serde = { version = "1.0.229", default-features = false }
-serde_json = { version = "1.0.154", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 serial_test = { version = "4.0.1", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
 strsim = { version = "0.11.1", default-features = false }

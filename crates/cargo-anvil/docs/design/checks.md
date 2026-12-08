@@ -16,6 +16,7 @@ that floor universally.
 | `pr-msrv` | msrv-test |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
+| `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
 | `scheduled-advisories` | deny, audit, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
@@ -157,6 +158,28 @@ including working-tree edits. It requires a locally available base ref.
 Both mutation recipes require a 100% assertion-killed score and zero unresolved
 flaky outcomes, then merge learned hints even after a failed campaign.
 See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-gamma).
+
+### `pr-miri`
+
+`pr-miri` is a best-effort heuristic that brings the standard `miri` check
+forward from scheduled builds into pull-request validation when a change appears
+relevant to `unsafe` Rust code. It makes no guarantee of catching every
+unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
+backstop.
+
+During `anvil-impact`, Anvil inspects `git diff --find-renames=100% -U99999` against
+the merge base for `*.rs` files, strips diff headers and `//...` line comments,
+checks for `\bunsafe\b`, and records `unsafe-rs-touched` (`true` or `false`) in
+the impact directory. The scan is intentionally a lightweight text heuristic
+rather than a Rust parser: it does not parse string literals or `/* ... */`
+block comments, uses a large finite diff context window, and inspects only
+tracked diff entries. Pure `.rs`-to-`.rs` file renames without content edits
+intentionally do not trigger `unsafe-rs-touched` because renaming a file is not
+a logic change.
+When `unsafe-rs-touched` is `false`, `anvil-pr-miri` skips Miri locally and CI
+skips the `pr-miri` job/stage entirely. Direct
+`just anvil-miri` invocations and unscoped runs (`ANVIL_IMPACT=off`) always
+execute Miri.
 
 ### `scheduled-test`
 

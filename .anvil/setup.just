@@ -330,7 +330,7 @@ cargo_bolero_version := "0.13.5"
 cargo_careful_version := "0.4.10"
 cargo_check_external_types_version := "0.5.0"
 cargo_coverage_gate_version := "0.7.6"
-cargo_delta_version := "0.5.0"
+cargo_delta_version := "0.5.1"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
 cargo_each_version := "0.9.0"
@@ -803,7 +803,8 @@ anvil-pr-slow-setup installer="install": \
     (anvil-pr-test-setup installer) \
     (anvil-pr-msrv-setup installer) \
     (anvil-pr-fuzzing-setup installer) \
-    (anvil-pr-mutants-setup installer)
+    (anvil-pr-mutants-setup installer) \
+    (anvil-pr-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-slow` recipe.
 [private]
@@ -811,7 +812,8 @@ anvil-pr-slow-validate-prereqs: \
     anvil-pr-test-validate-prereqs \
     anvil-pr-msrv-validate-prereqs \
     anvil-pr-fuzzing-validate-prereqs \
-    anvil-pr-mutants-validate-prereqs
+    anvil-pr-mutants-validate-prereqs \
+    anvil-pr-miri-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-test` recipe.
 [private]
@@ -850,6 +852,18 @@ anvil-pr-mutants-setup installer="install": \
 anvil-pr-mutants-validate-prereqs: \
     anvil-tool-cargo-delta-validate-prereqs \
     anvil-mutants-diff-validate-prereqs
+
+# Install prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-miri-setup installer)
+
+# Validate prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-validate-prereqs: \
+    anvil-tool-cargo-delta-validate-prereqs \
+    anvil-miri-validate-prereqs
 
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]

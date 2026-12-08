@@ -104,6 +104,15 @@
 //! `# anvil: keep-generated-action-updates` in the configuration's leading
 //! comment block. Existing exclusions are never removed.
 //!
+//! The GitHub backend also generates `codecov.yml` as a managed owned file.
+//! Anvil retains per-platform coverage uploads, enables manual Codecov
+//! notification triggering (`codecov.notify.manual_trigger: true`), and adds a
+//! non-blocking `Publish Codecov` job that calls `send-notifications` after all
+//! test legs finish. It disables `codecov/project` (overall coverage) and
+//! `codecov/patch` (changed-line coverage), while Anvil's coverage gate
+//! continues to determine the verdict. Customizing `codecov.yml` transfers
+//! ownership to the repository under the standard owned-file contract.
+//!
 //! ## Running checks
 //!
 //! The generated command interface uses
