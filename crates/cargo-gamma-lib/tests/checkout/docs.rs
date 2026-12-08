@@ -325,6 +325,11 @@ fn the_checked_in_workspace_artifact_uses_the_current_readable_schema() {
     let root = workspace_dir();
     let hints = Hints::load(&root);
     assert!(!hints.is_empty(), "{} must contain readable workspace hints", hints_path(&root));
+    assert!(
+        hints.counts().generalized > 0,
+        "{} must contain readable generalized hints; renumber their killer indices when removing killers",
+        hints_path(&root)
+    );
 
     let output = tempfile::tempdir().unwrap();
     let directory = camino::Utf8Path::from_path(output.path()).unwrap();

@@ -79,7 +79,7 @@ pub(super) fn is_integer_zero_literal(expression: &Expr) -> bool {
 
 /// Returns whether a `loop` has positive evidence that it produces a value.
 ///
-/// An unlabelled value-carrying `break` belongs to the innermost loop. A labelled one may cross
+/// An unlabeled value-carrying `break` belongs to the innermost loop. A labelled one may cross
 /// nested loops, so it is counted when it names this loop and no nested loop shadows the label.
 /// Closures and nested items are not descended into because control flow cannot cross them.
 pub(super) fn loop_produces_value(node: &ExprLoop) -> bool {
@@ -415,7 +415,7 @@ pub(super) fn is_diagnostic_message(name: &str, arity: usize) -> bool {
 ///
 /// A binding is only recognised when it is spelled the way a binding is: one identifier in value
 /// case, with no subpattern. `None`, `MAX` and every other unit variant or constant parse as the
-/// same node and match exactly one value, so taking those for catch-alls would leave the match
+/// same node and match exactly one value, so taking those for catch-all patterns would leave the match
 /// non-exhaustive and the mutant unable to compile.
 pub(super) fn is_catch_all(pat: &Pat) -> bool {
     match pat {

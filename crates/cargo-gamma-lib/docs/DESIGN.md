@@ -84,7 +84,7 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 - The crate forbids unsafe code.
 
 Replaceable facade, cache, supervision, and test mechanics are recorded in the
-[implementation guide](../IMPLEMENTATION.md).
+[implementation guide](IMPLEMENTATION.md).
 
 Mutation selection and declaration evidence have separate scopes. `--file`,
 `--exclude-file` (including configuration exclusions), and `--in-diff` restrict
@@ -841,7 +841,7 @@ a fresh run but ignores the values of known execution settings, even when they
 would be invalid for a fresh run. Unknown keys, reporting gates and TOML syntax
 still require valid input.
 Resume announces `Planning` and completes with `Planned` for the remaining
-mutants before testing starts; it does not print an unlabelled population count.
+mutants before testing starts; it does not print an unlabeled population count.
 The testing running total and outcome counters include verdicts retained from
 earlier testing segments. Planning still counts only the remaining work.
 The resume announcement uses the same restored progress counters as the status

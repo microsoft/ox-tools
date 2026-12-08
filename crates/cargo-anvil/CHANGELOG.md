@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.32.3] - 2026-12-08
+## [0.33.1] - 2026-12-08
 
 - 🐛 Bug Fixes
 
@@ -11,8 +11,20 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: merge main and reconcile 0.32.3 catalog
+  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
   - cargo-anvil: merge main and reconcile patch version
   - cargo-anvil: release 0.32.1 and regenerate Miri recipes
+
+- 🔄 Continuous Integration
+
+  - cargo-anvil: remove redundant audit from default check groups ([#457](https://github.com/microsoft/ox-tools/pull/457))
+
+## [0.33.0] - 2026-12-08
+
+- ⚠️ Breaking
+
+  - cargo-anvil: replace cargo-spellcheck with cargo-spellotron 0.1.1; move spellcheck.toml settings and .spelling words into spellotron.toml word-files; use cargo-gamma 0.9.0
 
 ## [0.32.2] - 2026-12-08
 

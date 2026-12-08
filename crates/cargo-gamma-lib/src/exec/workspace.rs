@@ -9491,7 +9491,7 @@ pub(super) mod tests {
 
         fs::create_dir_all(root.join("workspace").join("inside").as_std_path()).expect("the workspace is creatable");
 
-        // `workdir` hands back a path holding `..` components while `gamma_base` normalises what it
+        // `workdir` hands back a path holding `..` components while `gamma_base` normalizes what it
         // is given, so the two are resolved to the same spelling before they are compared.
         let source = physical(&root.join("workspace"));
 

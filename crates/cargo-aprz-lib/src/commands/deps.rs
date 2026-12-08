@@ -212,7 +212,7 @@ fn is_optional_dep_active(expanded_features: &HashSet<String>, pkg: &Package, de
     for feature_name in expanded_features {
         if let Some(activations) = pkg.features.get(feature_name) {
             for activation in activations {
-                // dep:name syntax (edition 2021+)
+                // `dep:name` syntax (edition 2021+)
                 if activation.strip_prefix("dep:") == Some(dep_lib_name) {
                     return true;
                 }
@@ -573,7 +573,7 @@ mod tests {
         let expanded = expand_features(&pkg, &initial);
         assert!(expanded.contains("extra"));
         assert!(expanded.contains("b"));
-        // dep:serde and itoa/serde are dependency syntax, not features
+        // `dep:serde` and itoa/serde are dependency syntax, not features
         assert!(!expanded.contains("dep:serde"));
         assert!(!expanded.contains("itoa/serde"));
         assert_eq!(expanded.len(), 2);
@@ -957,6 +957,7 @@ mod tests {
     #[test]
     fn build_transitive_deps_walks_every_edge_case() {
         // The graph deliberately contains one instance of every awkward edge:
+        // spellotron:ignore-start optoff toptoff tghost
         //   root -> optoff   inactive optional dependency, skipped
         //   root -> kept     ordinary dependency, reached twice with the same features
         //   root -> other    ordinary dependency that also depends on `kept`
@@ -964,6 +965,7 @@ mod tests {
         //   root -> ghost    a resolve edge with no matching declaration, and no package either
         //   kept -> toptoff  inactive optional dependency of a transitive package
         //   kept -> tghost   transitive resolve edge with no matching declaration
+        // spellotron:ignore-end
         let root = package(
             "root",
             &format!(

@@ -444,7 +444,7 @@ impl CfgSet {
         };
 
         // `version(..)`, and whatever the language adds next, is not modelled here, and an
-        // unmodelled predicate must not remove code from the population.
+        // unmodeled predicate must not remove code from the population.
         if !matches!(name.as_str(), "all" | "any" | "not") {
             return Verdict::Unknown;
         }
@@ -464,7 +464,7 @@ impl CfgSet {
             "any" => combine(&mut answers, Verdict::Yes, Verdict::No),
 
             // `not` takes exactly one predicate. Anything else is malformed, and a malformed
-            // predicate is as unanswerable as an unmodelled one.
+            // predicate is as unanswerable as an unmodeled one.
             // #[gamma::skip(iter.first_to_last, reason = "this branch accepts exactly one operand, for which `first` and `last` are the same; with any other length the guard rejects it")]
             _ => match inner.first() {
                 Some(only) if inner.len() == 1 => self.decide(only, test).negated(),
@@ -1186,7 +1186,7 @@ mod tests {
         "windows",                   // a name that is off
         "target_arch = \"x86_64\"",  // a pair that holds
         "target_arch = \"aarch64\"", // a pair that does not
-        "version(\"1.80\")",         // unmodelled, and so unanswerable
+        "version(\"1.80\")",         // unmodeled, and so unanswerable
         "all()",                     // vacuously true, and the identity of `all`
     ];
 
