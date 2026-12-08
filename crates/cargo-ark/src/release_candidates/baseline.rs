@@ -3,78 +3,90 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::{env, fs, io};
+use std::{env, io};
 
 use ohno::{AppError, app_err, bail};
 
-use super::{Metadata, metadata, output};
+use super::{Commands, Metadata};
 
-pub(super) fn resolve(explicit: Option<&str>) -> Result<String, AppError> {
-    choose_base(
-        explicit,
-        |key| match env::var(key) {
-            Ok(value) => Ok(Some(value).filter(|s| !s.is_empty())),
-            Err(env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(app_err!("Reading {key}: {error}")),
-        },
-        || {
-            let status = Command::new("git")
-                .args(["show-ref", "--verify", "--quiet", "refs/remotes/origin/main"])
-                .status()?;
-            match status.code() {
-                Some(0) => Ok(true),
-                Some(1) => Ok(false),
-                _ => Err(app_err!("Checking for origin/main: git show-ref exited with {status}")),
-            }
-        },
-    )
-}
-
-fn choose_base(
+pub(super) fn resolve(
     explicit: Option<&str>,
-    env: impl Fn(&str) -> Result<Option<String>, AppError>,
-    has_main: impl FnOnce() -> Result<bool, AppError>,
+    env: impl Fn(&'static str) -> Result<String, env::VarError>,
+    commands: &Commands<'_>,
 ) -> Result<String, AppError> {
+    let value = |key| match env(key) {
+        Ok(value) => Ok(Some(value).filter(|s| !s.is_empty())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(app_err!("Reading {key}: {error}")),
+    };
     if let Some(base) = explicit {
         return Ok(base.to_owned());
     }
-    if let Some(base) = env("BASE_REF")? {
+    if let Some(base) = value("BASE_REF")? {
         return Ok(base);
     }
-    if let Some(target) = env("SYSTEM_PULLREQUEST_TARGETBRANCH")? {
+    if let Some(target) = value("SYSTEM_PULLREQUEST_TARGETBRANCH")? {
         return Ok(format!("origin/{}", target.strip_prefix("refs/heads/").unwrap_or(&target)));
     }
-    if let Some(target) = env("GITHUB_BASE_REF")? {
+    if let Some(target) = value("GITHUB_BASE_REF")? {
         return Ok(format!("origin/{target}"));
     }
-    Ok(if has_main()? { "origin/main" } else { "origin/master" }.to_owned())
+    let probe = (commands.0)(Command::new("git").args(["show-ref", "--verify", "--quiet", "refs/remotes/origin/main"]))?;
+    match probe.status.code() {
+        Some(0) => Ok("origin/main".to_owned()),
+        Some(1) => Ok("origin/master".to_owned()),
+        _ => Err(app_err!("Checking for origin/main: git show-ref exited with {}", probe.status)),
+    }
 }
 
-pub(super) fn read(commit: &str, relative_root: &Path, toolchain: &str) -> Result<Option<Metadata>, AppError> {
-    let parent = crate::ci_temp_dir().unwrap_or_else(env::temp_dir);
+pub(super) fn read(
+    commands: &Commands<'_>,
+    commit: &str,
+    relative_root: &Path,
+    toolchain: &str,
+    parent: &Path,
+    inspect: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Option<Metadata>, AppError> {
+    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The scratch prefix is diagnostic only; tempfile generates a unique directory regardless.")]
     let scratch = tempfile::Builder::new()
         .prefix("ark-release-")
-        .tempdir_in(&parent)
+        .tempdir_in(parent)
         .map_err(|error| app_err!("Preparing baseline scratch in {}: {error}", parent.display()))?;
-    let tree = scratch.path().join("baseline");
+    let result = read_tree(
+        commands,
+        commit,
+        relative_root,
+        toolchain,
+        // #[gamma::skip(literal.str_to_xyzzy, reason = "The worktree is a private child of fresh scratch, used consistently for checkout and cleanup.")]
+        &scratch.path().join("baseline"),
+        inspect,
+    );
+    finish(result, scratch.close().map_err(AppError::from))
+}
+
+fn read_tree(
+    commands: &Commands<'_>,
+    commit: &str,
+    relative_root: &Path,
+    toolchain: &str,
+    tree: &Path,
+    inspect: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Option<Metadata>, AppError> {
     let mut add = Command::new("git");
     add.env("GIT_LFS_SKIP_SMUDGE", "1")
         .args(["worktree", "add", "--quiet", "--detach"])
-        .arg(&tree)
+        .arg(tree)
         .arg(commit);
-    let added = output(&mut add, &format!("Checking out baseline {commit} at {}", tree.display()));
+    let added = commands.output(&mut add, &format!("Checking out baseline {commit} at {}", tree.display()));
     let directory = tree.join(relative_root);
     let manifest = directory.join("Cargo.toml");
-    let result = with_checkout(
-        added.map(|_| ()),
-        || {
-            baseline_metadata(&manifest, fs::symlink_metadata(&manifest).map(|_| ()), || {
-                metadata(toolchain, &directory, Some(Path::new("Cargo.toml")))
-            })
-        },
-        |needs_probe| remove(&tree, needs_probe),
-    );
-    finish(result, scratch.close().map_err(AppError::from))
+    let needs_probe = added.is_err();
+    let result = added.and_then(|_| {
+        baseline_metadata(&manifest, inspect(&manifest), || {
+            commands.metadata(toolchain, &directory, Some(Path::new("Cargo.toml")))
+        })
+    });
+    finish(result, remove(commands, tree, needs_probe))
 }
 
 fn baseline_metadata(
@@ -89,19 +101,10 @@ fn baseline_metadata(
     }
 }
 
-fn with_checkout<T>(
-    added: Result<(), AppError>,
-    read: impl FnOnce() -> Result<T, AppError>,
-    remove: impl FnOnce(bool) -> Result<(), AppError>,
-) -> Result<T, AppError> {
-    let needs_probe = added.is_err();
-    finish(added.and_then(|()| read()), remove(needs_probe))
-}
-
-fn remove(tree: &Path, needs_probe: bool) -> Result<(), AppError> {
+fn remove(commands: &Commands<'_>, tree: &Path, needs_probe: bool) -> Result<(), AppError> {
     if needs_probe {
         // A failed checkout may already have registered (and locked) the worktree.
-        let list = output(
+        let list = commands.output(
             Command::new("git").args(["worktree", "list", "--porcelain", "-z"]),
             "Listing Git worktrees",
         )?;
@@ -110,7 +113,7 @@ fn remove(tree: &Path, needs_probe: bool) -> Result<(), AppError> {
             return Ok(());
         }
     }
-    output(
+    commands.output(
         Command::new("git").args(["worktree", "remove", "--force", "--force"]).arg(tree),
         &format!("Removing baseline worktree {}", tree.display()),
     )?;
@@ -127,6 +130,7 @@ fn finish<T>(result: Result<T, AppError>, cleanup: Result<(), AppError>) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{assert_command, response};
     use super::*;
 
     #[test]
@@ -142,18 +146,61 @@ mod tests {
             (None, 1, "origin/next"),
             (None, 2, "origin/dev"),
         ] {
-            let env = |key: &str| Ok(inputs[start..].iter().find(|(k, _)| k == &key).map(|(_, v)| (*v).to_owned()));
-            assert_eq!(choose_base(explicit, env, || panic!("unexpected ref probe")).unwrap(), expected);
+            let env = |key: &str| {
+                inputs[start..]
+                    .iter()
+                    .find(|(k, _)| k == &key)
+                    .map(|(_, v)| (*v).to_owned())
+                    .ok_or(env::VarError::NotPresent)
+            };
+            assert_eq!(
+                resolve(explicit, env, &Commands(&|_| panic!("unexpected ref probe"))).unwrap(),
+                expected
+            );
         }
     }
 
     #[test]
     fn only_a_missing_main_selects_master() {
-        for (found, expected) in [(true, "origin/main"), (false, "origin/master")] {
-            assert_eq!(choose_base(None, |_| Ok(None), || Ok(found)).unwrap(), expected);
+        for (code, expected) in [(0, "origin/main"), (1, "origin/master")] {
+            let probe = |cmd: &mut Command| {
+                assert_command(cmd, "git", &["show-ref", "--verify", "--quiet", "refs/remotes/origin/main"]);
+                Ok(response(code, b"", b""))
+            };
+            assert_eq!(resolve(None, |_| Ok(String::new()), &Commands(&probe)).unwrap(), expected);
         }
-        let error = choose_base(None, |_| Ok(None), || Err(app_err!("probe failed"))).unwrap_err();
-        assert!(error.to_string().contains("probe failed"));
+        let failed = response(2, b"", b"");
+        let expected = format!("Checking for origin/main: git show-ref exited with {}", failed.status);
+        let error = resolve(None, |_| Err(env::VarError::NotPresent), &Commands(&|_| Ok(failed.clone()))).unwrap_err();
+        assert_eq!(error.message(), expected);
+        for invalid in ["BASE_REF", "SYSTEM_PULLREQUEST_TARGETBRANCH", "GITHUB_BASE_REF"] {
+            let error = super::super::discover(
+                &super::super::Args { base: None, output: None },
+                &Commands(&|_| panic!("unexpected ref probe")),
+                |key| {
+                    if key == invalid {
+                        Err(env::VarError::NotUnicode("invalid".into()))
+                    } else {
+                        Err(env::VarError::NotPresent)
+                    }
+                },
+                Path::new("unused"),
+                |_| panic!("unexpected checkout"),
+                Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.message(),
+                format!("Reading {invalid}: {}", env::VarError::NotUnicode("invalid".into()))
+            );
+        }
+        let error = resolve(
+            None,
+            |_| Err(env::VarError::NotPresent),
+            &Commands(&|_| Err(io::Error::other("git unavailable"))),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("git unavailable"));
     }
 
     #[test]
@@ -174,31 +221,73 @@ mod tests {
     }
 
     #[test]
-    fn checkout_failure_probes_for_partial_registration_before_returning() {
-        let mut probed = false;
-        let error = with_checkout::<()>(
-            Err(app_err!("checkout failed")),
-            || panic!("read failed checkout"),
-            |probe| {
-                probed = probe;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(probed);
-        assert!(error.to_string().contains("checkout failed"));
+    fn failed_checkout_only_removes_its_own_registered_worktree() {
+        let tree = Path::new("tmp").join("work tree");
+        for registered in [true, false] {
+            let step = std::cell::Cell::new(0);
+            let checkout = response(128, b"", b"checkout failed\n");
+            let cleanup = response(2, b"", b"locked\n");
+            let runner = |cmd: &mut Command| {
+                let i = step.replace(step.get() + 1);
+                Ok(match i {
+                    0 => {
+                        assert_command(
+                            cmd,
+                            "git",
+                            &["worktree", "add", "--quiet", "--detach", tree.to_str().unwrap(), "sha"],
+                        );
+                        checkout.clone()
+                    }
+                    1 => {
+                        assert_command(cmd, "git", &["worktree", "list", "--porcelain", "-z"]);
+                        let list = if registered {
+                            "worktree elsewhere\0\0worktree tmp/work tree\0locked\0"
+                        } else {
+                            "worktree tmp/work tree-other\0"
+                        };
+                        response(0, list.as_bytes(), b"")
+                    }
+                    2 if registered => {
+                        assert_command(cmd, "git", &["worktree", "remove", "--force", "--force", tree.to_str().unwrap()]);
+                        cleanup.clone()
+                    }
+                    _ => panic!("unexpected Git operation {cmd:?}"),
+                })
+            };
+            let error = read_tree(&Commands(&runner), "sha", Path::new("ws"), "rust", &tree, |_| {
+                panic!("cannot read a failed checkout")
+            })
+            .err()
+            .unwrap();
+            let primary = format!(
+                "Checking out baseline sha at {}: {}: checkout failed",
+                tree.display(),
+                checkout.status
+            );
+            if registered {
+                assert_eq!(step.get(), 3);
+                let secondary = format!("Removing baseline worktree {}: {}: locked", tree.display(), cleanup.status);
+                // AppError's Display includes source location when available.
+                let diagnostic = error.to_string();
+                assert!(diagnostic.find(&primary).unwrap() < diagnostic.find(&secondary).unwrap());
+            } else {
+                assert_eq!(step.get(), 2);
+                assert_eq!(error.message(), primary);
+            }
+        }
     }
 
     #[test]
-    fn cleanup_failure_never_masks_discovery_failure_or_permits_success() {
-        let remove = |probe: bool| {
-            assert!(!probe, "successful checkout is always registered");
-            Err(app_err!("remove failed"))
-        };
-        let error = with_checkout(Ok(()), || Ok(42), remove).unwrap_err();
-        assert!(error.to_string().contains("remove failed"));
-        let error = with_checkout::<()>(Ok(()), || Err(app_err!("metadata failed")), remove).unwrap_err();
-        let diagnostic = error.to_string();
-        assert!(diagnostic.find("metadata failed").unwrap() < diagnostic.find("remove failed").unwrap());
+    fn a_failed_worktree_listing_does_not_attempt_removal() {
+        let error = remove(
+            &Commands(&|cmd| {
+                assert_command(cmd, "git", &["worktree", "list", "--porcelain", "-z"]);
+                Err(io::Error::other("listing unavailable"))
+            }),
+            Path::new("tree"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "Listing Git worktrees: listing unavailable");
     }
 }

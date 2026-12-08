@@ -65,17 +65,24 @@ fn run_cli(
         ArkCommand::PublishGithubRelease(args) => publish(&args).map_err(CliError::Publish),
         ArkCommand::ReleaseCandidates(args) => discover(&args).map_err(CliError::Discovery),
         ArkCommand::ReleaseDependencies { candidates, temp_dir } => check_release_dependencies(&candidates, read, |candidates| {
-            let cargo = CargoInvoker::new(&workspace_root()?, BTreeMap::new(), temp_dir.or_else(ci_temp_dir).as_deref())?;
+            let cargo = CargoInvoker::new(
+                &workspace_root()?,
+                BTreeMap::new(),
+                scratch_parent(temp_dir, std::env::var_os).as_deref(),
+            )?;
             validate(candidates, cargo)
         })
         .map_err(CliError::Validation),
     }
 }
 
-fn ci_temp_dir() -> Option<PathBuf> {
+fn scratch_parent(explicit: Option<PathBuf>, env: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
     ["RUNNER_TEMP", "AGENT_TEMPDIRECTORY"]
         .into_iter()
-        .find_map(|key| std::env::var_os(key).filter(|dir| !dir.is_empty()).map(PathBuf::from))
+        .find_map(|key| env(key).filter(|dir| !dir.is_empty()).map(PathBuf::from))
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -123,6 +130,26 @@ fn check_release_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_temp_precedes_agent_temp_and_empty_values_are_absent() {
+        for (runner, agent, expected) in [
+            (Some("runner"), Some("agent"), Some("runner")),
+            (Some(""), Some("agent"), Some("agent")),
+            (None, Some(""), None),
+        ] {
+            let selected = scratch_parent(None, |key| match key {
+                "RUNNER_TEMP" => runner.map(OsString::from),
+                "AGENT_TEMPDIRECTORY" => agent.map(OsString::from),
+                other => panic!("unexpected scratch variable {other}"),
+            });
+            assert_eq!(selected.as_deref(), expected.map(Path::new));
+        }
+        assert_eq!(
+            scratch_parent(Some("explicit".into()), |_| panic!("explicit parent wins")),
+            Some("explicit".into())
+        );
+    }
 
     #[test]
     fn both_cli_spellings_dispatch_github_publishing() {

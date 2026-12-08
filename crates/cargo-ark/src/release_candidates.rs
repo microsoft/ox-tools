@@ -5,10 +5,10 @@ mod baseline;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::{env, fs};
 
 use clap::Args as ClapArgs;
 use ohno::{AppError, app_err, bail};
@@ -85,10 +85,8 @@ fn relative_manifest(root: &Path, manifest: &Path) -> Result<String, AppError> {
     // Cargo also allows workspace members in sibling directories.
     for (up, ancestor) in root.ancestors().enumerate() {
         if let Ok(tail) = manifest.strip_prefix(ancestor) {
-            let tail = tail
-                .to_str()
-                .ok_or_else(|| app_err!("Non-UTF-8 manifest path: {}", manifest.display()))?;
-            return Ok("../".repeat(up) + &tail.replace(std::path::MAIN_SEPARATOR, "/"));
+            // Both paths came from JSON strings in Cargo metadata.
+            return Ok("../".repeat(up) + &tail.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
         }
     }
     bail!("Cannot express manifest {} relative to {}", manifest.display(), root.display())
@@ -116,73 +114,106 @@ fn select<'a>(current: &'a Metadata, baseline: Option<&'a Metadata>, base: &str)
     Ok(candidates)
 }
 
-fn output(command: &mut Command, operation: &str) -> Result<Vec<u8>, AppError> {
-    let result = command.output().map_err(|error| app_err!("{operation}: {error}"))?;
-    if !result.status.success() {
-        bail!(
-            "{operation}: {}: {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr).trim_end()
-        );
+struct Commands<'a>(&'a dyn Fn(&mut Command) -> io::Result<Output>);
+
+impl Commands<'_> {
+    fn output(&self, command: &mut Command, operation: &str) -> Result<Vec<u8>, AppError> {
+        let result = (self.0)(command).map_err(|error| app_err!("{operation}: {error}"))?;
+        if !result.status.success() {
+            bail!(
+                "{operation}: {}: {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr).trim_end()
+            );
+        }
+        Ok(result.stdout)
     }
-    Ok(result.stdout)
-}
 
-fn output_line(command: &mut Command, operation: &str) -> Result<String, AppError> {
-    Ok(String::from_utf8(output(command, operation)?)?
-        .trim_end_matches(['\n', '\r'])
-        .to_owned())
-}
-
-fn metadata(toolchain: &str, directory: &Path, manifest: Option<&Path>) -> Result<Metadata, AppError> {
-    let mut cargo = Command::new("cargo");
-    cargo.current_dir(directory).env("RUSTUP_TOOLCHAIN", toolchain);
-    cargo.args(["metadata", "--no-deps", "--format-version", "1", "--locked"]);
-    if let Some(manifest) = manifest {
-        cargo.arg("--manifest-path").arg(manifest);
+    fn output_line(&self, command: &mut Command, operation: &str) -> Result<String, AppError> {
+        // #[gamma::skip(collection.reverse_array, reason = "The trim pattern is a set of line-ending characters; its order has no effect.")]
+        Ok(String::from_utf8(self.output(command, operation)?)?
+            .trim_end_matches(['\n', '\r'])
+            .to_owned())
     }
-    let bytes = output(&mut cargo, &format!("Reading Cargo metadata in {}", directory.display()))?;
-    Ok(serde_json::from_slice(&bytes)?)
+
+    fn metadata(&self, toolchain: &str, directory: &Path, manifest: Option<&Path>) -> Result<Metadata, AppError> {
+        let mut cargo = Command::new("cargo");
+        cargo.current_dir(directory).env("RUSTUP_TOOLCHAIN", toolchain);
+        cargo.args(["metadata", "--no-deps", "--format-version", "1", "--locked"]);
+        if let Some(manifest) = manifest {
+            cargo.arg("--manifest-path").arg(manifest);
+        }
+        let bytes = self.output(&mut cargo, &format!("Reading Cargo metadata in {}", directory.display()))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only connects discovery to the host process, filesystem, environment and stdout.")]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn run(args: &Args) -> Result<(), AppError> {
-    let base = baseline::resolve(args.base.as_deref())?;
-    let commit = output_line(
+    discover(
+        args,
+        &Commands(&Command::output),
+        env::var,
+        &crate::scratch_parent(None, env::var_os).unwrap_or_else(env::temp_dir),
+        |path| fs::symlink_metadata(path).map(|_| ()),
+        io::stdout().lock(),
+    )
+}
+
+fn discover(
+    args: &Args,
+    commands: &Commands<'_>,
+    env: impl Fn(&'static str) -> Result<String, env::VarError>,
+    scratch_parent: &Path,
+    inspect: impl FnOnce(&Path) -> io::Result<()>,
+    mut stdout: impl Write,
+) -> Result<(), AppError> {
+    let base = baseline::resolve(args.base.as_deref(), env, commands)?;
+    let commit = commands.output_line(
         Command::new("git").args(["rev-parse", "--verify", "--end-of-options", &format!("{base}^{{commit}}")]),
         &format!("Resolving baseline '{base}' (fetch its history or specify --base)"),
     )?;
-    let repository = output_line(Command::new("git").args(["rev-parse", "--show-toplevel"]), "Locating Git checkout")?;
-    let toolchain = output_line(
+    let repository = commands.output_line(Command::new("git").args(["rev-parse", "--show-toplevel"]), "Locating Git checkout")?;
+    let toolchain = commands.output_line(
         Command::new("rustc").args(["--print", "sysroot"]),
         "Locating current Rust toolchain",
     )?;
-    let current = metadata(&toolchain, Path::new("."), None)?;
+    let current = commands.metadata(&toolchain, Path::new("."), None)?;
     let relative_root = current.workspace_root.strip_prefix(&repository).map_err(|error| {
         app_err!(
             "Workspace {} must be inside Git checkout {repository}: {error}",
             current.workspace_root.display()
         )
     })?;
-    let old = baseline::read(&commit, relative_root, &toolchain)?;
+    let old = baseline::read(commands, &commit, relative_root, &toolchain, scratch_parent, inspect)?;
     let candidates = select(&current, old.as_ref(), &base)?;
-    let mut report = serde_json::to_vec_pretty(&candidates)?;
-    report.push(b'\n');
+    let write = |mut out: &mut dyn Write| -> io::Result<()> {
+        serde_json::to_writer_pretty(&mut out, &candidates)?;
+        out.write_all(b"\n")
+    };
     if let Some(path) = &args.output {
-        write_report(path, &report).map_err(|error| app_err!("Writing candidate report {}: {error}", path.display()))?;
+        write_report(path, write).map_err(|error| app_err!("Writing candidate report {}: {error}", path.display()))
     } else {
-        io::stdout().lock().write_all(&report)?;
+        Ok(write(&mut stdout)?)
     }
-    Ok(())
 }
 
-fn write_report(path: &Path, report: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
+fn report_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn stage_report(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let parent = report_parent(path);
     fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(report)?;
+    tempfile::NamedTempFile::new_in(parent)
+}
+
+fn write_report(path: &Path, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let mut file = stage_report(path)?;
+    write(file.as_file_mut())?;
     file.persist(path)?;
     Ok(())
 }
