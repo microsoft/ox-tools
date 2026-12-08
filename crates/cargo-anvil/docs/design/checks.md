@@ -220,10 +220,10 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 All runtime analysis checks cover the full workspace. Checks run sequentially
 within each platform job; executables within a Miri profile run concurrently.
-The group sets `cfg(anvil_miri_exhaustive)` through `RUSTFLAGS` for its entire
-child execution, so standard Miri and every specialized profile inherit
-exhaustive adopter inputs. Using compiler flags keeps the mode in Cargo's
-fingerprint.
+The group sets `cfg(anvil_miri_exhaustive)` through `RUSTFLAGS` only for the
+Miri child execution. Standard Miri and every specialized Miri profile inherit
+exhaustive adopter inputs. Cargo includes the mode in its fingerprint. Cargo
+Careful and Loom keep their normal compiler environments.
 
 | Check | Contract | Per-test exclusion cfg |
 |-------|----------|------------------------|
@@ -241,7 +241,7 @@ For example:
 ```
 
 Adopter tests can keep pull-request Miri inputs representative while restoring
-the full input set for every scheduled profile:
+the full input set for every scheduled Miri profile:
 
 ```rust
 #[cfg(anvil_miri_exhaustive)]

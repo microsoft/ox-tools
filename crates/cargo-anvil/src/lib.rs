@@ -333,9 +333,10 @@
 //! Pull-request and direct `anvil-miri` runs do not set
 //! `cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
 //! inputs there. The scheduled runtime-analysis group sets that cfg through
-//! `RUSTFLAGS` for its entire child execution. Standard Miri, Tree Borrows,
-//! strict provenance, and race coverage therefore all inherit exhaustive
-//! adopter inputs, and Cargo fingerprints the mode.
+//! `RUSTFLAGS` only for its Miri child execution. Standard Miri, Tree Borrows,
+//! strict provenance, and race coverage all inherit exhaustive adopter inputs.
+//! Cargo fingerprints the input mode. Cargo Careful and Loom keep their normal
+//! compiler environments.
 //!
 //! ```text
 //! #[cfg(anvil_miri_exhaustive)]

@@ -452,32 +452,38 @@ fn miri_profiles_set_their_distinct_environment() {
 
 #[test]
 fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
-    let generated = generated();
-    assert!(
-        generated
-            .groups
-            .contains("anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis")
-    );
-    assert!(
-        generated
-            .helpers
-            .contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#)
-    );
-    assert!(generated.helpers.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
-    assert!(
-        generated.helpers.contains(
-            "_anvil-scheduled-runtime-analysis-checks: anvil-scheduled-runtime-analysis-validate-prereqs \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    anvil-miri-strict-provenance \\\n    anvil-miri-race-coverage"
-        )
-    );
-    assert!(!generated.checks.contains("anvil_miri_exhaustive"));
-    assert!(
-        !cargo_anvil::artifacts::justfile::groups::pr_miri()
-            .body()
-            .contains("anvil_miri_exhaustive")
-    );
+    use cargo_anvil::artifacts::justfile::{checks, groups, helpers};
 
-    let cargo_toml = std::fs::read_to_string(generated.temp.path().join("Cargo.toml")).unwrap();
-    assert!(cargo_toml.contains("'cfg(anvil_miri_exhaustive)'"));
+    let group_artifact = groups::scheduled_runtime_analysis();
+    let helper_artifact = helpers::groups::scheduled_runtime_analysis();
+    let group = group_artifact.body();
+    let helper = helper_artifact.body();
+    assert!(group.contains("anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis"));
+    assert!(helper.contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#));
+    assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
+    assert!(helper.contains(
+        "_anvil-scheduled-runtime-analysis:\n    \
+         {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
+         _anvil-scheduled-miri\n    \
+         {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
+         anvil-careful\n    \
+         {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
+         anvil-loom"
+    ));
+    assert!(helper.contains(
+        "_anvil-scheduled-miri-checks: \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    \
+         anvil-miri-strict-provenance \\\n    anvil-miri-race-coverage"
+    ));
+    assert!(!helpers::checks::miri().body().contains("anvil_miri_exhaustive"));
+    assert!(!groups::pr_miri().body().contains("anvil_miri_exhaustive"));
+    assert!(!checks::careful().body().contains("anvil_miri_exhaustive"));
+    let loom_artifact = checks::loom();
+    let loom = loom_artifact.body();
+    assert!(!loom.contains("anvil_miri_exhaustive"));
+    assert!(loom.contains(r#"target."cfg(all())".rustflags=["--cfg","loom"]"#));
+
+    let lint_template = include_str!("../templates/regions/cargo-rust-lints.toml");
+    assert!(lint_template.contains("'cfg(anvil_miri_exhaustive)'"));
 }
 
 #[test]

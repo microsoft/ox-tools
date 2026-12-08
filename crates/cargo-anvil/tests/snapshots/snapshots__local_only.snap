@@ -1821,25 +1821,28 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-aprz \
     anvil-clippy
 
-# Run scheduled runtime analysis in one child so every Miri profile inherits
-# the exhaustive-input cfg before Cargo evaluates its dependencies.
+# Run scheduled runtime analysis with exhaustive inputs only for Miri.
 anvil_miri_exhaustive_rustflags := trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))
 [private]
 [no-exit-message]
-[env("ANVIL_IMPACT", "off")]
-[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
 _anvil-scheduled-runtime-analysis:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-runtime-analysis-checks
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-miri
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-careful
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-loom
 
-# Used by the scheduled child to run all Miri profiles.
+# Run all scheduled Miri profiles with exhaustive adopter inputs.
 [private]
-_anvil-scheduled-runtime-analysis-checks: anvil-scheduled-runtime-analysis-validate-prereqs \
+[no-exit-message]
+[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
+_anvil-scheduled-miri:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-miri-checks
+
+[private]
+_anvil-scheduled-miri-checks: \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
-    anvil-miri-race-coverage \
-    anvil-careful \
-    anvil-loom
+    anvil-miri-race-coverage
 
 # Used by anvil-scheduled-exhaustive to run exhaustive workspace checks.
 [private]

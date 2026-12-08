@@ -333,9 +333,10 @@ Tests that cannot run in the interpreter can carry an ordinary ignore:
 Pull-request and direct `anvil-miri` runs do not set
 `cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
 inputs there. The scheduled runtime-analysis group sets that cfg through
-`RUSTFLAGS` for its entire child execution. Standard Miri, Tree Borrows,
-strict provenance, and race coverage therefore all inherit exhaustive
-adopter inputs, and Cargo fingerprints the mode.
+`RUSTFLAGS` only for its Miri child execution. Standard Miri, Tree Borrows,
+strict provenance, and race coverage all inherit exhaustive adopter inputs.
+Cargo fingerprints the input mode. Cargo Careful and Loom keep their normal
+compiler environments.
 
 ```text
 #[cfg(anvil_miri_exhaustive)]
@@ -496,7 +497,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbMbFj8FCCC4sbxFYPpF_G8XQbb863GOSbGbUbuhyCGMmnj95hZIGDa2NhcmdvLWFudmlsZjAuMzMuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbngfEjhXXJLYbwivtAxju280bg4AcJ2g_e_ob7lv1hX9X0RphZIGDa2NhcmdvLWFudmlsZjAuMzMuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
