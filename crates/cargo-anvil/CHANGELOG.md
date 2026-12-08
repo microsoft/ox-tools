@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve encoded Rust flags
   - cargo-anvil: validate scheduled tools before Miri
   - cargo-anvil: preserve Loom flags in scheduled analysis
   - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
