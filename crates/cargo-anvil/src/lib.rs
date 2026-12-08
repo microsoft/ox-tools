@@ -336,8 +336,8 @@
 //! `RUSTFLAGS` only for its Miri child execution. Standard Miri, Tree Borrows,
 //! strict provenance, and race coverage all inherit exhaustive adopter inputs.
 //! Cargo fingerprints the input mode. Anvil preserves `CARGO_ENCODED_RUSTFLAGS`
-//! when it is present. Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful
-//! and Loom keep their normal compiler environments.
+//! when it is present. This includes an empty value. Otherwise, Anvil preserves
+//! `RUSTFLAGS`. Cargo Careful and Loom keep their normal compiler environments.
 //!
 //! ```text
 //! #[cfg(anvil_miri_exhaustive)]

@@ -460,8 +460,10 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     let helper = helper_artifact.body();
     assert!(group.contains("anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis"));
     assert!(helper.contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#));
+    assert!(helper.contains(r#"env("CARGO_ENCODED_RUSTFLAGS", "\u{0}")"#));
+    assert!(helper.contains(r#"if anvil_miri_encoded_rustflags == "\u{0}" { "false" } else { "true" }"#));
     assert!(helper.contains(
-        r#""--cfg\u{1f}anvil_miri_exhaustive" + if env("CARGO_ENCODED_RUSTFLAGS", "") == "" { "" } else { "\u{1f}" + env("CARGO_ENCODED_RUSTFLAGS") }"#
+        r#""--cfg\u{1f}anvil_miri_exhaustive" + if anvil_miri_encoded_rustflags_set == "false" { "" } else if anvil_miri_encoded_rustflags == "" { "" } else { "\u{1f}" + anvil_miri_encoded_rustflags }"#
     ));
     assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
     assert!(helper.contains(r#"[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]"#));
@@ -476,7 +478,7 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     ));
     assert!(helper.contains(
         r#"_anvil-scheduled-miri:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if env("CARGO_ENCODED_RUSTFLAGS", "") == "" { "_anvil-scheduled-miri-rustflags" } else { "_anvil-scheduled-miri-encoded-rustflags" } }}"#
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-scheduled-miri-encoded-rustflags" } else { "_anvil-scheduled-miri-rustflags" } }}"#
     ));
     for recipe in ["_anvil-scheduled-miri-rustflags:", "_anvil-scheduled-miri-encoded-rustflags:"] {
         assert!(helper.contains(recipe));
