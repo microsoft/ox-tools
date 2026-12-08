@@ -98,6 +98,15 @@
 //! `# anvil: keep-generated-action-updates` in the configuration's leading
 //! comment block. Existing exclusions are never removed.
 //!
+//! The GitHub backend also generates `codecov.yml` as a managed owned file.
+//! Anvil retains per-platform coverage uploads, enables manual Codecov
+//! notification triggering (`codecov.notify.manual_trigger: true`), and adds a
+//! non-blocking `Publish Codecov` job that calls `send-notifications` after all
+//! test legs finish. It disables `codecov/project` (overall coverage) and
+//! `codecov/patch` (changed-line coverage), while Anvil's coverage gate
+//! continues to determine the verdict. Customizing `codecov.yml` transfers
+//! ownership to the repository under the standard owned-file contract.
+//!
 //! ## Running checks
 //!
 //! The generated command interface uses
@@ -148,14 +157,14 @@
 //!   example compilation, and execution of selected examples;
 //! - **MSRV tests** execute affected tests with the repository's declared
 //!   minimum supported Rust version;
-//! - **runtime analysis** runs Miri, cargo-careful, and Loom;
 //! - **fuzzing** runs a short Bolero fuzzing pass on Linux;
 //! - **mutation testing** tests mutants in the pull-request diff.
 //!
 //! The scheduled tier runs full-workspace backstops and expensive checks that
-//! do not belong on every pull request, including extended Miri profiles, full
-//! mutation testing, feature-powerset checks, and benchmark compilation.
-//! GitHub scheduled failures can be published to a durable issue.
+//! do not belong on every pull request, including runtime analysis (Miri
+//! profiles, cargo-careful, and Loom), full mutation testing, feature-powerset
+//! checks, and benchmark compilation. GitHub scheduled failures can be
+//! published to a durable issue.
 //!
 //! Local and cloud runs call the same generated recipes with the same check
 //! arguments. Cloud workflows add orchestration for matrices, permissions,

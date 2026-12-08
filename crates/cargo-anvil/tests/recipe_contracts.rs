@@ -471,7 +471,7 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     );
     assert!(!generated.checks.contains("anvil_miri_exhaustive"));
     assert!(
-        !cargo_anvil::artifacts::justfile::groups::pr_runtime_analysis()
+        !cargo_anvil::artifacts::justfile::groups::pr_miri()
             .body()
             .contains("anvil_miri_exhaustive")
     );

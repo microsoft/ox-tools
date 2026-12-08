@@ -137,31 +137,6 @@ stages:
           steps:
             - template: steps/pr-msrv.yml
 
-  - stage: pr_runtime_analysis
-    displayName: anvil pr-runtime-analysis (miri + careful + loom)
-    dependsOn: [impact]
-    jobs:
-      - template: steps/job.yml
-        parameters:
-          name: linux
-          stage: pr_runtime_analysis
-          pool: ${{ parameters.linuxPool }}
-          inputArtifacts:
-            - name: anvil-impact-linux
-              path: target/anvil/impact
-          steps:
-            - template: steps/pr-runtime-analysis.yml
-      - template: steps/job.yml
-        parameters:
-          name: windows
-          stage: pr_runtime_analysis
-          pool: ${{ parameters.windowsPool }}
-          inputArtifacts:
-            - name: anvil-impact-windows
-              path: target/anvil/impact
-          steps:
-            - template: steps/pr-runtime-analysis.yml
-
   - stage: pr_fuzzing
     displayName: anvil pr-fuzzing (bolero)
     dependsOn: [impact]
@@ -176,6 +151,32 @@ stages:
               path: target/anvil/impact
           steps:
             - template: steps/pr-fuzzing.yml
+
+  - stage: pr_miri
+    displayName: anvil pr-miri (miri)
+    dependsOn: [impact]
+    condition: and(succeeded(), eq(dependencies.impact.outputs['compute_linux.impact_detect.unsafe_touched'], 'true'))
+    jobs:
+      - template: steps/job.yml
+        parameters:
+          name: linux
+          stage: pr_miri
+          pool: ${{ parameters.linuxPool }}
+          inputArtifacts:
+            - name: anvil-impact-linux
+              path: target/anvil/impact
+          steps:
+            - template: steps/pr-miri.yml
+      - template: steps/job.yml
+        parameters:
+          name: windows
+          stage: pr_miri
+          pool: ${{ parameters.windowsPool }}
+          inputArtifacts:
+            - name: anvil-impact-windows
+              path: target/anvil/impact
+          steps:
+            - template: steps/pr-miri.yml
 
   - stage: pr_mutants
     displayName: anvil pr-mutants (cargo-gamma)

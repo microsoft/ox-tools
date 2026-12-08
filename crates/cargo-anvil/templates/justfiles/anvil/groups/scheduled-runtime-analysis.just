@@ -4,6 +4,6 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Run full-workspace Miri profiles on the schedule.
+# Run full-workspace Miri, Careful, and Loom checks on the schedule.
 [group("anvil")]
 anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis

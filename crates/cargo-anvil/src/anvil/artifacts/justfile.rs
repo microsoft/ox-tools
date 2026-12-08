@@ -121,9 +121,9 @@ macro_rules! group_functions {
                 (pr_msrv, "pr-msrv"),
                 (pr_slow, "pr-slow"),
                 (pr_test, "pr-test"),
-                (pr_runtime_analysis, "pr-runtime-analysis"),
                 (pr_fuzzing, "pr-fuzzing"),
                 (pr_mutants, "pr-mutants"),
+                (pr_miri, "pr-miri"),
                 (scheduled_test, "scheduled-test"),
                 (scheduled_advisories, "scheduled-advisories"),
                 (scheduled_runtime_analysis, "scheduled-runtime-analysis"),
@@ -155,6 +155,7 @@ macro_rules! group_helper_functions {
         artifact_functions!(
             $resolver,
             [
+                (pr_miri, "pr-miri"),
                 (scheduled_test, "scheduled-test"),
                 (scheduled_advisories, "scheduled-advisories"),
                 (scheduled_runtime_analysis, "scheduled-runtime-analysis"),
@@ -273,9 +274,9 @@ paired_recipe_files!(
         "pr-msrv",
         "pr-slow",
         "pr-test",
-        "pr-runtime-analysis",
         "pr-fuzzing",
         "pr-mutants",
+        "pr-miri",
         "scheduled-test",
         "scheduled-advisories",
         "scheduled-runtime-analysis",
@@ -287,6 +288,7 @@ paired_recipe_files!(
 const GROUP_HELPER_FILES: &[(&str, &str)] = split_recipe_files!(
     "helpers/groups",
     [
+        "pr-miri",
         "scheduled-test",
         "scheduled-advisories",
         "scheduled-runtime-analysis",
