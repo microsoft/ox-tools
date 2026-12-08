@@ -101,34 +101,55 @@ fn larger_home_buffer(size: usize) -> io::Result<usize> {
 fn native_home() -> io::Result<PathBuf> {
     // The documented current-process token pseudo-handle needs no closing.
     let token = core::ptr::without_provenance_mut(usize::MAX - 3);
-    profile_home(token, 1024)
+    profile_home(token)
 }
 
 #[cfg(windows)]
-fn profile_home(token: windows_sys::Win32::Foundation::HANDLE, initial_size: u32) -> io::Result<PathBuf> {
+fn profile_home(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+
+    profile_home_with(|buffer, size| {
+        let output = if buffer.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr()
+        };
+        // SAFETY: token is only passed to Windows, which validates it. The buffer
+        // owns the supplied number of UTF-16 elements; an empty buffer queries
+        // the required length, and size is writable for the returned length.
+        if unsafe { GetUserProfileDirectoryW(token, output, core::ptr::from_mut(size)) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+}
+
+#[cfg(windows)]
+fn profile_home_with(mut lookup: impl FnMut(&mut [u16], &mut u32) -> io::Result<()>) -> io::Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt as _;
 
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
-    let mut size = initial_size;
+    let mut size = 0;
     loop {
         let mut buffer = vec![0_u16; size as usize];
-        // SAFETY: token is only passed to Windows, which validates it. The buffer
-        // owns size writable UTF-16 elements, and size is a writable length.
-        if unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &raw mut size) } != 0 {
-            return Ok(OsString::from_wide(&buffer[..size as usize - 1]).into());
-        }
-        let failure = io::Error::last_os_error();
-        if failure.raw_os_error().map(i64::from) != Some(i64::from(ERROR_INSUFFICIENT_BUFFER)) {
-            return Err(failure);
+        match lookup(&mut buffer, &mut size) {
+            Ok(()) => {
+                let path = buffer
+                    .get(..size as usize)
+                    .and_then(|path| path.strip_suffix(&[0]))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "native user profile is not a terminated path"))?;
+                return Ok(OsString::from_wide(path).into());
+            }
+            Err(failure) if failure.raw_os_error().map(i64::from) == Some(i64::from(ERROR_INSUFFICIENT_BUFFER)) => {}
+            Err(failure) => return Err(failure),
         }
     }
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::error::Error as _;
@@ -137,14 +158,13 @@ mod tests {
 
     #[test]
     #[cfg(feature = "system-tests")]
+    #[cfg_attr(miri, ignore = "queries the provisioned native account/profile database")]
     fn git_metadata_native_home_lookup_retries_a_small_buffer_and_preserves_errors() {
         let expected = native_home_dir().unwrap();
         #[cfg(windows)]
         {
             let token = core::ptr::without_provenance_mut(usize::MAX - 3);
-            assert_eq!(profile_home(token, 1).unwrap(), expected);
-            let failure = profile_home(core::ptr::null_mut(), 1).unwrap_err();
-            assert_eq!(failure.raw_os_error(), Some(6));
+            assert_eq!(profile_home(token).unwrap(), expected);
         }
         #[cfg(unix)]
         {
@@ -160,6 +180,91 @@ mod tests {
         let cause = failure.source().unwrap().downcast_ref::<io::Error>().unwrap();
         assert_eq!(cause.kind(), io::ErrorKind::NotFound);
         assert_eq!(cause.to_string(), "fixture user absent");
+        assert_eq!(failure.to_string(), "could not resolve the operating-system user home");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn git_metadata_profile_home_copies_exact_native_path_after_size_query() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+
+        let mut calls = 0;
+        let home = profile_home_with(|buffer, size| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert!(buffer.is_empty());
+                    assert_eq!(*size, 0);
+                    *size = 6;
+                    Err(io::Error::from_raw_os_error(i32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap()))
+                }
+                2 => {
+                    assert_eq!(*size, 6);
+                    assert_eq!(buffer.len(), 6);
+                    buffer.copy_from_slice(&[67, 58, 92, 0xd800, 120, 0]);
+                    Ok(())
+                }
+                _ => panic!("a successful profile lookup must not retry"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(home, PathBuf::from(OsString::from_wide(&[67, 58, 92, 0xd800, 120])));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn git_metadata_profile_home_returns_native_errors_without_unbounded_retry() {
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+
+        for resize_first in [false, true] {
+            let mut calls = 0;
+            let failure = profile_home_with(|_, size| {
+                calls += 1;
+                assert!(calls <= if resize_first { 2 } else { 1 }, "a non-buffer error must not retry");
+                if resize_first && calls == 1 {
+                    *size = 2;
+                    Err(io::Error::from_raw_os_error(i32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap()))
+                } else {
+                    Err(io::Error::from_raw_os_error(5))
+                }
+            })
+            .unwrap_err();
+            assert_eq!(failure.raw_os_error(), Some(5));
+            assert_eq!(calls, if resize_first { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn git_metadata_profile_home_rejects_out_of_bounds_or_unterminated_output() {
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+
+        for returned_size in [2, 4] {
+            let mut calls = 0;
+            let failure = profile_home_with(|buffer, size| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        *size = 3;
+                        Err(io::Error::from_raw_os_error(i32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap()))
+                    }
+                    2 => {
+                        buffer.copy_from_slice(&[67, 58, 0]);
+                        *size = returned_size;
+                        Ok(())
+                    }
+                    _ => panic!("invalid native output must not retry"),
+                }
+            })
+            .unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(failure.to_string(), "native user profile is not a terminated path");
+            assert_eq!(calls, 2);
+        }
     }
 
     #[test]

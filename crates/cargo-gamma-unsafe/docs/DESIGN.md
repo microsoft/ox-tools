@@ -30,6 +30,12 @@ crate's dependency graph and must remain dependency-free.
   tests supply retry, error, absence and returned bytes; only `system-tests`
   queries the real account/profile database and requires a provisioned user
   home. The library's existing `system-tests` feature forwards this boundary.
+  Windows first queries the required profile length rather than choosing an
+  initial capacity. Supplied responses verify exact UTF-16 path copying without
+  its terminating NUL, buffer resizing, and immediate propagation of non-buffer
+  errors; a failed lookup is not retried until a watchdog terminates it.
+  Scripted buffer/error tests remain enabled under Miri; only the real
+  account/profile smoke test is ignored there.
 - Unix process groups and Windows job objects provide process-tree control.
   Unix group identifiers less than or equal to one are rejected because
   `killpg` reserves them for special or undefined behavior. On macOS, a group
