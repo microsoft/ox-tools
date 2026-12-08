@@ -5,6 +5,7 @@
 src/**
 tsconfig.json
 tsconfig.test.json
+tooling-versions.env
 out/test/**
 **/*.ts
 **/*.map

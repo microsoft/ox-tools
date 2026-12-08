@@ -13,6 +13,8 @@ import {
   runVSCodeCommand,
 } from "@vscode/test-electron";
 
+import { editorVersion } from "./editorVersion";
+
 const EXTENSION_ID = "geeknoid.spellotron";
 
 async function main(): Promise<void> {
@@ -33,7 +35,7 @@ async function main(): Promise<void> {
     throw new Error(`building the .vsix failed with status ${pack.status}`);
   }
 
-  const version = process.env.VSCODE_VERSION ?? "1.109.0";
+  const version = editorVersion();
   const vscodeExecutablePath = await downloadAndUnzipVSCode(version);
 
   const testRoot = path.join(extensionRoot, ".vscode-test");

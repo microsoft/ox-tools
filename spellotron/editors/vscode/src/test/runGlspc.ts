@@ -15,6 +15,8 @@ import {
   runVSCodeCommand,
 } from "@vscode/test-electron";
 
+import { editorVersion } from "./editorVersion";
+
 const GLSPC_ID = "llllvvuu.llllvvuu-glspc";
 
 async function main(): Promise<void> {
@@ -25,7 +27,7 @@ async function main(): Promise<void> {
     ? (path.isAbsolute(process.env.SPELLOTRON_BIN) ? process.env.SPELLOTRON_BIN : path.resolve(process.env.SPELLOTRON_BIN))
     : path.resolve(extensionRoot, "..", "..", "..", "target", "release", "spellotron");
 
-  const version = process.env.VSCODE_VERSION ?? "1.109.0";
+  const version = editorVersion();
   const vscodeExecutablePath = await downloadAndUnzipVSCode(version);
 
   const testRoot = path.join(extensionRoot, ".vscode-test");

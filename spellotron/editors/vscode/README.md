@@ -65,9 +65,11 @@ would rather not reload the window.
 
 ## Building it
 
-Building and packaging require Node.js 22.12 or newer. This is the build tooling's requirement,
-not the extension host's. There is no build output in the repository, so the first step is always
-to fetch the locked dependencies:
+For local builds, use the `SPELLOTRON_TOOLING_NODE` major from
+[`tooling-versions.env`](tooling-versions.env) and choose a patch that meets the `engines.node`
+requirement of [locked Mocha](package-lock.json#L2529-L2558). The extension host uses the editor's
+embedded Node.js, not this build runtime. There is no build output in the repository, so the first
+step is always to fetch the locked dependencies:
 
 ```console
 $ cd spellotron/editors/vscode
@@ -85,13 +87,13 @@ $ npm run package
 ```
 
 which writes `spellotron-<version>.vsix`. Install it with **Extensions → ... → Install from VSIX**,
-or with `code --install-extension spellotron-<version>.vsix`. Editor-test downloads and scratch
-workspaces are excluded from the package.
+or with `code --install-extension spellotron-<version>.vsix`. The tooling versions file,
+editor-test downloads, and scratch workspaces are excluded from the package.
 
-The `test:integration`, `test:vsix`, and `test:glspc` npm scripts run in a pinned VS Code 1.109.0,
-whose embedded Node.js supports Mocha 12. Set `SPELLOTRON_BIN` to the checker build to test.
-`VSCODE_VERSION` can select another build with a compatible embedded runtime; changing the Node.js
-on your `PATH` does not change the extension host's runtime.
+The `test:integration`, `test:vsix`, and `test:glspc` npm scripts download the VS Code version
+specified by `SPELLOTRON_TEST_EDITOR` in [`tooling-versions.env`](tooling-versions.env).
+Set `SPELLOTRON_BIN` to the checker build to test. `VSCODE_VERSION` overrides the downloaded
+editor; choose one whose embedded Node.js supports locked Mocha.
 
 ## Publishing it
 

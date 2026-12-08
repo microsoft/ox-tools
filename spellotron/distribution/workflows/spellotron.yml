@@ -27,10 +27,13 @@ jobs:
         uses: ./.anvil/github/actions/setup
         with:
           group: pr-test
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 22
+          node-version: ${{ env.SPELLOTRON_TOOLING_NODE }}
       # The Electron that @vscode/test-electron downloads needs these shared libraries, and a
       # display; xvfb provides the latter to the real editor without a screen.
       - name: Install desktop dependencies
@@ -104,11 +107,14 @@ jobs:
         uses: ./.anvil/github/actions/setup
         with:
           group: pr-test
-      # Node 22 expands the test globs itself, which the Windows shell does not.
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
+      # Node expands the test globs itself, which the Windows shell does not.
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 22
+          node-version: ${{ env.SPELLOTRON_TOOLING_NODE }}
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:

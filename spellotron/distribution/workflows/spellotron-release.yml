@@ -286,9 +286,12 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 22
+          node-version: ${{ env.SPELLOTRON_TOOLING_NODE }}
       # Dependency lifecycle scripts are never run. The only one in the lock file that the
       # packaging path could need is `@vscode/vsce-sign`'s, which copies a signing binary that
       # neither `vsce package` nor `vsce publish` uses.
@@ -425,9 +428,12 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 24
+          node-version: ${{ env.SPELLOTRON_NPM_PUBLISH_NODE }}
           registry-url: https://registry.npmjs.org
       - name: Require an npm that supports trusted publishing
         shell: bash
@@ -493,9 +499,12 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - name: Read Spellotron tooling versions
+        shell: bash
+        run: cat "$GITHUB_WORKSPACE/spellotron/editors/vscode/tooling-versions.env" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 22
+          node-version: ${{ env.SPELLOTRON_TOOLING_NODE }}
       # Credential-bearing steps never resolve packages dynamically or run dependency lifecycle
       # scripts: the publisher CLIs come from the lock file, and the extension itself was built
       # by `package-vscode`, which holds no secret.
