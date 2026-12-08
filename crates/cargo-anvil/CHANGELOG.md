@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve Loom flags in scheduled analysis
   - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
 
 - 📚 Documentation
@@ -18,6 +19,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: refresh 0.33.0 release
   - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
   - cargo-anvil: prepare 0.29.14 release
 
