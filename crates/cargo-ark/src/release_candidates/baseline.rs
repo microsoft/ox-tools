@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, io};
 
-use ohno::{AppError, app_err, bail};
+use ohno::{AppError, IntoAppError as _, app_err, bail};
 
 use super::{Commands, Metadata};
 
@@ -51,7 +51,7 @@ pub(super) fn read(
     let scratch = tempfile::Builder::new()
         .prefix("ark-release-")
         .tempdir_in(parent)
-        .map_err(|error| app_err!("Preparing baseline scratch in {}: {error}", parent.display()))?;
+        .into_app_err_with(|| format!("Preparing baseline scratch in {}", parent.display()))?;
     let result = read_tree(
         commands,
         commit,
@@ -130,7 +130,7 @@ fn finish<T>(result: Result<T, AppError>, cleanup: Result<(), AppError>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{assert_command, response};
+    use super::super::tests::{assert_command, assert_error_operation, response};
     use super::*;
 
     #[test]
@@ -154,7 +154,7 @@ mod tests {
                     .ok_or(env::VarError::NotPresent)
             };
             assert_eq!(
-                resolve(explicit, env, &Commands(&|_| panic!("unexpected ref probe"))).unwrap(),
+                resolve(explicit, env, &Commands(&|_| panic!("unexpected ref probe"), None)).unwrap(),
                 expected
             );
         }
@@ -167,16 +167,16 @@ mod tests {
                 assert_command(cmd, "git", &["show-ref", "--verify", "--quiet", "refs/remotes/origin/main"]);
                 Ok(response(code, b"", b""))
             };
-            assert_eq!(resolve(None, |_| Ok(String::new()), &Commands(&probe)).unwrap(), expected);
+            assert_eq!(resolve(None, |_| Ok(String::new()), &Commands(&probe, None)).unwrap(), expected);
         }
         let failed = response(2, b"", b"");
         let expected = format!("Checking for origin/main: git show-ref exited with {}", failed.status);
-        let error = resolve(None, |_| Err(env::VarError::NotPresent), &Commands(&|_| Ok(failed.clone()))).unwrap_err();
+        let error = resolve(None, |_| Err(env::VarError::NotPresent), &Commands(&|_| Ok(failed.clone()), None)).unwrap_err();
         assert_eq!(error.message(), expected);
         for invalid in ["BASE_REF", "SYSTEM_PULLREQUEST_TARGETBRANCH", "GITHUB_BASE_REF"] {
             let error = super::super::discover(
                 &super::super::Args { base: None, output: None },
-                &Commands(&|_| panic!("unexpected ref probe")),
+                &Commands(&|_| panic!("unexpected ref probe"), None),
                 |key| {
                     if key == invalid {
                         Err(env::VarError::NotUnicode("invalid".into()))
@@ -197,10 +197,10 @@ mod tests {
         let error = resolve(
             None,
             |_| Err(env::VarError::NotPresent),
-            &Commands(&|_| Err(io::Error::other("git unavailable"))),
+            &Commands(&|_| Err(io::Error::other("git unavailable")), None),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("git unavailable"));
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().to_string(), "git unavailable");
     }
 
     #[test]
@@ -254,7 +254,7 @@ mod tests {
                     _ => panic!("unexpected Git operation {cmd:?}"),
                 })
             };
-            let error = read_tree(&Commands(&runner), "sha", Path::new("ws"), "rust", &tree, |_| {
+            let error = read_tree(&Commands(&runner, None), "sha", Path::new("ws"), "rust", &tree, |_| {
                 panic!("cannot read a failed checkout")
             })
             .err()
@@ -280,14 +280,20 @@ mod tests {
     #[test]
     fn a_failed_worktree_listing_does_not_attempt_removal() {
         let error = remove(
-            &Commands(&|cmd| {
-                assert_command(cmd, "git", &["worktree", "list", "--porcelain", "-z"]);
-                Err(io::Error::other("listing unavailable"))
-            }),
+            &Commands(
+                &|cmd| {
+                    assert_command(cmd, "git", &["worktree", "list", "--porcelain", "-z"]);
+                    Err(io::Error::other("listing unavailable"))
+                },
+                None,
+            ),
             Path::new("tree"),
             true,
         )
         .unwrap_err();
-        assert_eq!(error.message(), "Listing Git worktrees: listing unavailable");
+        assert_error_operation(&error, "Listing Git worktrees");
+        let cause = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::Other);
+        assert_eq!(cause.to_string(), "listing unavailable");
     }
 }

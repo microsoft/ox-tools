@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use std::{env, fs};
 
 use clap::Args as ClapArgs;
-use ohno::{AppError, app_err, bail};
+use ohno::{AppError, IntoAppError as _, app_err, bail};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -114,11 +114,11 @@ fn select<'a>(current: &'a Metadata, baseline: Option<&'a Metadata>, base: &str)
     Ok(candidates)
 }
 
-struct Commands<'a>(&'a dyn Fn(&mut Command) -> io::Result<Output>);
+struct Commands<'a>(&'a dyn Fn(&mut Command) -> io::Result<Output>, Option<PathBuf>);
 
 impl Commands<'_> {
     fn output(&self, command: &mut Command, operation: &str) -> Result<Vec<u8>, AppError> {
-        let result = (self.0)(command).map_err(|error| app_err!("{operation}: {error}"))?;
+        let result = (self.0)(command).into_app_err(operation)?;
         if !result.status.success() {
             bail!(
                 "{operation}: {}: {}",
@@ -139,6 +139,9 @@ impl Commands<'_> {
     fn metadata(&self, toolchain: &str, directory: &Path, manifest: Option<&Path>) -> Result<Metadata, AppError> {
         let mut cargo = Command::new("cargo");
         cargo.current_dir(directory).env("RUSTUP_TOOLCHAIN", toolchain);
+        if let Some(home) = &self.1 {
+            cargo.env("CARGO_HOME", home);
+        }
         cargo.args(["metadata", "--no-deps", "--format-version", "1", "--locked"]);
         if let Some(manifest) = manifest {
             cargo.arg("--manifest-path").arg(manifest);
@@ -148,12 +151,21 @@ impl Commands<'_> {
     }
 }
 
+fn cargo_home(inherited: Option<PathBuf>, absolute: impl FnOnce(PathBuf) -> io::Result<PathBuf>) -> Result<Option<PathBuf>, AppError> {
+    inherited
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| if home.is_absolute() { Ok(home) } else { absolute(home) })
+        .transpose()
+        .into_app_err("Resolving CARGO_HOME from the invocation directory")
+}
+
 // #[gamma::skip(all, tag = "native-boundary", reason = "Only connects discovery to the host process, filesystem, environment and stdout.")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn run(args: &Args) -> Result<(), AppError> {
+    let home = cargo_home(env::var_os("CARGO_HOME").map(PathBuf::from), std::path::absolute)?;
     discover(
         args,
-        &Commands(&Command::output),
+        &Commands(&Command::output, home),
         env::var,
         &crate::scratch_parent(None, env::var_os).unwrap_or_else(env::temp_dir),
         |path| fs::symlink_metadata(path).map(|_| ()),
@@ -193,7 +205,7 @@ fn discover(
         out.write_all(b"\n")
     };
     if let Some(path) = &args.output {
-        write_report(path, write).map_err(|error| app_err!("Writing candidate report {}: {error}", path.display()))
+        write_report(path, write)
     } else {
         Ok(write(&mut stdout)?)
     }
@@ -211,10 +223,12 @@ fn stage_report(path: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::NamedTempFile::new_in(parent)
 }
 
-fn write_report(path: &Path, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
-    let mut file = stage_report(path)?;
-    write(file.as_file_mut())?;
-    file.persist(path)?;
+fn write_report(path: &Path, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<(), AppError> {
+    let mut file = stage_report(path).into_app_err_with(|| format!("Staging candidate report {}", path.display()))?;
+    write(file.as_file_mut()).into_app_err_with(|| format!("Writing candidate report {}", path.display()))?;
+    file.persist(path)
+        .map_err(io::Error::from)
+        .into_app_err_with(|| format!("Replacing candidate report {}", path.display()))?;
     Ok(())
 }
 

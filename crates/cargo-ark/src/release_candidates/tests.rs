@@ -98,7 +98,8 @@ fn empty_report_replaces_previous_output_in_a_new_directory() {
         Err(io::Error::other("report interrupted"))
     })
     .unwrap_err();
-    assert_eq!(error.to_string(), "report interrupted");
+    assert_error_operation(&error, &format!("Writing candidate report {}", path.display()));
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().to_string(), "report interrupted");
     assert_eq!(fs::read(&path).unwrap(), b"[{\"name\":\"previous\"}]");
     write_report(&path, |out| out.write_all(b"[]\n")).unwrap();
     assert_eq!(fs::read(path).unwrap(), b"[]\n");
@@ -129,7 +130,21 @@ pub(super) fn assert_command(command: &Command, program: &str, args: &[&str]) {
     );
 }
 
-fn checkout_command(cmd: &Command, i: usize, tree: &RefCell<PathBuf>, scratch_parent: &Path, cleanup_fails: bool) -> Output {
+pub(super) fn assert_error_operation(error: &AppError, expected: &str) {
+    let diagnostic = error.to_string();
+    let context = diagnostic.lines().nth(1).expect("the I/O error carries its operation as context");
+    let (context, _) = context.rsplit_once(" (at ").expect("ohno appends the source location");
+    assert_eq!(context, format!("> {expected}"));
+}
+
+fn checkout_command(
+    cmd: &Command,
+    i: usize,
+    tree: &RefCell<PathBuf>,
+    scratch_parent: &Path,
+    cleanup_fails: bool,
+    home: Option<&Path>,
+) -> Output {
     let text = match i {
         0 => {
             assert_command(cmd, "git", &["rev-parse", "--verify", "--end-of-options", "release^{commit}"]);
@@ -153,10 +168,11 @@ fn checkout_command(cmd: &Command, i: usize, tree: &RefCell<PathBuf>, scratch_pa
             };
             assert_command(cmd, "cargo", &args);
             assert_eq!(cmd.get_current_dir(), Some(directory.as_path()));
-            assert_eq!(
-                cmd.get_envs().collect::<Vec<_>>(),
-                [(OsStr::new("RUSTUP_TOOLCHAIN"), Some(OsStr::new("selected toolchain")))]
-            );
+            let expected = home
+                .map(|path| (OsStr::new("CARGO_HOME"), Some(path.as_os_str())))
+                .into_iter()
+                .chain([(OsStr::new("RUSTUP_TOOLCHAIN"), Some(OsStr::new("selected toolchain")))]);
+            assert!(cmd.get_envs().eq(expected), "unexpected metadata environment: {cmd:?}");
             let manifest = Path::new("checkout").join("nested").join("crate").join("Cargo.toml");
             let p = package("demo", version, manifest.to_str().unwrap(), None);
             json!({"workspace_root":"checkout/nested", "packages":[p], "workspace_members":[p["id"]]}).to_string()
@@ -198,9 +214,20 @@ fn checkout_command(cmd: &Command, i: usize, tree: &RefCell<PathBuf>, scratch_pa
 fn discovers_against_pinned_commit_then_emits_only_after_cleanup() {
     let temp = tempfile::tempdir().unwrap();
     let report = temp.path().join("reports").join("candidates.json");
-    for (to_file, cleanup_fails) in [(false, false), (true, false), (true, true)] {
+    let invocation = temp.path().join("invocation");
+    let absolute_home = invocation.join(".cargo-home");
+    for (to_file, cleanup_fails, inherited, expected_home) in [
+        (false, false, PathBuf::from(".cargo-home"), Some(absolute_home.as_path())),
+        (true, false, absolute_home.clone(), Some(absolute_home.as_path())),
+        (true, true, PathBuf::new(), None),
+    ] {
         let step = Cell::new(0);
         let tree = RefCell::new(PathBuf::new());
+        let home = cargo_home(Some(inherited), |relative| {
+            assert_eq!(relative, Path::new(".cargo-home"));
+            Ok(invocation.join(relative))
+        })
+        .unwrap();
         let runner = |cmd: &mut Command| {
             Ok(checkout_command(
                 cmd,
@@ -208,6 +235,7 @@ fn discovers_against_pinned_commit_then_emits_only_after_cleanup() {
                 &tree,
                 temp.path(),
                 cleanup_fails,
+                expected_home,
             ))
         };
         let path = if cleanup_fails {
@@ -222,7 +250,7 @@ fn discovers_against_pinned_commit_then_emits_only_after_cleanup() {
         let mut stdout = Vec::new();
         let result = discover(
             &args,
-            &Commands(&runner),
+            &Commands(&runner, home),
             |k| {
                 assert_eq!(k, "BASE_REF");
                 Ok("release".into())
@@ -238,7 +266,14 @@ fn discovers_against_pinned_commit_then_emits_only_after_cleanup() {
         assert!(!tree.borrow().parent().unwrap().exists());
         if cleanup_fails {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("remove failed"));
+            assert_eq!(
+                error.message(),
+                format!(
+                    "Removing baseline worktree {}: {}: remove failed",
+                    tree.borrow().display(),
+                    response(2, b"", b"").status
+                )
+            );
             assert!(!path.exists());
             assert_eq!(stdout, b"");
         } else {
@@ -258,27 +293,37 @@ fn discovers_against_pinned_commit_then_emits_only_after_cleanup() {
 }
 
 #[test]
+fn unset_cargo_home_is_inherited_and_resolution_errors_are_reported() {
+    assert_eq!(cargo_home(None, |_| panic!("unset CARGO_HOME must not be resolved")).unwrap(), None);
+    let error = cargo_home(Some(".cargo-home".into()), |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+    assert_error_operation(&error, "Resolving CARGO_HOME from the invocation directory");
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn failed_git_launch_reports_the_operation_before_producing_output() {
     let error = discover(
         &Args {
             base: Some("missing".into()),
             output: None,
         },
-        &Commands(&|cmd| {
-            assert_command(cmd, "git", &["rev-parse", "--verify", "--end-of-options", "missing^{commit}"]);
-            Err(io::Error::other("git unavailable"))
-        }),
+        &Commands(
+            &|cmd| {
+                assert_command(cmd, "git", &["rev-parse", "--verify", "--end-of-options", "missing^{commit}"]);
+                Err(io::Error::other("git unavailable"))
+            },
+            None,
+        ),
         |_| panic!("explicit baseline must win"),
         Path::new("unused"),
         |_| panic!("unexpected manifest"),
         Vec::new(),
     )
     .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("Resolving baseline 'missing' (fetch its history or specify --base): git unavailable")
-    );
+    assert_error_operation(&error, "Resolving baseline 'missing' (fetch its history or specify --base)");
+    let cause = error.downcast_ref::<io::Error>().unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::Other);
+    assert_eq!(cause.to_string(), "git unavailable");
 }
 
 #[test]
@@ -295,7 +340,7 @@ fn workspace_outside_checkout_is_rejected_before_baseline_checkout() {
             base: Some("HEAD".into()),
             output: None,
         },
-        &Commands(&|_| Ok(response(0, replies.borrow_mut().next().unwrap().as_bytes(), b""))),
+        &Commands(&|_| Ok(response(0, replies.borrow_mut().next().unwrap().as_bytes(), b"")), None),
         |_| panic!("unexpected env"),
         Path::new("unused"),
         |_| panic!("unexpected manifest"),
@@ -320,10 +365,28 @@ fn refuses_a_manifest_without_a_common_root() {
     );
 }
 
+enum Fault {
+    GitRoot,
+    Rustc,
+    NonUtf8,
+    Cargo,
+    InvalidJson,
+    Downgrade,
+    Scratch,
+    ReportParent,
+    Persist,
+    Stdout,
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "verifies report and scratch errors on the host filesystem")]
 fn discovery_errors_propagate_without_replacing_the_report() {
-    enum Fault {
+    use Fault::{Cargo, Downgrade, GitRoot, InvalidJson, NonUtf8, Persist, ReportParent, Rustc, Scratch, Stdout};
+    let temp = tempfile::tempdir().unwrap();
+    let reports = temp.path().join("reports");
+    let previous = reports.join("previous.json");
+    write_report(&previous, |out| out.write_all(b"[]")).unwrap();
+    for fault in [
         GitRoot,
         Rustc,
         NonUtf8,
@@ -334,29 +397,12 @@ fn discovery_errors_propagate_without_replacing_the_report() {
         ReportParent,
         Persist,
         Stdout,
-    }
-    use Fault::{Cargo, Downgrade, GitRoot, InvalidJson, NonUtf8, Persist, ReportParent, Rustc, Scratch, Stdout};
-    let temp = tempfile::tempdir().unwrap();
-    let reports = temp.path().join("reports");
-    let previous = reports.join("previous.json");
-    write_report(&previous, |out| out.write_all(b"[]")).unwrap();
-    for (fault, diagnostic) in [
-        (GitRoot, "Locating Git checkout"),
-        (Rustc, "Locating current Rust toolchain"),
-        (NonUtf8, "invalid utf-8"),
-        (Cargo, "Reading Cargo metadata in ."),
-        (InvalidJson, "EOF while parsing"),
-        (Downgrade, "Package 'demo' decreases from 1.0.0 to 0.9.0 against baseline 'release'"),
-        (Scratch, "Preparing baseline scratch in"),
-        (ReportParent, "Writing candidate report"),
-        (Persist, "Writing candidate report"),
-        (Stdout, "failed to write"),
     ] {
         let step = Cell::new(0);
         let tree = RefCell::new(PathBuf::new());
         let runner = |cmd: &mut Command| {
             let i = step.replace(step.get() + 1);
-            let mut reply = checkout_command(cmd, i, &tree, temp.path(), false);
+            let mut reply = checkout_command(cmd, i, &tree, temp.path(), false, None);
             match (&fault, i) {
                 (GitRoot, 1) | (Rustc, 2) | (Cargo, 3) => return Err(io::Error::other("command unavailable")),
                 (NonUtf8, 0) => reply.stdout = vec![0xff],
@@ -378,14 +424,72 @@ fn discovery_errors_propagate_without_replacing_the_report() {
         let parent = if matches!(fault, Scratch) { &previous } else { temp.path() };
         let error = discover(
             &args,
-            &Commands(&runner),
+            &Commands(&runner, None),
             |_| panic!("explicit baseline wins"),
             parent,
             |_| Ok(()),
             &mut [0u8; 0][..],
         )
         .unwrap_err();
-        assert!(error.to_string().contains(diagnostic), "expected {diagnostic} in {error}");
+        fault.assert_diagnostic(&error, &previous, &reports);
         assert_eq!(fs::read(&previous).unwrap(), b"[]");
+    }
+}
+
+impl Fault {
+    fn assert_diagnostic(&self, error: &AppError, previous: &Path, reports: &Path) {
+        use Fault::{Cargo, Downgrade, GitRoot, InvalidJson, NonUtf8, Persist, ReportParent, Rustc, Scratch, Stdout};
+        let io_cause = || error.downcast_ref::<io::Error>().unwrap();
+        match self {
+            GitRoot | Rustc | Cargo => {
+                let expected = match self {
+                    GitRoot => "Locating Git checkout",
+                    Rustc => "Locating current Rust toolchain",
+                    _ => "Reading Cargo metadata in .",
+                };
+                assert_error_operation(error, expected);
+                assert_eq!(io_cause().kind(), io::ErrorKind::Other);
+                assert_eq!(io_cause().to_string(), "command unavailable");
+            }
+            NonUtf8 => {
+                let cause = error.downcast_ref::<std::string::FromUtf8Error>().unwrap();
+                assert_eq!(cause.as_bytes(), [0xff]);
+                assert_eq!(cause.utf8_error().valid_up_to(), 0);
+                assert_eq!(cause.utf8_error().error_len(), Some(1));
+            }
+            InvalidJson => {
+                let cause = error.downcast_ref::<serde_json::Error>().unwrap();
+                assert_eq!(cause.classify(), serde_json::error::Category::Eof);
+                assert_eq!((cause.line(), cause.column()), (1, 1));
+            }
+            Downgrade => assert_eq!(
+                error.message(),
+                "Package 'demo' decreases from 1.0.0 to 0.9.0 against baseline 'release'. Increase the version or choose the intended --base."
+            ),
+            Scratch => {
+                assert_error_operation(error, &format!("Preparing baseline scratch in {}", previous.display()));
+                let kind = io_cause().kind();
+                assert!(matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory), "{error}");
+            }
+            ReportParent => {
+                assert_error_operation(
+                    error,
+                    &format!("Staging candidate report {}", previous.join("report.json").display()),
+                );
+                assert_eq!(io_cause().kind(), io::ErrorKind::AlreadyExists);
+            }
+            Persist => {
+                assert_error_operation(error, &format!("Replacing candidate report {}", reports.display()));
+                let kind = io_cause().kind();
+                assert!(
+                    matches!(kind, io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory),
+                    "{error}"
+                );
+            }
+            Stdout => {
+                assert_eq!(io_cause().kind(), io::ErrorKind::WriteZero);
+                assert_eq!(io_cause().to_string(), "failed to write whole buffer");
+            }
+        }
     }
 }
