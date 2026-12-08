@@ -85,7 +85,8 @@ $ npm run package
 ```
 
 which writes `spellotron-<version>.vsix`. Install it with **Extensions → ... → Install from VSIX**,
-or with `code --install-extension spellotron-<version>.vsix`.
+or with `code --install-extension spellotron-<version>.vsix`. Editor-test downloads and scratch
+workspaces are excluded from the package.
 
 The `test:integration`, `test:vsix`, and `test:glspc` npm scripts run in a pinned VS Code 1.109.0,
 whose embedded Node.js supports Mocha 12. Set `SPELLOTRON_BIN` to the checker build to test.
