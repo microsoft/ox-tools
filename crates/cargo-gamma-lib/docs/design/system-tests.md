@@ -80,6 +80,11 @@ The boundary comprises:
   routing restores version-aware builds and private writes. The same owned
   fixture checks nextest's effective launch home before it can start and accepts
   an existing private repository reached through a Windows case alias.
+- Supplied resume inspections propagate the original I/O error at every Git
+  discovery, physical-path and alternates boundary without launching later
+  operations. The owned resume fixture also supplies an unavailable included
+  Cargo configuration; both resume and nextest return its underlying read
+  failure instead of panicking or launching tests.
 - Native preparation cases preserve optional configured exclusions and accept
   Git's effective false promisor flags, including overridden earlier values.
   A test-child write case restores source routing through captured environment

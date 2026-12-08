@@ -42,14 +42,27 @@ pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
 
 /// Cargo child-environment names and their declaring files, including included configuration.
 pub(crate) fn cargo_config_environment(root: &Utf8Path) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
-    cargo_config_environment_for(root, &Command::new("cargo"))
+    cargo_config_environment_for(root, [])
 }
 
-pub(crate) fn cargo_config_environment_for(root: &Utf8Path, command: &Command) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+pub(crate) fn cargo_config_environment_for<'a>(
+    root: &Utf8Path,
+    overrides: impl IntoIterator<Item = (&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>)>,
+) -> crate::Result<Vec<(String, Utf8PathBuf)>> {
+    let overrides: std::collections::BTreeMap<_, _> = overrides
+        .into_iter()
+        .map(|(name, value)| {
+            #[cfg(windows)]
+            let name = name.to_ascii_uppercase();
+            #[cfg(not(windows))]
+            let name = name.to_owned();
+            (name, value)
+        })
+        .collect();
     let environment = Environment {
         cargo_home: Some(cargo_home_with(
-            |name| match command.get_envs().find(|(key, _)| *key == name) {
-                Some((_, value)) => value.map(std::ffi::OsStr::to_owned),
+            |name| match overrides.get(std::ffi::OsStr::new(name)) {
+                Some(value) => value.map(std::ffi::OsStr::to_owned),
                 None => env::var_os(name),
             },
             env::home_dir,
@@ -1450,10 +1463,16 @@ mod tests {
         let platform_home = "USERPROFILE";
         #[cfg(not(windows))]
         let platform_home = "HOME";
-        for key in ["CARGO_HOME", platform_home] {
-            let mut command = Command::new("not-launched");
-            command.env_remove("CARGO_HOME").env(key, &invalid);
-            let failure = cargo_config_environment_for(Utf8Path::new("not-read"), &command).unwrap_err();
+        #[cfg(windows)]
+        let keys = ["CARGO_HOME", platform_home, "cargo_home", "userprofile"];
+        #[cfg(not(windows))]
+        let keys = ["CARGO_HOME", platform_home];
+        for key in keys {
+            let overrides = [
+                (std::ffi::OsStr::new("CARGO_HOME"), None),
+                (std::ffi::OsStr::new(key), Some(invalid.as_os_str())),
+            ];
+            let failure = cargo_config_environment_for(Utf8Path::new("not-read"), overrides).unwrap_err();
             assert_eq!(
                 failure.message(),
                 "Cargo home is not UTF-8; select a UTF-8 CARGO_HOME before running cargo-gamma"
@@ -1462,7 +1481,7 @@ mod tests {
             let env::VarError::NotUnicode(path) = cause else {
                 panic!("non-Unicode home must retain its native path");
             };
-            let expected = if key == "CARGO_HOME" {
+            let expected = if key.eq_ignore_ascii_case("CARGO_HOME") {
                 std::path::PathBuf::from(&invalid)
             } else {
                 std::path::PathBuf::from(&invalid).join(".cargo")
