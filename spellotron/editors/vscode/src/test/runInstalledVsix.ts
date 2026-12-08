@@ -9,8 +9,8 @@ import * as path from "node:path";
 
 import {
   downloadAndUnzipVSCode,
-  resolveCliArgsFromVSCodeExecutablePath,
   runTests,
+  runVSCodeCommand,
 } from "@vscode/test-electron";
 
 const EXTENSION_ID = "geeknoid.spellotron";
@@ -25,16 +25,16 @@ async function main(): Promise<void> {
   const vsix = path.join(extensionRoot, ".vscode-test", "spellotron.vsix");
   mkdirSync(path.dirname(vsix), { recursive: true });
   const pack = spawnSync(
-    process.platform === "win32" ? "npx.cmd" : "npx",
-    ["--yes", "@vscode/vsce@3.6.2", "package", "--out", vsix],
+    process.execPath,
+    [require.resolve("@vscode/vsce/vsce"), "package", "--out", vsix],
     { cwd: extensionRoot, stdio: "inherit", env: process.env },
   );
   if (pack.status !== 0) {
     throw new Error(`building the .vsix failed with status ${pack.status}`);
   }
 
-  const vscodeExecutablePath = await downloadAndUnzipVSCode(process.env.VSCODE_VERSION ?? "1.96.4");
-  const [cli, ...cliArgs] = resolveCliArgsFromVSCodeExecutablePath(vscodeExecutablePath);
+  const version = process.env.VSCODE_VERSION ?? "1.109.0";
+  const vscodeExecutablePath = await downloadAndUnzipVSCode(version);
 
   const testRoot = path.join(extensionRoot, ".vscode-test");
   const extensionsDir = path.join(testRoot, "vsix-extensions");
@@ -44,14 +44,10 @@ async function main(): Promise<void> {
   mkdirSync(extensionsDir, { recursive: true });
   mkdirSync(userDataDir, { recursive: true });
 
-  const install = spawnSync(
-    cli,
-    [...cliArgs, "--extensions-dir", extensionsDir, "--user-data-dir", userDataDir, "--install-extension", vsix, "--force"],
-    { stdio: "inherit", env: { ...process.env, DONT_PROMPT_WSL_INSTALL: "1" } },
+  await runVSCodeCommand(
+    ["--extensions-dir", extensionsDir, "--user-data-dir", userDataDir, "--install-extension", vsix, "--force"],
+    { version, spawn: { stdio: "inherit", env: { ...process.env, DONT_PROMPT_WSL_INSTALL: "1" } } },
   );
-  if (install.status !== 0) {
-    throw new Error(`installing the .vsix failed with status ${install.status}`);
-  }
 
   const installed = readdirSync(extensionsDir).find((entry) => entry.startsWith(`${EXTENSION_ID}-`));
   if (!installed) {

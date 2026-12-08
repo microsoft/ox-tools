@@ -632,7 +632,8 @@ release jobs.
    the `OVSX_PAT` secret of the `release` environment.
 3. Activate the release pipeline.
 
-**Publish.** The unprivileged `package-vscode` job installs the locked dependencies without
+**Publish.** The VS Code build and publisher tooling requires Node.js 22.12 or newer. The
+unprivileged `package-vscode` job installs the locked dependencies without
 lifecycle scripts, compiles the extension, packages `spellotron-<version>.vsix` with `@vscode/vsce`,
 and validates it. The gated `publish-vscode` job publishes that artifact with `vsce publish` and
 `ovsx publish`, using locked publisher CLIs and tokens read from the environment. The extension's
@@ -644,8 +645,8 @@ the server. To build and install it by hand:
 
 ```console
 $ cd spellotron/editors/vscode
-$ npm ci
-$ npx @vscode/vsce package
+$ npm ci --ignore-scripts
+$ npm run package
 $ code --install-extension spellotron-<version>.vsix
 ```
 

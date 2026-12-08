@@ -288,7 +288,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 20
+          node-version: 22
       # Dependency lifecycle scripts are never run. The only one in the lock file that the
       # packaging path could need is `@vscode/vsce-sign`'s, which copies a signing binary that
       # neither `vsce package` nor `vsce publish` uses.
@@ -495,7 +495,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 20
+          node-version: 22
       # Credential-bearing steps never resolve packages dynamically or run dependency lifecycle
       # scripts: the publisher CLIs come from the lock file, and the extension itself was built
       # by `package-vscode`, which holds no secret.

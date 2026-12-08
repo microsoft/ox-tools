@@ -6,14 +6,13 @@
 // The spellotron extension in this repository is deliberately NOT loaded, so every diagnostic on the
 // fixture comes from the generic client talking to the server, not from our own extension.
 
-import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 
 import {
   downloadAndUnzipVSCode,
-  resolveCliArgsFromVSCodeExecutablePath,
   runTests,
+  runVSCodeCommand,
 } from "@vscode/test-electron";
 
 const GLSPC_ID = "llllvvuu.llllvvuu-glspc";
@@ -26,8 +25,8 @@ async function main(): Promise<void> {
     ? (path.isAbsolute(process.env.SPELLOTRON_BIN) ? process.env.SPELLOTRON_BIN : path.resolve(process.env.SPELLOTRON_BIN))
     : path.resolve(extensionRoot, "..", "..", "..", "target", "release", "spellotron");
 
-  const vscodeExecutablePath = await downloadAndUnzipVSCode(process.env.VSCODE_VERSION ?? "1.96.4");
-  const [cli, ...cliArgs] = resolveCliArgsFromVSCodeExecutablePath(vscodeExecutablePath);
+  const version = process.env.VSCODE_VERSION ?? "1.109.0";
+  const vscodeExecutablePath = await downloadAndUnzipVSCode(version);
 
   const testRoot = path.join(extensionRoot, ".vscode-test");
   const extensionsDir = path.join(testRoot, "glspc-extensions");
@@ -39,14 +38,10 @@ async function main(): Promise<void> {
 
   // Install the real generic client into the clean profile the test will use. WSL builds of the CLI
   // otherwise stop to ask whether to run the Linux build; the env var answers that once.
-  const install = spawnSync(
-    cli,
-    [...cliArgs, "--extensions-dir", extensionsDir, "--user-data-dir", userDataDir, "--install-extension", GLSPC_ID, "--force"],
-    { stdio: "inherit", env: { ...process.env, DONT_PROMPT_WSL_INSTALL: "1" } },
+  await runVSCodeCommand(
+    ["--extensions-dir", extensionsDir, "--user-data-dir", userDataDir, "--install-extension", GLSPC_ID, "--force"],
+    { version, spawn: { stdio: "inherit", env: { ...process.env, DONT_PROMPT_WSL_INSTALL: "1" } } },
   );
-  if (install.status !== 0) {
-    throw new Error(`installing ${GLSPC_ID} failed with status ${install.status}`);
-  }
 
   // Load the freshly installed generic client as the single extension under test. Naming its folder
   // as the development path loads exactly that extension and nothing else, which keeps the fixture's

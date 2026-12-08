@@ -43,7 +43,7 @@ async function main(): Promise<void> {
     // Pin a genuine Microsoft stable build. The version the update server hands back in some
     // environments is an internal fork whose fork bootstrap throws on SIGPIPE, which a language
     // client trips over; a pinned public build also makes the run reproducible.
-    version: process.env.VSCODE_VERSION ?? "1.96.4",
+    version: process.env.VSCODE_VERSION ?? "1.109.0",
     extensionDevelopmentPath: extensionRoot,
     extensionTestsPath,
     launchArgs: [

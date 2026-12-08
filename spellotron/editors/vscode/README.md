@@ -65,11 +65,13 @@ would rather not reload the window.
 
 ## Building it
 
-There is no build output in the repository, so the first step is always to fetch the dependencies:
+Building and packaging require Node.js 22.12 or newer. This is the build tooling's requirement,
+not the extension host's. There is no build output in the repository, so the first step is always
+to fetch the locked dependencies:
 
 ```console
 $ cd spellotron/editors/vscode
-$ npm install
+$ npm ci --ignore-scripts
 $ npm run compile
 ```
 
@@ -79,11 +81,16 @@ open launches a second window with the extension loaded.
 To build an installable package:
 
 ```console
-$ npx @vscode/vsce package
+$ npm run package
 ```
 
 which writes `spellotron-<version>.vsix`. Install it with **Extensions → ... → Install from VSIX**,
 or with `code --install-extension spellotron-<version>.vsix`.
+
+The `test:integration`, `test:vsix`, and `test:glspc` npm scripts run in a pinned VS Code 1.109.0,
+whose embedded Node.js supports Mocha 12. Set `SPELLOTRON_BIN` to the checker build to test.
+`VSCODE_VERSION` can select another build with a compatible embedded runtime; changing the Node.js
+on your `PATH` does not change the extension host's runtime.
 
 ## Publishing it
 
