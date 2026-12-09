@@ -2,15 +2,19 @@
 
 ## [Unreleased]
 
-## [0.33.1] - 2026-12-08
+## [0.33.2] - 2026-12-09
+
+- ✨ Features
+
+  - cargo-anvil: use cargo-spellotron 0.1.1 and cargo-gamma 0.9.0 ([#448](https://github.com/microsoft/ox-tools/pull/448))
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
   - cargo-anvil: preserve Miri profile environment across dispatch
 
 - ✔️ Tasks
 
+  - cargo-anvil: merge main and reconcile 0.33.1 catalog
   - cargo-anvil: merge main and reconcile 0.32.3 catalog
   - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
   - cargo-anvil: merge main and reconcile patch version
@@ -19,6 +23,12 @@
 - 🔄 Continuous Integration
 
   - cargo-anvil: remove redundant audit from default check groups ([#457](https://github.com/microsoft/ox-tools/pull/457))
+
+## [0.33.1] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-unused-deps 0.3.3
 
 ## [0.33.0] - 2026-12-08
 

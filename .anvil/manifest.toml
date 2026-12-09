@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.33.1"
-catalog_checksum = "sha256:460f10c6053f31cbbae49fd60422c1f21a741e40ae6f2b2bb7cbf879344c9a13"
+tool_version = "0.33.2"
+catalog_checksum = "sha256:21088b9d2adba40127953bf34162844390de824c0a343f1899fc435e62b4c752"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -49,7 +49,7 @@ checksum = "sha256:ff9fc96a9dce43f9a342fc390a2a3c16af1c00a765c8006df4fe4b836fd4b
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:b89cdab17d1928d2b2cfedc4558e6bdb82130447a293bf037a694a4fcd3a6380"
+checksum = "sha256:393f723da14ca97d73141398b07e01dce570f867d30caad5722d7a721dd75c63"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"

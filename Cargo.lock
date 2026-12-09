@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.33.1"
+version = "0.33.2"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-unused-deps"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cargo_metadata",
  "clap",
