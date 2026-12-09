@@ -3794,9 +3794,9 @@ Markers: `OUT_DIR`, `rustc-env`, `rustc-cfg`.
 
 ### Shared mutable state
 
-Give each test its own mutable fixtures, caches, and output directories. Immutable inputs may be shared. When writing files is the behavior under test, use a per-test directory that is removed when the test ends, such as a `tempfile::TempDir`.
+Tests must not share mutable fixtures, caches, or output directories. Each test owns its mutable state; share only immutable inputs. When writing files is the behavior under test, give each test its own output directory, such as a `tempfile::TempDir` that is removed when the test ends.
 
-When the behavior under test requires a shared mutable resource, use the `serial_test` crate. Every reader and writer must hold the same lock from setup through cleanup. Each test must establish its own required initial state without relying on another test to run first. Do not serialize tests with custom locks or workarounds, such as a static `Mutex` guard or a handwritten lockfile. This restriction does not apply to production synchronization being tested.
+Exception: When the behavior under test requires a shared mutable resource, use the `serial_test` crate. Every reader and writer must hold the same lock from setup through cleanup. Each test must establish its own required initial state without relying on another test to run first. Do not serialize tests with custom locks or workarounds, such as a static `Mutex` guard or a handwritten lockfile. This restriction does not apply to production synchronization being tested.
 
 `#[serial(resource)]` locks only within one process. Anvil uses nextest, which runs each test in a separate process even for tests in the same binary. If those processes must share an external mutable resource, use `serial_test`'s `file_serial` with the same lock file in every process that accesses it.
 
