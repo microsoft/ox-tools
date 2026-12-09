@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cargo-spellotron-lib",
  "crossterm",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cargo-spellotron-extract",
  "cargo-spellotron-text",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-extract"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cargo-spellotron-text",
  "caseless",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lib"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "atomicwrites",
  "camino",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lsp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "camino",
  "cargo-spellotron-text",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-text"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "serde",

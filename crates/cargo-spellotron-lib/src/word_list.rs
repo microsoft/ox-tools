@@ -13,7 +13,7 @@ use std::{fs, io};
 
 use camino::Utf8Path;
 
-use crate::persist::Persistence;
+use crate::persist::{DestinationLock, Persistence};
 
 /// Adds a word to a word list, keeping it sorted and free of duplicates.
 ///
@@ -25,18 +25,19 @@ use crate::persist::Persistence;
 /// target, so a process that dies partway through leaves the old list intact. This is written on a
 /// quick-fix keystroke, which is exactly when nobody is watching.
 pub(crate) fn append(persistence: &Persistence, path: &Utf8Path, word: &str) -> Result<(), io::Error> {
-    append_after_lock(persistence, path, word, || {})
+    append_after_lock(|| persistence.lock(path), path, word, || {})
 }
 
-/// [`append`], with a hook run once the destination lock is held, so a test can inject a
-/// concurrent writer into the window between reading the file and replacing it.
+/// [`append`], taking the destination lock with `lock` and running `after_lock` once it is held,
+/// so a test can order a concurrent writer around the window between reading the file and
+/// replacing it.
 pub(crate) fn append_after_lock(
-    persistence: &Persistence,
+    lock: impl FnOnce() -> io::Result<DestinationLock>,
     path: &Utf8Path,
     word: &str,
     after_lock: impl FnOnce(),
 ) -> Result<(), io::Error> {
-    let lock = persistence.lock(path)?;
+    let lock = lock()?;
     after_lock();
 
     let existing = match fs::read_to_string(path) {

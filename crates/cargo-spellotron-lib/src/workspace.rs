@@ -271,7 +271,7 @@ impl Analyzer for Workspace {
     }
 
     fn exclude_via_config<'open>(&self, path: &Utf8Path, open: &dyn Fn(&Utf8Path) -> Option<&'open str>) -> Option<ConfigExclusion> {
-        let config = config::find_project_file(&self.root)?;
+        let config = config::find_project_file(&self.root).ok().flatten()?;
         let source = match open(&config) {
             Some(text) => text.to_owned(),
             None => fs::read_to_string(&config).ok()?,
@@ -1634,30 +1634,42 @@ mod tests {
 
         let (first_locked_tx, first_locked_rx) = mpsc::channel();
         let (release_first_tx, release_first_rx) = mpsc::channel();
-        let (second_started_tx, second_started_rx) = mpsc::channel();
+        let (second_resolved_tx, second_resolved_rx) = mpsc::channel();
 
         thread::scope(|scope| {
             let (persistence, path, first_left) = (&persistence, &path, &first_left);
             let first = scope.spawn(move || {
-                append_after_lock(persistence, path, "beta", || {
-                    first_locked_tx.send(()).expect("the coordinator is waiting");
-                    release_first_rx.recv().expect("the first writer is released");
-                    first_left.store(true, Ordering::SeqCst);
-                })
+                append_after_lock(
+                    || persistence.lock(path),
+                    path,
+                    "beta",
+                    || {
+                        first_locked_tx.send(()).expect("the coordinator is waiting");
+                        release_first_rx.recv().expect("the first writer is released");
+                        first_left.store(true, Ordering::SeqCst);
+                    },
+                )
             });
 
             first_locked_rx.recv().expect("the first writer acquired the lock");
 
             let second = scope.spawn(move || {
-                second_started_tx.send(()).expect("the coordinator is waiting");
                 let mut entered_early = false;
-                append_after_lock(persistence, path, "gamma", || {
+                // The first writer is released only once this one has finished resolving its lock
+                // path, which reads the destination, so that resolution cannot overlap the
+                // first writer replacing the file.
+                let lock = || {
+                    persistence.lock_after_resolving(path, || {
+                        second_resolved_tx.send(()).expect("the coordinator is waiting");
+                    })
+                };
+                append_after_lock(lock, path, "gamma", || {
                     entered_early = !first_left.load(Ordering::SeqCst);
                 })
                 .map(|()| entered_early)
             });
 
-            second_started_rx.recv().expect("the second writer started");
+            second_resolved_rx.recv().expect("the second writer resolved its lock path");
             release_first_tx.send(()).expect("the first writer is waiting");
             first
                 .join()

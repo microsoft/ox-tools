@@ -49,6 +49,16 @@ pub(super) fn layers_with(
     manifest_layers: ManifestLookup,
     working: &Utf8Path,
 ) -> Result<(Utf8PathBuf, Layers), Error> {
+    layers_with_project_lookup(common, user_file, manifest_layers, working, config::find_project_file)
+}
+
+pub(super) fn layers_with_project_lookup(
+    common: &CommonArgs,
+    user_file: fn() -> Option<Utf8PathBuf>,
+    manifest_layers: ManifestLookup,
+    working: &Utf8Path,
+    find_project_file: impl FnOnce(&Utf8Path) -> Result<Option<Utf8PathBuf>, Error>,
+) -> Result<(Utf8PathBuf, Layers), Error> {
     let directory = match &common.directory {
         Some(directory) => anchored(working, directory)?,
         None => working.to_owned(),
@@ -84,7 +94,7 @@ pub(super) fn layers_with(
 
         (root, Some(path))
     } else {
-        let found = config::find_project_file(&directory);
+        let found = find_project_file(&directory)?;
         let root = found
             .as_deref()
             .and_then(Utf8Path::parent)
@@ -206,6 +216,35 @@ mod tests {
 
         assert!(matches!(error, Error::Io { .. }), "{error}");
         assert!(error.to_string().contains("Cargo.toml"), "{error}");
+    }
+
+    #[test]
+    fn project_discovery_errors_stop_command_layering() {
+        let working = working();
+        let common = CommonArgs {
+            config: None,
+            directory: Some(working.clone()),
+            no_user_config: true,
+            color: crate::commands::ColorMode::Auto,
+        };
+        let marker = working.join(".git");
+        let error = super::layers_with_project_lookup(
+            &common,
+            || panic!("user configuration is disabled"),
+            no_manifests,
+            &working,
+            |directory| {
+                assert_eq!(directory, working);
+                Err(Error::Io {
+                    operation: crate::IoOperation::Read,
+                    path: marker.clone(),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                })
+            },
+        )
+        .expect_err("a discovery error must not become a panic or a default configuration");
+        assert!(matches!(error, Error::Io { operation: crate::IoOperation::Read, path, source }
+            if path == marker && source.kind() == std::io::ErrorKind::PermissionDenied));
     }
 
     #[test]
