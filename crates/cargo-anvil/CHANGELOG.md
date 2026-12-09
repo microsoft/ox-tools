@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.33.5] - 2026-12-10
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: consume Spellotron repository-boundary fix
+
 ## [0.33.4] - 2026-12-09
 
 - 🐛 Bug Fixes
