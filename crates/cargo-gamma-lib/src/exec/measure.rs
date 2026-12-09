@@ -1472,6 +1472,8 @@ fn calibrate_stall(baseline: &Baseline, config: &Config) -> Stall {
 mod tests {
     use core::iter::once;
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
     #[cfg(windows)]
@@ -2636,6 +2638,7 @@ mod tests {
     }
 
     #[cfg(not(miri))]
+    #[expect(clippy::too_many_lines, reason = "the capture scenario keeps its nested preflight setup together")]
     #[test]
     fn gamma_executable_measurement_starts_the_shared_capture_generation() {
         let mut survey = Survey::from_checked_fixture();
@@ -2714,7 +2717,22 @@ mod tests {
                                         super::super::sync::native_test_util::with_untracked_source(&survey.root, || {
                                             super::super::test_listing::with_listing_runner(
                                                 |_, _, _| Some(Vec::new()),
-                                                || measure(&survey, &selection, &config, &mut Recorder::default()),
+                                                || {
+                                                    super::super::test_environment::with_native_queries(
+                                                        BTreeMap::from([(String::from("CARGO"), OsString::from("/synthetic/bin/cargo"))]),
+                                                        |command| {
+                                                            assert!(
+                                                                command.get_program() == OsStr::new("rustup")
+                                                                    && command
+                                                                        .get_args()
+                                                                        .eq([OsStr::new("show"), OsStr::new("active-toolchain")]),
+                                                                "unexpected native command query"
+                                                            );
+                                                            Ok((false, Vec::new()))
+                                                        },
+                                                        || measure(&survey, &selection, &config, &mut Recorder::default()),
+                                                    )
+                                                },
                                             )
                                         })
                                     },

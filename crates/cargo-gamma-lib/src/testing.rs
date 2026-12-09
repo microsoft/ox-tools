@@ -626,7 +626,7 @@ fn step(directive: &str) -> Option<i32> {
 ///
 /// When set, [`helper_binary_path`] validates that the value is an absolute UTF-8 path to an
 /// existing file and skips on-demand compilation with `rustc`.
-pub const TEST_HELPER_VAR: &str = "CARGO_GAMMA_TEST_HELPER";
+const TEST_HELPER_VAR: &str = "CARGO_GAMMA_TEST_HELPER";
 
 /// Bumped whenever [`HELPER_SOURCE`] changes, so a binary left behind by an older tree is replaced
 /// rather than reused.
@@ -657,7 +657,7 @@ fn resolve_helper_binary_path(
     build()
 }
 
-/// The compiled stand-in test binary, provided via [`TEST_HELPER_VAR`] or built on first use.
+/// The compiled stand-in test binary, provided via `CARGO_GAMMA_TEST_HELPER` or built on first use.
 ///
 /// Built rather than declared as a second `[[bin]]` target so that the fixture is entirely a
 /// property of the test scaffolding: a binary target would be produced for every `cargo build` any
