@@ -124,6 +124,7 @@ macro_rules! group_functions {
                 (pr_fuzzing, "pr-fuzzing"),
                 (pr_mutants, "pr-mutants"),
                 (pr_miri, "pr-miri"),
+                (pr_release, "pr-release"),
                 (scheduled_test, "scheduled-test"),
                 (scheduled_advisories, "scheduled-advisories"),
                 (scheduled_runtime_analysis, "scheduled-runtime-analysis"),
@@ -214,6 +215,8 @@ const CHECK_FILES: &[(&str, &str)] = split_recipe_files!(
         "mutants-full",
         "pr-title",
         "readme-check",
+        "release-candidates",
+        "release-dependencies",
         "spellcheck",
         "udeps",
         "unused-deps",
@@ -277,6 +280,7 @@ paired_recipe_files!(
         "pr-fuzzing",
         "pr-mutants",
         "pr-miri",
+        "pr-release",
         "scheduled-test",
         "scheduled-advisories",
         "scheduled-runtime-analysis",
@@ -379,6 +383,13 @@ pub mod checks {
     use super::{Artifact, check_artifact};
 
     check_functions!(check_artifact);
+    artifact_functions!(
+        check_artifact,
+        [
+            (release_candidates, "release-candidates"),
+            (release_dependencies, "release-dependencies")
+        ]
+    );
 
     /// The public impact-computation section.
     #[must_use]
@@ -557,6 +568,35 @@ pub(crate) fn group_files() -> Vec<Artifact> {
 mod tests {
     use super::*;
     use crate::Catalog;
+
+    #[test]
+    fn release_dependency_validation_uses_installed_ark() {
+        let discovery = checks::release_candidates();
+        let validation = checks::release_dependencies();
+        assert!(
+            discovery
+                .body()
+                .contains("ark release-candidates --output {{ anvil_release_candidates_file }}")
+        );
+        assert!(
+            validation
+                .body()
+                .contains("anvil-release-dependencies: _anvil-release-candidates-file")
+        );
+        assert!(
+            validation
+                .body()
+                .contains("ark release-dependencies --candidates {{ anvil_release_candidates_file }} --registry crates-io")
+        );
+        for recipe in [discovery, validation, groups::pr_release()] {
+            assert!(!recipe.body().contains("pwsh"));
+        }
+        assert!(
+            setup::groups::pr_release()
+                .body()
+                .contains("(anvil-tool-cargo-ark-install installer)")
+        );
+    }
 
     #[test]
     fn source_templates_are_independently_addressable_catalog_sections() {
