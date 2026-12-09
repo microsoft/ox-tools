@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: align CodeQL SARIF upload with v4.39.5
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+
 ## [0.33.2] - 2026-12-09
 
 - 🐛 Bug Fixes
