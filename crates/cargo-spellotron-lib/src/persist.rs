@@ -1036,6 +1036,7 @@ mod tests {
             let destination = path(&guard);
             fs::write(&destination, "alpha\n").expect("the temporary directory is writable");
             let persistence = Persistence::owned();
+            let first_released = AtomicBool::new(false);
             let reader = fs::OpenOptions::new()
                 .read(true)
                 .share_mode(share_mode)
@@ -1045,12 +1046,12 @@ mod tests {
                 let reader = reader;
                 let (failed_tx, failed_rx) = mpsc::channel();
                 let (resume_tx, resume_rx) = mpsc::channel();
-                let (started_tx, started_rx) = mpsc::channel();
-                let (persistence, destination) = (&persistence, &destination);
+                let (resolved_tx, resolved_rx) = mpsc::channel();
+                let (persistence, destination, first_released) = (&persistence, &destination, &first_released);
                 let first = scope.spawn(move || {
                     let lock = persistence.lock(destination)?;
                     let mut resume = Some(resume_rx);
-                    append_locked(
+                    let result = append_locked(
                         &lock,
                         "beta",
                         2,
@@ -1066,17 +1067,25 @@ mod tests {
                             assert!(persistence.is_locked(destination)?);
                             lock.replace_matching(expected, next)
                         },
-                    )
+                    );
+                    first_released.store(true, Ordering::SeqCst);
+                    result
                 });
                 assert_eq!(
                     failed_rx.recv().expect("the real commit failed while the reader is held"),
                     Duration::from_millis(10)
                 );
                 let second = scope.spawn(move || {
-                    started_tx.send(()).expect("the coordinator waits for the second append");
-                    crate::word_list::append(persistence, destination, "gamma")
+                    let operations = ObservedLock {
+                        blocked: resolved_tx,
+                        released: first_released,
+                    };
+                    let lock = super::lock_using(persistence, destination, &operations)?;
+                    append_with_policy(&lock, "gamma", thread::sleep, DestinationLock::replace_matching)
                 });
-                started_rx.recv().expect("the second append started");
+                resolved_rx
+                    .recv()
+                    .expect("the second append resolved its lock path and found the lock held");
                 drop(reader);
                 resume_tx.send(()).expect("the first append is paused before its retry");
 
