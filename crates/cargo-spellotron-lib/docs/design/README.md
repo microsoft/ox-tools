@@ -28,7 +28,10 @@ spaced by 10 ms let brief destination readers close without losing an original w
 append or another writer's addition. This bounds requested waiting to 100 ms, not native
 I/O or scheduling time; exhaustion returns the final native error and removes the stage.
 Other errors return immediately. Exclusive creation and conditional replacement remain
-one-shot, keeping the conditional comparison immediately before its commit.
+one-shot. Conditional CSV/config correction saves and rollback are not covered by this
+word-list repair and can still fail under brief reader contention. Re-reading and comparing
+expected contents before each retry could support those writes separately; this change
+does not add that recovery.
 Dictionary and vocabulary installs publish
 each version into a fresh generation directory and switch to it under a manifest lock that
 readers share; the generation an install replaces is kept until the next install, so a reader

@@ -36,9 +36,6 @@ pub(crate) struct Persistence {
     #[cfg(test)]
     #[expect(dead_code, reason = "held only so the directory outlives every copy; never read")]
     owned: Option<std::sync::Arc<tempfile::TempDir>>,
-
-    #[cfg(all(test, windows))]
-    retry_wait: Option<std::sync::Arc<dyn RetryWait>>,
 }
 
 impl Persistence {
@@ -48,8 +45,6 @@ impl Persistence {
             locks,
             #[cfg(test)]
             owned: None,
-            #[cfg(all(test, windows))]
-            retry_wait: None,
         }
     }
 
@@ -61,8 +56,6 @@ impl Persistence {
         Self {
             locks: Some(directory.path().to_path_buf()),
             owned: Some(std::sync::Arc::new(directory)),
-            #[cfg(windows)]
-            retry_wait: None,
         }
     }
 
@@ -163,14 +156,10 @@ fn replace_using_locked(
     drop(file);
     before_commit()?;
     #[cfg(windows)]
-    let wait = std::thread::sleep;
-    #[cfg(all(test, windows))]
-    let wait = |delay| match &lock.retry_wait {
-        Some(wait) => wait.wait(delay),
-        None => wait(delay),
-    };
-    #[cfg(windows)]
-    retry_windows_replace(|| operations.atomic_replace(temporary.as_std_path(), path.as_std_path()), wait)?;
+    retry_windows_replace(
+        || operations.atomic_replace(temporary.as_std_path(), path.as_std_path()),
+        |delay| operations.wait(delay),
+    )?;
     #[cfg(not(windows))]
     operations.atomic_replace(temporary.as_std_path(), path.as_std_path())?;
     drop(cleanup);
@@ -251,19 +240,12 @@ fn create_using_locked(
 pub(crate) struct DestinationLock {
     path: Utf8PathBuf,
     _file: File,
-    #[cfg(all(test, windows))]
-    retry_wait: Option<std::sync::Arc<dyn RetryWait>>,
 }
 
 impl DestinationLock {
     pub(crate) fn replace(&self, contents: &[u8]) -> io::Result<()> {
         replace_using_locked(self, &mut |file| file.write_all(contents), &mut || Ok(()), &REAL_OPERATIONS)
     }
-}
-
-#[cfg(all(test, windows))]
-trait RetryWait: std::fmt::Debug + Send + Sync {
-    fn wait(&self, delay: std::time::Duration);
 }
 
 fn lock_using(persistence: &Persistence, path: &Utf8Path, operations: &dyn PersistenceOperations) -> io::Result<DestinationLock> {
@@ -274,8 +256,6 @@ fn lock_using(persistence: &Persistence, path: &Utf8Path, operations: &dyn Persi
     Ok(DestinationLock {
         path: path.to_owned(),
         _file: file,
-        #[cfg(all(test, windows))]
-        retry_wait: persistence.retry_wait.clone(),
     })
 }
 
@@ -516,6 +496,8 @@ trait PersistenceOperations {
     fn sync_staged(&self, file: &File) -> io::Result<()>;
     fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()>;
     fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    #[cfg(windows)]
+    fn wait(&self, delay: std::time::Duration);
 }
 
 #[derive(Debug)]
@@ -558,6 +540,11 @@ impl PersistenceOperations for RealOperations {
 
     fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
         atomic_create(source, destination)
+    }
+
+    #[cfg(windows)]
+    fn wait(&self, delay: std::time::Duration) {
+        std::thread::sleep(delay);
     }
 }
 
@@ -668,6 +655,11 @@ mod tests {
             self.error(Failure::AtomicCreate)?;
             atomic_create(source, destination)
         }
+
+        #[cfg(windows)]
+        fn wait(&self, delay: std::time::Duration) {
+            REAL_OPERATIONS.wait(delay);
+        }
     }
 
     fn assert_injected(error: &io::Error, operation: Failure) {
@@ -771,24 +763,47 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn original_word_list_appends_recover_after_an_observed_destination_reader_failure() {
+        use std::cell::RefCell;
         use std::os::windows::fs::OpenOptionsExt as _;
-        use std::sync::Mutex;
         use std::time::Duration;
 
-        #[derive(Debug)]
         struct PausedRetry {
             failed: mpsc::Sender<Duration>,
-            resume: Mutex<Option<mpsc::Receiver<()>>>,
+            resume: RefCell<Option<mpsc::Receiver<()>>>,
         }
 
-        impl super::RetryWait for PausedRetry {
+        impl PersistenceOperations for PausedRetry {
+            fn open_lock(&self, path: &Path) -> io::Result<fs::File> {
+                REAL_OPERATIONS.open_lock(path)
+            }
+
+            fn acquire_lock(&self, file: &fs::File) -> io::Result<()> {
+                REAL_OPERATIONS.acquire_lock(file)
+            }
+
+            fn flush_staged(&self, file: &mut fs::File) -> io::Result<()> {
+                REAL_OPERATIONS.flush_staged(file)
+            }
+
+            fn sync_staged(&self, file: &fs::File) -> io::Result<()> {
+                REAL_OPERATIONS.sync_staged(file)
+            }
+
+            fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
+                REAL_OPERATIONS.atomic_replace(source, destination)
+            }
+
+            fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
+                REAL_OPERATIONS.atomic_create(source, destination)
+            }
+
             fn wait(&self, delay: Duration) {
-                let resume = self.resume.lock().expect("the retry coordinator has not panicked").take();
+                let resume = self.resume.borrow_mut().take();
                 if let Some(resume) = resume {
                     self.failed.send(delay).expect("the coordinator waits for a real failed commit");
                     resume.recv().expect("the reader is released before retrying");
                 } else {
-                    thread::sleep(delay);
+                    REAL_OPERATIONS.wait(delay);
                 }
             }
         }
@@ -808,13 +823,17 @@ mod tests {
                 let (failed_tx, failed_rx) = mpsc::channel();
                 let (resume_tx, resume_rx) = mpsc::channel();
                 let (started_tx, started_rx) = mpsc::channel();
-                let mut first_persistence = persistence.clone();
-                first_persistence.retry_wait = Some(std::sync::Arc::new(PausedRetry {
-                    failed: failed_tx,
-                    resume: Mutex::new(Some(resume_rx)),
-                }));
                 let (persistence, destination) = (&persistence, &destination);
-                let first = scope.spawn(move || crate::word_list::append(&first_persistence, destination, "beta"));
+                let first = scope.spawn(move || {
+                    let operations = PausedRetry {
+                        failed: failed_tx,
+                        resume: RefCell::new(Some(resume_rx)),
+                    };
+                    let lock = super::lock_using(persistence, destination, &operations)?;
+                    crate::word_list::append_with(destination, "beta", |contents| {
+                        super::replace_using_locked(&lock, &mut |file| file.write_all(contents), &mut || Ok(()), &operations)
+                    })
+                });
                 assert_eq!(
                     failed_rx.recv().expect("the real commit failed while the reader is held"),
                     Duration::from_millis(10)
@@ -903,6 +922,10 @@ mod tests {
 
             fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
                 REAL_OPERATIONS.atomic_create(source, destination)
+            }
+
+            fn wait(&self, delay: std::time::Duration) {
+                REAL_OPERATIONS.wait(delay);
             }
         }
 
@@ -1284,6 +1307,11 @@ mod tests {
 
         fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
             atomic_create(source, destination)
+        }
+
+        #[cfg(windows)]
+        fn wait(&self, delay: std::time::Duration) {
+            REAL_OPERATIONS.wait(delay);
         }
     }
 

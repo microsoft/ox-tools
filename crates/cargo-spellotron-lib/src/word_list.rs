@@ -38,7 +38,11 @@ pub(crate) fn append_after_lock(
 ) -> Result<(), io::Error> {
     let lock = persistence.lock(path)?;
     after_lock();
+    append_with(path, word, |contents| lock.replace(contents))
+}
 
+/// Updates the list through `replace`; the caller holds its destination lock throughout.
+pub(crate) fn append_with(path: &Utf8Path, word: &str, replace: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -49,7 +53,7 @@ pub(crate) fn append_after_lock(
         return Ok(());
     }
 
-    lock.replace(insert(&existing, word).as_bytes())
+    replace(insert(&existing, word).as_bytes())
 }
 
 /// The contents of a word list with `word` inserted into its final word group.
