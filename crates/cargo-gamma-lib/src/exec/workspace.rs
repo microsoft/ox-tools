@@ -1408,6 +1408,7 @@ fn with_lexical_wrapper_canonicalize<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn canonicalize_wrapper_path(path: &Path) -> io::Result<PathBuf> {
     #[cfg(test)]
     if TEST_WRAPPER_CANONICALIZE.get() {

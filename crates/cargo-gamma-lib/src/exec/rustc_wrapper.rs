@@ -386,6 +386,7 @@ pub(super) fn with_current_exe<T>(executable: std::path::PathBuf, body: impl FnO
     body()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn wrapper_path() -> Option<Utf8PathBuf> {
     #[cfg(test)]
     if let CurrentExeOverride::Fixed(executable) = TEST_CURRENT_EXE.with_borrow(Clone::clone) {
