@@ -14,10 +14,7 @@ use crate::host::Host;
 use crate::install::hex;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-static REAL_OPERATIONS: RealOperations = RealOperations {
-    #[cfg(windows)]
-    sleep: std::thread::sleep,
-};
+static REAL_OPERATIONS: RealOperations = RealOperations;
 
 // The staged file is synced before the platform's atomic replacement (renameat + dir fsync on Unix,
 // MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH) on Windows). Permissions are copied portably;
@@ -158,12 +155,6 @@ fn replace_using_locked(
     durable(&mut file, operations)?;
     drop(file);
     before_commit()?;
-    #[cfg(windows)]
-    retry_windows_replace(
-        || operations.atomic_replace(temporary.as_std_path(), path.as_std_path()),
-        |delay| operations.wait(delay),
-    )?;
-    #[cfg(not(windows))]
     operations.atomic_replace(temporary.as_std_path(), path.as_std_path())?;
     drop(cleanup);
 
@@ -182,6 +173,20 @@ where
     C: FnMut() -> io::Result<()>,
 {
     let lock = lock_using(persistence, path, operations)?;
+    match replace_matching_locked(&lock, expected, contents, &mut before_revalidate, operations)? {
+        Commit::Written => Ok(true),
+        Commit::Changed => Ok(false),
+        Commit::RenameFailed(error) => Err(error),
+    }
+}
+
+fn replace_matching_locked(
+    lock: &DestinationLock,
+    expected: &[u8],
+    contents: &[u8],
+    before_revalidate: &mut dyn FnMut() -> io::Result<()>,
+    operations: &dyn PersistenceOperations,
+) -> io::Result<Commit> {
     let path = &lock.path;
     let (temporary, mut file) = temporary(path)?;
     let cleanup = Cleanup(temporary.clone());
@@ -194,13 +199,16 @@ where
 
     before_revalidate()?;
     if fs::read(path)? != expected {
-        return Ok(false);
+        return Ok(Commit::Changed);
     }
 
-    operations.atomic_replace(temporary.as_std_path(), path.as_std_path())?;
+    let result = operations.atomic_replace(temporary.as_std_path(), path.as_std_path());
     drop(cleanup);
 
-    Ok(true)
+    Ok(match result {
+        Ok(()) => Commit::Written,
+        Err(error) => Commit::RenameFailed(error),
+    })
 }
 
 fn create_using<W, C>(
@@ -245,7 +253,26 @@ pub(crate) struct DestinationLock {
     _file: File,
 }
 
+#[derive(Debug)]
+pub(crate) enum Commit {
+    Written,
+    Changed,
+    RenameFailed(io::Error),
+}
+
 impl DestinationLock {
+    pub(crate) fn path(&self) -> &Utf8Path {
+        &self.path
+    }
+
+    pub(crate) fn create(&self, contents: &[u8]) -> io::Result<()> {
+        create_using_locked(self, &mut |file| file.write_all(contents), &mut || Ok(()), &REAL_OPERATIONS)
+    }
+
+    pub(crate) fn replace_matching(&self, expected: &[u8], contents: &[u8]) -> io::Result<Commit> {
+        replace_matching_locked(self, expected, contents, &mut || Ok(()), &REAL_OPERATIONS)
+    }
+
     pub(crate) fn replace(&self, contents: &[u8]) -> io::Result<()> {
         replace_using_locked(self, &mut |file| file.write_all(contents), &mut || Ok(()), &REAL_OPERATIONS)
     }
@@ -460,23 +487,6 @@ fn preserve_permissions(path: &Utf8Path, file: &File) -> io::Result<()> {
     }
 }
 
-#[cfg(any(windows, test))]
-fn retry_windows_replace(mut replace: impl FnMut() -> io::Result<()>, mut wait: impl FnMut(std::time::Duration)) -> io::Result<()> {
-    // Cover brief readers, including a 60 ms overlap, without blocking a quick fix indefinitely:
-    // at most 100 ms of requested delay, in addition to native I/O and scheduling.
-    const MAX_RETRIES: u32 = 10;
-    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
-    for _ in 0..MAX_RETRIES {
-        match replace() {
-            Ok(()) => return Ok(()),
-            // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION from an open destination handle.
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => wait(RETRY_DELAY),
-            Err(error) => return Err(error),
-        }
-    }
-    replace()
-}
-
 #[cfg(any(unix, windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     atomicwrites::replace_atomic(source, destination)
@@ -499,15 +509,10 @@ trait PersistenceOperations {
     fn sync_staged(&self, file: &File) -> io::Result<()>;
     fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()>;
     fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()>;
-    #[cfg(windows)]
-    fn wait(&self, delay: std::time::Duration);
 }
 
 #[derive(Debug)]
-struct RealOperations {
-    #[cfg(windows)]
-    sleep: fn(std::time::Duration),
-}
+struct RealOperations;
 
 impl PersistenceOperations for RealOperations {
     fn open_lock(&self, path: &Path) -> io::Result<File> {
@@ -547,11 +552,6 @@ impl PersistenceOperations for RealOperations {
     fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
         atomic_create(source, destination)
     }
-
-    #[cfg(windows)]
-    fn wait(&self, delay: std::time::Duration) {
-        (self.sleep)(delay);
-    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -571,6 +571,7 @@ impl Drop for Cleanup {
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use std::io::{self, Write as _};
     use std::path::Path;
@@ -584,13 +585,15 @@ mod tests {
 
     #[cfg(unix)]
     use super::identity_in_parent;
+    use super::{DestinationLock, create_using_locked, replace_matching_locked};
     use super::{
         Persistence, PersistenceOperations, REAL_OPERATIONS, atomic_create, atomic_replace, create_using, destination_identity,
         fallback_lock_directory, lock_path_from, preserve_permissions, replace_if_unchanged_using, replace_using, replace_with,
-        retry_windows_replace, temporary_candidate, temporary_numbers, temporary_with,
+        temporary_candidate, temporary_numbers, temporary_with,
     };
     #[cfg(unix)]
     use super::{effective_uid, private_lock_directory_is_owned_by, secure_lock_directory};
+    use crate::word_list::append_locked;
 
     fn path(guard: &TempDir) -> Utf8PathBuf {
         Utf8PathBuf::from_path_buf(guard.path().join("destination")).expect("a UTF-8 path")
@@ -661,11 +664,6 @@ mod tests {
             self.error(Failure::AtomicCreate)?;
             atomic_create(source, destination)
         }
-
-        #[cfg(windows)]
-        fn wait(&self, delay: std::time::Duration) {
-            REAL_OPERATIONS.wait(delay);
-        }
     }
 
     fn assert_injected(error: &io::Error, operation: Failure) {
@@ -683,150 +681,306 @@ mod tests {
         assert!(staged.is_empty(), "staged siblings remain: {staged:?}");
     }
 
-    #[cfg(windows)]
-    #[test]
-    #[should_panic(expected = "the native sleeper received the requested retry delay")]
-    fn real_operations_wait_invokes_its_native_sleeper_with_the_requested_delay() {
-        let operations = super::RealOperations {
-            sleep: |delay| {
-                assert_eq!(delay, std::time::Duration::from_millis(10));
-                panic!("the native sleeper received the requested retry delay");
-            },
-        };
+    struct ReplayOperations {
+        errors: RefCell<std::vec::IntoIter<i32>>,
+        renames: Cell<usize>,
+        stage_failure: Option<Failure>,
+    }
 
-        operations.wait(std::time::Duration::from_millis(10));
+    impl ReplayOperations {
+        fn new(errors: &[i32]) -> Self {
+            Self {
+                errors: RefCell::new(errors.to_vec().into_iter()),
+                renames: Cell::new(0),
+                stage_failure: None,
+            }
+        }
+
+        fn fail_stage(&self, phase: Failure) -> io::Result<()> {
+            if self.stage_failure == Some(phase) {
+                Err(io::Error::from_raw_os_error(5))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl PersistenceOperations for ReplayOperations {
+        fn open_lock(&self, path: &Path) -> io::Result<fs::File> {
+            REAL_OPERATIONS.open_lock(path)
+        }
+
+        fn acquire_lock(&self, file: &fs::File) -> io::Result<()> {
+            REAL_OPERATIONS.acquire_lock(file)
+        }
+
+        fn flush_staged(&self, file: &mut fs::File) -> io::Result<()> {
+            self.fail_stage(Failure::FlushStaged)?;
+            REAL_OPERATIONS.flush_staged(file)
+        }
+
+        fn sync_staged(&self, file: &fs::File) -> io::Result<()> {
+            self.fail_stage(Failure::SyncStaged)?;
+            REAL_OPERATIONS.sync_staged(file)
+        }
+
+        fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
+            self.renames.set(self.renames.get() + 1);
+            assert!(self.renames.get() <= 4, "small test budgets must not retry indefinitely");
+            if let Some(code) = self.errors.borrow_mut().next() {
+                Err(io::Error::from_raw_os_error(code))
+            } else {
+                atomic_replace(source, destination)
+            }
+        }
+
+        fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
+            REAL_OPERATIONS.atomic_create(source, destination)
+        }
     }
 
     #[test]
-    fn windows_replacement_recovers_from_transient_native_errors() {
-        for code in [5, 32] {
-            for failures in [0, 2, 10] {
-                let mut attempts = 0;
-                let mut delays = Vec::new();
-                retry_windows_replace(
-                    || {
-                        attempts += 1;
-                        assert!(attempts <= 11, "a replacement has at most eleven native attempts");
-                        if attempts <= failures {
-                            Err(io::Error::from_raw_os_error(code))
-                        } else {
-                            Ok(())
-                        }
-                    },
-                    |delay| delays.push(delay),
-                )
-                .expect("the original replacement recovers within its retry budget");
+    fn word_list_replay_preserves_an_editor_save_during_the_wait() {
+        for (editor, expected, expected_renames) in [
+            ("alpha\ngamma\n", "alpha\nbeta\ngamma\n", 2),
+            (
+                "# editor format\r\nalpha\r\n beta \r\ngamma\r\n",
+                "# editor format\r\nalpha\r\n beta \r\ngamma\r\n",
+                1,
+            ),
+        ] {
+            let guard = TempDir::new().expect("a temporary directory");
+            let destination = path(&guard);
+            fs::write(&destination, "alpha\n").expect("the test owns the file");
+            let persistence = Persistence::owned();
+            let lock = persistence.lock(&destination).expect("the first writer holds the lock");
+            let operations = ReplayOperations::new(&[32]);
+            let mut delays = Vec::new();
 
-                assert_eq!(attempts, failures + 1);
-                assert_eq!(delays, vec![std::time::Duration::from_millis(10); failures]);
+            append_locked(
+                &lock,
+                "beta",
+                1,
+                |delay| {
+                    delays.push(delay);
+                    assert_no_staged_file(&guard);
+                    assert!(persistence.is_locked(&destination).expect("the lock can be inspected"));
+                    fs::write(&destination, editor).expect("the editor saves during the wait");
+                },
+                |lock, expected, next| {
+                    assert!(persistence.is_locked(&destination)?);
+                    replace_matching_locked(lock, expected, next, &mut || Ok(()), &operations)
+                },
+            )
+            .expect("the original insertion replays against the editor's saved contents");
+
+            assert_eq!(fs::read_to_string(&destination).expect("the list is readable"), expected);
+            assert_eq!(operations.renames.get(), expected_renames);
+            assert_eq!(delays, [std::time::Duration::from_millis(10)]);
+            assert_no_staged_file(&guard);
+            drop(lock);
+            assert!(!persistence.is_locked(&destination).expect("the update released the lock"));
+        }
+    }
+
+    #[test]
+    fn word_list_replay_does_not_recreate_a_deleted_list() {
+        let guard = TempDir::new().expect("a temporary directory");
+        let destination = path(&guard);
+        fs::write(&destination, "alpha\n").expect("the test owns the file");
+        let lock = Persistence::owned().lock(&destination).expect("the destination can be locked");
+        let operations = ReplayOperations::new(&[5]);
+        let mut waits = 0;
+
+        let error = append_locked(
+            &lock,
+            "beta",
+            1,
+            |_| {
+                waits += 1;
+                assert_no_staged_file(&guard);
+                fs::remove_file(&destination).expect("the editor deletes the list");
+            },
+            |lock, expected, next| replace_matching_locked(lock, expected, next, &mut || Ok(()), &operations),
+        )
+        .expect_err("a list observed before the retry must not be recreated");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!destination.exists());
+        assert_eq!((operations.renames.get(), waits), (1, 1));
+        assert_no_staged_file(&guard);
+    }
+
+    #[test]
+    fn word_list_staging_conflict_preserves_editor_bytes_without_a_rename() {
+        let guard = TempDir::new().expect("a temporary directory");
+        let destination = path(&guard);
+        fs::write(&destination, "alpha\n").expect("the test owns the file");
+        let lock = Persistence::owned().lock(&destination).expect("the destination can be locked");
+        let operations = ReplayOperations::new(&[]);
+        let error = append_locked(
+            &lock,
+            "beta",
+            2,
+            |_| panic!("a detected conflict must not retry"),
+            |lock, expected, next| {
+                replace_matching_locked(lock, expected, next, &mut || fs::write(&destination, "alpha\ngamma\n"), &operations)
+            },
+        )
+        .expect_err("the editor changed the list while the new stage was prepared");
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "word list changed while adding a word");
+        assert_eq!(fs::read_to_string(&destination).expect("the editor file remains"), "alpha\ngamma\n");
+        assert_eq!(operations.renames.get(), 0);
+        assert_no_staged_file(&guard);
+    }
+
+    #[test]
+    fn initial_word_list_creation_is_exclusive_under_its_lock() {
+        let guard = TempDir::new().expect("a temporary directory");
+        let destination = path(&guard);
+        let persistence = Persistence::owned();
+        crate::word_list::append(&persistence, &destination, "beta").expect("an initially missing list is created");
+        assert_eq!(fs::read_to_string(&destination).expect("the created list is readable"), "beta\n");
+        fs::remove_file(&destination).expect("reset the owned destination");
+        let lock = persistence.lock(&destination).expect("the absent destination can be locked");
+        let error = create_using_locked(
+            &lock,
+            &mut |file| file.write_all(b"beta\n"),
+            &mut || fs::write(&destination, "alpha\ngamma\n"),
+            &REAL_OPERATIONS,
+        )
+        .expect_err("a competing creator must not be overwritten");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(&destination).expect("the competing list remains"),
+            "alpha\ngamma\n"
+        );
+        assert_no_staged_file(&guard);
+    }
+
+    #[test]
+    fn word_list_native_retry_budget_preserves_the_final_error_and_last_attempt_success() {
+        for code in [5, 32] {
+            for (budget, failures) in [(0, 0), (0, 1), (2, 0), (2, 1), (2, 2), (2, 3)] {
+                let guard = TempDir::new().expect("a temporary directory");
+                let destination = path(&guard);
+                fs::write(&destination, "alpha\n").expect("the test owns the file");
+                let lock = Persistence::owned().lock(&destination).expect("the destination can be locked");
+                let operations = ReplayOperations::new(&vec![code; failures]);
+                let mut delays = Vec::new();
+                let result = append_locked(
+                    &lock,
+                    "beta",
+                    budget,
+                    |delay| {
+                        assert_no_staged_file(&guard);
+                        delays.push(delay);
+                    },
+                    |lock, expected, next| replace_matching_locked(lock, expected, next, &mut || Ok(()), &operations),
+                );
+                let expected_contents = if failures <= usize::from(budget) {
+                    result.expect("the insertion succeeds through the final allowed attempt");
+                    "alpha\nbeta\n"
+                } else {
+                    assert_eq!(
+                        result.expect_err("persistent native denial remains an error").raw_os_error(),
+                        Some(code)
+                    );
+                    "alpha\n"
+                };
+                assert_eq!(fs::read_to_string(&destination).expect("the list is readable"), expected_contents);
+                assert_eq!(operations.renames.get(), failures.min(usize::from(budget)) + 1);
+                assert_eq!(
+                    delays,
+                    vec![std::time::Duration::from_millis(10); failures.min(usize::from(budget))]
+                );
+                assert_no_staged_file(&guard);
             }
         }
     }
 
     #[test]
-    fn windows_replacement_exhaustion_preserves_the_final_native_error() {
-        for final_code in [5, 32] {
-            let mut attempts = 0;
-            let mut delays = Vec::new();
-            let error = retry_windows_replace(
-                || {
-                    attempts += 1;
-                    assert!(attempts <= 11, "persistent contention must not retry indefinitely");
-                    Err(io::Error::from_raw_os_error(if attempts == 11 { final_code } else { 5 }))
+    fn word_list_unrelated_and_later_native_errors_are_immediate() {
+        for codes in [&[2][..], &[112][..], &[32, 112][..], &[5, 32, 112][..], &[5, 32, 5][..]] {
+            let guard = TempDir::new().expect("a temporary directory");
+            let destination = path(&guard);
+            fs::write(&destination, "alpha\n").expect("the test owns the file");
+            let lock = Persistence::owned().lock(&destination).expect("the destination can be locked");
+            let operations = ReplayOperations::new(codes);
+            let mut waits = 0;
+            let error = append_locked(
+                &lock,
+                "beta",
+                2,
+                |_| waits += 1,
+                |lock, expected, next| replace_matching_locked(lock, expected, next, &mut || Ok(()), &operations),
+            )
+            .expect_err("unrelated native failures must propagate");
+
+            assert_eq!(error.raw_os_error(), codes.last().copied());
+            assert_eq!(operations.renames.get(), codes.len());
+            assert_eq!(waits, codes.len() - 1);
+            assert_eq!(fs::read_to_string(&destination).expect("the old list remains"), "alpha\n");
+            assert_no_staged_file(&guard);
+        }
+    }
+
+    #[test]
+    fn word_list_staging_denial_is_not_a_retryable_rename_failure() {
+        for phase in [Failure::FlushStaged, Failure::SyncStaged] {
+            let guard = TempDir::new().expect("a temporary directory");
+            let destination = path(&guard);
+            fs::write(&destination, "alpha\n").expect("the test owns the file");
+            let lock = Persistence::owned().lock(&destination).expect("the destination can be locked");
+            let operations = ReplayOperations {
+                stage_failure: Some(phase),
+                ..ReplayOperations::new(&[])
+            };
+            let mut commits = 0;
+            let error = append_locked(
+                &lock,
+                "beta",
+                2,
+                |_| panic!("staging denial must not retry"),
+                |lock, expected, next| {
+                    commits += 1;
+                    replace_matching_locked(lock, expected, next, &mut || Ok(()), &operations)
                 },
-                |delay| delays.push(delay),
             )
-            .expect_err("persistent contention remains a native error");
+            .expect_err("code 5 before the native commit is not replayable");
 
-            assert_eq!(error.raw_os_error(), Some(final_code));
-            assert_eq!(attempts, 11);
-            assert_eq!(delays, vec![std::time::Duration::from_millis(10); 10]);
+            assert_eq!(error.raw_os_error(), Some(5));
+            assert_eq!((commits, operations.renames.get()), (1, 0));
+            assert_eq!(fs::read_to_string(&destination).expect("the old list remains"), "alpha\n");
+            assert_no_staged_file(&guard);
         }
     }
 
     #[test]
-    fn windows_replacement_does_not_retry_unrelated_errors() {
-        for injected in [
-            io::Error::from_raw_os_error(2),
-            io::Error::from_raw_os_error(112),
-            io::Error::new(io::ErrorKind::PermissionDenied, "not a native sharing error"),
-        ] {
-            let expected_code = injected.raw_os_error();
-            let expected_text = injected.to_string();
-            let mut injected = Some(injected);
-            let error = retry_windows_replace(
-                || Err(injected.take().expect("unrelated errors allow only one attempt")),
-                |_| panic!("unrelated errors must not delay the caller"),
-            )
-            .expect_err("unrelated errors propagate immediately");
+    fn conditional_native_failure_keeps_its_one_shot_error_mapping() {
+        for code in [5, 32, 112] {
+            let guard = TempDir::new().expect("a temporary directory");
+            let destination = path(&guard);
+            fs::write(&destination, "old").expect("the test owns the file");
+            let operations = ReplayOperations::new(&[code]);
+            let error = replace_if_unchanged_using(&Persistence::owned(), &destination, b"old", b"new", || Ok(()), &operations)
+                .expect_err("conditional callers still receive the actual native error");
 
-            assert_eq!(error.raw_os_error(), expected_code);
-            assert_eq!(error.to_string(), expected_text);
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(operations.renames.get(), 1);
+            assert_eq!(fs::read_to_string(&destination).expect("the old file remains"), "old");
+            assert_no_staged_file(&guard);
         }
-    }
-
-    #[test]
-    fn windows_replacement_propagates_a_different_error_after_contention() {
-        let mut errors = [32, 112].into_iter();
-        let mut delays = Vec::new();
-        let error = retry_windows_replace(
-            || Err(io::Error::from_raw_os_error(errors.next().expect("only two attempts are allowed"))),
-            |delay| delays.push(delay),
-        )
-        .expect_err("a later disk error must not be hidden");
-
-        assert_eq!(error.raw_os_error(), Some(112));
-        assert_eq!(delays, [std::time::Duration::from_millis(10)]);
-        assert_eq!(errors.next(), None);
     }
 
     #[cfg(windows)]
     #[test]
     fn original_word_list_appends_recover_after_an_observed_destination_reader_failure() {
-        use std::cell::RefCell;
         use std::os::windows::fs::OpenOptionsExt as _;
         use std::time::Duration;
-
-        struct PausedRetry {
-            failed: mpsc::Sender<Duration>,
-            resume: RefCell<Option<mpsc::Receiver<()>>>,
-        }
-
-        impl PersistenceOperations for PausedRetry {
-            fn open_lock(&self, path: &Path) -> io::Result<fs::File> {
-                REAL_OPERATIONS.open_lock(path)
-            }
-
-            fn acquire_lock(&self, file: &fs::File) -> io::Result<()> {
-                REAL_OPERATIONS.acquire_lock(file)
-            }
-
-            fn flush_staged(&self, file: &mut fs::File) -> io::Result<()> {
-                REAL_OPERATIONS.flush_staged(file)
-            }
-
-            fn sync_staged(&self, file: &fs::File) -> io::Result<()> {
-                REAL_OPERATIONS.sync_staged(file)
-            }
-
-            fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
-                REAL_OPERATIONS.atomic_replace(source, destination)
-            }
-
-            fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
-                REAL_OPERATIONS.atomic_create(source, destination)
-            }
-
-            fn wait(&self, delay: Duration) {
-                let resume = self.resume.borrow_mut().take();
-                if let Some(resume) = resume {
-                    self.failed.send(delay).expect("the coordinator waits for a real failed commit");
-                    resume.recv().expect("the reader is released before retrying");
-                } else {
-                    REAL_OPERATIONS.wait(delay);
-                }
-            }
-        }
 
         for share_mode in [0x1 | 0x2 | 0x4, 0x1 | 0x2] {
             let guard = TempDir::new().expect("a temporary directory");
@@ -845,14 +999,25 @@ mod tests {
                 let (started_tx, started_rx) = mpsc::channel();
                 let (persistence, destination) = (&persistence, &destination);
                 let first = scope.spawn(move || {
-                    let operations = PausedRetry {
-                        failed: failed_tx,
-                        resume: RefCell::new(Some(resume_rx)),
-                    };
-                    let lock = super::lock_using(persistence, destination, &operations)?;
-                    crate::word_list::append_with(destination, "beta", |contents| {
-                        super::replace_using_locked(&lock, &mut |file| file.write_all(contents), &mut || Ok(()), &operations)
-                    })
+                    let lock = persistence.lock(destination)?;
+                    let mut resume = Some(resume_rx);
+                    append_locked(
+                        &lock,
+                        "beta",
+                        2,
+                        |delay| {
+                            if let Some(resume) = resume.take() {
+                                failed_tx.send(delay).expect("the coordinator waits for a real failed commit");
+                                resume.recv().expect("the reader is released before replaying");
+                            } else {
+                                thread::sleep(delay);
+                            }
+                        },
+                        |lock, expected, next| {
+                            assert!(persistence.is_locked(destination)?);
+                            lock.replace_matching(expected, next)
+                        },
+                    )
                 });
                 assert_eq!(
                     failed_rx.recv().expect("the real commit failed while the reader is held"),
@@ -891,122 +1056,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn unconditional_replacement_retries_a_real_failure_under_its_lock() {
-        use std::cell::{Cell, RefCell};
-
-        struct ReaderAtCommit<'a> {
-            reader: RefCell<Option<fs::File>>,
-            persistence: &'a Persistence,
-            attempts: Cell<usize>,
-            failed_code: Cell<Option<i32>>,
-        }
-
-        impl PersistenceOperations for ReaderAtCommit<'_> {
-            fn open_lock(&self, path: &Path) -> io::Result<fs::File> {
-                REAL_OPERATIONS.open_lock(path)
-            }
-
-            fn acquire_lock(&self, file: &fs::File) -> io::Result<()> {
-                REAL_OPERATIONS.acquire_lock(file)
-            }
-
-            fn flush_staged(&self, file: &mut fs::File) -> io::Result<()> {
-                REAL_OPERATIONS.flush_staged(file)
-            }
-
-            fn sync_staged(&self, file: &fs::File) -> io::Result<()> {
-                REAL_OPERATIONS.sync_staged(file)
-            }
-
-            fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
-                self.attempts.set(self.attempts.get() + 1);
-                assert!(
-                    self.persistence
-                        .is_locked(Utf8Path::from_path(destination).expect("a UTF-8 path"))?
-                );
-                assert_eq!(fs::read(source)?, b"new");
-                let result = atomic_replace(source, destination);
-                if let Err(error) = &result {
-                    assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error:?}");
-                    assert_eq!(fs::read(destination)?, b"old");
-                    self.failed_code.set(error.raw_os_error());
-                    drop(
-                        self.reader
-                            .borrow_mut()
-                            .take()
-                            .expect("the reader is released only after the real failure"),
-                    );
-                }
-                result
-            }
-
-            fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
-                REAL_OPERATIONS.atomic_create(source, destination)
-            }
-
-            fn wait(&self, delay: std::time::Duration) {
-                REAL_OPERATIONS.wait(delay);
-            }
-        }
-
-        let guard = TempDir::new().expect("a temporary directory");
-        let destination = path(&guard);
-        fs::write(&destination, "old").expect("the temporary directory is writable");
-        let persistence = Persistence::owned();
-        let operations = ReaderAtCommit {
-            reader: RefCell::new(Some(fs::File::open(&destination).expect("the destination exists"))),
-            persistence: &persistence,
-            attempts: Cell::new(0),
-            failed_code: Cell::new(None),
-        };
-        let mut writes = 0;
-        let mut before_commits = 0;
-
-        replace_using(
-            &persistence,
-            &destination,
-            |file| {
-                writes += 1;
-                file.write_all(b"new")
-            },
-            || {
-                before_commits += 1;
-                Ok(())
-            },
-            &operations,
-        )
-        .expect("the same replacement succeeds after its real native failure");
-
-        assert!(matches!(operations.failed_code.get(), Some(5 | 32)));
-        assert_eq!(operations.attempts.get(), 2);
-        assert_eq!((writes, before_commits), (1, 1));
-        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "new");
-        assert!(!persistence.is_locked(&destination).expect("the lock can be inspected"));
-        assert_no_staged_file(&guard);
-    }
-
-    #[cfg(windows)]
-    #[test]
     fn a_permanent_destination_reader_returns_the_native_error_and_cleans_the_stage() {
         let guard = TempDir::new().expect("a temporary directory");
         let destination = path(&guard);
-        fs::write(&destination, "old").expect("the temporary directory is writable");
+        fs::write(&destination, "alpha\n").expect("the temporary directory is writable");
         let persistence = Persistence::owned();
         let reader = fs::File::open(&destination).expect("the destination exists");
 
-        let error = persistence
-            .replace(&destination, b"new")
+        let lock = persistence.lock(&destination).expect("the destination can be locked");
+        let mut delays = Vec::new();
+        let error = append_locked(&lock, "beta", 2, |delay| delays.push(delay), DestinationLock::replace_matching)
             .expect_err("a reader held through the retry budget remains an error");
 
         assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error:?}");
-        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "old");
+        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "alpha\n");
+        assert_eq!(delays, vec![std::time::Duration::from_millis(10); 2]);
         assert_no_staged_file(&guard);
+        drop(lock);
         assert!(!persistence.is_locked(&destination).expect("the lock can be inspected"));
         drop(reader);
-        persistence
-            .replace(&destination, b"new")
-            .expect("the released reader no longer prevents replacement");
-        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "new");
+        crate::word_list::append(&persistence, &destination, "beta").expect("the released reader no longer prevents the insertion");
+        assert_eq!(
+            fs::read_to_string(&destination).expect("the destination is readable"),
+            "alpha\nbeta\n"
+        );
     }
 
     #[test]
@@ -1327,11 +1400,6 @@ mod tests {
 
         fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
             atomic_create(source, destination)
-        }
-
-        #[cfg(windows)]
-        fn wait(&self, delay: std::time::Duration) {
-            REAL_OPERATIONS.wait(delay);
         }
     }
 

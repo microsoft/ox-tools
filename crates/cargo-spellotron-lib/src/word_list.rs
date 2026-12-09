@@ -13,7 +13,7 @@ use std::{fs, io};
 
 use camino::Utf8Path;
 
-use crate::persist::Persistence;
+use crate::persist::{Commit, DestinationLock, Persistence};
 
 /// Adds a word to a word list, keeping it sorted and free of duplicates.
 ///
@@ -38,22 +38,52 @@ pub(crate) fn append_after_lock(
 ) -> Result<(), io::Error> {
     let lock = persistence.lock(path)?;
     after_lock();
-    append_with(path, word, |contents| lock.replace(contents))
+    // Cover short-lived Windows readers without indefinitely delaying an interactive update.
+    let retries = if cfg!(windows) { 10 } else { 0 };
+    append_locked(&lock, word, retries, std::thread::sleep, DestinationLock::replace_matching)
 }
 
-/// Updates the list through `replace`; the caller holds its destination lock throughout.
-pub(crate) fn append_with(path: &Utf8Path, word: &str, replace: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
+/// Replays the insertion under the same lock, rebuilding staged bytes after a failed rename.
+pub(crate) fn append_locked(
+    lock: &DestinationLock,
+    word: &str,
+    retries: u8,
+    mut wait: impl FnMut(std::time::Duration),
+    mut commit: impl FnMut(&DestinationLock, &[u8], &[u8]) -> io::Result<Commit>,
+) -> io::Result<()> {
+    let mut previously_present = false;
+    let mut update = || {
+        let current = match fs::read_to_string(lock.path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !previously_present => {
+                lock.create(insert("", word).as_bytes())?;
+                return Ok(Commit::Written);
+            }
+            Err(error) => return Err(error),
+        };
+        previously_present = true;
+        if current.lines().any(|line| line.trim() == word) {
+            return Ok(Commit::Written);
+        }
+        commit(lock, current.as_bytes(), insert(&current, word).as_bytes())
     };
-
-    if existing.lines().any(|line| line.trim() == word) {
-        return Ok(());
+    let finish = |result| match result {
+        Commit::Written => Ok(()),
+        Commit::Changed => Err(io::Error::other("word list changed while adding a word")),
+        Commit::RenameFailed(error) => Err(error),
+    };
+    let mut result = update()?;
+    for _ in 0..retries {
+        match result {
+            // Only native ERROR_ACCESS_DENIED/ERROR_SHARING_VIOLATION may replay, not staging errors.
+            Commit::RenameFailed(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+                wait(std::time::Duration::from_millis(10));
+            }
+            other => return finish(other),
+        }
+        result = update()?;
     }
-
-    replace(insert(&existing, word).as_bytes())
+    finish(result)
 }
 
 /// The contents of a word list with `word` inserted into its final word group.
