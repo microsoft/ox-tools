@@ -586,10 +586,9 @@ mod tests {
     #[cfg(unix)]
     use super::identity_in_parent;
     use super::{
-        DestinationLock, Persistence, PersistenceOperations, REAL_OPERATIONS, atomic_create, atomic_replace, create_using,
-        create_using_locked, destination_identity, fallback_lock_directory, lock_path_from, preserve_permissions,
-        replace_if_unchanged_using, replace_matching_locked, replace_using, replace_with, temporary_candidate, temporary_numbers,
-        temporary_with,
+        Persistence, PersistenceOperations, REAL_OPERATIONS, atomic_create, atomic_replace, create_using, create_using_locked,
+        destination_identity, fallback_lock_directory, lock_path_from, preserve_permissions, replace_if_unchanged_using,
+        replace_matching_locked, replace_using, replace_with, temporary_candidate, temporary_numbers, temporary_with,
     };
     #[cfg(unix)]
     use super::{effective_uid, private_lock_directory_is_owned_by, secure_lock_directory};
@@ -682,7 +681,7 @@ mod tests {
     }
 
     struct ReplayOperations {
-        errors: RefCell<std::vec::IntoIter<i32>>,
+        errors: RefCell<std::collections::VecDeque<i32>>,
         renames: Cell<usize>,
         max_renames: usize,
         stage_failure: Option<Failure>,
@@ -691,7 +690,7 @@ mod tests {
     impl ReplayOperations {
         fn new(errors: &[i32]) -> Self {
             Self {
-                errors: RefCell::new(errors.to_vec().into_iter()),
+                errors: RefCell::new(errors.iter().copied().collect()),
                 renames: Cell::new(0),
                 max_renames: errors.len() + 1,
                 stage_failure: None,
@@ -732,7 +731,7 @@ mod tests {
                 self.renames.get() <= self.max_renames,
                 "a test permits only its scripted failures and one success"
             );
-            if let Some(code) = self.errors.borrow_mut().next() {
+            if let Some(code) = self.errors.borrow_mut().pop_front() {
                 Err(io::Error::from_raw_os_error(code))
             } else {
                 atomic_replace(source, destination)
@@ -1081,7 +1080,7 @@ mod tests {
                         released: first_released,
                     };
                     let lock = super::lock_using(persistence, destination, &operations)?;
-                    append_with_policy(&lock, "gamma", thread::sleep, DestinationLock::replace_matching)
+                    append_with_policy(&lock, "gamma", thread::sleep, super::DestinationLock::replace_matching)
                 });
                 resolved_rx
                     .recv()
@@ -1123,8 +1122,14 @@ mod tests {
 
         let lock = persistence.lock(&destination).expect("the destination can be locked");
         let mut delays = Vec::new();
-        let error = append_locked(&lock, "beta", 2, |delay| delays.push(delay), DestinationLock::replace_matching)
-            .expect_err("a reader held through the retry budget remains an error");
+        let error = append_locked(
+            &lock,
+            "beta",
+            2,
+            |delay| delays.push(delay),
+            super::DestinationLock::replace_matching,
+        )
+        .expect_err("a reader held through the retry budget remains an error");
 
         assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error:?}");
         assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "alpha\n");
