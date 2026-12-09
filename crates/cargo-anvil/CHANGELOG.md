@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-unused-deps 0.3.3
+
 ## [0.33.0] - 2026-12-08
 
 - ⚠️ Breaking
