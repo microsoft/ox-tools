@@ -585,15 +585,15 @@ mod tests {
 
     #[cfg(unix)]
     use super::identity_in_parent;
-    use super::{DestinationLock, create_using_locked, replace_matching_locked};
     use super::{
-        Persistence, PersistenceOperations, REAL_OPERATIONS, atomic_create, atomic_replace, create_using, destination_identity,
-        fallback_lock_directory, lock_path_from, preserve_permissions, replace_if_unchanged_using, replace_using, replace_with,
-        temporary_candidate, temporary_numbers, temporary_with,
+        DestinationLock, Persistence, PersistenceOperations, REAL_OPERATIONS, atomic_create, atomic_replace, create_using,
+        create_using_locked, destination_identity, fallback_lock_directory, lock_path_from, preserve_permissions,
+        replace_if_unchanged_using, replace_matching_locked, replace_using, replace_with, temporary_candidate, temporary_numbers,
+        temporary_with,
     };
     #[cfg(unix)]
     use super::{effective_uid, private_lock_directory_is_owned_by, secure_lock_directory};
-    use crate::word_list::append_locked;
+    use crate::word_list::{append_locked, append_with_policy};
 
     fn path(guard: &TempDir) -> Utf8PathBuf {
         Utf8PathBuf::from_path_buf(guard.path().join("destination")).expect("a UTF-8 path")
@@ -684,6 +684,7 @@ mod tests {
     struct ReplayOperations {
         errors: RefCell<std::vec::IntoIter<i32>>,
         renames: Cell<usize>,
+        max_renames: usize,
         stage_failure: Option<Failure>,
     }
 
@@ -692,6 +693,7 @@ mod tests {
             Self {
                 errors: RefCell::new(errors.to_vec().into_iter()),
                 renames: Cell::new(0),
+                max_renames: errors.len() + 1,
                 stage_failure: None,
             }
         }
@@ -726,7 +728,10 @@ mod tests {
 
         fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
             self.renames.set(self.renames.get() + 1);
-            assert!(self.renames.get() <= 4, "small test budgets must not retry indefinitely");
+            assert!(
+                self.renames.get() <= self.max_renames,
+                "a test permits only its scripted failures and one success"
+            );
             if let Some(code) = self.errors.borrow_mut().next() {
                 Err(io::Error::from_raw_os_error(code))
             } else {
@@ -736,6 +741,50 @@ mod tests {
 
         fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
             REAL_OPERATIONS.atomic_create(source, destination)
+        }
+    }
+
+    #[test]
+    fn word_list_production_policy_preserves_last_attempt_success_and_bounded_denial() {
+        #[cfg(windows)]
+        let cases = [(9, 10, true), (10, 11, true), (11, 11, false)];
+        #[cfg(not(windows))]
+        let cases = [(1, 1, false)];
+
+        for (failures, expected_attempts, succeeds) in cases {
+            let guard = TempDir::new().expect("a temporary directory");
+            let destination = path(&guard);
+            fs::write(&destination, "alpha\n").expect("the test owns the list");
+            let persistence = Persistence::owned();
+            let lock = persistence.lock(&destination).expect("the insertion holds the destination lock");
+            let operations = ReplayOperations::new(&vec![32; failures]);
+            let mut delays = Vec::new();
+
+            let result = append_with_policy(
+                &lock,
+                "beta",
+                |delay| {
+                    delays.push(delay);
+                    assert_no_staged_file(&guard);
+                    assert!(persistence.is_locked(&destination).expect("the same lock remains held"));
+                },
+                |lock, expected, next| replace_matching_locked(lock, expected, next, &mut || Ok(()), &operations),
+            );
+
+            let expected_contents = if succeeds {
+                result.expect("the production budget permits the final insertion attempt");
+                "alpha\nbeta\n"
+            } else {
+                assert_eq!(result.expect_err("the production budget is exhausted").raw_os_error(), Some(32));
+                "alpha\n"
+            };
+            assert_eq!(
+                fs::read_to_string(&destination).expect("the list remains readable"),
+                expected_contents
+            );
+            assert_eq!(operations.renames.get(), expected_attempts);
+            assert_eq!(delays, vec![std::time::Duration::from_millis(10); expected_attempts - 1]);
+            assert_no_staged_file(&guard);
         }
     }
 
@@ -1767,11 +1816,15 @@ mod tests {
         let created = Persistence::owned()
             .create(&destination, b"new")
             .expect_err("the staged sibling name exceeds the component limit");
+        let appended = crate::word_list::append(&Persistence::owned(), &destination, "beta")
+            .expect_err("the original append must propagate its exclusive-creation failure");
 
         assert_eq!(replaced.kind(), io::ErrorKind::InvalidFilename);
         assert_eq!(compared.kind(), io::ErrorKind::InvalidFilename);
         assert_eq!(created.kind(), io::ErrorKind::InvalidFilename);
+        assert_eq!(appended.kind(), io::ErrorKind::InvalidFilename);
         assert!(!destination.exists());
+        assert_eq!(fs::read_dir(guard.path()).expect("the owned directory is readable").count(), 0);
     }
 
     #[test]

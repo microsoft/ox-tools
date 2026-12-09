@@ -38,9 +38,22 @@ pub(crate) fn append_after_lock(
 ) -> Result<(), io::Error> {
     let lock = persistence.lock(path)?;
     after_lock();
+    append_with_policy(&lock, word, std::thread::sleep, DestinationLock::replace_matching)
+}
+
+/// Applies the platform's production retry policy to an insertion under the held lock.
+pub(crate) fn append_with_policy(
+    lock: &DestinationLock,
+    word: &str,
+    wait: impl FnMut(std::time::Duration),
+    commit: impl FnMut(&DestinationLock, &[u8], &[u8]) -> io::Result<Commit>,
+) -> io::Result<()> {
     // Cover short-lived Windows readers without indefinitely delaying an interactive update.
-    let retries = if cfg!(windows) { 10 } else { 0 };
-    append_locked(&lock, word, retries, std::thread::sleep, DestinationLock::replace_matching)
+    #[cfg(windows)]
+    let retries = 10;
+    #[cfg(not(windows))]
+    let retries = 0;
+    append_locked(lock, word, retries, wait, commit)
 }
 
 /// Replays the insertion under the same lock, rebuilding staged bytes after a failed rename.
