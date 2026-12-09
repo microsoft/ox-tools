@@ -463,18 +463,15 @@ fn retry_windows_replace(mut replace: impl FnMut() -> io::Result<()>, mut wait: 
     // at most 100 ms of requested delay, in addition to native I/O and scheduling.
     const MAX_RETRIES: u32 = 10;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
-    let mut retries = 0;
-    loop {
+    for _ in 0..MAX_RETRIES {
         match replace() {
             Ok(()) => return Ok(()),
             // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION from an open destination handle.
-            Err(error) if retries < MAX_RETRIES && matches!(error.raw_os_error(), Some(5 | 32)) => {
-                wait(RETRY_DELAY);
-                retries += 1;
-            }
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => wait(RETRY_DELAY),
             Err(error) => return Err(error),
         }
     }
+    replace()
 }
 
 #[cfg(any(unix, windows))]
