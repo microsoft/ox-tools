@@ -60,7 +60,15 @@ The GitHub backend also emits a code-review skill and linked test-review rules
 under `.github/skills/code-review/`. The rules flag steps added to a Cargo
 crate build script when only test code consumes the output or setting. Steps
 needed by production builds are outside this rule, even when tests also use
-their output. These are agent guidance, not CI jobs.
+their output. The rules prefer per-test mutable resources. When the behavior
+under test requires sharing a mutable resource, every reader and writer must
+use the same `serial_test` lock from setup through cleanup. Use `serial` within
+one process; for a resource shared across test processes, every accessing
+process must use `file_serial` with the same lock file. Custom locks and
+workarounds for serializing tests are forbidden; production synchronization
+being tested is outside this restriction.
+
+These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
 are emitted for all backends.
 
