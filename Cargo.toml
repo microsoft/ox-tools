@@ -45,11 +45,11 @@ cargo-gamma-rt = { path = "crates/cargo-gamma-rt", default-features = false, ver
 cargo-gamma-unsafe = { path = "crates/cargo-gamma-unsafe", default-features = false, version = "=0.9.0" }
 cargo-platform = { version = "0.3.3", default-features = false }
 # Internal Spellotron crates form one versioned unit: exact pins prevent mixed implementation releases.
-cargo-spellotron-engine = { path = "crates/cargo-spellotron-engine", default-features = false, version = "=0.1.1" }
-cargo-spellotron-extract = { path = "crates/cargo-spellotron-extract", default-features = false, version = "=0.1.1" }
-cargo-spellotron-lib = { path = "crates/cargo-spellotron-lib", default-features = false, version = "=0.1.1" }
-cargo-spellotron-lsp = { path = "crates/cargo-spellotron-lsp", default-features = false, version = "=0.1.1" }
-cargo-spellotron-text = { path = "crates/cargo-spellotron-text", default-features = false, version = "=0.1.1" }
+cargo-spellotron-engine = { path = "crates/cargo-spellotron-engine", default-features = false, version = "=0.1.2" }
+cargo-spellotron-extract = { path = "crates/cargo-spellotron-extract", default-features = false, version = "=0.1.2" }
+cargo-spellotron-lib = { path = "crates/cargo-spellotron-lib", default-features = false, version = "=0.1.2" }
+cargo-spellotron-lsp = { path = "crates/cargo-spellotron-lsp", default-features = false, version = "=0.1.2" }
+cargo-spellotron-text = { path = "crates/cargo-spellotron-text", default-features = false, version = "=0.1.2" }
 # external dependencies
 cargo_metadata = { version = "0.23.1", default-features = false }
 cel = { version = "0.16.1", default-features = false }
@@ -110,10 +110,10 @@ rustdoc-types-v55 = { package = "rustdoc-types", version = "0.55.0", default-fea
 rustdoc-types-v56 = { package = "rustdoc-types", version = "0.56.0", default-features = false }
 rustdoc-types-v57 = { package = "rustdoc-types", version = "0.57.4", default-features = false }
 rustsec = { version = "0.34.1", default-features = false }
-saphyr-parser = { version = "0.3.3", default-features = false }
+saphyr-parser = { version = "0.4.1", default-features = false }
 seatbelt = { version = "0.11.0", default-features = false }
 semver = { version = "1.0.28", default-features = false }
-serde = { version = "1.0.229", default-features = false }
+serde = { version = "1.0.228", default-features = false }
 serde_json = { version = "1.0.157", default-features = false }
 serial_test = { version = "4.0.1", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }

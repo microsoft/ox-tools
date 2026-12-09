@@ -95,6 +95,13 @@ impl Persistence {
         lock_using(self, path, &REAL_OPERATIONS)
     }
 
+    /// [`Self::lock`], with a hook run once the lock path is resolved and before the lock is
+    /// awaited, so a test can hold a contender there without it touching the destination.
+    #[cfg(test)]
+    pub(crate) fn lock_after_resolving(&self, path: &Utf8Path, resolved: impl FnOnce()) -> io::Result<DestinationLock> {
+        lock_after_resolving_using(self, path, resolved, &REAL_OPERATIONS)
+    }
+
     /// Whether another handle currently holds the destination lock for `path`.
     #[cfg(test)]
     pub(crate) fn is_locked(&self, path: &Utf8Path) -> io::Result<bool> {
@@ -243,7 +250,19 @@ impl DestinationLock {
 }
 
 fn lock_using(persistence: &Persistence, path: &Utf8Path, operations: &dyn PersistenceOperations) -> io::Result<DestinationLock> {
+    lock_after_resolving_using(persistence, path, || {}, operations)
+}
+
+/// [`lock_using`], with a hook run once the lock path is resolved and before the lock is awaited.
+fn lock_after_resolving_using(
+    persistence: &Persistence,
+    path: &Utf8Path,
+    resolved: impl FnOnce(),
+    operations: &dyn PersistenceOperations,
+) -> io::Result<DestinationLock> {
     let lock_path = persistence.lock_path(path)?;
+    // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "Production passes a no-op hook. The only real hook signals a test coordinator that holds the lock until it hears it, so a deleted call deadlocks the test instead of failing an assertion.")]
+    resolved();
     let file = operations.open_lock(&lock_path)?;
     operations.acquire_lock(&file)?;
 

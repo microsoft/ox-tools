@@ -2,55 +2,48 @@
 
 ## [Unreleased]
 
-## [0.34.0] - 2026-12-08
-
-- ✨ Features
-
-  - cargo-anvil: use cargo-spellotron 0.1.1 and cargo-gamma 0.9.0 ([#448](https://github.com/microsoft/ox-tools/pull/448))
-  - cargo-anvil: isolate authenticated dependency preparation
+## [0.33.4] - 2026-12-09
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
-  - cargo-anvil: reconcile upstream container setup and layout
-  - cargo-anvil: recognize prebundled binary installer
-  - cargo-anvil: enable list settings in image bootstrap
-  - cargo-anvil: use documented list-to-string conversion
-  - cargo-anvil: join list-valued container arguments
-  - cargo-anvil: reject preparation engine selector overrides
-  - cargo-anvil: inspect regular hard-linked cache files
-  - cargo-anvil: select preparation tools outside workspace overrides
-  - cargo-anvil: inspect preparation output incrementally
-  - cargo-anvil: bound preparation cache inspection memory
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+  - cargo-anvil: preserve Miri profile environment across dispatch
 
 - ✔️ Tasks
 
-  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
-  - cargo-anvil: reconcile current main Loom catalog
-  - cargo-anvil: reconcile current main formatting release
-  - cargo-anvil: reconcile current main catalog
-  - cargo-anvil: regenerate installer detection artifacts
-  - cargo-anvil: regenerate bootstrap setting artifacts
-  - cargo-anvil: regenerate list conversion artifacts
-  - cargo-anvil: regenerate list argument artifacts
-  - cargo-anvil: reconcile consolidated main catalog
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate reserved engine-control artifacts
-  - cargo-anvil: regenerate regular hard-link inspection artifacts
-  - cargo-anvil: regenerate image tool provenance artifacts
-  - cargo-anvil: regenerate incremental capture artifacts
-  - cargo-anvil: regenerate bounded preparation artifacts
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate the optional preparation catalog
+  - cargo-anvil: merge main and reconcile 0.33.3 catalog
+  - cargo-anvil: merge main and reconcile 0.33.2 catalog
+  - cargo-anvil: merge main and reconcile 0.33.1 catalog
+  - cargo-anvil: merge main and reconcile 0.32.3 catalog
+  - cargo-anvil: merge main and reconcile patch version
+  - cargo-anvil: release 0.32.1 and regenerate Miri recipes
 
-- 🔄 Continuous Integration
+## [0.33.3] - 2026-12-09
 
-  - cargo-anvil: remove redundant audit from default check groups ([#457](https://github.com/microsoft/ox-tools/pull/457))
+- 🐛 Bug Fixes
 
-- 🧩 Miscellaneous
+  - cargo-anvil: align CodeQL SARIF upload with v4.39.5
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
 
-  - Merge origin/main into ox-loop/8158314
-  - Merge current main and repair cargo-anvil lockfile
+## [0.33.2] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: require isolated test resources or serial_test
+  - cargo-anvil: flag test-only build script scaffolding
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+
+- 📚 Documentation
+
+  - cargo-anvil: scope test setup guidance to Cargo build scripts
+
+## [0.33.1] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-unused-deps 0.3.3
 
 ## [0.33.0] - 2026-12-08
 

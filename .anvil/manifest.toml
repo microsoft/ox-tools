@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.34.0"
-catalog_checksum = "sha256:33edd2f8e65c5451029ba64e2a2a2e50929afa85a2596361447f0677e5cbe202"
+tool_version = "0.33.4"
+catalog_checksum = "sha256:dc19bfa03c03857be233a9cd9c35fd40d77a0dd500f60d3a076439ea78430f9c"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -13,7 +13,7 @@ checksum = "sha256:c77582ea032b712cbbe9519bb35aabebea8c6cec4b38157617ef3b40f0f4f
 
 [[file]]
 path = ".anvil/container.just"
-checksum = "sha256:81b39137f9339a3bac7a9a12c0bf8d712e029c66d12c048aa3f81792a62b5f16"
+checksum = "sha256:cc8f39b122bc9864df5823204be039a24b418c9285f5f8806ee4fe67c163261e"
 
 [[file]]
 path = ".anvil/container/Dockerfile.dockerignore"
@@ -29,7 +29,7 @@ checksum = "sha256:aafbb7dc4f981d0dacb9a6696aaec148604f489fea2a0ac7bcbf65514682b
 
 [[file]]
 path = ".anvil/github/actions/run-group/action.yml"
-checksum = "sha256:0bd5ed7e03c40f662b798ddb3d6772f94e1aa46ffda0fc8c86771cb4246e2689"
+checksum = "sha256:02d0a45fa88225ede0a7cd00a4002aa7e6f8ef95339dc1d80d13592c4af3f37f"
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
@@ -45,11 +45,11 @@ checksum = "sha256:7da48f675daf6f3b48ca9682b720fc6f87861e2daeb484636f427a5cc81fe
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:0bb90583bbb1d5d817e5cb34bc0f6858b66cb643f1fec8862d191cbf5afb89ec"
+checksum = "sha256:ff9fc96a9dce43f9a342fc390a2a3c16af1c00a765c8006df4fe4b836fd4b57f"
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:b89cdab17d1928d2b2cfedc4558e6bdb82130447a293bf037a694a4fcd3a6380"
+checksum = "sha256:393f723da14ca97d73141398b07e01dce570f867d30caad5722d7a721dd75c63"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
@@ -61,11 +61,11 @@ checksum = "sha256:e00f1870330aef9c693e21c36bef2155ce44d1703a87dfe8e6d92d492b049
 
 [[file]]
 path = ".github/skills/code-review/SKILL.md"
-checksum = "sha256:4914600e37ac1715df38ed357b4a50001d5cc0b03f2eb6cf8d569c79fa89ef09"
+checksum = "sha256:89757a859b02397577c413369e30b9efe7481e10f9d991782d35ce0b0e61aca7"
 
 [[file]]
 path = ".github/skills/code-review/test-review.md"
-checksum = "sha256:0a5175097db63c01ef0933a3b48fa55c485a7f92de504037b2f2a93e6376e763"
+checksum = "sha256:5ec468a4f97e3855e2c8a7175d35b42738f9e980c9b097efa554c7a7a9f1544f"
 
 [[file]]
 path = ".github/workflows/anvil-pr-impl.yml"
