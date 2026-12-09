@@ -642,6 +642,180 @@ mod tests {
         assert!(staged.is_empty(), "staged siblings remain: {staged:?}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn original_word_list_appends_survive_a_brief_destination_reader() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::time::Duration;
+
+        for share_mode in [0x1 | 0x2 | 0x4, 0x1 | 0x2] {
+            let guard = TempDir::new().expect("a temporary directory");
+            let destination = path(&guard);
+            fs::write(&destination, "alpha\n").expect("the temporary directory is writable");
+            let persistence = Persistence::owned();
+            let reader = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share_mode)
+                .open(&destination)
+                .expect("an ordinary reader or one without delete sharing");
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (started_tx, started_rx) = mpsc::channel();
+
+            thread::scope(|scope| {
+                let (persistence, destination) = (&persistence, &destination);
+                let first = scope.spawn(move || {
+                    crate::word_list::append_after_lock(persistence, destination, "beta", || {
+                        locked_tx.send(()).expect("the coordinator waits for the first lock");
+                    })
+                });
+                locked_rx.recv().expect("the first append acquired the lock");
+                let second = scope.spawn(move || {
+                    started_tx.send(()).expect("the coordinator waits for the second append");
+                    crate::word_list::append(persistence, destination, "gamma")
+                });
+                started_rx.recv().expect("the second append started");
+                thread::sleep(Duration::from_millis(60));
+                drop(reader);
+
+                first
+                    .join()
+                    .expect("the first writer did not panic")
+                    .expect("the original beta append survives the reader");
+                second
+                    .join()
+                    .expect("the second writer did not panic")
+                    .expect("the original gamma append survives the reader");
+            });
+
+            assert_eq!(
+                fs::read_to_string(&destination).expect("the list is readable"),
+                "alpha\nbeta\ngamma\n"
+            );
+            crate::word_list::append(&persistence, &destination, "beta").expect("an existing word is accepted");
+            assert_eq!(
+                fs::read_to_string(&destination).expect("the list is readable"),
+                "alpha\nbeta\ngamma\n"
+            );
+            assert_no_staged_file(&guard);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unconditional_replacement_retries_a_real_failure_under_its_lock() {
+        use std::cell::{Cell, RefCell};
+
+        struct ReaderAtCommit<'a> {
+            reader: RefCell<Option<fs::File>>,
+            persistence: &'a Persistence,
+            attempts: Cell<usize>,
+            failed_code: Cell<Option<i32>>,
+        }
+
+        impl PersistenceOperations for ReaderAtCommit<'_> {
+            fn open_lock(&self, path: &Path) -> io::Result<fs::File> {
+                REAL_OPERATIONS.open_lock(path)
+            }
+
+            fn acquire_lock(&self, file: &fs::File) -> io::Result<()> {
+                REAL_OPERATIONS.acquire_lock(file)
+            }
+
+            fn flush_staged(&self, file: &mut fs::File) -> io::Result<()> {
+                REAL_OPERATIONS.flush_staged(file)
+            }
+
+            fn sync_staged(&self, file: &fs::File) -> io::Result<()> {
+                REAL_OPERATIONS.sync_staged(file)
+            }
+
+            fn atomic_replace(&self, source: &Path, destination: &Path) -> io::Result<()> {
+                self.attempts.set(self.attempts.get() + 1);
+                assert!(
+                    self.persistence
+                        .is_locked(Utf8Path::from_path(destination).expect("a UTF-8 path"))?
+                );
+                assert_eq!(fs::read(source)?, b"new");
+                let result = atomic_replace(source, destination);
+                if let Err(error) = &result {
+                    assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error:?}");
+                    assert_eq!(fs::read(destination)?, b"old");
+                    self.failed_code.set(error.raw_os_error());
+                    drop(
+                        self.reader
+                            .borrow_mut()
+                            .take()
+                            .expect("the reader is released only after the real failure"),
+                    );
+                }
+                result
+            }
+
+            fn atomic_create(&self, source: &Path, destination: &Path) -> io::Result<()> {
+                REAL_OPERATIONS.atomic_create(source, destination)
+            }
+        }
+
+        let guard = TempDir::new().expect("a temporary directory");
+        let destination = path(&guard);
+        fs::write(&destination, "old").expect("the temporary directory is writable");
+        let persistence = Persistence::owned();
+        let operations = ReaderAtCommit {
+            reader: RefCell::new(Some(fs::File::open(&destination).expect("the destination exists"))),
+            persistence: &persistence,
+            attempts: Cell::new(0),
+            failed_code: Cell::new(None),
+        };
+        let mut writes = 0;
+        let mut before_commits = 0;
+
+        replace_using(
+            &persistence,
+            &destination,
+            |file| {
+                writes += 1;
+                file.write_all(b"new")
+            },
+            || {
+                before_commits += 1;
+                Ok(())
+            },
+            &operations,
+        )
+        .expect("the same replacement succeeds after its real native failure");
+
+        assert!(matches!(operations.failed_code.get(), Some(5 | 32)));
+        assert_eq!(operations.attempts.get(), 2);
+        assert_eq!((writes, before_commits), (1, 1));
+        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "new");
+        assert!(!persistence.is_locked(&destination).expect("the lock can be inspected"));
+        assert_no_staged_file(&guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_permanent_destination_reader_returns_the_native_error_and_cleans_the_stage() {
+        let guard = TempDir::new().expect("a temporary directory");
+        let destination = path(&guard);
+        fs::write(&destination, "old").expect("the temporary directory is writable");
+        let persistence = Persistence::owned();
+        let reader = fs::File::open(&destination).expect("the destination exists");
+
+        let error = persistence
+            .replace(&destination, b"new")
+            .expect_err("a reader held through the retry budget remains an error");
+
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error:?}");
+        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "old");
+        assert_no_staged_file(&guard);
+        assert!(!persistence.is_locked(&destination).expect("the lock can be inspected"));
+        drop(reader);
+        persistence
+            .replace(&destination, b"new")
+            .expect("the released reader no longer prevents replacement");
+        assert_eq!(fs::read_to_string(&destination).expect("the destination is readable"), "new");
+    }
+
     #[test]
     fn non_failing_atomic_operation_wrappers_delegate_to_the_platform() {
         let guard = TempDir::new().expect("a temporary directory");
