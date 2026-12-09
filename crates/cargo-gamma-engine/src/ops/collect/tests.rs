@@ -66,7 +66,7 @@ fn spine_extents_preserve_mutant_ids_and_ranges_over_nested_corpus() {
         "5249e30ab4d0704aa6818c688707002d83ff950af6e254623e91032d7bf4718b",
         "ff550bae87dd06c52a33dad9e01f900e48bd7e15e76123fe92b0379549c415aa",
         "b71b419f740a6bbd7b7c830fd16c9a7c97b32fd99fc05083b1f78b6286c9a00d",
-        "6fda6fa754116149639af6c1e0d824e252f91d7675064a3cd3346736775094c6",
+        "d7b7d328e4620651293f5bc55e60930770eb9a1e42cd005c70b50eefa28758cf",
     ];
     for (source, expected) in [binary.as_str(), nested.as_str(), loops.as_str(), EVERY_FAMILY_FIXTURE]
         .into_iter()
@@ -2866,7 +2866,7 @@ fn a_string_returning_function_gets_an_owned_marker() {
     // every one of these mutants is withdrawn as unviable.
     let found = candidates("fn f() -> String { String::new() }", "fn_value.xyzzy_string");
 
-    assert_eq!(found[0].replacement, "\"xyzzy\".to_owned()");
+    assert_eq!(found[0].replacement, "String::from(\"xyzzy\")");
 }
 
 #[test]
@@ -5824,7 +5824,7 @@ fn a_cfg_test_impl_block_is_not_mutated() {
 fn parenthesised_bindings_still_answer_whether_a_value_is_a_number() {
     // Redundant parentheses are common after a refactor or a macro expansion site, and a
     // reader would not expect them to change what is offered. Without seeing through them
-    // here, a parenthesised reference to a `String` parameter would be perturbed as though it
+    // here, a parenthesized reference to a `String` parameter would be perturbed as though it
     // were a number, offering a mutant that could never compile.
     let found = mutators("fn f(name: String) { g((name)); }", "expr");
 
@@ -5845,7 +5845,7 @@ fn a_parenthesised_true_is_not_offered_true_again() {
 
 #[test]
 fn a_parenthesised_arithmetic_expression_is_still_perturbable() {
-    // A caller sometimes parenthesises an argument for its own clarity, and that should not
+    // A caller sometimes parenthesizes an argument for its own clarity, and that should not
     // hide the arithmetic inside it from the family whose whole purpose is asking whether an
     // off-by-one there would be caught.
     let found = mutators("fn f(a: i32, b: i32) { g((a + b)); }", "expr");
@@ -6056,7 +6056,7 @@ fn text_the_source_builds_on_the_spot_is_not_perturbed() {
 
 #[test]
 fn a_parenthesised_callee_is_still_recognised_by_its_type() {
-    // `(Vec::new)()` calls a parenthesised path, which is unusual but legal Rust, and the
+    // `(Vec::new)()` calls a parenthesized path, which is unusual but legal Rust, and the
     // qualifying type still has to be read through the parentheses. Missing it here would
     // offer `+ 1` on a `Vec`, a mutant that can never compile.
     let found = mutators("fn f() { g((Vec::new)()); }", "expr");
@@ -6102,7 +6102,7 @@ fn a_bare_call_to_a_capacity_named_function_is_not_perturbed() {
 #[test]
 fn a_parenthesised_type_the_caller_chooses_is_still_treated_as_abstract() {
     // `D::Error` wrapped in redundant parentheses is exactly as unconstrained as the bare
-    // form, and a rule that stopped recognising it once parenthesised would start inventing
+    // form, and a rule that stopped recognizing it once parenthesized would start inventing
     // `Default::default()` values for a type nothing promises has one.
     let source = "fn f<D: Reader>(d: D) -> Result<usize, (D::Error)> { g(d); Ok(1) }";
     let found = candidates(source, "fn_value");
@@ -6125,7 +6125,7 @@ fn a_parenthesised_numeric_type_annotation_still_marks_a_binding_numeric() {
 
 #[test]
 fn a_parenthesised_callee_path_still_names_the_variant_it_constructs() {
-    // `(Some)(1)` calls a parenthesised path, which is legal Rust and behaves exactly like
+    // `(Some)(1)` calls a parenthesized path, which is legal Rust and behaves exactly like
     // `Some(1)`; missing the wrapped path here would quietly drop `option.some_to_none` for
     // every call written this way.
     let found = mutators("fn f() { let _ = (Some)(1); }", "option");

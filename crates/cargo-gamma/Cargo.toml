@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma"
 description = "Fast mutation testing for Rust"
-version = "0.8.0"
+version = "0.9.0"
 readme = "README.md"
 keywords = ["cargo", "cargo-plugin", "mutation-testing", "testing"]
 categories = ["command-line-utilities", "development-tools::testing"]
@@ -23,11 +23,6 @@ all-features = true
 # cargo-udeps does not detect dependencies used only by doctests.
 [package.metadata.cargo-udeps.ignore]
 development = ["cargo-gamma-attrs"]
-
-# The cross-platform coverage matrix measures five of six production lines;
-# the uncovered line is the native terminal-detection fallback.
-[package.metadata.coverage-gate]
-min-lines-percent = 83.3
 
 [features]
 system-tests = ["cargo-gamma-lib/system-tests"]

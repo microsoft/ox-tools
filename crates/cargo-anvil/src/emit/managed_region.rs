@@ -26,8 +26,8 @@ use crate::manifest::Manifest;
 use crate::plan::{PlanItem, Target};
 use crate::region::{
     CommentSyntax, HostScanner, RegionPlacement, TomlAdoption, adopt_unmanaged_toml_tables, legacy_lint_region_id, lint_region_placement,
-    mask_retiring_toml_regions as mask_retiring_managed_regions, render_body_with_newline, start_region_offset, text_newline,
-    toml_region_ids as managed_region_ids, upsert_located_region_with_newline,
+    mask_retiring_toml_regions as mask_retiring_managed_regions, metadata_region_placement, render_body_with_newline, start_region_offset,
+    text_newline, toml_region_ids as managed_region_ids, upsert_located_region_with_newline,
 };
 
 /// What the reader should do about a refused region.
@@ -479,7 +479,9 @@ fn splice(scanner: HostScanner, host_text: Option<&str>, request: ManagedRegionR
     };
 
     let placement = if syntax == CommentSyntax::Hash {
-        lint_region_placement(region_id, Some(base)).unwrap_or(placement)
+        lint_region_placement(region_id, Some(base))
+            .or_else(|| metadata_region_placement(region_id, Some(base)))
+            .unwrap_or(placement)
     } else {
         placement
     };

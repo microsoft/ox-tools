@@ -163,6 +163,7 @@ fn identity_reuses_the_validated_immutable_stamps_and_rechecks_only_mutable_sour
     context
         .immutable
         .push((immutable_source.clone(), snapshot.content(&immutable_source).unwrap()));
+    context.immutable.push((context.cargo.0.clone(), Some(context.cargo.1)));
     context.immutable.sort();
     let observed = Observed {
         inner: &snapshot,

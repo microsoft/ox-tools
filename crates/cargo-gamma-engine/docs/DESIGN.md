@@ -38,6 +38,12 @@ without reparsing each nested original mutation site. Replacement return-token
 offsets are computed only after the replacement qualifies for an owned or
 inherited return context, and rendering borrows those offsets without copying.
 
+Rendering replaces `inline(always)` with `inline(never)` on functions or
+closures that contain selected guards. This includes hints inside `cfg_attr`.
+Forced inlining copies expanded bodies into callers and can exhaust compiler
+memory. Unselected functions, macro tokens, and string literals retain their
+original text.
+
 For a fixed source, configuration, and selection, discovery and rendering are
 deterministic. A change to the build configuration can legitimately change the
 population even when the file bytes are unchanged.

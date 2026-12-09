@@ -8,8 +8,6 @@
 //! `gamma.toml` should be a diagnostic, not a crash report, so the checks live here and are
 //! applied at both entry points rather than at the point of use.
 
-use core::time::Duration;
-
 /// The largest multiplier worth accepting.
 ///
 /// The bound exists so that scaling a baseline by it cannot overflow a `Duration`; the exact value
@@ -36,9 +34,7 @@ pub fn seconds(text: &str, value: f64) -> Result<f64, String> {
         return Err(format!("`{text}` is unreasonably large; the most is {MOST_SECONDS} seconds"));
     }
 
-    Duration::try_from_secs_f64(value)
-        .map(|_duration| value)
-        .map_err(|_cause| format!("`{text}` is too large to be a duration"))
+    Ok(value)
 }
 
 /// Checks a multiplier, bounded so that scaling a baseline by it cannot overflow a `Duration`.

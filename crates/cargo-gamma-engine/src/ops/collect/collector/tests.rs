@@ -39,6 +39,39 @@ fn with_source_facts(source: &str, selector: &str, check: impl FnOnce(&mut Colle
 }
 
 #[test]
+fn identity_site_order_uses_source_position_to_break_equal_key_ties() {
+    let mut sites = [(2, 0..1), (1, 5..9), (1, 1..7), (1, 1..3)];
+    sites.sort_by(super::compare_identity_sites);
+    assert_eq!(sites, [(1, 1..3), (1, 1..7), (1, 5..9), (2, 0..1)]);
+}
+
+#[test]
+fn lifetime_only_alias_arguments_exclude_type_arguments_and_callable_signatures() {
+    for (source, expected) in [
+        ("Marker", true),
+        ("Marker<'a, 'b>", true),
+        ("Marker<'a, u8>", false),
+        ("Fn(u8) -> bool", false),
+    ] {
+        let bound: syn::TraitBound = syn::parse_str(source).unwrap();
+        let arguments = &bound.path.segments.last().unwrap().arguments;
+        assert_eq!(super::lifetime_only_arguments(arguments), expected, "{source}");
+    }
+}
+
+#[test]
+fn standard_enum_predicates_require_positive_receiver_type_evidence() {
+    with_source_facts("fn f(value: Unknown) { value.is_lt(); }", "ordering.is_lt_to_is_ge", |collector| {
+        let call = syn::parse_str("value.is_lt()").unwrap();
+        collector.enum_predicate(&call, "is_lt", None);
+        assert!(
+            collector.candidates.is_empty(),
+            "a method name alone cannot identify the standard Ordering API"
+        );
+    });
+}
+
+#[test]
 fn result_shaped_identity_aliases_do_not_enable_direct_default_replacements() {
     for (name, expected_count) in [("Result", 0), ("Value", 1)] {
         let source = format!("type {name}<T> = T; fn f(value: {name}<u8>) -> {name}<u8> {{ return value; }}");
@@ -1363,7 +1396,11 @@ fn local_binding_evidence_preserves_pattern_trust_and_clears_shadowed_types() {
             collector.visit_local(local);
             assert!(!collector.binding_types.contains_key("value"), "{statement}");
             assert!(!collector.inferred_unsigned.contains("value"), "{statement}");
-            assert_eq!(collector.bindings.get("value"), Some(&false), "{statement}");
+            assert_eq!(
+                collector.bindings.get("value").map(|binding| binding.numeric),
+                Some(false),
+                "{statement}"
+            );
         });
     }
 }
@@ -1763,7 +1800,7 @@ fn default_recursion_filter_does_not_remove_nonrecursive_value_families() {
                 .iter()
                 .map(|candidate| candidate.replacement.as_str())
                 .collect();
-            assert_eq!(replacements, ["String::new()", "\"xyzzy\".to_owned()"]);
+            assert_eq!(replacements, ["String::new()", "String::from(\"xyzzy\")"]);
             assert!(
                 collector
                     .candidates
@@ -3317,7 +3354,7 @@ fn lexical_evidence_undo_restores_every_shadow_and_new_binding() {
             collector.bind_type("number".into(), syn::parse_quote!(i8));
             collector.record_declaration(&declaration(syn::parse_quote!(let deferred;)));
         });
-        assert!(!collector.bindings["number"]);
+        assert!(!collector.bindings["number"].numeric);
         assert!(!collector.binding_types.contains_key("number"));
         assert!(!collector.deferred.contains("deferred"));
         73
@@ -3325,7 +3362,7 @@ fn lexical_evidence_undo_restores_every_shadow_and_new_binding() {
     assert_eq!(result, 73);
     assert_eq!(collector.undo.len(), mark);
     assert_eq!(collector.bindings.len(), 2);
-    assert!(collector.bindings["number"]);
+    assert!(collector.bindings["number"].numeric);
     assert_eq!(collector.binding_types.len(), 1);
     assert_eq!(collector.binding_types["number"].ty, syn::parse_quote!(u32));
     assert_eq!(collector.binding_types["number"].imports, collector.root_imports);
@@ -3632,8 +3669,8 @@ fn nested_function_and_closure_contexts_restore_all_outer_evidence() {
         assert_eq!(collector.generics, ["Outer", "T"]);
         assert!(!collector.bindings.contains_key("outer"));
         assert_eq!(collector.bindings.len(), 2);
-        assert!(!collector.bindings["inner"]);
-        assert!(collector.bindings["last"]);
+        assert!(!collector.bindings["inner"].numeric);
+        assert!(collector.bindings["last"].numeric);
         assert_eq!(collector.binding_types["inner"].ty, syn::parse_quote!(bool));
         assert_eq!(collector.parameter_types["last"], syn::parse_quote!(i16));
         assert!(collector.inferred_unsigned.is_empty());
@@ -3660,7 +3697,7 @@ fn nested_function_and_closure_contexts_restore_all_outer_evidence() {
     assert_eq!(collector.undo.len(), undo);
     assert_eq!(collector.generics, ["Outer"]);
     assert_eq!(collector.bindings.len(), 1);
-    assert!(collector.bindings["outer"]);
+    assert!(collector.bindings["outer"].numeric);
     assert_eq!(collector.binding_types["outer"].ty, syn::parse_quote!(u32));
     assert_eq!(collector.parameter_types.len(), 1);
     assert!(collector.parameter_types.contains_key("outer"));
@@ -4979,7 +5016,7 @@ fn numeric_and_temporal_classification_preserves_exact_confidence() {
         ("vector", "Vec<u8>"),
     ] {
         let ty = syn::parse_str(ty).unwrap();
-        let _old = collector.bindings.insert(name.to_owned(), is_numeric_binding(&ty));
+        collector.bind(name.to_owned(), is_numeric_binding(&ty));
         let _old = collector.binding_types.insert(
             name.to_owned(),
             BindingType {
@@ -6093,7 +6130,10 @@ fn every_return_type_is_served_the_values_that_belong_to_it() {
         ("&mut str", &[]),
         (
             "String",
-            &["fn_value.empty_string=String::new()", "fn_value.xyzzy_string=\"xyzzy\".to_owned()"],
+            &[
+                "fn_value.empty_string=String::new()",
+                "fn_value.xyzzy_string=String::from(\"xyzzy\")",
+            ],
         ),
         (
             "NonZeroU32",

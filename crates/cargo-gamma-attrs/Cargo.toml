@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-attrs"
 description = "Attribute macros for controlling cargo-gamma mutations and test resources"
-version = "0.8.0"
+version = "0.9.0"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -22,7 +22,7 @@ all-features = true
 
 # This crate only re-exports inert proc macros and has no attributable runtime lines.
 [package.metadata.coverage-gate]
-min-lines-percent = 0.0
+expect-no-coverable-lines = true
 
 # Users write `#[gamma::skip]`, which is an attribute *path*, not a package name, so the
 # lib name is deliberately short: it appears in every instrumented crate.

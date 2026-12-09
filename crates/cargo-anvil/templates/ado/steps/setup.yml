@@ -75,6 +75,10 @@ steps:
   - ${{ elseif eq(parameters.group, '') }}:
       - pwsh: just anvil-setup
         displayName: anvil setup (install full catalog)
+        env:
+          JUST_VERBOSE: "1"
   - ${{ else }}:
       - pwsh: just anvil-${{ parameters.group }}-setup
         displayName: anvil setup (install ${{ parameters.group }} prerequisites)
+        env:
+          JUST_VERBOSE: "1"

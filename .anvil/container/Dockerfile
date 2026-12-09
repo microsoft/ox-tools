@@ -34,12 +34,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # <<< anvil-managed: anvil-container-base
 
 # >>> anvil-managed: anvil-container-tools
-# clang/libclang are required by cargo-spellcheck; the rest is the usual Rust
-# link-time set. A bare base has no C runtime development files, so every link
-# step fails without build-essential.
+# The usual Rust link-time set. A bare base has no C runtime development files,
+# so every link step fails without build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang libclang-dev curl git git-lfs libicu-dev \
+        build-essential ca-certificates curl git git-lfs libicu-dev \
         libssl-dev pkg-config tar \
     && rm -rf /var/lib/apt/lists/*
 
@@ -68,7 +67,10 @@ RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init \
     && /tmp/rustup-init -y --profile minimal --default-toolchain none --no-modify-path \
     && rm /tmp/rustup-init
 
-RUN curl -fsSLo /tmp/cargo-binstall.tgz \
+# Retry all transport and HTTP failures because curl's default HTTP retry set
+# can omit transient release download responses. The retry window limits when
+# another attempt can start; it does not interrupt a download in progress.
+RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-binstall.tgz \
         "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL_VERSION}/cargo-binstall-x86_64-unknown-linux-musl.tgz" \
     && echo "${CARGO_BINSTALL_SHA256}  /tmp/cargo-binstall.tgz" | sha256sum -c - \
     && mkdir -p "${CARGO_HOME}/bin" \

@@ -178,7 +178,7 @@ impl Workspace {
 
     #[cfg(feature = "internals")]
     #[doc(hidden)]
-    pub fn test_snapshot_with_native_values(&mut self, loader: OsString, stack: String) -> Result<serde_json::Value> {
+    pub fn test_snapshot_with_native_values(&mut self, loader: OsString, stack: String) -> serde_json::Value {
         self.launch = OnceLock::from(Launch {
             loader: Some(loader),
             stack,

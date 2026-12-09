@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-unsafe"
 description = "The platform calls cargo-gamma cannot make safely, behind a safe interface"
-version = "0.8.0"
+version = "0.9.0"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -22,10 +22,6 @@ all-features = true
 [package.metadata.ox-gen-readme]
 # This is an implementation detail of `cargo-gamma`; its README is an explicit stability warning.
 disable = true
-
-# Require every retained source line to be exercised across the package coverage configurations.
-[package.metadata.coverage-gate]
-min-lines-percent = 100.0
 
 [features]
 # Selects the dedicated Loom integration target. The scheduler itself is still activated through

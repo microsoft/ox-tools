@@ -10,7 +10,7 @@ use syn::{Expr, File, FnArg, GenericArgument, Member, PathArguments, Signature, 
 
 use crate::cfg::CfgSet;
 use crate::ops::collect::collector::indexes::{
-    ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, Indexes, ROOT_EXTERN_PREFIX, ScopePath, block_id, module_id,
+    ABSOLUTE_IMPORT_PREFIX, ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, Indexes, ROOT_EXTERN_PREFIX, ScopePath, block_id, module_id,
 };
 use crate::ops::collect::collector::predicates::{expr_attrs, stmt_attrs};
 use crate::ops::collect::defaults::{Declarations, Defaults, impl_item_attrs, item_attrs, trait_item_attrs};
@@ -35,6 +35,7 @@ pub(super) struct Calls {
     free: HashMap<(ScopePath, String), Option<ScopedSignature>>,
     value_types: HashMap<(ScopePath, String), Type>,
     value_imports: HashMap<ScopePath, HashMap<String, Option<Vec<String>>>>,
+    type_only_imports: HashSet<(ScopePath, String)>,
     type_only: HashSet<(ScopePath, String)>,
     qualified: HashMap<Vec<String>, Option<ScopedSignature>>,
     modules: HashMap<ScopePath, Vec<String>>,
@@ -54,6 +55,27 @@ pub(super) struct Calls {
 }
 
 impl Calls {
+    pub(super) fn has_inner_import(&self, name: &str, scope: &ScopePath, outer: &ScopePath) -> bool {
+        for depth in (outer.len() + 1..=scope.len()).rev() {
+            let scope = &scope[..depth];
+            let key = (scope.to_vec(), name.to_owned());
+            if self.type_only.contains(&key) {
+                return false;
+            }
+            if self.type_only_imports.contains(&key) || self.value_imports.get(scope).is_some_and(|imports| imports.contains_key(name)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn value_item_or_binding(&self, name: &str, scope: &ScopePath, binding_scope: Option<&ScopePath>) -> bool {
+        self.value_type(name, scope, binding_scope).map_or_else(
+            || binding_scope.is_some(),
+            |(_, origin)| self.free.contains_key(&(origin.clone(), name.to_owned())),
+        )
+    }
+
     /// Finds a value item before an enclosing binding; an unavailable type still shadows outer names.
     pub(super) fn value_type(
         &self,
@@ -299,13 +321,10 @@ impl Calls {
                     let _old = imports.insert(super::types::BLOCK_TYPES.to_owned(), Some(shadows));
                     break;
                 }
-                if
-                // #[gamma::skip(cond.always_false, reason = "Calls::of unconditionally installs the root scope in modules before traversal. Searching ancestor scope prefixes therefore reaches a known module no later than the empty root; the subsequent checked get is present, and popping an already-empty unknown scope is unreachable. These fallback/unwrap mutations change no Calls::of-produced inventory. Campaign outcome was inconclusive: timed out: the test run exceeded its budget; not a confirmed semantic survivor.", tag = "equivalent")]
-                enclosing.pop().is_none() {
-                    // #[gamma::skip(loop.delete_break, reason = "Calls::of unconditionally installs the root scope in modules before traversal. Searching ancestor scope prefixes therefore reaches a known module no later than the empty root; the subsequent checked get is present, and popping an already-empty unknown scope is unreachable. These fallback/unwrap mutations change no Calls::of-produced inventory.", tag = "equivalent")]
-                    // #[gamma::skip(loop.break_to_continue, reason = "Calls::of unconditionally installs the root scope in modules before traversal. Searching ancestor scope prefixes therefore reaches a known module no later than the empty root; the subsequent checked get is present, and popping an already-empty unknown scope is unreachable. These fallback/unwrap mutations change no Calls::of-produced inventory.", tag = "equivalent")]
-                    break;
-                }
+                // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "Deleting this pop prevents the enclosing-scope walk from advancing to the root; the CI campaign timed out.")]
+                enclosing
+                    .pop()
+                    .expect("Calls::of installs the root module before annotating imports");
             }
         }
     }
@@ -397,6 +416,13 @@ impl Calls {
             .is_some_and(|path| self.enums.contains(&path))
     }
 
+    pub(super) fn enum_constructor(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
+        self.source_path(path, scope, imports).is_some_and(|path| {
+            path.split_last()
+                .is_some_and(|(variant, owner)| self.declarations.identities.enum_constructor(owner, variant))
+        })
+    }
+
     pub(super) fn structure(&self, path: &syn::Path, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
         self.nominal_path(path, scope, imports)
             .is_some_and(|path| self.structures.contains(&path))
@@ -424,6 +450,7 @@ impl Calls {
         let root =
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The input is a source-parsed or canonicalized Path, both of which have nonempty segments. This first access precedes import expansion, so names cannot be empty.")]
             names.first()?;
+        let absolute = imports.contains_key(&format!("{ABSOLUTE_IMPORT_PREFIX}{root}"));
         if path.leading_colon.is_some() {
             if !matches!(root.as_str(), "crate" | "self" | "super") {
                 if !self.crate_aliases.contains(root) {
@@ -454,6 +481,9 @@ impl Calls {
             && self.crate_aliases.contains(root)
         {
             "crate".clone_into(root);
+        }
+        if absolute && !matches!(names.first().map(String::as_str), Some("crate" | "self" | "super")) {
+            return None;
         }
         let mut scope = scope.clone();
         while !self.modules.contains_key(&scope) {
@@ -627,13 +657,19 @@ impl Calls {
     }
 
     fn receiver_type(receiver: &syn::Receiver) -> Type {
-        match &receiver.kind {
-            syn::ReceiverKind::Value => syn::parse_quote!(Self),
-            syn::ReceiverKind::Reference(_, lifetime, mutability) => syn::parse_quote!(&#lifetime #mutability Self),
-            syn::ReceiverKind::Typed(_, ty) => (**ty).clone(),
-            _ => syn::parse_quote!(_),
-        }
+        super::with_receiver_type(receiver, |receiver| match receiver {
+            super::ReceiverType::Value => syn::parse_quote!(Self),
+            super::ReceiverType::Reference { lifetime, mutability } => syn::parse_quote!(&#lifetime #mutability Self),
+            super::ReceiverType::Typed(ty) => ty.clone(),
+        })
+        .unwrap_or_else(inferred_receiver_type)
     }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cold]
+fn inferred_receiver_type() -> Type {
+    syn::parse_quote!(_)
 }
 
 /// Collects declarations in their lexical environments and tracks the inventory's completeness.
@@ -749,28 +785,43 @@ impl Walk<'_> {
         }
     }
 
-    fn record_imports(&mut self, tree: &syn::UseTree) {
-        let name = match tree {
-            syn::UseTree::Path(path) => return self.record_imports(&path.tree),
+    fn record_imports(&mut self, tree: &syn::UseTree, parent: Option<&syn::Ident>) {
+        let (name, type_only) = match tree {
+            syn::UseTree::Path(path) => return self.record_imports(&path.tree, Some(&path.ident)),
             syn::UseTree::Group(group) => {
                 for item in &group.items {
-                    self.record_imports(item);
+                    self.record_imports(item, parent);
                 }
                 return;
             }
-            syn::UseTree::Name(name) => (name.ident != "self").then(|| name.ident.to_string()),
-            syn::UseTree::Rename(rename) => (rename.ident != "self").then(|| rename.rename.to_string()),
-            syn::UseTree::Glob(_) => Some("*".to_owned()),
+            syn::UseTree::Name(name) if name.ident == "self" => (parent.map(ToString::to_string), true),
+            syn::UseTree::Name(name) => (Some(name.ident.to_string()), false),
+            syn::UseTree::Rename(rename) => (Some(rename.rename.to_string()), rename.ident == "self"),
+            syn::UseTree::Glob(_) => (Some("*".to_owned()), false),
         };
+        self.record_optional_import(name, type_only);
+    }
+
+    // A valid self import has a parent; keep that syntax guard separate from import bookkeeping.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn record_optional_import(&mut self, name: Option<String>, type_only: bool) {
         if let Some(name) = name {
-            let imports = self.indexes.scope_imports.get(&self.scope).unwrap_or(&self.indexes.root_imports);
-            let _previous = self
-                .calls
-                .value_imports
-                .entry(self.scope.clone())
-                .or_default()
-                .insert(name.clone(), imports.get(&name).cloned().flatten());
+            self.record_named_import(name, type_only);
         }
+    }
+
+    fn record_named_import(&mut self, name: String, type_only: bool) {
+        if type_only {
+            let _inserted = self.calls.type_only_imports.insert((self.scope.clone(), name));
+            return;
+        }
+        let imports = self.indexes.scope_imports.get(&self.scope).unwrap_or(&self.indexes.root_imports);
+        let _previous = self
+            .calls
+            .value_imports
+            .entry(self.scope.clone())
+            .or_default()
+            .insert(name.clone(), imports.get(&name).cloned().flatten());
     }
 
     /// Freezes a signature in its declaration environment, marking duplicate names unavailable.
@@ -787,9 +838,9 @@ impl Walk<'_> {
             let names = core::iter::once("crate".to_owned())
                 .chain(owner.iter().cloned())
                 .collect::<Vec<_>>();
-            if let Ok(owner) = syn::parse_str::<Type>(&names.join("::")) {
-                let _old = substitutions.insert("Self".into(), owner);
-            }
+            let owner = syn::parse_str::<Type>(&names.join("::"))
+                .expect("nominal owners contain parsed path identifiers preceded by the crate root");
+            let _old = substitutions.insert("Self".into(), owner);
         }
         for input in &mut signature.inputs {
             match input {
@@ -945,16 +996,22 @@ impl Walk<'_> {
         if names.first().is_some_and(|name| name == ABSOLUTE_ROOT) {
             qualified.insert_str(0, "::");
         }
-        if let Ok(mut prefix) = syn::parse_str::<syn::Path>(&qualified) {
-            if let (Some(last), Some(first)) = (prefix.segments.last_mut(), original.segments.first()) {
-                last.arguments = first.arguments.clone();
-            }
+        super::types::with_parsed_path(&qualified, |mut prefix| {
+            let last = prefix
+                .segments
+                .last_mut()
+                .expect("a successfully parsed import path contains a segment");
+            let first = original
+                .segments
+                .first()
+                .expect("the caller found the original first segment before looking up its import");
+            last.arguments = first.arguments.clone();
             prefix.segments.extend(original.segments.iter().skip(1).cloned());
             if !names.iter().any(|name| name == EXTERNAL_ROOT) {
                 self.canonical_local_root(&mut prefix);
             }
             *original = prefix;
-        }
+        });
     }
 
     fn canonical_type_arguments(&self, path: &mut syn::Path, remaining: usize, budget: &mut usize, source: bool) {
@@ -1175,7 +1232,7 @@ impl<'ast> Visit<'ast> for Walk<'_> {
         visit::visit_item_const(self, node);
     }
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        self.record_imports(&node.tree);
+        self.record_imports(&node.tree, None);
     }
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
         self.record_value(&node.ident, &node.ty);
@@ -1450,6 +1507,16 @@ mod tests {
                 "Outside".into(),
                 Some(vec![ABSOLUTE_ROOT.into(), "dependency".into(), "Record".into()]),
             ),
+            (
+                "External".into(),
+                Some(vec![ABSOLUTE_ROOT.into(), "dependency".into(), "Record".into()]),
+            ),
+            (format!("{ABSOLUTE_IMPORT_PREFIX}External"), None),
+            (
+                "AbsoluteLocal".into(),
+                Some(vec![ABSOLUTE_ROOT.into(), "this".into(), "Root".into()]),
+            ),
+            (format!("{ABSOLUTE_IMPORT_PREFIX}AbsoluteLocal"), None),
             ("Blocked".into(), None),
         ]);
         for (ty, expected) in [
@@ -1457,6 +1524,8 @@ mod tests {
             ("::Renamed", None),
             ("Renamed::Member", Some(vec!["Root".to_owned(), "Member".to_owned()])),
             ("Outside", Some(vec!["dependency".to_owned(), "Record".to_owned()])),
+            ("External", None),
+            ("AbsoluteLocal", Some(vec!["Root".to_owned()])),
             ("::Outside", None),
             ("Blocked", None),
             ("self::Root", Some(vec!["Root".to_owned()])),

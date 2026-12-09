@@ -50,6 +50,12 @@ Linux x64 and ARM64; scheduled exhaustive checks run only on Linux and Windows
 x64. Changing these axes requires customizing the implementation workflows.
 Excluding a check from the catalog does not remove its workflow job.
 
+Generated steps that invoke Anvil recipes set `JUST_VERBOSE=1` so the job log
+shows which recipes ran, including their dependencies. Just writes recipe
+names and line commands to stderr without adding script-body dumps. Keep
+secrets in the shell environment rather than interpolating them into Just
+command text. Local Just runs are unchanged.
+
 The GitHub backend also emits a code-review skill and linked test-review rules
 under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
@@ -67,8 +73,10 @@ path is eligible for upload.
 
 Most PR groups depend on both preparation jobs; fuzzing depends only on Linux
 impact. A failed preparation blocks its dependent groups. Successful impact
-does not skip whole jobs: scoped recipes can no-op while unscoped checks still
-run, including on documentation-only PRs.
+does not skip most jobs: scoped recipes can no-op while unscoped checks still
+run, including on documentation-only PRs. The exception is `pr-miri`, which runs only when `impact-linux` reports
+`unsafe_touched == 'true'` (a best-effort heuristic for changed `.rs` files
+containing `unsafe`; scheduled runtime analysis remains the full backstop).
 
 PR groups consume the downloaded cache without recomputing it. Scheduled groups
 disable impact and check the full workspace. Both local and cloud impact load
@@ -77,10 +85,11 @@ settings. Existing top-level `trip_wire_patterns` are preserved rather than
 duplicated in the managed region. See [local impact scoping](./local.md).
 
 Configure branch protection or rulesets to require **`PR Job / Required Anvil
-checks`**. This aggregate runs after both impact jobs and all six PR groups and
-fails if any dependency fails, is cancelled, or is skipped. It has the same
-name for pull requests and merge groups, so matrix changes do not require
-enumerating new required checks.
+checks`**. This aggregate runs after both impact jobs and all PR groups and
+fails if any dependency fails, is cancelled, or is skipped (except `pr-miri`,
+which is allowed to skip when `impact-linux` reports `unsafe_touched == 'false'`).
+It has the same name for pull requests and merge groups, so matrix changes do
+not require enumerating new required checks.
 
 `pr-fast` retrieves the current PR title from GitHub immediately before running
 each matrix leg. Reruns therefore validate title edits, not the original event
@@ -104,9 +113,14 @@ dedicated MSRV group uses the root MSRV and skips when none is declared.
 
 Setup expects rustup proxies on `PATH`, bootstraps cargo-binstall and Just, and
 installs the selected group's tools and public toolchains. Custom/path
-toolchains remain the runner owner's responsibility. GitHub-hosted Linux setup
-installs `libclang-dev` for spellcheck groups; self-hosted runners must provision
-system dependencies themselves.
+toolchains remain the runner owner's responsibility. Self-hosted runners must
+provision system dependencies themselves.
+
+The cargo-binstall action receives up to three outer attempts with bounded
+delays. Any action failure is retryable, including HTTP responses that the
+action's internal curl policy omits and failures from its platform-specific
+installer. Exhausting the attempts fails setup; a missing bootstrap never
+silently degrades later checks.
 
 ## Caching
 
@@ -181,6 +195,23 @@ Both reusable workflows accept optional `CODECOV_TOKEN`, forwarded by the
 default roots. Configure it for repositories requiring authenticated uploads.
 The generated workflow does not enable Codecov OIDC authentication. Codecov
 upload errors are non-blocking; the local coverage gate determines the verdict.
+
+With the GitHub backend, Anvil generates `codecov.yml` as a standard owned
+file tracked in `.anvil/manifest.toml`. The generated policy enables
+`codecov.notify.manual_trigger: true` and disables `coverage.status.project`
+and `coverage.status.patch`. Customizing `codecov.yml` transfers ownership to
+the repository under the [owned-file update contract](./updates.md): repository
+edits are preserved, and future template changes produce `codecov.yml.anvil-proposed`.
+
+The coverage matrices continue to make one upload per supported native
+platform. After all `pr-test` (or `scheduled-test`) matrix legs finish —
+including partial test failures, but not after cancellation or skip — a
+non-blocking `Publish Codecov` job runs `codecov/codecov-action` with
+`run_command: send-notifications` to publish the combined report without
+hardcoding an upload count in `codecov.yml`. `Required Anvil checks` and
+`Publish scheduled failure` do not depend on `Publish Codecov`. Upload and
+notification errors remain non-blocking; the local coverage gate still
+determines the verdict.
 
 ### Gamma reports and code scanning
 

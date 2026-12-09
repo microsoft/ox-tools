@@ -4,7 +4,7 @@
 [package]
 name = "cargo-spellotron-lib"
 description = "Internal library for cargo-spellotron"
-version = "0.1.0"
+version = "0.1.1"
 readme = "README.md"
 keywords = ["cargo", "spellcheck", "spelling"]
 categories = ["development-tools"]
@@ -48,6 +48,7 @@ camino = { workspace = true, features = ["serde1"] }
 cargo-spellotron-engine = { workspace = true, features = ["serde"] }
 cargo-spellotron-extract = { workspace = true }
 cargo-spellotron-lsp = { workspace = true }
+caseless = { workspace = true }
 clap = { workspace = true, features = ["color", "derive", "env", "error-context", "help", "std", "suggestions", "usage", "wrap_help"] }
 clap_complete = { workspace = true }
 compact_str = { workspace = true, features = ["std"] }

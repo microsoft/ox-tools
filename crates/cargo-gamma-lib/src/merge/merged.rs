@@ -87,6 +87,7 @@ pub struct Merged {
 }
 
 impl fmt::Debug for Merged {
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(core::any::type_name::<Self>())
             .field("report_present", &self.report.is_some())

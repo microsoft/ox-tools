@@ -117,10 +117,6 @@ impl Retry {
             if statement.extent().byte_range() == expression.extent().byte_range() {
                 break;
             }
-            // #[gamma::skip(cond.always_false, relational.ge_to_gt, reason = "enclosing requires this exact top-level statement; ordered parsed spans reach it and break before this check can reject.", tag = "equivalent")]
-            if statement.extent().byte_range().start >= expression.extent().byte_range().start {
-                return None;
-            }
             state.statement(statement)?;
         }
         state.install(&mut result)?;

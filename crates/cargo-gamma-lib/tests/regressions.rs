@@ -261,7 +261,7 @@ fn issue_017_a_string_return_gets_an_owned_replacement() {
     let found = replacements("pub fn f() -> String { String::new() }");
 
     assert!(
-        found.iter().any(|text| text.contains("\"xyzzy\".to_owned()")),
+        found.iter().any(|text| text == "String::from(\"xyzzy\")"),
         "the string mutant is not owned: {found:?}"
     );
 }
@@ -302,7 +302,7 @@ fn issue_018_a_sarif_log_stays_within_what_github_accepts() {
     // looks published from this side is one GitHub never stored.
     let deep = format!("/w/src/{}a.rs", "nested/".repeat(400));
     let mutants: Vec<Mutant> = (1..=6_000).map(|line| survivor(&deep, line)).collect();
-    let (text, truncation) = ci::sarif(&mutants, Utf8Path::new("/w"), Level::Warning).expect("sarif");
+    let (text, truncation) = ci::sarif(&mutants, Utf8Path::new("/w"), Level::Warning);
     let truncation = truncation.expect("six thousand findings cannot have been written whole");
 
     assert!(text.len() <= 10 * 1024 * 1024, "{} bytes", text.len());

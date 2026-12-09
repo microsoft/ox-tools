@@ -29,11 +29,12 @@ alias anvil := anvil-pr
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Compute modified, affected, and required package files with cargo-delta.
+# Compute modified, affected, and required package files with cargo-delta and
+# detect whether changed Rust files contain non-comment `unsafe`.
 [group("anvil")]
 [env("RUSTUP_TOOLCHAIN", anvil_impact_toolchain)]
 [env("GIT_LFS_SKIP_SMUDGE", "1")]
-anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required")
+anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required") (_anvil-impact-consume-flag "unsafe-rs-touched") && _anvil-impact-detect-unsafe
     @{{ anvil_impact_skip_prefix }}{{ if path_exists(".delta.toml") == "true" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --modified --format packages --output {{ quote(anvil_impact_input_dir + "/modified.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --affected --format packages --output {{ quote(anvil_impact_input_dir + "/affected.packages") }}
@@ -191,8 +192,7 @@ anvil-readme-check: (_anvil-readme "check")
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
-    cargo spellcheck-helper prepare-dictionary --input .spelling --output target/spelling.dic
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} spellcheck --cfg spellcheck.toml check --code 1
+    cargo spellotron --no-user-config check .
 
 # Check required packages for unused normal and development dependencies.
 anvil-udeps: anvil-udeps-validate-prereqs anvil-impact
@@ -238,12 +238,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # <<< anvil-managed: anvil-container-base
 
 # >>> anvil-managed: anvil-container-tools
-# clang/libclang are required by cargo-spellcheck; the rest is the usual Rust
-# link-time set. A bare base has no C runtime development files, so every link
-# step fails without build-essential.
+# The usual Rust link-time set. A bare base has no C runtime development files,
+# so every link step fails without build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang libclang-dev curl git git-lfs libicu-dev \
+        build-essential ca-certificates curl git git-lfs libicu-dev \
         libssl-dev pkg-config tar \
     && rm -rf /var/lib/apt/lists/*
 
@@ -272,7 +271,10 @@ RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init \
     && /tmp/rustup-init -y --profile minimal --default-toolchain none --no-modify-path \
     && rm /tmp/rustup-init
 
-RUN curl -fsSLo /tmp/cargo-binstall.tgz \
+# Retry all transport and HTTP failures because curl's default HTTP retry set
+# can omit transient release download responses. The retry window limits when
+# another attempt can start; it does not interrupt a download in progress.
+RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-binstall.tgz \
         "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL_VERSION}/cargo-binstall-x86_64-unknown-linux-musl.tgz" \
     && echo "${CARGO_BINSTALL_SHA256}  /tmp/cargo-binstall.tgz" | sha256sum -c - \
     && mkdir -p "${CARGO_HOME}/bin" \
@@ -1476,6 +1478,10 @@ description: |
   Computed once per OS family (see anvil-pr-impl.yml) because an
   OS-conditional dependency changes the reverse-dep set only in that host's
   cargo-metadata graph.
+outputs:
+  unsafe_touched:
+    description: Whether heuristics detected modification of unsafe code or unsafe-adjacent code.
+    value: ${{ steps.compute.outputs.unsafe_touched }}
 runs:
   using: composite
   steps:
@@ -1489,11 +1495,16 @@ runs:
         group: none
     - name: Install impact tools
       shell: bash
+      env:
+        JUST_VERBOSE: "1"
       run: |
         just anvil-tool-cargo-each-install binstall
         just anvil-tool-cargo-delta-install binstall
     - name: Compute impact
+      id: compute
       shell: bash
+      env:
+        JUST_VERBOSE: "1"
       # Run the shared anvil-impact recipe -- the same impact building block
       # adopters run locally. It resolves the base ref, delegates snapshots
       # and caching to cargo-delta, and writes package selections under
@@ -1501,7 +1512,9 @@ runs:
       # compute the impact set; group jobs install it as a setup prereq (for
       # local recompute-capable runs) but consume the downloaded artifact
       # instead of recomputing.
-      run: just anvil-impact
+      run: |
+        just anvil-impact
+        echo "unsafe_touched=$(tr -d '\r\n ' < target/anvil/impact/unsafe-rs-touched)" >> "$GITHUB_OUTPUT"
     - name: Upload impact artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -1707,6 +1720,7 @@ runs:
       if: steps.setup.outcome == 'success'
       shell: bash
       env:
+        JUST_VERBOSE: "1"
         ANVIL_GROUP: ${{ inputs.group }}
         # Scoped checks read downloaded target/anvil/impact package files.
         ANVIL_IMPACT: ${{ inputs.impact_mode }}
@@ -1878,8 +1892,36 @@ runs:
           ~/.cargo/.crates.toml
           ~/.cargo/.crates2.json
 
-    # cargo-binstall keeps the cold bootstrap path fast.
-    - name: Install cargo-binstall
+    # cargo-binstall keeps the cold bootstrap path fast. Retry the whole action
+    # because its internal curl policy does not cover every transient HTTP
+    # failure, and its Windows installer has no retry policy.
+    - name: Install cargo-binstall (attempt 1 of 3)
+      id: cargo_binstall_attempt_1
+      continue-on-error: true
+      uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
+
+    # Space outer attempts apart so short-lived release and CDN failures can
+    # clear without multiplying the action's internal retries indefinitely.
+    - name: Wait before cargo-binstall retry 1
+      if: steps.cargo_binstall_attempt_1.outcome == 'failure'
+      shell: bash
+      run: sleep 10
+
+    - name: Install cargo-binstall (attempt 2 of 3)
+      id: cargo_binstall_attempt_2
+      if: steps.cargo_binstall_attempt_1.outcome == 'failure'
+      continue-on-error: true
+      uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
+
+    - name: Wait before cargo-binstall retry 2
+      if: steps.cargo_binstall_attempt_2.outcome == 'failure'
+      shell: bash
+      run: sleep 30
+
+    # This final attempt is deliberately unguarded so retry exhaustion fails
+    # setup rather than continuing without cargo-binstall.
+    - name: Install cargo-binstall (attempt 3 of 3)
+      if: steps.cargo_binstall_attempt_2.outcome == 'failure'
       uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
 
     # Setup inventory and source-install fallbacks invoke Cargo before
@@ -1888,15 +1930,6 @@ runs:
     - name: Install checkout Rust toolchain
       shell: bash
       run: rustup toolchain install --profile minimal
-
-    # cargo-spellcheck links libclang when cargo-binstall falls back to a source
-    # build. Install it eagerly on Linux jobs whose selected setup group includes
-    # spellcheck, keeping package-manager policy in the GitHub runner adapter
-    # rather than in the portable Just catalog.
-    - name: Install libclang (Linux spellcheck groups)
-      if: runner.environment == 'github-hosted' && runner.os == 'Linux' && (inputs.group == '' || inputs.group == 'spellcheck' || inputs.group == 'pr-fast' || inputs.group == 'pr' || inputs.group == 'full')
-      shell: bash
-      run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
     - name: Install just
       shell: pwsh -NoProfile -Command ". '{0}'"
@@ -1929,6 +1962,7 @@ runs:
       shell: bash
       # Keep action input out of shell source; validate before recipe-name use.
       env:
+        JUST_VERBOSE: "1"
         ANVIL_GROUP: ${{ inputs.group }}
         GITHUB_TOKEN: ${{ github.token }}
       # Empty means the full catalog; `none` skips tools; any other value names
@@ -1993,6 +2027,8 @@ anvil-pr: anvil-pr-validate-prereqs \
 # Run every scheduled check group across the full workspace.
 [group("anvil")]
 anvil-scheduled: (_anvil-unscoped "scheduled")
+# `_anvil-unscoped` skips `anvil-pr-miri` for `anvil-full`, avoiding duplicate
+# full-workspace Miri coverage from `anvil-pr` and `_anvil-scheduled`.
 # Run both pull-request and scheduled tiers across the full workspace.
 [group("anvil")]
 anvil-full: (_anvil-unscoped "full")
@@ -2012,7 +2048,6 @@ anvil-pr-fast: anvil-pr-fast-validate-prereqs \
     anvil-spellcheck \
     anvil-pr-title \
     (anvil-deny "false") \
-    anvil-audit \
     anvil-unused-deps \
     anvil-udeps \
     anvil-external-types
@@ -2023,7 +2058,7 @@ anvil-pr-msrv: anvil-pr-msrv-validate-prereqs anvil-msrv-test
 
 # Run all slow pull-request groups sequentially.
 [group("anvil")]
-anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-runtime-analysis anvil-pr-fuzzing anvil-pr-mutants
+anvil-pr-slow: anvil-pr-slow-validate-prereqs anvil-pr-test anvil-pr-msrv anvil-pr-fuzzing anvil-pr-mutants anvil-pr-miri
 
 # Run pull-request tests, coverage, doctests, and examples.
 [group("anvil")]
@@ -2031,13 +2066,6 @@ anvil-pr-test: anvil-pr-test-validate-prereqs \
     anvil-llvm-cov \
     anvil-doc-test \
     anvil-examples
-
-# Run pull-request Miri, Careful, and Loom checks.
-[group("anvil")]
-anvil-pr-runtime-analysis: anvil-pr-runtime-analysis-validate-prereqs \
-    anvil-miri \
-    anvil-careful \
-    anvil-loom
 
 # Run the pull request fuzzing smoke checks.
 [group("anvil")]
@@ -2048,6 +2076,10 @@ anvil-pr-fuzzing: anvil-pr-fuzzing-validate-prereqs \
 [group("anvil")]
 anvil-pr-mutants: anvil-pr-mutants-validate-prereqs anvil-mutants-diff
 
+# Run pull-request Miri checks when changed Rust files contain `unsafe`.
+[group("anvil")]
+anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact _anvil-pr-miri-run
+
 # Run full-workspace tests, coverage, doctests, and examples.
 [group("anvil")]
 anvil-scheduled-test: (_anvil-unscoped "scheduled-test")
@@ -2056,7 +2088,7 @@ anvil-scheduled-test: (_anvil-unscoped "scheduled-test")
 [group("anvil")]
 anvil-scheduled-advisories: (_anvil-unscoped "scheduled-advisories")
 
-# Run full-workspace Miri profiles on the schedule.
+# Run full-workspace Miri, Careful, and Loom checks on the schedule.
 [group("anvil")]
 anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")
 
@@ -2071,11 +2103,19 @@ anvil-scheduled-exhaustive: (_anvil-unscoped "scheduled-exhaustive")
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-# Used by scheduled and full wrappers to disable impact scoping before dependencies run.
+# `_anvil-unscoped` sets this for `anvil-full` so `anvil-pr` does not run
+# full-workspace Miri twice, once in its own tier and once in `_anvil-scheduled`.
+# Keeping the setting here also preserves `anvil-full` when a downstream catalog
+# replaces `helpers/groups/pr-miri.just`.
+anvil_pr_miri_skip := ""
+
+# Scheduled and full wrappers pass impact mode through both Just configuration
+# and the process environment before the child evaluates its dependencies.
 [private]
 [no-exit-message]
+[env("ANVIL_IMPACT", "off")]
 _anvil-unscoped name:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-{{ name }}
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off {{ if name == "full" { "--set anvil_pr_miri_skip true" } else { "" } }} _anvil-{{ name }}
 
 anvil_impact_override := ""
 anvil_impact_mode := if anvil_impact_override != "" {
@@ -2182,6 +2222,20 @@ anvil_msrv_workspace_selection := if workspace_rust_version == "" { "--none" } e
 [private]
 _anvil-impact-consume-file tier file=(anvil_impact_input_dir + "/" + tier + ".packages"):
     {{ if anvil_impact_mode != "consume" { "# no downloaded impact input required" } else if path_exists(file) == "true" { if read(file) == "" { "# empty impact selection: " + tier } else { "# downloaded impact selection: " + tier } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Validate a downloaded boolean impact flag file without recomputing it.
+[private]
+_anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
+    {{ if anvil_impact_mode != "consume" { "# no downloaded impact flag required" } else if path_exists(file) == "true" { if trim(read(file)) == "true" { "# downloaded impact flag: " + name + "=true" } else if trim(read(file)) == "false" { "# downloaded impact flag: " + name + "=false" } else { error("anvil-impact: " + file + " must contain 'true' or 'false'") } } else { error("anvil-impact: ANVIL_IMPACT=consume requires " + file + "; download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR") } }}
+
+# Best-effort heuristic: detect whether changed `.rs` files appear to contain
+# `unsafe` outside `//...` line comments, using a large diff context window in
+# one platform-agnostic `git diff` call. Pure file renames without content edits
+# are intentionally ignored. Scheduled runtime analysis remains the full-workspace
+# backstop.
+[private]
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+    {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
 
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.
 [private]
@@ -2293,6 +2347,15 @@ _anvil-readme mode: anvil-readme-check-validate-prereqs
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --lib {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
     cargo each --workspace --filter {{ quote("publishable and not metadata:ox-gen-readme.disable=true and target-kind:bin and not (target-kind:lib or target-kind:proc-macro)") }} --chdir --keep-going -- cargo {{ anvil_stable_toolchain_arg }} doc2readme --bin {{ if mode == "check" { "--check" } else if mode == "generate" { "" } else { error("invalid README mode '" + mode + "'; expected 'generate' or 'check'") } }} {{ anvil_readme_template_arg }}
 
+# Skip the pull-request Miri group explicitly when `anvil-full` will cover it
+# through scheduled runtime analysis. This check precedes the impact-mode check
+# because unscoped execution otherwise treats every file as touched and would
+# run Miri before the scheduled tier can cover it.
+[private]
+[env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
+_anvil-pr-miri-run touched=(if anvil_impact_mode == "off" { "true" } else { trim(read(anvil_impact_input_dir + "/unsafe-rs-touched")) }) child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }):
+    {{ if anvil_pr_miri_skip == "true" { "echo " + quote("anvil-pr-miri: skipping in anvil-full (covered by scheduled runtime analysis)") } else if touched == "true" { just_executable() + " --justfile " + quote(justfile()) + " --set anvil_impact_override " + child_mode + " anvil-miri" } else { "echo " + quote("anvil-pr-miri: no unsafe code detected in changed Rust files; skipping Miri") } }}
+
 # Used by anvil-scheduled-test to run its full-workspace check fan-out.
 [private]
 _anvil-scheduled-test: anvil-scheduled-test-validate-prereqs \
@@ -2306,17 +2369,18 @@ _anvil-scheduled-test: anvil-scheduled-test-validate-prereqs \
 [private]
 _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-deny \
-    anvil-audit \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled Miri profiles.
+# Used by anvil-scheduled-runtime-analysis to run all scheduled runtime analysis checks.
 [private]
 _anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
-    anvil-miri-race-coverage
+    anvil-miri-race-coverage \
+    anvil-careful \
+    anvil-loom
 
 # Used by anvil-scheduled-exhaustive to run exhaustive workspace checks.
 [private]
@@ -2356,11 +2420,6 @@ anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-
 anvil_nightly_rust_src_dir := anvil_nightly_sysroot / "lib/rustlib/src/rust/library"
 anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nightly_host / "bin" / (if os() == "windows" { "llvm-profdata.exe" } else { "llvm-profdata" })
 
-# Check cargo-spellcheck source-build prerequisites.
-[private]
-anvil-tool-cargo-spellcheck-source-deps-check: anvil-tool-cargo-spellcheck-helper-validate-prereqs
-    cargo spellcheck-helper check-source-deps
-
 # Install exactly the catalog version when the installed version is too old.
 # A newer local version is accepted. `binstall` prefers a prebuilt binary and
 # lets cargo-binstall compile when no binary strategy succeeds; installer mode
@@ -2371,18 +2430,6 @@ anvil-tool-cargo-spellcheck-source-deps-check: anvil-tool-cargo-spellcheck-helpe
 _install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
     {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
-
-[env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
-[private]
-_install-source-tool name minimum prerequisite extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) satisfied=(if found == "true" { semver_matches(extracted, ">=" + minimum) } else { "false" }):
-    {{ if satisfied == "true" { "# binary install satisfied the requirement" } else { just_executable() + " " + prerequisite } }}
-    {{ if satisfied == "true" { "# source fallback not needed" } else { "cargo install --locked --version =" + minimum + " " + name } }}
-
-[env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
-_binstall-with-source-fallback name minimum prerequisite:
-    {{ if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } }}
-    -{{ cargo_binstall_command }} --no-confirm --locked --disable-strategies compile --version ={{ minimum }} {{ name }}
-    {{ just_executable() }} _install-source-tool {{ name }} {{ minimum }} {{ prerequisite }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 [private]
@@ -2615,18 +2662,10 @@ anvil-tool-cargo-sort-validate-prereqs: (_check-tool "cargo-sort" cargo_sort_ver
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellcheck-install installer="install": (anvil-tool-cargo-spellcheck-helper-install installer)
-    {{ if installer == "install" { just_executable() + " _install-source-tool cargo-spellcheck " + cargo_spellcheck_version + " anvil-tool-cargo-spellcheck-source-deps-check" } else if installer == "binstall" { just_executable() + " _binstall-with-source-fallback cargo-spellcheck " + cargo_spellcheck_version + " anvil-tool-cargo-spellcheck-source-deps-check" } else { error("invalid installer '" + installer + "'; expected install or binstall") } }}
+anvil-tool-cargo-spellotron-install installer="install": (_install-tool "cargo-spellotron" cargo_spellotron_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellcheck-validate-prereqs: (_check-tool "cargo-spellcheck" cargo_spellcheck_version)
-
-[group("anvil-setup")]
-[private]
-anvil-tool-cargo-spellcheck-helper-install installer="install": (_install-tool "cargo-spellcheck-helper" cargo_spellcheck_helper_version installer)
-[group("anvil-setup")]
-[private]
-anvil-tool-cargo-spellcheck-helper-validate-prereqs: (_check-tool "cargo-spellcheck-helper" cargo_spellcheck_helper_version)
+anvil-tool-cargo-spellotron-validate-prereqs: (_check-tool "cargo-spellotron" cargo_spellotron_version)
 
 [group("anvil-setup")]
 [private]
@@ -2658,7 +2697,7 @@ cargo_bolero_version := "0.13.5"
 cargo_careful_version := "0.4.10"
 cargo_check_external_types_version := "0.5.0"
 cargo_coverage_gate_version := "0.7.6"
-cargo_delta_version := "0.5.0"
+cargo_delta_version := "0.5.1"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
 cargo_each_version := "0.9.0"
@@ -2667,14 +2706,13 @@ cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
 cargo_hack_version := "0.6.45"
 cargo_heather_version := "0.3.0"
-cargo_gamma_version := "0.8.0"
+cargo_gamma_version := "0.9.0"
 cargo_llvm_cov_version := "0.9.1"
 cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
-cargo_spellcheck_version := "0.15.7"
-cargo_spellcheck_helper_version := "0.1.0"
+cargo_spellotron_version := "0.1.1"
 cargo_udeps_version := "0.1.61"
-cargo_unused_deps_version := "0.3.0"
+cargo_unused_deps_version := "0.3.3"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
@@ -2718,11 +2756,11 @@ anvil-full-validate-prereqs: \
 
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
-anvil-setup installer="install": (anvil-full-setup installer) (anvil-tool-cargo-delta-install installer)
+anvil-setup installer="install": (anvil-full-setup installer) (anvil-audit-setup installer) (anvil-tool-cargo-delta-install installer)
 
 # Validate every tool and component in the anvil catalog.
 [group("anvil-setup")]
-anvil-validate-prereqs: anvil-full-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
 
 # Install prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
@@ -2942,8 +2980,6 @@ anvil-loom-setup installer="install": (anvil-tool-cargo-each-install installer) 
 [private]
 anvil-loom-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-nextest-validate-prereqs
 
-# --- pr-runtime-analysis members ---
-
 # Install prerequisites and prepare the sysroot for the `anvil-miri` recipe.
 [private]
 anvil-miri-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
@@ -3046,12 +3082,12 @@ anvil-readme-check-validate-prereqs: anvil-tool-cargo-doc2readme-validate-prereq
 # Install prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellcheck-install installer) (anvil-tool-cargo-each-install installer)
+anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellotron-install installer)
 
 # Validate prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellcheck-helper-validate-prereqs anvil-tool-cargo-spellcheck-validate-prereqs anvil-tool-cargo-each-validate-prereqs
+anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs
 
 # Install prerequisites for the `anvil-udeps` recipe.
 [group("anvil-setup")]
@@ -3089,7 +3125,6 @@ anvil-pr-fast-setup installer="install": \
     (anvil-spellcheck-setup installer) \
     (anvil-pr-title-setup installer) \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-unused-deps-setup installer) \
     (anvil-udeps-setup installer) \
     (anvil-external-types-setup installer)
@@ -3110,7 +3145,6 @@ anvil-pr-fast-validate-prereqs: \
     anvil-spellcheck-validate-prereqs \
     anvil-pr-title-validate-prereqs \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-unused-deps-validate-prereqs \
     anvil-udeps-validate-prereqs \
     anvil-external-types-validate-prereqs
@@ -3132,18 +3166,18 @@ anvil-pr-msrv-validate-prereqs: \
 anvil-pr-slow-setup installer="install": \
     (anvil-pr-test-setup installer) \
     (anvil-pr-msrv-setup installer) \
-    (anvil-pr-runtime-analysis-setup installer) \
     (anvil-pr-fuzzing-setup installer) \
-    (anvil-pr-mutants-setup installer)
+    (anvil-pr-mutants-setup installer) \
+    (anvil-pr-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-slow` recipe.
 [private]
 anvil-pr-slow-validate-prereqs: \
     anvil-pr-test-validate-prereqs \
     anvil-pr-msrv-validate-prereqs \
-    anvil-pr-runtime-analysis-validate-prereqs \
     anvil-pr-fuzzing-validate-prereqs \
-    anvil-pr-mutants-validate-prereqs
+    anvil-pr-mutants-validate-prereqs \
+    anvil-pr-miri-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-test` recipe.
 [private]
@@ -3160,22 +3194,6 @@ anvil-pr-test-validate-prereqs: \
     anvil-llvm-cov-validate-prereqs \
     anvil-doc-test-validate-prereqs \
     anvil-examples-validate-prereqs
-
-# Install prerequisites for the `anvil-pr-runtime-analysis` recipe.
-[private]
-anvil-pr-runtime-analysis-setup installer="install": \
-    (anvil-tool-cargo-delta-install installer) \
-    (anvil-miri-setup installer) \
-    (anvil-careful-setup installer) \
-    (anvil-loom-setup installer)
-
-# Validate prerequisites for the `anvil-pr-runtime-analysis` recipe.
-[private]
-anvil-pr-runtime-analysis-validate-prereqs: \
-    anvil-tool-cargo-delta-validate-prereqs \
-    anvil-miri-validate-prereqs \
-    anvil-careful-validate-prereqs \
-    anvil-loom-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
@@ -3199,6 +3217,18 @@ anvil-pr-mutants-validate-prereqs: \
     anvil-tool-cargo-delta-validate-prereqs \
     anvil-mutants-diff-validate-prereqs
 
+# Install prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-miri-setup installer)
+
+# Validate prerequisites for the `anvil-pr-miri` recipe.
+[private]
+anvil-pr-miri-validate-prereqs: \
+    anvil-tool-cargo-delta-validate-prereqs \
+    anvil-miri-validate-prereqs
+
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]
 anvil-scheduled-test-setup installer="install": \
@@ -3221,7 +3251,6 @@ anvil-scheduled-test-validate-prereqs: \
 [private]
 anvil-scheduled-advisories-setup installer="install": \
     (anvil-deny-setup installer) \
-    (anvil-audit-setup installer) \
     (anvil-aprz-setup installer) \
     (anvil-clippy-setup installer)
 
@@ -3229,7 +3258,6 @@ anvil-scheduled-advisories-setup installer="install": \
 [private]
 anvil-scheduled-advisories-validate-prereqs: \
     anvil-deny-validate-prereqs \
-    anvil-audit-validate-prereqs \
     anvil-aprz-validate-prereqs \
     anvil-clippy-validate-prereqs
 
@@ -3239,7 +3267,9 @@ anvil-scheduled-runtime-analysis-setup installer="install": \
     (anvil-miri-setup installer) \
     (anvil-miri-tree-borrows-setup installer) \
     (anvil-miri-strict-provenance-setup installer) \
-    (anvil-miri-race-coverage-setup installer)
+    (anvil-miri-race-coverage-setup installer) \
+    (anvil-careful-setup installer) \
+    (anvil-loom-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
@@ -3247,7 +3277,9 @@ anvil-scheduled-runtime-analysis-validate-prereqs: \
     anvil-miri-validate-prereqs \
     anvil-miri-tree-borrows-validate-prereqs \
     anvil-miri-strict-provenance-validate-prereqs \
-    anvil-miri-race-coverage-validate-prereqs
+    anvil-miri-race-coverage-validate-prereqs \
+    anvil-careful-validate-prereqs \
+    anvil-loom-validate-prereqs
 
 # Install prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]
@@ -3315,8 +3347,9 @@ as the source of truth for local verification.
 - Run `just anvil-pr` to execute the complete local pull-request tier.
 - If a recipe reports missing tools or toolchains, run `just anvil-setup`, then
   retry the failed command.
-- The complete tier includes tests, coverage, runtime analysis, MSRV testing,
-  and mutation testing, so it can take a long time. When turnaround time
+- The complete tier includes tests, coverage, MSRV testing, fuzzing,
+  mutation testing, and conditional Miri checks (when changed Rust files
+  contain `unsafe`), so it can take a long time. When turnaround time
   matters and this repository has a generated CI backend that will validate
   the current change, offer to run only `just anvil-pr-fast` locally and let
   the pull request checks execute the remaining groups. Make clear that the
@@ -3415,7 +3448,7 @@ Resolve differences at the policy source:
   rustfmt, and Clippy configuration outside Anvil-managed regions.
 - Preserve license, source, advisory, ban, and duplicate-dependency policy in
   `deny.toml` or the relevant tool configuration.
-- Move spelling exceptions into `.spelling`.
+- Move spelling exceptions into a word list named by `spellotron.toml`.
 - Express coverage thresholds and opt-outs through cargo-coverage-gate metadata
   or narrowly scoped source attributes. Do not preserve a second coverage
   exclusion list when the Anvil gate cannot read it.
@@ -3462,9 +3495,9 @@ its failures first. Examples:
 - `just anvil-doc-build`
 - `just anvil-pr-test`
 - `just anvil-pr-msrv`
-- `just anvil-pr-runtime-analysis`
 - `just anvil-pr-fuzzing`
 - `just anvil-pr-mutants`
+- `just anvil-pr-miri`
 
 When a check fails, fix the root cause and rerun that specific recipe instead of
 repeating the entire tier. Install missing prerequisites with the matching
@@ -3617,7 +3650,7 @@ If a convention is real but only partly applied, say so and scope the request â€
 filing it on five of twenty sites leaves the codebase less consistent than
 before, not more.
 
-## 5. Do not generalise a local pattern past the policy that governs it
+## 5. Do not generalize a local pattern past the policy that governs it
 
 "This entry should also include X, like the others" requires checking *all* the
 others. Two withdrawn comments asked for an exception to be added to a list that
@@ -3882,7 +3915,7 @@ on:
     secrets:
       CODECOV_TOKEN:
         description: |
-          Codecov upload token. Optional for public repos that have OIDC
+          Codecov token. Optional for public repos that have OIDC
           configured at Codecov; required for private repos.
         required: false
 
@@ -3897,7 +3930,7 @@ permissions:
 # the workflow's identity â€” adopters who need a different shape (add
 # macOS, drop ARM, mix in exotic targets) fork this file. Input-driven
 # matrices were rejected because they added a silent failure mode
-# (mis-formatted inputs produced empty matrices) without meaningfully
+# (misformatted inputs produced empty matrices) without meaningfully
 # expanding what adopters could customize.
 
 jobs:
@@ -3913,6 +3946,8 @@ jobs:
   impact-linux:
     name: "Preparation: Impact Analysis (linux)"
     runs-on: ${{ inputs.linux_runner }}
+    outputs:
+      unsafe_touched: ${{ steps.impact.outputs.unsafe_touched }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -3925,7 +3960,8 @@ jobs:
           fetch-depth: 0
       # anvil-impact runs `just anvil-impact` and uploads the resulting
       # target/anvil/impact cache as the anvil-impact-<runner.os> artifact.
-      - uses: ./.anvil/github/actions/impact
+      - id: impact
+        uses: ./.anvil/github/actions/impact
         env:
           BASE_REF: ${{ inputs.base_ref }}
 
@@ -3941,7 +3977,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # See impact-linux: impact needs only path/metadata inputs, not LFS
+          # See `impact-linux`: impact needs only path/metadata inputs, not LFS
           # payloads, so it checks out without lfs: true.
           fetch-depth: 0
       - uses: ./.anvil/github/actions/impact
@@ -4073,6 +4109,28 @@ jobs:
         shell: pwsh -NoProfile -Command ". '{0}'"
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
+  publish-codecov:
+    name: "Publish Codecov"
+    needs: [pr-test]
+    # Trigger Codecov notifications once all coverage uploads finish, including
+    # partial test failures, without blocking required-checks or running after
+    # cancellation.
+    if: ${{ always() && !cancelled() && (needs.pr-test.result == 'success' || needs.pr-test.result == 'failure') }}
+    runs-on: ${{ inputs.linux_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Publish coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          run_command: send-notifications
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        shell: pwsh -NoProfile -Command ". '{0}'"
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
   pr-msrv:
     name: "Check Group: MSRV Tests (${{ matrix.os }})"
     permissions:
@@ -4101,47 +4159,6 @@ jobs:
           group: pr-msrv
           publish_commit_statuses: ${{ inputs.publish_commit_statuses }}
           free-disk-space: true
-          impact_mode: consume
-
-      - name: Report disk usage
-        if: always()
-        continue-on-error: true
-        shell: pwsh -NoProfile -Command ". '{0}'"
-        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
-
-  pr-runtime-analysis:
-    name: "Check Group: Runtime Analysis (${{ matrix.os }})"
-    permissions:
-      contents: read
-      statuses: write
-    # Stricter-runtime correctness: miri + careful + loom.
-    # 4-leg matrix -- these checks compile per host target and can
-    # surface OS/arch-specific bugs. All are impact-scoped so the
-    # wall-clock is proportional to the PR's blast radius.
-    needs: [impact-linux, impact-windows]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [linux, windows, linux-arm, windows-arm]
-    runs-on: ${{ matrix.os == 'linux' && inputs.linux_runner
-      || matrix.os == 'windows' && inputs.windows_runner
-      || matrix.os == 'linux-arm' && inputs.linux_arm_runner
-      || inputs.windows_arm_runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          lfs: true
-      - name: Download impact artifact
-        # See pr-fast: pull the OS-family impact cache so scoped checks read it
-        # via their `anvil-impact` dependency.
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: anvil-impact-${{ startsWith(matrix.os, 'linux') && 'Linux' || 'Windows' }}
-          path: target/anvil/impact
-      - uses: ./.anvil/github/actions/run-group
-        with:
-          group: pr-runtime-analysis
-          publish_commit_statuses: ${{ inputs.publish_commit_statuses }}
           impact_mode: consume
 
       - name: Report disk usage
@@ -4235,6 +4252,47 @@ jobs:
         shell: pwsh -NoProfile -Command ". '{0}'"
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
+  pr-miri:
+    name: "Check Group: Miri (${{ matrix.os }})"
+    permissions:
+      contents: read
+      statuses: write
+    # Run Miri on PRs only when changed Rust files contain non-comment `unsafe`.
+    # Full-workspace runtime analysis (all Miri profiles, Careful, and Loom)
+    # runs in the scheduled tier.
+    needs: [impact-linux, impact-windows]
+    if: needs.impact-linux.outputs.unsafe_touched == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows, linux-arm, windows-arm]
+    runs-on: ${{ matrix.os == 'linux' && inputs.linux_runner
+      || matrix.os == 'windows' && inputs.windows_runner
+      || matrix.os == 'linux-arm' && inputs.linux_arm_runner
+      || inputs.windows_arm_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+      - name: Download impact artifact
+        # See pr-fast: pull the OS-family impact cache so scoped checks read it
+        # via their `anvil-impact` dependency.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: anvil-impact-${{ startsWith(matrix.os, 'linux') && 'Linux' || 'Windows' }}
+          path: target/anvil/impact
+      - uses: ./.anvil/github/actions/run-group
+        with:
+          group: pr-miri
+          publish_commit_statuses: ${{ inputs.publish_commit_statuses }}
+          impact_mode: consume
+
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        shell: pwsh -NoProfile -Command ". '{0}'"
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
   required-checks:
     # This display name is the repository-ruleset context. Keep it stable
     # across pull-request and merge-group callers.
@@ -4246,9 +4304,9 @@ jobs:
       - pr-fast
       - pr-test
       - pr-msrv
-      - pr-runtime-analysis
       - pr-fuzzing
       - pr-mutants
+      - pr-miri
     runs-on: ${{ inputs.linux_runner }}
     steps:
       - name: Verify every Anvil job family succeeded
@@ -4259,9 +4317,10 @@ jobs:
           PR_FAST: ${{ needs.pr-fast.result }}
           PR_TEST: ${{ needs.pr-test.result }}
           PR_MSRV: ${{ needs.pr-msrv.result }}
-          PR_RUNTIME_ANALYSIS: ${{ needs.pr-runtime-analysis.result }}
           PR_FUZZING: ${{ needs.pr-fuzzing.result }}
           PR_MUTANTS: ${{ needs.pr-mutants.result }}
+          PR_MIRI: ${{ needs.pr-miri.result }}
+          UNSAFE_TOUCHED: ${{ needs.impact-linux.outputs.unsafe_touched }}
         run: |
           status=0
           for result in \
@@ -4270,7 +4329,6 @@ jobs:
             "pr-fast=$PR_FAST" \
             "pr-test=$PR_TEST" \
             "pr-msrv=$PR_MSRV" \
-            "pr-runtime-analysis=$PR_RUNTIME_ANALYSIS" \
             "pr-fuzzing=$PR_FUZZING" \
             "pr-mutants=$PR_MUTANTS"
           do
@@ -4281,6 +4339,17 @@ jobs:
               status=1
             fi
           done
+          if [[ "$UNSAFE_TOUCHED" == "true" ]]; then
+            if [[ "$PR_MIRI" != "success" ]]; then
+              echo "::error::pr-miri concluded $PR_MIRI"
+              status=1
+            fi
+          elif [[ "$UNSAFE_TOUCHED" == "false" ]]; then
+            if [[ "$PR_MIRI" != "skipped" && "$PR_MIRI" != "success" ]]; then
+              echo "::error::pr-miri concluded $PR_MIRI"
+              status=1
+            fi
+          fi
           exit "$status"
       - name: Report disk usage
         if: always()
@@ -4356,7 +4425,7 @@ on:
     secrets:
       CODECOV_TOKEN:
         description: |
-          Codecov upload token. Optional for public repos that have OIDC
+          Codecov token. Optional for public repos that have OIDC
           configured at Codecov; required for private repos.
         required: false
 
@@ -4411,6 +4480,25 @@ jobs:
         shell: pwsh -NoProfile -Command ". '{0}'"
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
+  publish-codecov:
+    name: "Publish Codecov"
+    needs: [scheduled-test]
+    if: ${{ always() && !cancelled() && (needs.scheduled-test.result == 'success' || needs.scheduled-test.result == 'failure') }}
+    runs-on: ${{ inputs.linux_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Publish coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          run_command: send-notifications
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        shell: pwsh -NoProfile -Command ". '{0}'"
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
   scheduled-advisories:
     # Clippy and udeps compile host-specific cfg-gated code.
     strategy:
@@ -4436,8 +4524,8 @@ jobs:
         run: Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
 
   scheduled-runtime-analysis:
-    # Each OS leg runs all Miri profiles sequentially so they share setup and
-    # artifacts; OS legs run in parallel.
+    # Each OS leg runs all runtime analysis checks (Miri profiles, Careful, and
+    # Loom) sequentially so they share setup and artifacts; OS legs run in parallel.
     strategy:
       fail-fast: false
       matrix:
@@ -4679,6 +4767,14 @@ significant_drop_tightening = "allow"
 wildcard_imports = "allow"
 # <<< anvil-managed: anvil-workspace-clippy-lints
 
+# >>> anvil-managed: anvil-workspace-spellotron
+[workspace.metadata.spellotron.vocabulary]
+# Technical vocabularies built into Spellotron, so common programming and Rust
+# terms are not reported. Spellotron adds these to the word lists configured in
+# the repository's spellotron.toml.
+domain-vocabularies = ["code", "rust"]
+# <<< anvil-managed: anvil-workspace-spellotron
+
 === Justfile ===
 set windows-shell := ["pwsh.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
 
@@ -4720,6 +4816,23 @@ allow-unwrap-in-tests = true
 # warn later is a one-line change with no tuning afterthought.
 warn-on-all-wildcard-imports = true
 # <<< anvil-managed: anvil-clippy
+
+=== codecov.yml ===
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+# GENERATED BY cargo-anvil. DO NOT EDIT DIRECTLY unless you intend to depart from anvil-provided defaults.
+# Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
+
+# Wait for the workflow's publish step after all coverage uploads finish.
+codecov:
+  notify:
+    manual_trigger: true
+
+# cargo-anvil is the merge gate; Codecov remains a coverage display.
+coverage:
+  status:
+    project: false
+    patch: false
 
 === crates/alpha/Cargo.toml ===
 [package]
@@ -4797,53 +4910,3 @@ imports_granularity = "Module"
 # the convention used across the surveyed Microsoft Rust repos.
 group_imports = "StdExternalCrate"
 # <<< anvil-managed: anvil-rustfmt
-
-=== spellcheck.toml ===
-# >>> anvil-managed: anvil-spellcheck-root
-# Check spelling in code comments marked as dev/developer comments
-# (e.g., `// TODO:`, `// FIXME:`). Set to false to skip them.
-dev_comments = false
-
-# Whether to skip spell checking README files. Set to false to include
-# README files in spell checking.
-skip_readme = false
-# <<< anvil-managed: anvil-spellcheck-root
-
-# >>> anvil-managed: anvil-spellcheck-hunspell
-[Hunspell]
-# Language dictionary. "en_US" uses the built-in English (US) dictionary.
-lang = "en_US"
-
-# Directories searched for `extra_dictionaries` paths. The default
-# repo-root entry lets adopters keep their custom dictionary next to
-# the .spelling source.
-search_dirs = ["."]
-
-# Additional dictionary files loaded after the language dictionary.
-# Format: first line is the word count, remaining lines are sorted
-# words (one per line). `target/spelling.dic` is generated by the
-# `anvil-spellcheck` recipe from the repo's `.spelling` file.
-extra_dictionaries = ["target/spelling.dic"]
-
-# Don't consult OS-provided dictionaries. Keeps results consistent
-# across Linux/macOS/Windows runners.
-skip_os_lookups = true
-
-# Use cargo-spellcheck's built-in language dictionaries (independent of
-# system hunspell installation). Required for the cross-platform
-# reproducibility guarantee above.
-use_builtin = true
-
-# Treat common typographic dashes, arrows, and the minus sign as token
-# boundaries in addition to cargo-spellcheck's defaults. Unicode characters
-# use escapes so the generated configuration stays ASCII.
-tokenization_splitchars = "\",;:.!?#(){}[]|/_-\u2012\u2013\u2014\u2015\u2190\u2192\u2212'`&@\u00A7\u00B6\u2026"
-# <<< anvil-managed: anvil-spellcheck-hunspell
-
-# >>> anvil-managed: anvil-spellcheck-quirks
-[Hunspell.quirks]
-# Treat CamelCase identifiers as concatenations of dictionary words
-# (e.g., `TcpStream` = `Tcp` + `Stream`). Lowers false-positive rate
-# substantially on Rust codebases.
-allow_concatenation = true
-# <<< anvil-managed: anvil-spellcheck-quirks

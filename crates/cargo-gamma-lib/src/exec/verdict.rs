@@ -1168,7 +1168,7 @@ fn supervise(
 
                 // Asked before the ceiling is turned into a verdict, because the harness's own
                 // report is the more useful of the two: a named test is somewhere a reader can go,
-                // and a memory verdict that pre-empted it would leave them with a number and no
+                // and a memory verdict that preempted it would leave them with a number and no
                 // idea which of the suite's tests to open.
                 let (verdict, usage) = settle_collected(under_nextest, active, code, &collected, usage);
 
@@ -3505,6 +3505,39 @@ mod final_survivor_tests {
     }
 
     #[test]
+    fn a_memory_ceiling_takes_precedence_over_stall_and_timeout_without_a_named_failure() {
+        let progress = Mutex::new(Progress::new(Watch::Nextest));
+        for stalled in [false, true] {
+            let (verdict, usage, evidence) = settle_budget_with(true, &progress, stalled, false, || {
+                (
+                    MemoryUsage {
+                        peak: Some(2048),
+                        ..MemoryUsage::default()
+                    },
+                    Some(1024),
+                    Collected {
+                        text: Vec::new(),
+                        authoritative: Vec::new(),
+                        stdout_tail: Vec::new(),
+                        stderr_tail: Vec::new(),
+                        tail_truncated: false,
+                        whole: true,
+                    },
+                )
+            });
+            assert_eq!(
+                verdict,
+                Verdict::MemoryLimit {
+                    peak: Some(2048),
+                    limit: 1024
+                }
+            );
+            assert_eq!(usage.peak, Some(2048));
+            assert!(evidence.is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "subprocess fixture launched by the real-pipe reader regression"]
     fn reader_contract_helper() {
         assert_eq!(std::env::var("CARGO_GAMMA_READER_CONTRACT_HELPER").unwrap(), "1");
@@ -4048,6 +4081,8 @@ mod tests {
         assert_eq!(attempt.patient().timeout, None);
 
         assert_eq!(Termination::ExitCode(17).to_string(), "exit code 17");
+        #[cfg(unix)]
+        assert_eq!(Termination::Signal(15).to_string(), "signal 15");
         assert_eq!(Termination::Unknown.to_string(), "an unknown process termination");
         assert_eq!(ReaderStream::Stderr.to_string(), "standard error");
 

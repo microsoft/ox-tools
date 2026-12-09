@@ -978,7 +978,11 @@ fn run_cargo_with_replay<const SELECTIVE: bool>(
     }
     let mut failure_context = format!("Cargo finished with {}", output.status);
     #[cfg(windows)]
-    if let Some(code) = output.status.code() {
+    {
+        let code = output
+            .status
+            .code()
+            .expect("Windows process exit statuses always contain an exit code");
         let _ = write!(failure_context, " (0x{:08X})", code.cast_unsigned());
     }
     let _ = write!(failure_context, ".\n\nCargo Arguments\n{args:?}");
@@ -1160,7 +1164,7 @@ mod mutation_tests {
         #[cfg(windows)]
         use std::os::windows::process::ExitStatusExt as _;
 
-        for (result, operation) in ["success", "failure", "timeout"]
+        for (result, operation) in ["success", "failure", "timeout", "invalid-utf8"]
             .into_iter()
             .flat_map(|result| ["check", "build"].map(|operation| (result, operation)))
         {
@@ -1194,7 +1198,10 @@ mod mutation_tests {
                     }
                     Ok(Some(Output {
                         status: ExitStatus::from_raw(if result == "success" { 0 } else { 256 }),
-                        stdout: b"original Cargo JSON".to_vec(),
+                        stdout: match result {
+                            "invalid-utf8" => b"\xff Cargo JSON".to_vec(),
+                            _ => b"original Cargo JSON".to_vec(),
+                        },
                         stderr: b"original Cargo error".to_vec(),
                     }))
                 },
@@ -1224,6 +1231,9 @@ mod mutation_tests {
                                     .unwrap();
                             assert_eq!(selective.succeeded, broad.succeeded);
                             assert_eq!(selective.stdout, broad.stdout);
+                            if result == "invalid-utf8" {
+                                assert_eq!(broad.stdout.as_deref(), Some("\u{fffd} Cargo JSON"));
+                            }
                             assert_eq!(selective.stderr, broad.stderr);
                             assert_eq!(selective.failure_context, broad.failure_context);
                         },

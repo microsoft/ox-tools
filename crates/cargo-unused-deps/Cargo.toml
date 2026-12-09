@@ -4,7 +4,7 @@
 [package]
 name = "cargo-unused-deps"
 description = "A Cargo subcommand that finds unused and misplaced dependencies"
-version = "0.3.0"
+version = "0.3.3"
 readme = "README.md"
 keywords = ["oxidizer", "cargo", "subcommand", "dependencies", "ci"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
@@ -31,6 +31,7 @@ path = "src/main.rs"
 [dependencies]
 cargo_metadata = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "color", "help", "error-context", "usage"] }
+dunce = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }

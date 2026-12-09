@@ -57,7 +57,7 @@ its nightly requirement.
 
 The evidence is sound for what was compiled, which is also its limit — one platform,
 one feature selection, and only the target kinds the invocation asked for. Two
-consequences shape the check that replaces it: doctests are never analysed, and this
+consequences shape the check that replaces it: doctests are never analyzed, and this
 repository must run udeps **twice**, because the default-targets run is the only one
 that reveals a `[dependencies]` entry used solely by tests while the `--all-targets`
 run is the only one that compiles dev-dependencies at all.
@@ -128,9 +128,19 @@ the lint diagnostics that this tool reads. The wrapper preserves the other JSON 
 and compiler arguments.
 The tool reads the stable Cargo configuration hierarchy for the caller's working
 directory and refuses to replace a file-configured workspace wrapper whose executable
-cannot be chained safely. Each analysis gets a fresh temporary `--target-dir`
-because Cargo does not replay lint diagnostics for cached artifacts; ordinary builds
-stay silent and stale evidence cannot cross invocations.
+cannot be chained safely. Each analysis gets a fresh temporary directory under
+Cargo's configured target directory, with separate `--target-dir` subdirectories
+for plain checks, all-targets checks, and doctests. Cargo does not replay lint
+diagnostics for cached artifacts; ordinary builds stay silent and stale evidence
+cannot cross invocations.
+
+On Windows, the checker removes a verbatim (`\\?\`) prefix from `--manifest-path`
+and the finished `--target-dir` argument only where it can preserve the path's
+meaning. This keeps Cargo metadata and build messages consistent for evidence
+matching and avoids passing needless prefixes to native build tools. Filesystem
+identity, symlink and write checks, and private capture paths are unchanged.
+Paths that require verbatim spelling keep it; downstream tools may still reject
+those paths. Other platforms are unchanged.
 
 Cargo's own lint, below, is exempt from this: it aggregates before reporting, so it can
 sit in a manifest without lying about correct code.
@@ -236,7 +246,7 @@ Measured against the same fixtures (`cargo +nightly check --all-targets -Z cargo
 | Normal dependency used only from `tests/` | flagged, **suggesting the move to `dev-dependencies`** — question 3, answered natively |
 | Dependency used by the lib, or only by a test | correctly silent: it aggregates across units |
 | Doctest-only dev-dependency | silent — no false positive |
-| **Dev-dependency used by nothing at all** | **also silent** — dev-dependencies are not analysed |
+| **Dev-dependency used by nothing at all** | **also silent** — dev-dependencies are not analyzed |
 
 The last two rows go together: cargo avoids the doctest false positive by not looking
 at dev-dependencies at all. That is the right conservative default for a compiler
@@ -244,7 +254,7 @@ warning and a real gap for a gate, because unused dev-dependencies are exactly w
 this repository's second udeps pass exists to catch.
 
 So the honest position is: cargo is going where this design is going, and will
-eventually own the middle layer. Until `-Z cargo-lints` stabilises and grows
+eventually own the middle layer. Until `-Z cargo-lints` stabilizes and grows
 dev-dependency coverage, this tool takes evidence from the rustc lint and aggregates it
 itself — which works on stable and does cover dev-dependencies. When cargo's lint
 covers them, this layer should shrink to consuming cargo's diagnostics instead, and the
@@ -253,12 +263,17 @@ optional/feature declarations, and over-broad declarations.
 
 ### Manifest evidence — what the TOML already says
 
-Inheritance is written down: a member draws from the catalog by declaring
-`dep = { workspace = true }`. Comparing the root's `[workspace.dependencies]` against
-every member manifest therefore answers the catalog question outright — no compilation,
-no source parsing, and no false positives. It is invisible to both tools above because
-an uninherited entry never enters any crate's dependency graph. See
-[the catalog design](./workspace-catalog.md).
+The catalog check compares `[workspace.dependencies]` with the keys inherited
+by every member (`workspace = true`). A workspace may also list its own packages
+centrally, including their versions, before any member inherits them. An entry
+with an explicit `path` relative to the workspace root or an absolute path
+that resolves to a member package directory is therefore kept, even under
+`--fix`. As Cargo does, the checker cancels `directory/..` in a dependency
+path before following symlinks. When `--manifest-path` links to another
+workspace's `Cargo.toml`, both member enumeration and relative catalog paths
+use that target workspace.
+The dependency key can be an alias. A matching name alone does not
+exempt a registry entry, and a path to a nonmember does not qualify.
 
 Feature definitions also carry manifest-level use. A dependency referenced through
 `dep:name`, `name/feature`, or `name?/feature` is required even when crate source never
@@ -498,13 +513,15 @@ library or binary twice under `--all-targets` — plainly and with `cfg(test)` �
 saying nothing in the message about which of the two spoke. Attribution is therefore by
 counting, **per target**:
 
+- Identify a target by its package manifest, exact Cargo target kind, name,
+  and source path. The path distinguishes a same-named library and binary
+  even when Cargo reports both as `bin` because the library sets
+  `crate-type = ["bin"]`.
 - Count the units cargo compiled for each target, from its artifact messages.
 - Count how many of them reported each dependency unused.
 - A target *used* a dependency when fewer of its units reported it than had it in
-  scope. The test-profile unit compiles a superset of the plain unit's code, so when
-  only one of the two reports, it can only be the plain one — which is exactly the
-  signal that a dependency is used from `#[cfg(test)]` code and belongs in
-  `[dev-dependencies]`.
+  scope. The all-targets count does not tell us whether the plain unit or the
+  `cfg(test)` unit used it.
 
 The rule is the same for every target, because "compiled twice" is not a property of
 libraries. A test, bench or example declared `test = true` is also built plainly and
@@ -537,7 +554,7 @@ is used by the library and reported by the `cfg(test)` unit. Inferring would mov
 production dependency into `[dev-dependencies]`. The tool runs the extra pass instead,
 and a regression test pins the case.
 
-Library use is the second question, asked of every code target. Development use is the
+Production use is the second question, asked of every code target. Use anywhere is the
 first, asked of code targets and of test, bench and example targets alike — those are
 compiled twice as well when declared `test = true`, so the shape of the rule cannot
 depend on the kind of target. A dependency is used if any target says so: the union,
@@ -575,13 +592,13 @@ Reading the counters gives every verdict directly:
 | `[dev-dependencies]` | — | yes | fine |
 | `[dev-dependencies]` | — | no | **unused dev-dependency** |
 
-Catalog entries are judged in phase 1 and need no evidence at all: an entry no member
-inherits cannot be used by anything.
+Catalog entries are judged in phase 1 using manifest evidence and Cargo's
+workspace membership, without compiling packages.
 
 The two halves interact in one direction. A member that inherits a catalog entry it does
 not use is a per-crate finding; the catalog entry stays "inherited" and therefore clean
-until that member's declaration is removed. A later run may then expose the catalog entry
-as uninherited.
+until that member's declaration is removed. A later run may report the
+catalog entry unless it points to a member or is explicitly allowed.
 
 ## 6. User-visible shape
 
@@ -602,7 +619,7 @@ cargo +nightly unused-deps [--manifest-path <PATH>]
 | `--workspace`         | *(off)*      | Gather compile evidence for every workspace member.                          |
 | `--exclude`           | *(none)*     | Exclude an exact package name or `name@version` from `--workspace`. Missing exclusions retain Cargo's warning-only behavior. |
 | `--check`             | *(all)*      | Restrict per-package checks to `unused` and/or `misplaced`; catalog still runs. |
-| `--fix`               | *(off)*      | Remove uninherited catalog entries.                                          |
+| `--fix`               | *(off)*      | Remove unused catalog entries; retain workspace-member path entries.         |
 | `--require-workspace` | *(off)*      | Treat a manifest with no `[workspace]` table as an error.                    |
 
 The catalog check always reads every workspace member and always runs, including
@@ -679,7 +696,7 @@ ordinary findings. Success summaries go to stdout.
 | Code | Meaning |
 |------|---------|
 | 0    | No catalog or selected package findings — or, under `--fix`, catalog findings were removed successfully. |
-| 1    | An uninherited catalog entry, selected unused/misplaced declaration, invalid selector/configuration, manifest/workspace error, or compiler/doctest evidence failure. |
+| 1    | An unused catalog entry, selected unused/misplaced declaration, invalid selector/configuration, manifest/workspace error, or compiler/doctest evidence failure. |
 
 A `[workspace]` table with no `dependencies` catalog is a pass: no entry can be
 uninherited when none is declared. Configured allow-list names are still compared with
@@ -718,7 +735,9 @@ The workspace root manifest is the one file whose loss breaks every other tool i
 the repository, so it is never truncated in place. The replacement is written to a
 temporary file in the manifest's own directory and renamed over the original, which
 is atomic on a single filesystem. Before that rename Cargo re-resolves the member
-set and compares it with the original set, then the root manifest and every
+set and compares it with the original set. The tool resolves catalog paths
+again, including previously missing paths: if a planned removal now points
+to a member, it leaves the whole catalog unchanged. The root manifest and every
 original member manifest are re-read and compared against the bytes used by
 detection. `cargo metadata` and member scanning run in between, which is a wide
 enough window for an editor to save into an input or for a glob to match a new

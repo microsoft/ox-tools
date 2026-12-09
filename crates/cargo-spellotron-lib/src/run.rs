@@ -2694,7 +2694,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_definition_reports_one_finding_for_its_misspelled_target() {
+    fn a_link_definition_reports_its_missing_target_as_a_link_rather_than_a_misspelling() {
         let path = regression_fixture()
             .parent()
             .expect("project fixtures have a parent directory")
@@ -2704,9 +2704,11 @@ mod tests {
         let (source, findings) =
             check_resolved_file_with(&resolved, &path, None, &mut WorkerScratch::default(), None).expect("fixture is readable");
 
-        assert_eq!(words(&findings), ["qiuck"]);
-        assert_eq!(findings[0].reason(), FindingReason::Unknown);
-        assert_eq!(Some(findings[0].span().start), source.find("qiuck"));
+        assert_eq!(words(&findings), ["qiuck", "wrold", "brwon"]);
+        for (finding, word) in findings.iter().zip(["qiuck", "wrold", "brwon"]) {
+            assert_eq!(finding.reason(), FindingReason::Link);
+            assert_eq!(Some(finding.span().start), source.find(word));
+        }
     }
 
     #[test]
@@ -5120,7 +5122,7 @@ mod tests {
     #[test]
     fn the_fused_pipeline_counts_files_the_findings_cache_already_holds() {
         // Two files: majority uses "catalog", minority uses "catalogue". With the findings
-        // cache populated for the majority file, a naïve fused pipeline that uses the cache
+        // cache populated for the majority file, a naive fused pipeline that uses the cache
         // would skip the checker callback for that file, producing no observations and an
         // incomplete vocabulary. The variant finding would be lost.
         let guard = TempDir::new().expect("temporary directory");

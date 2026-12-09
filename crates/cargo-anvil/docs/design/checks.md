@@ -11,15 +11,15 @@ that floor universally.
 
 | Group | Checks |
 |-------|--------|
-| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), audit, unused-deps, udeps, external-types |
+| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), unused-deps, udeps, external-types |
 | `pr-test` | llvm-cov, doc-test, examples |
 | `pr-msrv` | msrv-test |
-| `pr-runtime-analysis` | miri, careful, loom |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
+| `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
-| `scheduled-advisories` | deny, audit, aprz, clippy |
-| `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage |
+| `scheduled-advisories` | deny, aprz, clippy |
+| `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
 | `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
 `anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs every
@@ -57,16 +57,17 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `deny-test-features` | Rejects denied feature requests on production dependencies and in the default features of publishable packages. |
 | `doc-build` | Builds all-features documentation for selected packages without dependency documentation; rustdoc warnings fail. Local `--open` opens the result. |
 | `readme-check` | Checks generated READMEs for publishable crates except `[package.metadata.ox-gen-readme]` opt-outs. Library/proc-macro rustdoc takes precedence over binary rustdoc. |
-| `spellcheck` | Checks spelling with cargo-spellcheck and repository configuration. |
+| `spellcheck` | Checks spelling across the repository root with cargo-spellotron, ignoring per-user configuration. Anvil manages the built-in technical vocabularies in `Cargo.toml` metadata; the repository owns `spellotron.toml` and its word lists. Spellotron searches parent directories for `spellotron.toml`, so a repository without its own root `spellotron.toml` can inherit a parent directory's file selection; adopters should keep one at the repository root. Planning notes report a leftover cargo-spellcheck `spellcheck.toml`, and a `.spelling` word list that no `vocabulary.word-files` setting Spellotron reads names (in `spellotron.toml` or the root `Cargo.toml`'s `[workspace.metadata.spellotron]` and `[package.metadata.spellotron]` tables, at the top level or in an override), as migration work. |
 | `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
 | `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
-| `audit` | Checks the lockfile against security advisories. |
+| `audit` | Explicit-only alternative for checking the lockfile against security advisories; not included in default groups. |
 | `unused-deps` | Always checks workspace dependency inheritance; compiler-backed checks for unused/misplaced package dependencies use the required impact tier and include doctest evidence. Check-only by default; local `--fix` removes uninherited workspace catalog entries only. |
 | `udeps` | Checks unused dependencies with all features, both for default targets and for all targets. This catches unused dev-dependencies and regular dependencies used only by tests, benches, or examples. |
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
 `unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
-`cargo-unused-deps 0.3.0` pin. The recipe passes the required impact tier directly
+`cargo-unused-deps 0.3.3` pin. Uninherited paths to workspace members are
+preserved without an allow-list. The recipe passes the required impact tier directly
 with `--package-file`, or `--workspace` when impact is disabled, without a
 PowerShell wrapper. An empty package file still runs the workspace inheritance
 check; malformed or unreadable files fail before checks or fixes. The checker
@@ -129,13 +130,109 @@ belong to other checks. A root toolchain file does not suppress MSRV testing.
 Without a root MSRV, the check skips. Setup installs the declared compiler when
 needed; see [toolchain selection](./local.md#the-stable-rust-toolchain).
 
-### `pr-runtime-analysis`
+### `pr-fuzzing`
 
-| Check | Contract |
-|-------|----------|
-| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. |
-| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. |
-| `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. |
+Bolero runs discovered libfuzzer targets on Linux with the catalog nightly and
+release profile. Non-Linux hosts skip fuzzing, including its setup and
+prerequisite validation; harnesses can still run as ordinary tests.
+Adopters disabling Bolero's default features must enable `std` for libfuzzer.
+
+```console
+just anvil-bolero
+just anvil-bolero scheduled
+```
+
+The default PR campaign uses 30,000 runs and seed 2027 per target. The scheduled
+campaign uses 90 seconds per target and lets libfuzzer generate a seed unless
+`BOLERO_RANDOM_SEED` is set. Campaign selection does not change impact scope;
+the scheduled group supplies full-workspace scope.
+
+Empty successful discovery skips. Invalid campaign names and failed target,
+metadata, or harness discovery fail.
+
+### `pr-mutants`
+
+`mutants-diff` tests changed-line mutation sites against the resolved base,
+including working-tree edits. It requires a locally available base ref.
+Both mutation recipes require a 100% assertion-killed score and zero unresolved
+flaky outcomes, then merge learned hints even after a failed campaign.
+See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-gamma).
+
+### `pr-miri`
+
+`pr-miri` is a best-effort heuristic that brings the standard `miri` check
+forward from scheduled builds into pull-request validation when a change appears
+relevant to `unsafe` Rust code. It makes no guarantee of catching every
+unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
+backstop.
+
+During `anvil-impact`, Anvil inspects `git diff --find-renames=100% -U99999` against
+the merge base for `*.rs` files, strips diff headers and `//...` line comments,
+checks for `\bunsafe\b`, and records `unsafe-rs-touched` (`true` or `false`) in
+the impact directory. The scan is intentionally a lightweight text heuristic
+rather than a Rust parser: it does not parse string literals or `/* ... */`
+block comments, uses a large finite diff context window, and inspects only
+tracked diff entries. Pure `.rs`-to-`.rs` file renames without content edits
+intentionally do not trigger `unsafe-rs-touched` because renaming a file is not
+a logic change.
+When `unsafe-rs-touched` is `false`, `anvil-pr-miri` skips Miri locally and CI
+skips the `pr-miri` job/stage entirely. Direct
+`just anvil-miri` invocations and unscoped runs (`ANVIL_IMPACT=off`) always
+execute Miri.
+
+### `scheduled-test`
+
+The group runs `check-all-targets`, the PR test checks, and finally the Bolero
+scheduled campaign, all over the full workspace.
+
+`check-all-targets` compiles each package independently with default features,
+then with no default features. This catches dependencies accidentally supplied
+by feature unification with other workspace members. All targets are checked,
+including tests, examples, and benches, but none are executed by this check.
+
+Targets requiring features must declare `required-features` or gate the relevant
+code. Cargo skips targets whose requirements are disabled; libraries must build
+with defaults disabled. Dependency defaults still apply. All failing packages
+within a configuration are reported; a failed configuration stops the check
+before the next one.
+
+### `scheduled-advisories`
+
+Cargo-deny runs all checks in this scheduled group, including advisories. In
+`pr-fast`, it checks only bans, licenses, and sources. Direct `just anvil-deny`
+runs all checks; `just anvil-deny --advisories false` selects the PR subset.
+`cargo-audit` is available only through explicit `just anvil-audit` invocation,
+not through the default groups or their prerequisite setup. Whole-catalog
+`just anvil-setup` and `just anvil-validate-prereqs` still install and validate
+its prerequisites; scoped `just anvil-audit-setup` is also callable. Cargo-deny's
+scheduled advisory check provides the default RustSec vulnerability coverage
+without duplicating scans or making newly published advisories block PRs.
+
+`deny` and `aprz` check external policy, vulnerability, and dependency
+risk data; `clippy` checks the selected compiler's lint set. Despite the group
+name, failures are enforcing. APRZ uses `GITHUB_TOKEN` or an authenticated `gh`
+CLI when available. Without either, it warns and proceeds unauthenticated,
+which can exhaust GitHub's rate limit and wait for quota renewal.
+
+### `scheduled-runtime-analysis`
+
+All runtime analysis checks cover the full workspace. Checks run sequentially
+within each platform job; executables within a Miri profile run concurrently.
+
+| Check | Contract | Per-test exclusion cfg |
+|-------|----------|------------------------|
+| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. | `miri` |
+| `miri-tree-borrows` | Tree Borrows aliasing checks. | `miri_tree_borrows` |
+| `miri-strict-provenance` | Strict-provenance checks. | `miri_strict_provenance` |
+| `miri-race-coverage` | Two seeds per day, rotated by day of month. | `miri_race_coverage` |
+| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. | — |
+| `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. | — |
+
+For example:
+
+```rust
+#[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
+```
 
 See [Miri configuration](./local.md#5-miri-execution-customization) for supported
 overrides. Loom harnesses must declare `loom` in `required-features`:
@@ -185,81 +282,6 @@ still verify the full built-in catalog. No Miri profile or workspace unsafe/
 concurrency test is removed. The scheduled job target is under two hours on each
 supported platform, measured across the complete job rather than interpreter-
 reported per-test time.
-
-### `pr-fuzzing`
-
-Bolero runs discovered libfuzzer targets on Linux with the catalog nightly and
-release profile. Non-Linux hosts skip fuzzing, including its setup and
-prerequisite validation; harnesses can still run as ordinary tests.
-Adopters disabling Bolero's default features must enable `std` for libfuzzer.
-
-```console
-just anvil-bolero
-just anvil-bolero scheduled
-```
-
-The default PR campaign uses 30,000 runs and seed 2027 per target. The scheduled
-campaign uses 90 seconds per target and lets libfuzzer generate a seed unless
-`BOLERO_RANDOM_SEED` is set. Campaign selection does not change impact scope;
-the scheduled group supplies full-workspace scope.
-
-Empty successful discovery skips. Invalid campaign names and failed target,
-metadata, or harness discovery fail.
-
-### `pr-mutants`
-
-`mutants-diff` tests changed-line mutation sites against the resolved base,
-including working-tree edits. It requires a locally available base ref.
-Both mutation recipes require a 100% assertion-killed score and zero unresolved
-flaky outcomes, then merge learned hints even after a failed campaign.
-See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-gamma).
-
-### `scheduled-test`
-
-The group runs `check-all-targets`, the PR test checks, and finally the Bolero
-scheduled campaign, all over the full workspace.
-
-`check-all-targets` compiles each package independently with default features,
-then with no default features. This catches dependencies accidentally supplied
-by feature unification with other workspace members. All targets are checked,
-including tests, examples, and benches, but none are executed by this check.
-
-Targets requiring features must declare `required-features` or gate the relevant
-code. Cargo skips targets whose requirements are disabled; libraries must build
-with defaults disabled. Dependency defaults still apply. All failing packages
-within a configuration are reported; a failed configuration stops the check
-before the next one.
-
-### `scheduled-advisories`
-
-Cargo-deny runs all checks in this scheduled group, including advisories. In
-`pr-fast`, it checks only bans, licenses, and sources. Direct `just anvil-deny`
-runs all checks; `just anvil-deny --advisories false` selects the PR subset.
-`cargo-audit` runs in `pr-fast` and `scheduled-advisories`.
-
-`deny`, `audit`, and `aprz` check external policy, vulnerability, and dependency
-risk data; `clippy` checks the selected compiler's lint set. Despite the group
-name, failures are enforcing. APRZ uses `GITHUB_TOKEN` or an authenticated `gh`
-CLI when available. Without either, it warns and proceeds unauthenticated,
-which can exhaust GitHub's rate limit and wait for quota renewal.
-
-### `scheduled-runtime-analysis`
-
-All Miri profiles cover the full workspace. Profiles run sequentially within
-each platform job; executables within a profile run concurrently.
-
-| Check | Additional behavior | Per-test exclusion cfg |
-|-------|---------------------|------------------------|
-| `miri` | Standard interpreter checks. | `miri` |
-| `miri-tree-borrows` | Tree Borrows aliasing checks. | `miri_tree_borrows` |
-| `miri-strict-provenance` | Strict-provenance checks. | `miri_strict_provenance` |
-| `miri-race-coverage` | Two seeds per day, rotated by day of month. | `miri_race_coverage` |
-
-For example:
-
-```rust
-#[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
-```
 
 ### `scheduled-exhaustive`
 

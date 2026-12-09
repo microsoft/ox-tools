@@ -15,6 +15,8 @@ fn progress_is_terminal(_stdout: impl FnOnce() -> bool, stderr: impl FnOnce() ->
     stderr()
 }
 
+// Native terminal attachment is host state; the selection policy is tested separately.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn diagnostic_is_terminal() -> bool {
     #[cfg(test)]
     if let Some(terminal) = tests::DIAGNOSTIC_TERMINAL.get() {

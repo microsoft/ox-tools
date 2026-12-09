@@ -139,6 +139,39 @@ attributes (including enclosing impl attributes), shadowed defaults, and
 non-primitive types retain conservative
 candidate generation.
 
+Owned string replacements use the return type's constructor rather than a
+trait method on a string literal, so they also work in `no_std` modules without
+`ToOwned` in scope. Boolean negation never substitutes a value for a borrowed
+boolean. Explicitly typed closures retain the braces required around their
+bodies. Borrowed constant aggregates, including resolved enum constructors,
+their imported, renamed, or reexported variants, and `Self::Variant` inside enum
+implementations, remain uninstrumented internally when guards would prevent
+static promotion. Local bindings, function items, and generic parameters that
+shadow a constructor name remain runtime calls.
+An inner variant import shadows an outer binding, but a binding declared in
+the import's own block still takes precedence.
+Type parameters do not shadow bare constructor names in the value namespace.
+An inner import can shadow a type parameter in a qualified constructor path.
+That lookup uses the matching type parameter's declaration scope, including
+when the constructor appears inside a nested function.
+Absolute self-crate aliases with local declaration evidence resolve enums in
+other source files. Direct and imported absolute external-crate paths remain
+outside the source inventory, including import chains and explicit external-crate
+aliases. Source-written absolute imports retain their origin before lexical
+inheritance protects relative local imports.
+`Self` retains its enclosing implementation's owner when a method parameter
+shadows that owner's name.
+Constructor lookup resolves that owner in the implementation's declaration
+scope, not through method-local imports with the same name.
+Calls through `Self` in an implementation for a type parameter remain runtime
+calls, even when a concrete enum has the same name as that parameter.
+Traits introduce a distinct abstract `Self`, including traits declared inside
+implementation methods. Their type parameters shadow constructor names with or
+without a `Default` bound and do not escape the trait's scope.
+Sibling `#![...]` attributes do not accumulate expression nesting in either syntax
+precheck, including whitespace or comments between `#` and `!`. Actual nesting
+within each attribute remains bounded.
+
 Statement deletion uses concrete names such as `stmt.delete_call` and
 `stmt.delete_assign` for selection and suppression.
 
@@ -243,6 +276,17 @@ The final code-generating build can expose failures absent from checking and
 uses the same convergence discipline. Instrumentation can itself prevent a
 combination of individually valid edits from compiling; compiler convergence is
 not proof that every rejected schema member is an invalid standalone mutation.
+
+Checking, pristine validation, and native compilation use Cargo's normal
+parallelism and respect its job configuration. Use `--cargo-arg=--jobs=1` to
+reduce compiler concurrency when memory is limited.
+Gamma's `--jobs` controls mutant test execution, not compiler parallelism.
+
+Guarded functions and closures use `inline(never)` instead of `inline(always)`,
+including conditional hints inside `cfg_attr`. Forced inlining can copy large
+mutation branches into many callers and exhaust compiler memory even with one
+Cargo job. This rewrite affects only the instrumented copy and leaves user
+profiles and compiler flags unchanged.
 
 ### Conditional compiler optimizations
 
@@ -416,9 +460,12 @@ Reusable knowledge has deliberately different trust levels:
 
 The compiler inventory is seeded from prior completed/incomplete evidence only
 when absent. Checked-in hints never create compiler exclusions. Existing entries are authoritative, subject
-to evidence-policy revalidation after attribution or encoding changes.
+to evidence-policy revalidation after attribution or encoding changes. Repaired
+owned-string replacements receive a fresh compiler proof even when their exact
+IDs were excluded before the repair. Borrowed-string replacements retain their
+existing evidence.
 Individually proved failures are saved during preparation; interaction-only
-removals are not imported as compiler failures. Retrying a repaired entry
+removals are not imported as compiler failures. Manually retrying another entry
 requires removing that entry and disabling ordinary incremental reuse; deleting
 the whole inventory permits historical evidence to be imported again.
 
@@ -528,7 +575,7 @@ limits. Oversized stdout is rejected rather than parsed as complete metadata;
 stderr diagnostics retain a bounded tail. Error chains are encoded as terminal
 data, including embedded line breaks, with gamma's own error label styled
 separately. An advisory systemd scope launch is accepted only after the child
-acknowledges startup; refusal before acknowledgement leaves the original
+acknowledges startup; refusal before acknowledgment leaves the original
 process's explicit-or-inherited memory policy in force.
 The child acknowledges once, before command execution. A connection or write
 failure stops the child before campaign work so that parent fallback cannot

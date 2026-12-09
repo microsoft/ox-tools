@@ -183,6 +183,7 @@ pub(super) fn with_toolchain_libraries<T>(libraries: Vec<Utf8PathBuf>, body: imp
 /// beside the target's rlibs rather than in the sysroot root. `rustc` runs from inside the copied
 /// tree so a `rust-toolchain.toml` there picks the same toolchain that built the binaries. A
 /// missing or unparseable answer is not fatal: a statically linked toolchain needs none of this.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn toolchain_libraries(root: &Utf8Path, target: &Utf8Path) -> Vec<Utf8PathBuf> {
     #[cfg(test)]
     if let Some(libraries) = TEST_TOOLCHAIN_LIBRARIES.with_borrow(Clone::clone) {

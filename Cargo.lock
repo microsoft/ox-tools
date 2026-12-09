@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.29.11"
+version = "0.33.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -545,10 +545,13 @@ dependencies = [
 
 [[package]]
 name = "cargo-ark"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
+ "git-conventional",
+ "ohno",
+ "semver",
  "serde_json",
  "tar",
  "tempfile",
@@ -624,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cargo-gamma-attrs",
  "cargo-gamma-lib",
@@ -635,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-attrs"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cargo-gamma-attrs-impl",
  "cargo_metadata",
@@ -645,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-attrs-impl"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -654,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-engine"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "bolero",
@@ -674,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-lib"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -716,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-process"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bolero",
  "camino",
@@ -728,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-rt"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "loom",
  "tempfile",
@@ -736,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-unsafe"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cargo-gamma-rt",
  "libc",
@@ -781,21 +784,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cargo-spellcheck-helper"
-version = "0.1.0"
-dependencies = [
- "cc",
- "clap",
- "elf",
- "glob",
- "hunspell-dictgen",
- "libloading",
- "ohno",
-]
-
-[[package]]
 name = "cargo-spellotron"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-lib",
  "crossterm",
@@ -805,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-extract",
  "cargo-spellotron-text",
@@ -825,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cargo-spellotron-text",
  "caseless",
@@ -843,13 +833,14 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "atomicwrites",
  "camino",
  "cargo-spellotron-engine",
  "cargo-spellotron-extract",
  "cargo-spellotron-lsp",
+ "caseless",
  "clap",
  "clap_complete",
  "compact_str",
@@ -879,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-lsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "camino",
  "cargo-spellotron-text",
@@ -893,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-spellotron-text"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -911,10 +902,11 @@ dependencies = [
 
 [[package]]
 name = "cargo-unused-deps"
-version = "0.3.0"
+version = "0.3.3"
 dependencies = [
  "cargo_metadata",
  "clap",
+ "dunce",
  "ohno",
  "serde_json",
  "tempfile",
@@ -967,9 +959,9 @@ dependencies = [
 
 [[package]]
 name = "cel"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "044e21070125024b84c8058036de182400bd99212cab3faa4f19566f7733b6dc"
+checksum = "0d7008e7aec1c7ea461e0c670b9d2aaf8fc8049ab10de26647a2065c7c9c5446"
 dependencies = [
  "antlr4rust",
  "chrono",
@@ -1538,12 +1530,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "elf"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55dd888a213fc57e957abf2aa305ee3e8a28dbe05687a251f33b637cd46b0070"
-
-[[package]]
 name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1972,6 +1958,16 @@ dependencies = [
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "git-conventional"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7079e0e98895b810e042ef90b667d8d0a28c172fb3212e777b2d279ec2b29f25"
+dependencies = [
+ "unicase",
+ "winnow 1.0.4",
 ]
 
 [[package]]
@@ -2597,16 +2593,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
 
 [[package]]
 name = "libmimalloc-sys"
@@ -3512,9 +3498,9 @@ dependencies = [
 
 [[package]]
 name = "rust_xlsxwriter"
-version = "0.102.0"
+version = "0.104.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ca3d0e879a578c1313c2800ab0c6c029d38eed18098675e50341a30d32372ed"
+checksum = "ee612c64af12d945f0431952837e0a9fa3693a23d982f1862e975ffff7b24828"
 dependencies = [
  "zip",
 ]
@@ -3776,9 +3762,9 @@ dependencies = [
 
 [[package]]
 name = "saphyr-parser"
-version = "0.3.3"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48cf5a82d41247a625f040af08e91008fec945bce3b0bffba992c44af092caa2"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
 dependencies = [
  "arraydeque",
  "thiserror 2.0.21",
@@ -3918,9 +3904,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4649,6 +4635,12 @@ name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

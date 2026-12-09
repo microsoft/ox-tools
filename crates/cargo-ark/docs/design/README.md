@@ -46,3 +46,22 @@ that root, whether inherited or supplied as a child environment override.
 An explicit override takes precedence, including an empty value.
 The invoker owns the scratch directory and is consumed by `check`, tying that
 directory to one run.
+
+## GitHub release publishing
+
+`cargo ark publish-github-release <tag> [--repo <owner/name>] [--dry-run]`
+runs from the repository root and expects a tag of the form
+`<crate>-v<major>.<minor>.<patch>`. With full Git history and tags available,
+Ark selects the greatest lower version tag for that crate and reads commits
+affecting `crates/<crate>` from that tag (exclusive) through the requested tag
+(inclusive). If no earlier release tag exists, it uses all matching history
+through the requested tag.
+
+Ark groups Conventional Commits by type, puts breaking changes first, skips
+test commits, and lists unparseable subjects under Miscellaneous. It prints
+the generated notes and uses `gh release create` with the title
+`<crate> v<version>` to publish them. Publishing requires `--repo` and an
+authenticated GitHub CLI with write access to the target repository.
+`--dry-run` prints the notes without invoking `gh`. Invalid tags, absent
+crate directories, empty notes, or Git or GitHub CLI failures cause a nonzero
+exit. The command doesn't read or write changelogs or publish crate archives.

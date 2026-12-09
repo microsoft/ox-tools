@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-lib"
 description = "Internal library for cargo-gamma"
-version = "0.8.0"
+version = "0.9.0"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -24,13 +24,6 @@ all-features = true
 [package.metadata.ox-gen-readme]
 # This is an implementation detail of `cargo-gamma`; its README is an explicit stability warning.
 disable = true
-
-# Production code is measured while test-only modules and scaffolding opt out with
-# `#[cfg_attr(coverage_nightly, coverage(off))]`. This floor records the lowest cross-platform
-# production result with test modules excluded, rounded down to one decimal place.
-# Raise it only after the coverage-gate matrix improves.
-[package.metadata.coverage-gate]
-min-lines-percent = 99.0
 
 [features]
 # Exposes the crate's internal modules so that the integration tests in `tests/` can drive them
