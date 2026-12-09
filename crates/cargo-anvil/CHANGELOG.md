@@ -2,6 +2,49 @@
 
 ## [Unreleased]
 
+## [0.33.4] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+  - cargo-anvil: preserve Miri profile environment across dispatch
+
+- ✔️ Tasks
+
+  - cargo-anvil: merge main and reconcile 0.33.3 catalog
+  - cargo-anvil: merge main and reconcile 0.33.2 catalog
+  - cargo-anvil: merge main and reconcile 0.33.1 catalog
+  - cargo-anvil: merge main and reconcile 0.32.3 catalog
+  - cargo-anvil: merge main and reconcile patch version
+  - cargo-anvil: release 0.32.1 and regenerate Miri recipes
+
+## [0.33.3] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: align CodeQL SARIF upload with v4.39.5
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+
+## [0.33.2] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: require isolated test resources or serial_test
+  - cargo-anvil: flag test-only build script scaffolding
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+
+- 📚 Documentation
+
+  - cargo-anvil: scope test setup guidance to Cargo build scripts
+
+## [0.33.1] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-unused-deps 0.3.3
+
 ## [0.33.0] - 2026-12-08
 
 - ⚠️ Breaking

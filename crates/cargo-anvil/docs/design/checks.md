@@ -66,9 +66,8 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
 `unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
-`cargo-unused-deps 0.3.0` pin. Workspaces that keep uninherited paths to their own
-members can allow-list those entries with 0.3.0, or install 0.3.1 or later,
-which preserves them without an allow-list. The recipe passes the required impact tier directly
+`cargo-unused-deps 0.3.3` pin. Uninherited paths to workspace members are
+preserved without an allow-list. The recipe passes the required impact tier directly
 with `--package-file`, or `--workspace` when impact is disabled, without a
 PowerShell wrapper. An empty package file still runs the workspace inheritance
 check; malformed or unreadable files fail before checks or fixes. The checker

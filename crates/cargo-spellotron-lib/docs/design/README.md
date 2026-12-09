@@ -10,6 +10,14 @@ repository discovery, bounded parallel analysis, findings caches, baselines, rep
 formats, validated fixes, dictionary/vocabulary installation, and the workspace adapter
 used by the LSP server.
 
+Configuration discovery is shared by the CLI and the workspace adapter: the project file and
+the Cargo manifest metadata are found by walking up from the starting directory, stopping at
+and including the nearest directory that contains `.git`, or at the file-system root outside a
+repository. The walk takes its filesystem checks as parameters, so tests exercise the boundary
+with in-memory lookups rather than fixtures on disk.
+Marker inspection errors stop discovery and are propagated to the caller; they are not treated
+as evidence that a directory is outside a repository.
+
 The CLI accepts explicit arguments and a `Host`; `BufferHost` supplies deterministic
 output and scripted answers for in-process tests. The `Host` also names the findings cache
 directory: hosts without one, including `BufferHost` unless a test supplies a directory, run

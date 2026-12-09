@@ -1787,7 +1787,7 @@ runs:
       if: >-
         always() && (inputs.group == 'pr-mutants' || inputs.group == 'scheduled-exhaustive')
         && hashFiles('target/cargo-gamma/gamma-report.sarif') != ''
-      uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: target/cargo-gamma/gamma-report.sarif
         category: cargo-gamma-${{ inputs.group }}-${{ runner.os }}-${{ runner.arch }}
@@ -2311,13 +2311,13 @@ anvil_miri_race_seed_window := replace_regex(anvil_miri_race_seed_windows, ".*(?
 [env(anvil_miri_library_path_name, anvil_miri_library_path)]
 [env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", anvil_miri_build_dir_layout_opt_out)]
 [private]
-_anvil-miri-test profile package="" test_filter="" example="" selection=(if package == "" { anvil_affected_selection } else { "--package " + quote(package) }) miri_flags=(trim(if profile == "tree-borrows" { "-Zmiri-tree-borrows " + env("MIRIFLAGS", "") } else if profile == "strict-provenance" { "-Zmiri-strict-provenance " + env("MIRIFLAGS", "") } else if profile == "race-coverage" { "-Zmiri-many-seeds=" + anvil_miri_race_seed_window + " " + env("MIRIFLAGS", "") } else { env("MIRIFLAGS", "") })) rust_flags=(trim(if profile == "tree-borrows" { "--cfg miri_tree_borrows " + env("RUSTFLAGS", "") } else if profile == "strict-provenance" { "--cfg miri_strict_provenance " + env("RUSTFLAGS", "") } else if profile == "race-coverage" { "--cfg miri_race_coverage " + env("RUSTFLAGS", "") } else { env("RUSTFLAGS", "") })) miri_toml=('"' + replace(replace(replace(replace(miri_flags, '\', '\\'), '"', '\"'), "\r", '\r'), "\n", '\n') + '"') rust_toml=('"' + replace(replace(replace(replace(rust_flags, '\', '\\'), '"', '\"'), "\r", '\r'), "\n", '\n') + '"') miri_config=("--config " + quote("env.MIRIFLAGS.value=" + miri_toml) + " --config " + quote("env.MIRIFLAGS.force=true")) rust_config=("--config " + quote("env.RUSTFLAGS.value=" + rust_toml) + " --config " + quote("env.RUSTFLAGS.force=true")): anvil-impact _ensure-target-dir
+_anvil-miri-test profile package="" test_filter="" example="" selection=(if package == "" { anvil_affected_selection } else { "--package " + quote(package) }) $MIRIFLAGS=(trim(if profile == "tree-borrows" { "-Zmiri-tree-borrows " + env("MIRIFLAGS", "") } else if profile == "strict-provenance" { "-Zmiri-strict-provenance " + env("MIRIFLAGS", "") } else if profile == "race-coverage" { "-Zmiri-many-seeds=" + anvil_miri_race_seed_window + " " + env("MIRIFLAGS", "") } else { env("MIRIFLAGS", "") })) $RUSTFLAGS=(trim(if profile == "tree-borrows" { "--cfg miri_tree_borrows " + env("RUSTFLAGS", "") } else if profile == "strict-provenance" { "--cfg miri_strict_provenance " + env("RUSTFLAGS", "") } else if profile == "race-coverage" { "--cfg miri_race_coverage " + env("RUSTFLAGS", "") } else { env("RUSTFLAGS", "") })): anvil-impact _ensure-target-dir
     {{ if profile == "standard" { "# valid Miri profile" } else if profile == "tree-borrows" { "# valid Miri profile" } else if profile == "strict-provenance" { "# valid Miri profile" } else if profile == "race-coverage" { "# valid Miri profile" } else { error("anvil miri: unknown profile '" + profile + "'") } }}
     {{ if test_filter == "" { "# valid test/example selection" } else if example == "" { "# valid test/example selection" } else { error("anvil-miri: choose exactly one of --test or --example") } }}
     {{ if example == "" { "# valid example package selection" } else if package == "" { error("anvil-miri: --example requires --package to avoid workspace ambiguity") } else { "# valid example package selection" } }}
-    {{ if example == "" { "# " } else { "" } }}cargo +{{ rust_nightly }} {{ miri_config }} {{ rust_config }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri run '{cargo-specs}' --all-features --locked --example {{ quote(example) }}
-    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} {{ miri_config }} {{ rust_config }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri test '{cargo-specs}' --all-features --tests --no-run --locked --message-format=json,json-render-diagnostics > {{ quote(anvil_miri_artifacts_file) }}
-    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} {{ miri_config }} each --json-lines-file {{ quote(anvil_miri_artifacts_file) }} --json-filter {{ quote("reason=compiler-artifact and profile.test=true and executable") }} --json-work-dir-parent manifest_path --jobs {{ quote(env("ANVIL_MIRI_JOBS", "auto")) }} --keep-going -- rustup run {{ rust_nightly }} cargo-miri runner '{json:executable}' {{ if test_filter == "" { "" } else { quote(test_filter) } }}
+    {{ if example == "" { "# " } else { "" } }}cargo +{{ rust_nightly }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri run '{cargo-specs}' --all-features --locked --example {{ quote(example) }}
+    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri test '{cargo-specs}' --all-features --tests --no-run --locked --message-format=json,json-render-diagnostics > {{ quote(anvil_miri_artifacts_file) }}
+    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} each --json-lines-file {{ quote(anvil_miri_artifacts_file) }} --json-filter {{ quote("reason=compiler-artifact and profile.test=true and executable") }} --json-work-dir-parent manifest_path --jobs {{ quote(env("ANVIL_MIRI_JOBS", "auto")) }} --keep-going -- rustup run {{ rust_nightly }} cargo-miri runner '{json:executable}' {{ if test_filter == "" { "" } else { quote(test_filter) } }}
     {{ if example != "" { "# " } else { "" } }}rm {{ quote(anvil_miri_artifacts_file) }}
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
@@ -2712,7 +2712,7 @@ cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
 cargo_spellotron_version := "0.1.1"
 cargo_udeps_version := "0.1.61"
-cargo_unused_deps_version := "0.3.0"
+cargo_unused_deps_version := "0.3.3"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
@@ -3568,7 +3568,7 @@ license: MIT
 This skill applies when reviewing pull requests. It does not apply to the coding
 agent when it writes code — see `AGENTS.md` for that.
 
-When reviewing tests, test helpers, or tests in `examples/`, apply [Test review rules](test-review.md).
+Apply [Test review rules](test-review.md) to tests (including tests in `examples/`) and test helpers. Also apply them when a Cargo crate build script (`build.rs` or the `package.build` path in `Cargo.toml`) changes how it supplies inputs or settings used only by test code, even if no test file changes.
 
 Every rule below exists because a review comment was filed, argued, and
 withdrawn. The cost of a wrong comment is not zero: the author has to reproduce
@@ -3714,7 +3714,7 @@ for it, leave it out.
 
 Scope: every test target that `cargo test` runs (unit tests in `src/`, integration tests under `tests/`, and doctests), their helpers, and tests in Cargo example targets under `<crate>/examples/`. Benchmarks are out of scope. End-to-end or system tests that need provisioned services, credentials, or dedicated CI jobs are also out of scope: such coverage requires a separate design document defining purpose, boundaries, prerequisites, isolation, and runtime budget, so do not suggest it ad hoc.
 
-This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to tests that the pull request adds and to changed behavior within existing tests; adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
+This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to new or changed test behavior and setup, including test-only work in Cargo crate build scripts. Adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
 
 ## Determinism first
 
@@ -3784,13 +3784,25 @@ Tests must not write input fixtures to disk during setup. Prefer in-memory value
 
 Markers: `fs::write`, `File::create`, `create_dir_all`.
 
+### Cargo crate build scripts
+
+In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added or changed step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
+
+Request in-memory inputs or checked-in fixtures, ordinary test helper code, or injected configuration and tool results. Moving a prohibited fixture write or subprocess from a test into a build step is not a fix.
+
+Markers: `OUT_DIR`, `rustc-env`, `rustc-cfg`.
+
 ### Shared mutable state
 
 Tests must not share mutable fixtures, caches, or output directories. Each test owns its mutable state; share only immutable inputs. When writing files is the behavior under test, give each test its own output directory, such as a `tempfile::TempDir` that is removed when the test ends.
 
+Exception: When the behavior under test requires a shared mutable resource, use the `serial_test` crate. Every reader and writer must hold the same lock from setup through cleanup. Each test must establish its own required initial state without relying on another test to run first. Do not serialize tests with custom locks or workarounds, such as a static `Mutex` guard or a handwritten lockfile. This restriction does not apply to production synchronization being tested.
+
+`#[serial(resource)]` locks only within one process. Anvil uses nextest, which runs each test in a separate process even for tests in the same binary. If those processes must share an external mutable resource, use `serial_test`'s `file_serial` with the same lock file in every process that accesses it.
+
 ### Global state
 
-Atomics, save/restore, or partial locks do not prevent global-state interference or first-use ordering between parallel tests. Inject owned state instead. Initialize unavoidable shared infrastructure deterministically before concurrent tests, and isolate observations per test. Thread-local state works only if all observed work stays on that thread. Resetting state afterward does not prevent concurrent interference; unavoidable global mutation needs a separate test design.
+Inject owned state where possible. Initialize unavoidable shared infrastructure deterministically before concurrent tests. Isolate each test's observations or, when the behavior requires sharing, follow the shared mutable state rule above. Atomics, save/restore, and partial locks alone do not provide isolation. Thread-local state works only if all observed work stays on that thread. Serialization does not permit tests to mutate the process environment or working directory.
 
 Markers: `static`, `AtomicUsize`, `thread_local!`, `set_hook`, `set_global_default`.
 
