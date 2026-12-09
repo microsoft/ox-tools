@@ -14,7 +14,10 @@ use crate::host::Host;
 use crate::install::hex;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-static REAL_OPERATIONS: RealOperations = RealOperations;
+static REAL_OPERATIONS: RealOperations = RealOperations {
+    #[cfg(windows)]
+    sleep: std::thread::sleep,
+};
 
 // The staged file is synced before the platform's atomic replacement (renameat + dir fsync on Unix,
 // MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH) on Windows). Permissions are copied portably;
@@ -501,7 +504,10 @@ trait PersistenceOperations {
 }
 
 #[derive(Debug)]
-struct RealOperations;
+struct RealOperations {
+    #[cfg(windows)]
+    sleep: fn(std::time::Duration),
+}
 
 impl PersistenceOperations for RealOperations {
     fn open_lock(&self, path: &Path) -> io::Result<File> {
@@ -544,7 +550,7 @@ impl PersistenceOperations for RealOperations {
 
     #[cfg(windows)]
     fn wait(&self, delay: std::time::Duration) {
-        std::thread::sleep(delay);
+        (self.sleep)(delay);
     }
 }
 
@@ -675,6 +681,20 @@ mod tests {
             .filter(|name| name.starts_with(".destination.spellotron-"))
             .collect::<Vec<_>>();
         assert!(staged.is_empty(), "staged siblings remain: {staged:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "the native sleeper received the requested retry delay")]
+    fn real_operations_wait_invokes_its_native_sleeper_with_the_requested_delay() {
+        let operations = super::RealOperations {
+            sleep: |delay| {
+                assert_eq!(delay, std::time::Duration::from_millis(10));
+                panic!("the native sleeper received the requested retry delay");
+            },
+        };
+
+        operations.wait(std::time::Duration::from_millis(10));
     }
 
     #[test]
