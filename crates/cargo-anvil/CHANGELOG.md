@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: require isolated test resources or serial_test
+  - cargo-anvil: flag test-only build script scaffolding
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+
+- 📚 Documentation
+
+  - cargo-anvil: scope test setup guidance to Cargo build scripts
+
 ## [0.33.1] - 2026-12-08
 
 - 🐛 Bug Fixes
