@@ -262,6 +262,13 @@ output is labelled and replayed in deterministic artifact order; failures are
 aggregated after all executables finish. Successful runs remove the PID-scoped
 artifact handoff; failed runs retain it under `target/` for diagnosis.
 
+Each profile exports `MIRIFLAGS` and `RUSTFLAGS` in the recipe environment,
+preserving caller-provided flags. `MIRIFLAGS` selects the interpreter mode;
+`RUSTFLAGS` enables the matching profile-specific cfg for compiled tests.
+The standard profile adds no flags. Compilation, artifact execution, and
+examples inherit these values through Cargo and cargo-each, scoped to the
+recipe invocation so profiles do not leak flags into one another.
+
 Package-wide exclusions apply to all Miri profiles:
 
 ```toml
