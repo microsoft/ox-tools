@@ -3786,7 +3786,7 @@ Markers: `fs::write`, `File::create`, `create_dir_all`.
 
 ### Cargo crate build scripts
 
-In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
+In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added or changed step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
 
 Request in-memory inputs or checked-in fixtures, ordinary test helper code, or injected configuration and tool results. Moving a prohibited fixture write or subprocess from a test into a build step is not a fix.
 
