@@ -21,7 +21,15 @@ Repository-controlled auxiliary paths are confined to the project. Edits validat
 spans and use staged replacement with destination locks; no failed write should leave a
 partial replacement. The `Host` names the directory those locks are kept under: the terminal
 uses the user cache directory, and `BufferHost` a directory of its own unless a test supplies
-one, so tests never contend with the user's runs. Dictionary and vocabulary installs publish
+one, so tests never contend with the user's runs. On Windows, unconditional replacements
+retry the same staged atomic commit on native access-denied or sharing-violation errors
+(5 or 32), retaining the destination lock and staged file throughout. Up to ten retries
+spaced by 10 ms let brief destination readers close without losing an original word-list
+append or another writer's addition. This bounds requested waiting to 100 ms, not native
+I/O or scheduling time; exhaustion returns the final native error and removes the stage.
+Other errors return immediately. Exclusive creation and conditional replacement remain
+one-shot, keeping the conditional comparison immediately before its commit.
+Dictionary and vocabulary installs publish
 each version into a fresh generation directory and switch to it under a manifest lock that
 readers share; the generation an install replaces is kept until the next install, so a reader
 that resolved it just before the switch can still read it. Cache entries are replaced by

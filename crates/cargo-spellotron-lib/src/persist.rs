@@ -155,6 +155,12 @@ fn replace_using_locked(
     durable(&mut file, operations)?;
     drop(file);
     before_commit()?;
+    #[cfg(windows)]
+    retry_windows_replace(
+        || operations.atomic_replace(temporary.as_std_path(), path.as_std_path()),
+        std::thread::sleep,
+    )?;
+    #[cfg(not(windows))]
     operations.atomic_replace(temporary.as_std_path(), path.as_std_path())?;
     drop(cleanup);
 
@@ -451,6 +457,26 @@ fn preserve_permissions(path: &Utf8Path, file: &File) -> io::Result<()> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn retry_windows_replace(mut replace: impl FnMut() -> io::Result<()>, mut wait: impl FnMut(std::time::Duration)) -> io::Result<()> {
+    // Cover brief readers, including a 60 ms overlap, without blocking a quick fix indefinitely:
+    // at most 100 ms of requested delay, in addition to native I/O and scheduling.
+    const MAX_RETRIES: u32 = 10;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+    let mut retries = 0;
+    loop {
+        match replace() {
+            Ok(()) => return Ok(()),
+            // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION from an open destination handle.
+            Err(error) if retries < MAX_RETRIES && matches!(error.raw_os_error(), Some(5 | 32)) => {
+                wait(RETRY_DELAY);
+                retries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(any(unix, windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     atomicwrites::replace_atomic(source, destination)
@@ -551,7 +577,7 @@ mod tests {
     use super::{
         Persistence, PersistenceOperations, REAL_OPERATIONS, atomic_create, atomic_replace, create_using, destination_identity,
         fallback_lock_directory, lock_path_from, preserve_permissions, replace_if_unchanged_using, replace_using, replace_with,
-        temporary_candidate, temporary_numbers, temporary_with,
+        retry_windows_replace, temporary_candidate, temporary_numbers, temporary_with,
     };
     #[cfg(unix)]
     use super::{effective_uid, private_lock_directory_is_owned_by, secure_lock_directory};
@@ -640,6 +666,89 @@ mod tests {
             .filter(|name| name.starts_with(".destination.spellotron-"))
             .collect::<Vec<_>>();
         assert!(staged.is_empty(), "staged siblings remain: {staged:?}");
+    }
+
+    #[test]
+    fn windows_replacement_recovers_from_transient_native_errors() {
+        for code in [5, 32] {
+            for failures in [0, 2, 10] {
+                let mut attempts = 0;
+                let mut delays = Vec::new();
+                retry_windows_replace(
+                    || {
+                        attempts += 1;
+                        assert!(attempts <= 11, "a replacement has at most eleven native attempts");
+                        if attempts <= failures {
+                            Err(io::Error::from_raw_os_error(code))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |delay| delays.push(delay),
+                )
+                .expect("the original replacement recovers within its retry budget");
+
+                assert_eq!(attempts, failures + 1);
+                assert_eq!(delays, vec![std::time::Duration::from_millis(10); failures]);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_replacement_exhaustion_preserves_the_final_native_error() {
+        for final_code in [5, 32] {
+            let mut attempts = 0;
+            let mut delays = Vec::new();
+            let error = retry_windows_replace(
+                || {
+                    attempts += 1;
+                    assert!(attempts <= 11, "persistent contention must not retry indefinitely");
+                    Err(io::Error::from_raw_os_error(if attempts == 11 { final_code } else { 5 }))
+                },
+                |delay| delays.push(delay),
+            )
+            .expect_err("persistent contention remains a native error");
+
+            assert_eq!(error.raw_os_error(), Some(final_code));
+            assert_eq!(attempts, 11);
+            assert_eq!(delays, vec![std::time::Duration::from_millis(10); 10]);
+        }
+    }
+
+    #[test]
+    fn windows_replacement_does_not_retry_unrelated_errors() {
+        for injected in [
+            io::Error::from_raw_os_error(2),
+            io::Error::from_raw_os_error(112),
+            io::Error::new(io::ErrorKind::PermissionDenied, "not a native sharing error"),
+        ] {
+            let expected_code = injected.raw_os_error();
+            let expected_text = injected.to_string();
+            let mut injected = Some(injected);
+            let error = retry_windows_replace(
+                || Err(injected.take().expect("unrelated errors allow only one attempt")),
+                |_| panic!("unrelated errors must not delay the caller"),
+            )
+            .expect_err("unrelated errors propagate immediately");
+
+            assert_eq!(error.raw_os_error(), expected_code);
+            assert_eq!(error.to_string(), expected_text);
+        }
+    }
+
+    #[test]
+    fn windows_replacement_propagates_a_different_error_after_contention() {
+        let mut errors = [32, 112].into_iter();
+        let mut delays = Vec::new();
+        let error = retry_windows_replace(
+            || Err(io::Error::from_raw_os_error(errors.next().expect("only two attempts are allowed"))),
+            |delay| delays.push(delay),
+        )
+        .expect_err("a later disk error must not be hidden");
+
+        assert_eq!(error.raw_os_error(), Some(112));
+        assert_eq!(delays, [std::time::Duration::from_millis(10)]);
+        assert_eq!(errors.next(), None);
     }
 
     #[cfg(windows)]
