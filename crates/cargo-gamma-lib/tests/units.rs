@@ -3,7 +3,6 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg_attr(coverage_nightly, coverage(off))]
-#![cfg(not(miri))]
 
 //! Unit tests for internal helpers reachable through the `internals` facade.
 //!

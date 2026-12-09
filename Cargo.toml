@@ -113,7 +113,7 @@ rustsec = { version = "0.34.1", default-features = false }
 saphyr-parser = { version = "0.4.1", default-features = false }
 seatbelt = { version = "0.11.0", default-features = false }
 semver = { version = "1.0.28", default-features = false }
-serde = { version = "1.0.229", default-features = false }
+serde = { version = "1.0.228", default-features = false }
 serde_json = { version = "1.0.157", default-features = false }
 serial_test = { version = "4.0.1", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
