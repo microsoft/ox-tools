@@ -47,10 +47,12 @@ pub(super) fn read(
     parent: &Path,
     inspect: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Option<Metadata>, AppError> {
-    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The scratch prefix is diagnostic only; tempfile generates a unique directory regardless.")]
-    let scratch = tempfile::Builder::new()
-        .prefix("ark-release-")
-        .tempdir_in(parent)
+    // Use the physical parent path so Git's registered worktree can be matched after a failed checkout.
+    let scratch = dunce::canonicalize(parent)
+        .and_then(|parent| {
+            // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "The scratch prefix is diagnostic only; tempfile generates a unique directory regardless.")]
+            tempfile::Builder::new().prefix("ark-release-").tempdir_in(parent)
+        })
         .into_app_err_with(|| format!("Preparing baseline scratch in {}", parent.display()))?;
     let result = read_tree(
         commands,
@@ -278,6 +280,62 @@ mod tests {
                 assert_eq!(error.message(), primary);
             }
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "verifies scratch path normalization on the host filesystem")]
+    fn failed_checkout_finds_registration_with_a_non_normalized_scratch_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir_in(parent.path()).unwrap();
+        let non_normalized = child.path().join("..");
+        let expected_parent = dunce::canonicalize(parent.path()).unwrap();
+        let step = std::cell::Cell::new(0);
+        let tree = std::cell::RefCell::new(std::path::PathBuf::new());
+        let checkout = response(128, b"", b"checkout failed\n");
+        let runner = |cmd: &mut Command| {
+            Ok(match step.replace(step.get() + 1) {
+                0 => {
+                    let path = Path::new(cmd.get_args().nth(4).unwrap());
+                    assert_command(
+                        cmd,
+                        "git",
+                        &["worktree", "add", "--quiet", "--detach", path.to_str().unwrap(), "sha"],
+                    );
+                    assert_eq!(path.parent().unwrap().parent().unwrap(), expected_parent);
+                    tree.replace(path.to_owned());
+                    checkout.clone()
+                }
+                1 => {
+                    assert_command(cmd, "git", &["worktree", "list", "--porcelain", "-z"]);
+                    let git_path = tree.borrow().to_str().unwrap().replace(std::path::MAIN_SEPARATOR, "/");
+                    response(0, format!("worktree {git_path}\0locked\0\0").as_bytes(), b"")
+                }
+                2 => {
+                    assert_command(
+                        cmd,
+                        "git",
+                        &["worktree", "remove", "--force", "--force", tree.borrow().to_str().unwrap()],
+                    );
+                    response(0, b"", b"")
+                }
+                _ => panic!("unexpected Git operation {cmd:?}"),
+            })
+        };
+        let error = read(&Commands(&runner, None), "sha", Path::new("ws"), "rust", &non_normalized, |_| {
+            panic!("cannot read a failed checkout")
+        })
+        .err()
+        .unwrap();
+        assert_eq!(step.get(), 3);
+        assert_eq!(
+            error.message(),
+            format!(
+                "Checking out baseline sha at {}: {}: checkout failed",
+                tree.borrow().display(),
+                checkout.status
+            )
+        );
+        assert!(!tree.borrow().parent().unwrap().exists());
     }
 
     #[test]

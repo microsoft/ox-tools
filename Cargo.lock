@@ -548,6 +548,7 @@ name = "cargo-ark"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "dunce",
  "flate2",
  "git-conventional",
  "ohno",

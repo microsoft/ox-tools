@@ -17,6 +17,7 @@ repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-ark"
 
 [dependencies]
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
+dunce.workspace = true
 flate2 = { workspace = true, features = ["zlib-rs"] }
 git-conventional.workspace = true
 ohno = { workspace = true, features = ["app-err"] }

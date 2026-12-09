@@ -180,7 +180,7 @@ fn checkout_command(
         4 => {
             let args: Vec<_> = cmd.get_args().collect();
             let path = Path::new(args[4]);
-            assert!(path.starts_with(scratch_parent));
+            assert!(path.starts_with(dunce::canonicalize(scratch_parent).unwrap()));
             assert_command(
                 cmd,
                 "git",
