@@ -6,8 +6,8 @@
 //! Validates Rust release candidates by testing their packaged archives.
 //!
 //! Use [`release_dependencies::Candidates`] to parse a candidate report and
-//! [`release_dependencies::CargoInvoker`] to prepare Cargo, then pass both to
-//! [`release_dependencies::check`].
+//! [`release_dependencies::CargoInvoker`] to prepare Cargo, then pass both and
+//! the destination registry to [`release_dependencies::check`].
 //!
 //! For command-line usage, see the [CLI guide].
 //!
@@ -21,7 +21,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let candidates = Candidates::from_report(r#"[{"name":"my-crate","new_version":"1.2.0"}]"#)?;
 //! let cargo = CargoInvoker::new(std::path::Path::new("."), Default::default(), None)?;
-//! check(candidates, cargo)?;
+//! check(candidates, "crates-io", cargo)?;
 //! # Ok(())
 //! # }
 //! ```

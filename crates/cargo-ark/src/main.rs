@@ -35,6 +35,9 @@ enum ArkCommand {
         /// Read the release candidate JSON array from this file.
         #[arg(long, value_name = "FILE")]
         candidates: PathBuf,
+        /// Cargo registry to package for and patch during archive tests.
+        #[arg(long, value_name = "NAME")]
+        registry: String,
         /// Existing scratch parent (defaults to the CI runner's temp directory, then system temp).
         #[arg(long, value_name = "DIR")]
         temp_dir: Option<PathBuf>,
@@ -53,7 +56,7 @@ fn run_cli(
     mut args: Vec<OsString>,
     read: impl FnOnce(&Path) -> io::Result<String>,
     workspace_root: impl FnOnce() -> io::Result<PathBuf>,
-    validate: impl FnOnce(Candidates, CargoInvoker) -> Result<(), Box<dyn std::error::Error>>,
+    validate: impl FnOnce(Candidates, &str, CargoInvoker) -> Result<(), Box<dyn std::error::Error>>,
     publish: impl FnOnce(&publish_github_release::Args) -> Result<(), AppError>,
     discover: impl FnOnce(&release_candidates::Args) -> Result<(), AppError>,
 ) -> Result<(), CliError> {
@@ -64,13 +67,17 @@ fn run_cli(
     match Cli::try_parse_from(args).map_err(CliError::Arguments)?.command {
         ArkCommand::PublishGithubRelease(args) => publish(&args).map_err(CliError::Publish),
         ArkCommand::ReleaseCandidates(args) => discover(&args).map_err(CliError::Discovery),
-        ArkCommand::ReleaseDependencies { candidates, temp_dir } => check_release_dependencies(&candidates, read, |candidates| {
+        ArkCommand::ReleaseDependencies {
+            candidates,
+            registry,
+            temp_dir,
+        } => check_release_dependencies(&candidates, read, |candidates| {
             let cargo = CargoInvoker::new(
                 &workspace_root()?,
                 BTreeMap::new(),
                 scratch_parent(temp_dir, std::env::var_os).as_deref(),
             )?;
-            validate(candidates, cargo)
+            validate(candidates, &registry, cargo)
         })
         .map_err(CliError::Validation),
     }
@@ -161,7 +168,7 @@ mod tests {
                 args,
                 |_| panic!("publishing read a candidate report"),
                 || panic!("publishing attempted validation workspace setup"),
-                |_, _| panic!("publishing attempted dependency validation"),
+                |_, _, _| panic!("publishing attempted dependency validation"),
                 |args| {
                     assert_eq!(args.tag, "sample-v1.2.3");
                     assert_eq!(args.repo.as_deref(), Some("owner/name"));
@@ -193,7 +200,7 @@ mod tests {
                 args,
                 |_| panic!("discovery attempted to read a candidate report"),
                 || panic!("discovery attempted validation workspace setup"),
-                |_, _| panic!("discovery attempted validation"),
+                |_, _, _| panic!("discovery attempted validation"),
                 unexpected_publish,
                 |args| {
                     assert_eq!(args.base.as_deref(), Some("HEAD^"));
@@ -208,12 +215,22 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "uses the host filesystem")]
-    fn both_cli_spellings_pass_candidates_and_cargo_to_validation() {
+    fn both_cli_spellings_pass_candidates_and_registry_to_validation() {
         let scratch_parent = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir_in(scratch_parent.path()).unwrap();
         for prefix in [&["cargo-ark"][..], &["cargo-ark", "ark"]] {
             let mut args: Vec<_> = prefix.iter().map(OsString::from).collect();
-            args.extend(["release-dependencies", "--candidates", "my report.json", "--temp-dir"].map(OsString::from));
+            args.extend(
+                [
+                    "release-dependencies",
+                    "--candidates",
+                    "my report.json",
+                    "--registry",
+                    "Common",
+                    "--temp-dir",
+                ]
+                .map(OsString::from),
+            );
             args.push(scratch_parent.path().as_os_str().to_owned());
             let error = run_cli(
                 args,
@@ -222,8 +239,9 @@ mod tests {
                     Ok(REPORT.to_owned())
                 },
                 || Ok(workspace.path().to_path_buf()),
-                |candidates, _cargo| {
+                |candidates, registry, _cargo| {
                     assert!(!candidates.is_empty());
+                    assert_eq!(registry, "Common");
                     Err("scripted validation failure".into())
                 },
                 unexpected_publish,
@@ -242,7 +260,7 @@ mod tests {
                 args.into(),
                 |_| panic!("invalid arguments attempted report input"),
                 || panic!("invalid arguments attempted workspace setup"),
-                |_, _| panic!("invalid arguments attempted validation"),
+                |_, _, _| panic!("invalid arguments attempted validation"),
                 unexpected_publish,
                 unexpected_discovery,
             ),
@@ -253,18 +271,39 @@ mod tests {
     const REPORT: &str = r#"[{"name":"peer","new_version":"1.0.0"}]"#;
 
     fn release_args() -> Vec<OsString> {
-        ["cargo-ark", "release-dependencies", "--candidates", "report.json"]
-            .map(OsString::from)
-            .into()
+        [
+            "cargo-ark",
+            "release-dependencies",
+            "--candidates",
+            "report.json",
+            "--registry",
+            "unconfigured-test-registry",
+        ]
+        .map(OsString::from)
+        .into()
     }
 
     #[test]
     fn validation_requires_a_report_path() {
-        let Err(error) = Cli::try_parse_from(["cargo-ark", "release-dependencies"]) else {
+        let Err(error) = Cli::try_parse_from(["cargo-ark", "release-dependencies", "--registry", "crates-io"]) else {
             panic!("missing --candidates was accepted");
         };
         assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
         assert!(error.to_string().contains("--candidates"));
+    }
+
+    #[test]
+    fn validation_requires_a_registry() {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+        let Err(error) = Cli::try_parse_from(["cargo-ark", "release-dependencies", "--candidates", "report.json"]) else {
+            panic!("missing --registry was accepted");
+        };
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(matches!(
+            error.get(ContextKind::InvalidArg),
+            Some(ContextValue::Strings(args)) if args == &["--registry <NAME>"]
+        ));
     }
 
     #[test]
@@ -273,7 +312,7 @@ mod tests {
             release_args(),
             |_| Ok("[]".to_owned()),
             || panic!("an empty report attempted workspace setup"),
-            |_, _| panic!("an empty report attempted validation"),
+            |_, _, _| panic!("an empty report attempted validation"),
             unexpected_publish,
             unexpected_discovery,
         )
@@ -311,7 +350,7 @@ mod tests {
             release_args(),
             |_| Ok(REPORT.to_owned()),
             || Err(io::Error::new(io::ErrorKind::NotFound, "workspace directory disappeared")),
-            |_, _| panic!("a failed workspace lookup attempted validation"),
+            |_, _, _| panic!("a failed workspace lookup attempted validation"),
             unexpected_publish,
             unexpected_discovery,
         )
@@ -330,7 +369,7 @@ mod tests {
             args,
             |_| Ok(REPORT.to_owned()),
             || Ok(workspace.path().to_path_buf()),
-            |_, _| panic!("a failed Cargo setup attempted validation"),
+            |_, _, _| panic!("a failed Cargo setup attempted validation"),
             unexpected_publish,
             unexpected_discovery,
         )
