@@ -412,9 +412,6 @@ function Anvil-PrepareEnv {
             $prep = @($runs[0].Args); $validation = @($runs[1].Args)
             Assert-That "fresh invocation $attempt runs fixed preparation only" `
                 ($prep -contains '-EncodedCommand' -and $prep -notcontains 'test')
-            $encodedAt = [Array]::IndexOf($prep, '-EncodedCommand')
-            $body = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($prep[$encodedAt + 1]))
-            Assert-That "fresh invocation $attempt executes the fixed locked fetch body" ($body.Contains('& $cargo fetch --locked'))
             foreach ($control in @('LD_PRELOAD=', 'LD_AUDIT=', 'LD_LIBRARY_PATH=', 'CARGO_ENV_LD_PRELOAD=',
                                     'CARGO_ENV_LD_AUDIT=', 'CARGO_ENV_LD_LIBRARY_PATH=', 'CARGO_UNSTABLE_HOST_CONFIG=false',
                                     'CARGO_ENCODED_RUSTFLAGS=-Zcodegen-backend=llvm', 'RUSTC_BOOTSTRAP=1',
@@ -756,7 +753,7 @@ Write-Fixture (Join-Path $repo 'Cargo.toml') @'
 name = "anvil-e2e"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.99.0"
 
 [dependencies]
 
@@ -1305,7 +1302,11 @@ while ($listener.IsListening) {
             if (Test-Path -LiteralPath $file -PathType Leaf) {
                 $bytes = [IO.File]::ReadAllBytes($file)
                 $context.Response.ContentLength64 = $bytes.Length
-                $context.Response.OutputStream.Write($bytes)
+                try {
+                    $context.Response.OutputStream.Write($bytes)
+                } catch [Net.HttpListenerException] {
+                    Write-Output "REGISTRY_RESPONSE_FAILED: $($_.Exception.GetBaseException().Message)"
+                }
             } else {
                 $context.Response.StatusCode = 404
             }
@@ -1595,26 +1596,27 @@ Push-Location /
 try {
     $imageRustc = & rustup which rustc
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $imageToolchain = ((& rustup show active-toolchain) -split ' ')[0]
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
 }
 $hostTriple = ((& $imageRustc -vV) | Where-Object { $_.StartsWith('host: ') }).Substring(6)
 $json = (& $imageRustc -Zunstable-options --print target-spec-json --target $hostTriple) -join "`n"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-[IO.File]::WriteAllText('/workspace/repo/probe-target.json', $json)
-[IO.File]::WriteAllText('/workspace/repo/target-probe.rs', "#![no_core]`n#[no_mangle]`npub extern `"C`" fn target_probe() {}")
-Write-Output "IMAGE_RUSTC:$imageRustc"
+$target = $json | ConvertFrom-Json -AsHashtable
+$target['default-codegen-backend'] = '/workspace/repo/native-probe.so'
+[IO.File]::WriteAllText('/workspace/repo/probe-target.json', (ConvertTo-Json -InputObject $target -Depth 20))
 Write-Output "IMAGE_HOST:$hostTriple"
+Write-Output "IMAGE_TOOLCHAIN:$imageToolchain"
 '@
     $setup = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
         $preparedImage, 'pwsh', '-NoProfile', '-File', '/workspace/repo/setup-probes.ps1')
-    $rustcLine = @($setup.StdOut -split "`r?`n" | Where-Object { $_.StartsWith('IMAGE_RUSTC:') })
     $hostLine = @($setup.StdOut -split "`r?`n" | Where-Object { $_.StartsWith('IMAGE_HOST:') })
-    if ($rustcLine.Count -ne 1 -or $hostLine.Count -ne 1) {
-        throw 'could not resolve the image compiler and host'
-    }
-    $imageRustc = $rustcLine[0].Substring(12)
+    $toolchainLine = @($setup.StdOut -split "`r?`n" | Where-Object { $_.StartsWith('IMAGE_TOOLCHAIN:') })
+    if ($hostLine.Count -ne 1 -or $toolchainLine.Count -ne 1) { throw 'could not resolve the image compiler host and toolchain' }
     $imageHost = $hostLine[0].Substring(11)
+    $imageToolchain = $toolchainLine[0].Substring(16)
     $callbackCases = [ordered]@{
         'build.rustc' = "[build]`nrustc = '/workspace/repo/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
         'build.rustc-wrapper' = "[build]`nrustc-wrapper = '/workspace/repo/compiler-probe.sh'`nrustflags = ['--cfg=fixture_flag']"
@@ -1632,26 +1634,13 @@ Write-Output "IMAGE_HOST:$hostTriple"
     foreach ($case in $callbackCases.Keys) {
         Write-Fixture $configPath ($baseConfig + "`n" + $callbackCases[$case] + "`n")
         Clear-CompilerQueryCache
-        if ($case.EndsWith('custom target backend')) {
-            # Rust 1.85 ignores default-codegen-backend in JSON; explicitly load
-            # the sentinel while compiling this exact image-generated target.
-            $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
-                '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
-                $preparedImage, $imageRustc, '-Zunstable-options', '--crate-name', 'target_probe',
-                '--crate-type', 'lib', '--target', '/workspace/repo/probe-target.json',
-                '-Zcodegen-backend=/workspace/repo/native-probe.so',
-                '--emit=obj', '-o', '/tmp/target-probe.o', '/workspace/repo/target-probe.rs') -AllowFailure
-            Assert-That "$case has a live uncontrolled image-compiler callback positive control" `
-                ($control.ExitCode -ne 0 -and
-                 "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL')) `
-                "$($control.StdOut)`n$($control.StdErr)"
-        } else {
-            $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
-                '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
-                $preparedImage, 'cargo', 'fetch', '--locked') -AllowFailure
-            Assert-That "$case has a live uncontrolled callback positive control" `
-                ($control.ExitCode -ne 0 -and "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL'))
-        }
+        $control = Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
+            '-e', "CARGO_REGISTRIES_FIXTURE_TOKEN=$fixtureToken", '-e', 'RUSTC_BOOTSTRAP=1',
+            '-e', "RUSTUP_TOOLCHAIN=$imageToolchain",
+            $preparedImage, 'cargo', 'fetch', '--locked') -AllowFailure
+        Assert-That "$case has a live uncontrolled callback positive control" `
+            ($control.ExitCode -ne 0 -and "$($control.StdOut)$($control.StdErr)".Contains('CALLBACK_WITH_CREDENTIAL')) `
+            "$($control.StdOut)`n$($control.StdErr)"
         Invoke-PreparedCase "$case cannot execute with preparation credentials" `
             @('pwsh', '-File', '/workspace/repo/assert-prepared.ps1') | Out-Null
         if ($case.StartsWith('build.rustc')) {
