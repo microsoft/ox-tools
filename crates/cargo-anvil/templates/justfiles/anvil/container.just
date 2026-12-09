@@ -781,23 +781,23 @@ anvil-container *command:
                 Write-Error 'anvil: Anvil-PrepareEnv failed; credential acquisition diagnostics withheld'
                 exit 1
             }
-            if ($hook -isnot [System.Collections.IDictionary] -or $hook.Count -ne 1 -or
-                -not $hook.Contains('Env') -or $hook.Env -isnot [System.Collections.IDictionary] -or $hook.Env.Count -eq 0) {
+            if ($hook -isnot [System.Collections.IDictionary] -or $hook.psbase.Count -ne 1 -or
+                -not $hook.Contains('Env') -or $hook['Env'] -isnot [System.Collections.IDictionary] -or $hook['Env'].psbase.Count -eq 0) {
                 Write-Error 'anvil: Anvil-PrepareEnv must return only @{ Env = @{ NAME = value } } with nonempty entries'
                 exit 1
             }
-            foreach ($name in $hook.Env.Keys) {
+            foreach ($name in $hook['Env'].psbase.Keys) {
                 # The hook supplies credentials, never executable, mount, home,
                 # compiler, cache, loader or driver-control replacements.
                 if ($name -isnot [string] -or $name -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or
                     $name -imatch '^(ANVIL_(CONTAINER_|IN_CONTAINER$|IMPACT|MIRI_JOBS$)|CARGO_(HOME$|BUILD_|TARGET_|ENCODED_|ENV_|NET_|UNSTABLE_)|RUSTC|RUSTDOC|RUSTFLAGS$|RUSTUP_|LD_|DYLD_|MSRUSTUP_(HOME|TOOLCHAIN)$)' -or
                     $name -iin @('PATH', 'HOME', 'USERPROFILE', 'WSLENV', 'BASH_ENV', 'ENV', 'SHELLOPTS', 'RUSTC_BOOTSTRAP',
-                                  'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'CONTAINER_HOST',
+                                  'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'CONTAINER_HOST', 'CONTAINER_CONNECTION',
                                   'PR_TITLE', 'BASE_REF', 'GITHUB_BASE_REF', 'SYSTEM_PULLREQUEST_TARGETBRANCH')) {
                     Write-Error 'anvil: Anvil-PrepareEnv contains an invalid or reserved environment name'
                     exit 1
                 }
-                $value = $hook.Env[$name]
+                $value = $hook['Env'][$name]
                 if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value) -or $value.Contains([char]0)) {
                     Write-Error 'anvil: Anvil-PrepareEnv contains an empty or invalid environment value'
                     exit 1
@@ -1031,10 +1031,10 @@ anvil-container *command:
             $start.RedirectStandardOutput = $true
             $start.RedirectStandardError = $true
             foreach ($argument in @($enginePrefix) + $Arguments) { $start.ArgumentList.Add($argument) }
-            foreach ($name in $prepareVars.Keys) { $start.Environment[$name] = $prepareVars[$name] }
+            foreach ($name in $prepareVars.psbase.Keys) { $start.Environment[$name] = $prepareVars[$name] }
             if ($engineExe -eq 'wsl.exe') {
-                $bridge = @($start.Environment['WSLENV'] -split ':' | Where-Object { $_ -and ($prepareVars.Keys -inotcontains $_.Split('/')[0]) })
-                $start.Environment['WSLENV'] = (@($bridge) + @($prepareVars.Keys | ForEach-Object { "$_/u" })) -join ':'
+                $bridge = @($start.Environment['WSLENV'] -split ':' | Where-Object { $_ -and ($prepareVars.psbase.Keys -inotcontains $_.Split('/')[0]) })
+                $start.Environment['WSLENV'] = (@($bridge) + @($prepareVars.psbase.Keys | ForEach-Object { "$_/u" })) -join ':'
             }
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $start
@@ -1045,7 +1045,7 @@ anvil-container *command:
                 $tails = @('', '')
                 $reads = @($streams[0].ReadAsync($buffers[0], 0, 4096),
                            $streams[1].ReadAsync($buffers[1], 0, 4096))
-                $overlap = ($prepareVars.Values | Measure-Object -Property Length -Maximum).Maximum - 1
+                $overlap = ($prepareVars.psbase.Values | Measure-Object -Property Length -Maximum).Maximum - 1
                 $leaked = $false
                 while (@($reads | Where-Object { $null -ne $_ }).Count -gt 0) {
                     $pending = [Threading.Tasks.Task[]]@($reads | Where-Object { $null -ne $_ })
@@ -1057,7 +1057,7 @@ anvil-container *command:
                         # Keep only enough decoded text to match across reads;
                         # both streams keep draining even after a leak is found.
                         $text = $tails[$i] + [string]::new($buffers[$i], 0, $count)
-                        foreach ($value in $prepareVars.Values) {
+                        foreach ($value in $prepareVars.psbase.Values) {
                             if ($text.Contains($value, [StringComparison]::Ordinal)) { $leaked = $true }
                         }
                         $tails[$i] = $text.Substring([Math]::Max(0, $text.Length - $overlap))
@@ -1098,7 +1098,7 @@ anvil-container *command:
             for ($i = 0; $i -lt $runArgs.Count - 1; $i++) {
                 if ($runArgs[$i] -eq '--user') { $prepareArgs += @('--user', $runArgs[$i + 1], '-e', 'HOME=/tmp') }
             }
-            foreach ($name in $prepareVars.Keys) { $prepareArgs += @('-e', $name) }
+            foreach ($name in $prepareVars.psbase.Keys) { $prepareArgs += @('-e', $name) }
             foreach ($name in @('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH')) {
                 $prepareArgs += @('-e', "$name=", '-e', "CARGO_ENV_$name=")
             }
@@ -1107,7 +1107,7 @@ anvil-container *command:
                               '-e', 'RUSTC_BOOTSTRAP=1', '-e', 'CARGO_ENV_RUSTC_BOOTSTRAP=',
                               '-e', 'RUSTC_WRAPPER=', '-e', 'RUSTC_WORKSPACE_WRAPPER=')
             $credentialNames = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
-                (ConvertTo-Json -InputObject @($prepareVars.Keys) -Compress)))
+                (ConvertTo-Json -InputObject @($prepareVars.psbase.Keys) -Compress)))
             $prepareScript = @'
     $ErrorActionPreference = 'Stop'
     function Assert-CredentialFreeCacheFile([string]$Path, [string[]]$Needles) {
@@ -1158,6 +1158,10 @@ anvil-container *command:
         $roots = @('/usr/local/cargo/registry', '/usr/local/cargo/git')
         foreach ($root in $roots) {
             foreach ($entry in Get-ChildItem -LiteralPath $root -Recurse -Force -FollowSymlink -ErrorAction Stop -WarningAction Stop) {
+                $entryPath = [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($entry.FullName))
+                foreach ($needle in $needles) {
+                    if ($entryPath.Contains($needle, [StringComparison]::Ordinal)) { throw 'preparation credential found in cache' }
+                }
                 if ($entry.LinkType -in @('SymbolicLink', 'Junction')) {
                     $target = $entry.ResolveLinkTarget($true)
                     if (-not $target -or -not @($roots | Where-Object { $target.FullName.StartsWith("$_/", [StringComparison]::Ordinal) }).Count) {

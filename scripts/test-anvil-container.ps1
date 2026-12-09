@@ -471,6 +471,36 @@ function Anvil-PrepareEnv {
                  -not $diagnostic.Contains('second.synthetic.credential') -and $diagnostic.Contains('redacted'))
             Assert-CacheRemoval $failure.Label $case.Records
         }
+        foreach ($member in @('Values', 'Keys', 'Count')) {
+            $memberHook = $hook.Replace("PREPARATION_TOKEN = 'synthetic.a", "'$member' = 'synthetic.a")
+            foreach ($stream in @('clean', 'STDOUT', 'STDERR')) {
+                $overrides = @{}
+                if ($stream -ne 'clean') {
+                    $overrides["FAKE_PREPARATION_$stream"] = 'prefix second.synthetic.credential suffix'
+                }
+                $case = Invoke-LauncherCase $memberHook -Overrides $overrides
+                $label = "$member credential name with $stream output"
+                $leaked = $stream -ne 'clean'
+                Assert-Equal "$label preserves the expected status" $(if ($leaked) { 1 } else { 0 }) $case.Result.ExitCode
+                Assert-Equal "$label acquires once" 1 $case.Acquisitions
+                $runs = @($case.Records | Where-Object { $_.Args[0] -eq 'run' })
+                Assert-Equal "$label starts only the permitted phases" $(if ($leaked) { 1 } else { 2 }) $runs.Count
+                if ($runs.Count) {
+                    Assert-That "$label forwards both credential names to preparation" `
+                        ($runs[0].Args -contains $member -and $runs[0].Args -contains 'SECOND_PREPARATION_TOKEN' -and
+                         $runs[0].SecondCredential -ceq 'second.synthetic.credential')
+                }
+                $diagnostic = $case.Result.StdOut + $case.Result.StdErr
+                Assert-That "$label never surfaces either credential" `
+                    (-not $diagnostic.Contains('synthetic.a+[credential]') -and
+                     -not $diagnostic.Contains('second.synthetic.credential'))
+                if ($leaked) {
+                    Assert-That "$label reports credential detection and redaction" `
+                        ($diagnostic.Contains('preparation credential detected') -and $diagnostic.Contains('redacted'))
+                }
+                Assert-CacheRemoval $label $case.Records
+            }
+        }
         $case = Invoke-LauncherCase $hook -Overrides @{ FAKE_VALIDATION_STATUS = '23' }
         Assert-Equal 'validation failure preserves status 23' 23 $case.Result.ExitCode
         Assert-CacheRemoval 'validation failure' $case.Records
@@ -498,6 +528,7 @@ function Anvil-PrepareEnv {
             "@{ Env = @{ docker_context = 'fixture' } }"
             "@{ Env = @{ DoCkEr_CoNfIg = 'fixture' } }"
             "@{ Env = @{ CONTAINER_HOST = 'ssh://fixture.invalid' } }"
+            "@{ Env = @{ CONTAINER_CONNECTION = 'fixture' } }"
         )) {
             $case = Invoke-LauncherCase "function Anvil-PrepareEnv { $returned }"
             $expectedError = if ($returned -in @('@{ Env = @{} }', "@{ Env = @{ TOKEN = 'value' }; Command = 'cargo test' }")) {
@@ -588,6 +619,26 @@ try { Invoke-ActualCacheInspection } catch {
 }
 if (-not $rejected) { throw 'credential-bearing hard link was accepted' }
 Remove-Item -LiteralPath $original, $linked
+foreach ($directory in @($false, $true)) {
+    foreach ($credential in @('first.synthetic.credential', ('second.synthetic.[' + [char]0x20ac + ']+credential'))) {
+        $needles = @('first.synthetic.credential',
+            [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes('second.synthetic.[' + [char]0x20ac + ']+credential')))
+        $named = Join-Path $cacheRoot $credential
+        if ($directory) {
+            New-Item -ItemType Directory -Path $named | Out-Null
+        } else {
+            [IO.File]::WriteAllText($named, 'clean cache content')
+        }
+        $rejected = $false
+        try { Invoke-ActualCacheInspection } catch {
+            if ($_.Exception.Message -ne 'preparation credential found in cache') { throw }
+            $rejected = $true
+        }
+        if (-not $rejected) { throw 'credential-bearing cache entry name was accepted' }
+        Remove-Item -LiteralPath $named -Force
+    }
+}
+$needles = @('synthetic.hardlink+[credential]')
 [IO.File]::WriteAllText((Join-Path $outside 'clean'), 'clean outside content')
 $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
 $escape = Join-Path $cacheRoot 'escape'
@@ -655,6 +706,11 @@ foreach ($case in @('large', 'stdout-leak', 'stderr-leak', 'long-leak', 'failure
     if ($result.Count -ne 2 -or $result.ContainsKey('StdOut') -or $result.ContainsKey('StdErr')) {
         throw 'capture retained stream content'
     }
+}
+$prepareVars = @{ Values = 'short'; SECOND_PREPARATION_TOKEN = ('s' * 9000) + 'shadowed-secret-end' }
+$result = Invoke-Preparation @('-NoLogo', '-NoProfile', '-File', './output-emitter.ps1', 'stderr-leak')
+if ($result.ExitCode -ne 0 -or -not $result.Leaked) {
+    throw 'dictionary-member name hid a split credential from output capture'
 }
 Write-Output 'large stdout/stderr success, split Unicode/multiple/long credentials, EOF and failure status verified'
 '@
