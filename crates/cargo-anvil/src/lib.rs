@@ -277,10 +277,6 @@
 //! word-files = ["words.txt"]
 //! ```
 //!
-//! Keep `spellotron.toml` at the repository root: Spellotron searches parent
-//! directories for one, so without it a configuration above the repository
-//! could decide which files are checked.
-//!
 //! Repositories migrating from cargo-spellcheck can delete `spellcheck.toml`
 //! once its settings are carried over, and move the words in `.spelling` into
 //! a configured word list. Anvil reports both files until then.
