@@ -18,7 +18,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use tempfile::TempDir;
 
@@ -251,108 +251,6 @@ impl Fixture {
 /// A dependency reference in the manifest body, pointing at a leaf crate.
 fn dep(name: &str) -> String {
     format!("{name} = {{ path = \"../{name}\" }}\n")
-}
-
-fn resolver_split_fixture(with_controls: bool) -> TempDir {
-    let fixture = TempDir::new().expect("failed to create resolver fixture");
-    let mut facade_manifest = String::from("[features]\nthread = []\n\n[dependencies]\nrepro-marker = { path = \"../repro-marker\" }\n");
-    let mut facade_source = String::from("#[cfg(feature = \"thread\")]\npub use repro_marker::Marker;\npub fn always() {}\n");
-    let mut packages = vec![("repro-marker", "", "pub struct Marker;\n")];
-    if with_controls {
-        facade_manifest.push_str(concat!(
-            "repro-test-only = { path = \"../repro-test-only\" }\n",
-            "repro-unused = { path = \"../repro-unused\" }\n",
-            "repro-optional = { path = \"../repro-optional\", optional = true }\n",
-        ));
-        facade_source.push_str("#[test]\nfn uses_dev_only() { repro_test_only::f(); }\n");
-        for name in ["repro-test-only", "repro-unused", "repro-optional"] {
-            packages.push((name, "", "pub fn f() {}\n"));
-        }
-    }
-    packages.extend([
-        ("repro-facade", facade_manifest.as_str(), facade_source.as_str()),
-        (
-            "repro-consumer",
-            "[build-dependencies]\nrepro-facade = { path = \"../repro-facade\", default-features = false }\n",
-            "",
-        ),
-    ]);
-
-    let members = packages
-        .iter()
-        .map(|(name, _, _)| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    fs::write(
-        fixture.path().join("Cargo.toml"),
-        format!("[workspace]\nmembers = [{members}]\nresolver = \"3\"\n"),
-    )
-    .expect("failed to write workspace manifest");
-    for (name, manifest, source) in packages {
-        let package = fixture.path().join(name);
-        fs::create_dir_all(package.join("src")).expect("failed to create source dir");
-        fs::write(
-            package.join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{manifest}"),
-        )
-        .expect("failed to write package manifest");
-        fs::write(package.join("src").join("lib.rs"), source).expect("failed to write library");
-    }
-    fs::write(
-        fixture.path().join("repro-consumer").join("build.rs"),
-        "fn main() { repro_facade::always(); }\n",
-    )
-    .expect("failed to write build script");
-    fixture
-}
-
-fn resolver_split_output(fixture: &TempDir, selection: &[&str]) -> Output {
-    command()
-        .current_dir(fixture.path())
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.path().join("Cargo.toml"))
-        .args(selection)
-        .output()
-        .expect("failed to execute the binary")
-}
-
-#[test]
-fn a_normal_dependency_used_by_one_resolver_unit_is_not_misplaced() {
-    let fixture = resolver_split_fixture(false);
-    for selection in [&["--package", "repro-facade"][..], &["--workspace"][..]] {
-        let output = resolver_split_output(&fixture, selection);
-        assert!(
-            output.status.success(),
-            "{selection:?}: repro-facade uses repro-marker in its thread-enabled library:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-#[test]
-fn resolver_split_preserves_dev_only_unused_and_optional_findings() {
-    let fixture = resolver_split_fixture(true);
-    let output = resolver_split_output(&fixture, &["--workspace"]);
-    let report = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{report}");
-    let (optional_findings, mut unconditional_findings): (Vec<_>, Vec<_>) = report
-        .lines()
-        .filter_map(|line| line.strip_prefix("  "))
-        .filter(|line| !line.starts_with(' '))
-        .partition(|line| line.starts_with("repro-facade [dependencies] repro-optional: "));
-    unconditional_findings.sort_unstable();
-    assert_eq!(
-        unconditional_findings,
-        [
-            "repro-facade [dependencies] repro-test-only: only development units load it.",
-            "repro-facade [dependencies] repro-unused: no compiled unit loaded it.",
-        ],
-        "{report}"
-    );
-
-    // The optional declaration must still be reported, regardless of its verdict.
-    assert_eq!(optional_findings.len(), 1, "expected one finding for repro-optional:\n{report}");
 }
 
 #[test]

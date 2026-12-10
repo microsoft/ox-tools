@@ -561,8 +561,8 @@ scope count. The all-targets pass still counts units where an optional normal
 dependency is disabled; their silence can make a wholly unused optional dependency
 appear **misplaced** rather than **unused**.
 
-**Did any *plain* unit use `D`?** — For an unconditional, nonoptional normal
-dependency, `units(T) > 0` and `reports(T, D) < units(T)`, read from a **second run
+**Did any *plain* unit use `D`?** — For a normal dependency that is unconditional
+and not optional, `units(T) > 0` and `reports(T, D) < units(T)`, read from a **second run
 that builds default targets only**. Cargo may compile the same code target with
 separate feature sets, for example as a workspace member and as a build dependency.
 If either unit loads the extern, it belongs in `[dependencies]`. For optional and

@@ -1067,27 +1067,104 @@ mod tests {
         assert!(!evidence.used_by_any_unit(Path::new("Cargo.toml"), "unused", Scope::Always));
     }
 
+    fn unit(kind: &str, src_path: &str, unused: &[&str]) -> String {
+        let target = serde_json::json!({"kind": [kind], "name": "fixture", "src_path": src_path});
+        let mut messages = Vec::new();
+        for name in unused {
+            let diagnostic = serde_json::json!({
+                "reason": "compiler-message",
+                "manifest_path": "Cargo.toml",
+                "target": target,
+                "message": {
+                    "code": {"code": "unused_crate_dependencies"},
+                    "message": format!("extern crate `{name}` is unused"),
+                },
+            });
+            messages.push(diagnostic.to_string());
+        }
+        let artifact = serde_json::json!({"reason": "compiler-artifact", "manifest_path": "Cargo.toml", "target": target});
+        messages.push(artifact.to_string());
+        format!("{}\n", messages.join("\n"))
+    }
+
+    #[test]
+    fn plain_evidence_preserves_use_across_feature_split_units() {
+        let manifest = Path::new("Cargo.toml");
+        for kind in ["lib", "bin"] {
+            let evidence = parse(
+                &[
+                    unit(kind, "src/main.rs", &["production", "dead"]),
+                    unit(kind, "src/main.rs", &["dead"]),
+                ]
+                .concat(),
+            )
+            .expect("scripted Cargo JSON is valid");
+
+            assert!(evidence.used_by_plain_unit(manifest, "production", true), "{kind}");
+            assert!(!evidence.used_by_plain_unit(manifest, "production", false), "{kind}");
+            assert!(!evidence.used_by_plain_unit(manifest, "dead", true), "{kind}");
+            assert!(!evidence.used_by_plain_unit(manifest, "dead", false), "{kind}");
+            assert!(evidence.used_by_plain_unit(manifest, "used", true), "{kind}");
+            assert!(evidence.used_by_plain_unit(manifest, "used", false), "{kind}");
+        }
+    }
+
+    #[test]
+    fn feature_split_verdicts_preserve_development_unused_and_conditional_findings() {
+        use std::collections::BTreeSet;
+
+        use crate::detect::{Declared, Section};
+        use crate::doctests::DoctestEvidence;
+        use crate::verdict::{Package, Verdict, judge};
+
+        let first = unit("lib", "src/lib.rs", &["production", "dev_only", "dead", "optional", "targeted"]);
+        let second = unit("lib", "src/lib.rs", &["dev_only", "dead"]);
+        let development = unit("lib", "src/lib.rs", &["dead", "optional", "targeted"]);
+        let plain = parse(&[first.as_str(), &second].concat()).expect("scripted default-target JSON is valid");
+        let all = parse(&[first, second, development].concat()).expect("scripted all-targets JSON is valid");
+        let manifest_path = PathBuf::from("Cargo.toml");
+        let package = Package {
+            name: "fixture".to_owned(),
+            version: "1.0.0".to_owned(),
+            manifest_path: manifest_path.clone(),
+            declared: ["production", "dev_only", "dead", "optional", "targeted"]
+                .into_iter()
+                .map(|name| Declared {
+                    name: name.to_owned(),
+                    section: Section::Normal,
+                    target: (name == "targeted").then(|| "cfg(unix)".to_owned()),
+                    optional: name == "optional",
+                    feature_referenced: false,
+                })
+                .collect(),
+            allowed: BTreeSet::new(),
+            has_doctests: false,
+        };
+        let findings = judge(
+            &[package],
+            &BTreeSet::from([manifest_path]),
+            &plain,
+            &all,
+            &DoctestEvidence::default(),
+            &BTreeSet::new(),
+        );
+
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| (finding.name.as_str(), finding.verdict))
+                .collect::<Vec<_>>(),
+            [
+                ("dev_only", Verdict::Misplaced),
+                ("dead", Verdict::Unused),
+                ("optional", Verdict::Misplaced),
+                ("targeted", Verdict::Misplaced),
+            ]
+        );
+    }
+
     #[test]
     fn same_named_library_and_binary_keep_dependency_evidence_separate() {
-        let unit = |kind: &str, src_path: &str, unused: &[&str]| {
-            let target = serde_json::json!({"kind": [kind], "name": "fixture", "src_path": src_path});
-            let mut messages = Vec::new();
-            for name in unused {
-                let diagnostic = serde_json::json!({
-                    "reason": "compiler-message",
-                    "manifest_path": "Cargo.toml",
-                    "target": target,
-                    "message": {
-                        "code": {"code": "unused_crate_dependencies"},
-                        "message": format!("extern crate `{name}` is unused"),
-                    },
-                });
-                messages.push(diagnostic.to_string());
-            }
-            let artifact = serde_json::json!({"reason": "compiler-artifact", "manifest_path": "Cargo.toml", "target": target});
-            messages.push(artifact.to_string());
-            format!("{}\n", messages.join("\n"))
-        };
         let manifest = Path::new("Cargo.toml");
         // Cargo reports `bin` for a library declared with `crate-type = ["bin"]`.
         for lib_kind in ["lib", "bin"] {
