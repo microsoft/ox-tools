@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-process"
 description = "Internal bounded process-tree lifecycle for cargo-gamma"
-version = "0.9.0"
+version = "0.9.1"
 readme = "README.md"
 build = "tests/support/output-helper.rs"
 keywords = ["cargo", "mutation-testing", "testing"]
