@@ -1101,10 +1101,12 @@ fn known_nondefault_standard_types_and_defaultable_referents_keep_distinct_negat
             "std::sync::mpsc::Sender<u8>",
             "std::sync::mpsc::SyncSender<u8>",
             "std::sync::mpsc::Receiver<u8>",
+            "&bool",
+            "&u8",
         ] {
             assert!(types.lacks_default(&parse_str(source).unwrap()), "{source}");
         }
-        for source in ["&bool", "&u8", "&str", "&core::primitive::str", "&std::primitive::str"] {
+        for source in ["&str", "&core::primitive::str", "&std::primitive::str"] {
             assert!(!types.lacks_default(&parse_str(source).unwrap()), "{source}");
         }
     });

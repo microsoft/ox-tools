@@ -426,6 +426,7 @@ impl Survey {
         read_diff: impl FnOnce(&Utf8Path) -> Result<Diff>,
     ) -> Result<Self> {
         let root = Utf8PathBuf::from(metadata.workspace_root.as_str());
+        cargo.validate_profile(&root)?;
         let target = Utf8PathBuf::from(metadata.target_directory.as_str());
         let ExternalPathInputs {
             roots: external_roots,
@@ -2418,7 +2419,7 @@ fn declared_module_targets(
     let roots: Vec<_> = roots.values().flatten().cloned().collect();
     module_targets_from(
         &roots,
-        parse_declarations_with_parser(&files, thread::available_parallelism, parse_declarations_for_ownership)?,
+        &parse_declarations_with_parser(&files, thread::available_parallelism, parse_declarations_for_ownership)?,
     )
 }
 
@@ -2455,7 +2456,7 @@ fn ownership_edges(path: &Utf8Path, ast: &syn::File, cfg: &CfgSet) -> Result<Vec
     module_identities::declarations(path, ast, cfg)
 }
 
-fn module_targets_from(roots: &[Utf8PathBuf], declarations: Declarations) -> Result<HashSet<Utf8PathBuf>> {
+fn module_targets_from(roots: &[Utf8PathBuf], declarations: &Declarations) -> Result<HashSet<Utf8PathBuf>> {
     if !declarations.skipped.is_empty() {
         let skipped = declarations
             .skipped
@@ -2470,12 +2471,28 @@ fn module_targets_from(roots: &[Utf8PathBuf], declarations: Declarations) -> Res
         .usage());
     }
 
-    let inventory: HashSet<_> = declarations.declared.iter().map(|(path, _)| modules::identity(path)).collect();
-    let excluded = modules::excluded_files(roots, &declarations.declared);
+    let declared = modules::resolved_declarations_with(&declarations.declared, modules::identity);
+    let inventory: HashSet<_> = declared.keys().cloned().collect();
+    let roots = roots.iter().map(|root| modules::identity(root)).collect::<Vec<_>>();
+    let excluded = modules::excluded_resolved_files(&roots, &declared);
     let mut targets = HashSet::default();
-    for (source, edges) in declarations.declared {
+    for (source, edges) in declared {
         for edge in edges {
-            let target = modules::identity(&edge.target);
+            let Some(target) = edge.target else {
+                if edge.excluded
+                    && matches!(
+                        edge.kind,
+                        modules::DeclarationKind::Module | modules::DeclarationKind::ShadowedModule
+                    )
+                {
+                    continue;
+                }
+                return Err(error!(
+                    "cannot prove that a standalone Rust diff path is unowned: `{}` contains an unresolved source inclusion",
+                    encode_controls(source.as_str())
+                )
+                .usage());
+            };
             if !inventory.contains(&target) && !excluded.contains(&target) {
                 return Err(error!(
                     "cannot prove that a standalone Rust diff path is unowned: `{}` declares module file `{}`, \
@@ -3080,6 +3097,38 @@ mod tests {
     }
 
     #[test]
+    fn discovery_returns_profile_collisions_before_selecting_sources() {
+        let directory = TempDir::new().unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[profile.gamma-default]\ninherits = \"dev\"\n",
+        )
+        .unwrap();
+        let mut metadata = selection_metadata();
+        metadata.workspace_root = root.to_owned();
+        let failure = Survey::for_build_with_metadata(
+            &SelectArgs::default(),
+            None,
+            None,
+            &CargoOptions::default().with_default_profile(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _, _| panic!("profile collisions must precede configuration discovery"),
+            |_, _| panic!("profile collisions must precede source walking"),
+            |_, _, _| panic!("profile collisions must precede exclusion validation"),
+            |_| panic!("profile collisions must precede diff reading"),
+        )
+        .unwrap_err();
+        assert!(
+            failure.message().contains("Cargo already defines profile `gamma-default`"),
+            "{failure}"
+        );
+    }
+
+    #[test]
     fn a_survey_skips_an_external_script_only_when_it_is_unowned() {
         let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/standalone-diff");
         let mut metadata = selection_metadata();
@@ -3104,7 +3153,7 @@ mod tests {
         assert!(survey("unowned").unwrap().files.is_empty());
         let failure = survey("owned").unwrap_err();
         assert!(failure.is_usage(), "{failure}");
-        let owner = root.join("owned").join("lib.rs");
+        let owner = root.join("owned").join("lib.rs").canonicalize_utf8().unwrap();
         let script = root.join("script.rs").canonicalize_utf8().unwrap();
         assert_eq!(
             failure.message(),
@@ -4439,10 +4488,119 @@ mod tests {
     }
 
     #[test]
+    fn standalone_ownership_uses_resolved_macro_evidence() {
+        let root = Utf8PathBuf::from("synthetic/src/lib.rs");
+        let cfg = CfgSet::parse("");
+        let inventory = |declared| Declarations {
+            digests: HashMap::default(),
+            named: Vec::new(),
+            declared,
+            skipped: Vec::new(),
+            defaults: HashMap::default(),
+            incomplete_packages: HashSet::default(),
+        };
+        for source in [
+            "use std::fmt;",
+            "fn f() { println!(\"hello\"); }",
+            "use std::fmt; fn f() { println!(\"hello\"); }",
+            "#[cfg(any())] mod not_present;",
+            "#[cfg(test)] mod not_present;",
+            "use external::*; #[cfg(any())] mod not_present;",
+        ] {
+            let ast = syn::parse_file(source).unwrap();
+            let declarations = modules::declarations(&root, &ast, &cfg);
+            assert!(
+                module_targets_from(core::slice::from_ref(&root), &inventory(vec![(root.clone(), declarations)]))
+                    .unwrap()
+                    .is_empty(),
+                "{source}"
+            );
+        }
+
+        let included = Utf8PathBuf::from("synthetic/src/imports.rs");
+        let declarations = vec![
+            (
+                root.clone(),
+                vec![
+                    modules::Declaration {
+                        target: Some(included.clone()),
+                        kind: modules::DeclarationKind::Inclusion,
+                        excluded: false,
+                    },
+                    modules::Declaration {
+                        target: None,
+                        kind: modules::DeclarationKind::MacroInvocation,
+                        excluded: false,
+                    },
+                ],
+            ),
+            (
+                included,
+                vec![modules::Declaration {
+                    target: None,
+                    kind: modules::DeclarationKind::MacroScope,
+                    excluded: false,
+                }],
+            ),
+        ];
+        let error = module_targets_from(core::slice::from_ref(&root), &inventory(declarations))
+            .expect_err("included macro imports prevent an ownership proof");
+        assert!(error.is_usage());
+        assert_eq!(
+            error.to_string(),
+            "cannot prove that a standalone Rust diff path is unowned: `synthetic/src/lib.rs` contains an unresolved source inclusion"
+        );
+    }
+
+    #[test]
+    fn unresolved_inclusions_cannot_prove_a_standalone_rust_path_is_unowned() {
+        let root = Utf8PathBuf::from("synthetic/src/lib.rs");
+        for (kind, excluded) in [
+            (modules::DeclarationKind::Inclusion, false),
+            (modules::DeclarationKind::Inclusion, true),
+            (modules::DeclarationKind::Module, false),
+            (modules::DeclarationKind::ShadowedModule, false),
+        ] {
+            let error = module_targets_from(
+                core::slice::from_ref(&root),
+                &Declarations {
+                    digests: HashMap::default(),
+                    named: Vec::new(),
+                    declared: vec![(
+                        root.clone(),
+                        vec![
+                            modules::Declaration {
+                                target: None,
+                                kind: modules::DeclarationKind::Module,
+                                excluded: true,
+                            },
+                            modules::Declaration {
+                                target: None,
+                                kind,
+                                excluded,
+                            },
+                        ],
+                    )],
+                    skipped: Vec::new(),
+                    defaults: HashMap::default(),
+                    incomplete_packages: HashSet::default(),
+                },
+            )
+            .expect_err("an unresolved inclusion or live module can own a source outside the inventory");
+            assert!(error.is_usage());
+            assert_eq!(
+                error.to_string(),
+                "cannot prove that a standalone Rust diff path is unowned: `synthetic/src/lib.rs` contains an unresolved source inclusion",
+                "{kind:?}, excluded={excluded}"
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_declaration_evidence_cannot_prove_a_standalone_rust_path_is_unowned() {
         let result = module_targets_from(
             &[],
-            Declarations {
+            &Declarations {
                 digests: HashMap::default(),
                 named: Vec::new(),
                 declared: Vec::new(),
@@ -4492,14 +4650,16 @@ mod tests {
                 (
                     root.clone(),
                     vec![modules::Declaration {
-                        target: source.clone(),
+                        target: Some(source.clone()),
+                        kind: modules::DeclarationKind::Module,
                         excluded: exclude_outer,
                     }],
                 ),
                 (
                     source.clone(),
                     vec![modules::Declaration {
-                        target: target.clone(),
+                        target: Some(target.clone()),
+                        kind: modules::DeclarationKind::Module,
                         excluded: false,
                     }],
                 ),
@@ -4519,12 +4679,12 @@ mod tests {
         let roots = core::slice::from_ref(&root);
         for (scan_shared, exclude_outer) in [(true, false), (false, true)] {
             assert_eq!(
-                module_targets_from(roots, inventory(scan_shared, exclude_outer)).unwrap(),
+                module_targets_from(roots, &inventory(scan_shared, exclude_outer)).unwrap(),
                 HashSet::from_iter([source.clone(), target.clone()])
             );
         }
         let error =
-            module_targets_from(roots, inventory(false, false)).expect_err("an unscanned module can declare more external source files");
+            module_targets_from(roots, &inventory(false, false)).expect_err("an unscanned module can declare more external source files");
         assert!(error.is_usage(), "{error}");
         assert_eq!(
             error.to_string(),

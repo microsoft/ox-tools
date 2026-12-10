@@ -146,7 +146,7 @@ fn source_costs_are_normalized_and_exhausted_inventories_cannot_accumulate_more_
     assert!(ns.exhausted);
 
     let mut ns = Namespaces {
-        costs: HashMap::from_iter([("first.rs".into(), 8 * 1024 * 1024)]),
+        costs: HashMap::from_iter([("first.rs".into(), 64 * 1024 * 1024)]),
         ..Namespaces::default()
     };
     ns.costs(&Namespaces {
@@ -521,8 +521,9 @@ fn namespace_inventory_limits_clear_all_retained_evidence_and_sum_costs_without_
     for (count, cost, exhausted) in [
         (4096, 0, false),
         (4097, 0, true),
-        (1, 8 * 1024 * 1024, false),
-        (1, 8 * 1024 * 1024 + 1, true),
+        (1, 12 * 1024 * 1024, false),
+        (1, 64 * 1024 * 1024, false),
+        (1, 64 * 1024 * 1024 + 1, true),
     ] {
         let mut ns = namespaces("fn helper() {}");
         ns.label("lib.rs");
@@ -531,6 +532,8 @@ fn namespace_inventory_limits_clear_all_retained_evidence_and_sum_costs_without_
         ns.costs = (0..count).map(|ordinal| (ordinal.to_string(), cost)).collect();
         ns.limit();
         assert_eq!(ns.exhausted, exhausted, "{count}: {cost}");
+        assert_eq!(ns.function("lib.rs", &[], &path(&["helper"])).is_some(), !exhausted);
+        assert_eq!(ns.primitive_scope_for("lib.rs", &[]), !exhausted);
         if exhausted {
             assert!(ns.local.scopes.is_empty());
             assert!(ns.pending.is_empty());

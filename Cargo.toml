@@ -68,6 +68,7 @@ flate2 = { version = "1.1.10", default-features = false }
 future_assert = { version = "0.1.0", default-features = false }
 futures = { version = "0.3.34", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
+gamma-runtime = { package = "cargo-gamma-rt", path = "crates/cargo-gamma-rt", default-features = false, version = "=0.9.2" }
 git-conventional = { version = "1.1.0", default-features = false }
 glob = { version = "0.3.4", default-features = false }
 http-body-util = { version = "0.1.5", default-features = false }
@@ -281,9 +282,10 @@ debug = "full"
 [profile.dev.package.sha2]
 opt-level = 3
 
-# No debug info for mutation testing to speed up compilation
+# Released Gamma does not supply an optimized default, so CI selects this profile explicitly.
 [profile.mutants]
 inherits = "test"
+opt-level = 2
 debug = "none"
 
 [profile.fuzz]

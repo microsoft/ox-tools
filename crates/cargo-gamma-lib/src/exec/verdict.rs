@@ -812,7 +812,7 @@ pub(super) fn baseline_environment(work: &Workspace, binary: &TestBinary, only: 
 
     serde_json::json!({
         "set": set,
-        "removed": [gamma_rt::ACTIVE_VAR, gamma_rt::REACH_VAR, "NEXTEST", "NEXTEST_*"],
+        "removed": [gamma_runtime::ACTIVE_VAR, gamma_runtime::REACH_VAR, "NEXTEST", "NEXTEST_*"],
         "valuesOmitted": [STACK_VAR],
         "loaderPathConfigured": launch.loader.is_some(),
     })
@@ -884,19 +884,19 @@ fn configure(
 
     match active {
         Some(ordinal) => {
-            let _ = command.env(gamma_rt::ACTIVE_VAR, ordinal.to_string());
+            let _ = command.env(gamma_runtime::ACTIVE_VAR, ordinal.to_string());
         }
         None => {
-            let _ = command.env_remove(gamma_rt::ACTIVE_VAR);
+            let _ = command.env_remove(gamma_runtime::ACTIVE_VAR);
         }
     }
 
     match reach {
         Some(path) => {
-            let _ = command.env(gamma_rt::REACH_VAR, path.as_std_path());
+            let _ = command.env(gamma_runtime::REACH_VAR, path.as_std_path());
         }
         None => {
-            let _ = command.env_remove(gamma_rt::REACH_VAR);
+            let _ = command.env_remove(gamma_runtime::REACH_VAR);
         }
     }
 }
@@ -945,7 +945,7 @@ fn run_with_observation(
         Err(verdict) => return (verdict, MemoryUsage::default(), None),
     };
     if let Some(path) = reach {
-        let _ = command.env(gamma_rt::REACH_VAR, path.as_std_path());
+        let _ = command.env(gamma_runtime::REACH_VAR, path.as_std_path());
     }
 
     // Nextest reports on stderr: the per-test `FAIL` lines that name what convicted a mutant, and
@@ -1580,6 +1580,8 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 pub(super) struct Observation {
     pub(super) verdict: Verdict,
 
+    pub(super) functions: Option<crate::HashSet<u32>>,
+
     /// Whether the active mutation guard was observed during this same subprocess.
     pub(super) reach: ReachObservation,
 
@@ -1628,7 +1630,7 @@ pub(super) fn observe_baseline(work: &Workspace, binary: &TestBinary, attempt: A
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, retain_failure: bool) -> Observation {
-    let capture = ReachCapture::new(work, attempt);
+    let capture = ReachCapture::new(work, attempt, retain_failure);
     let progress = Arc::new(Mutex::new(Progress::new(watch(work))));
     let (verdict, usage, failure) = run_with_observation(
         work,
@@ -1639,7 +1641,7 @@ fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, ret
         capture.as_ref().map(|capture| capture.path.as_path()),
         ask_after,
     );
-    let reach = capture.map_or(ReachObservation::Unknown, ReachCapture::finish);
+    let (reach, functions) = capture.map_or((ReachObservation::Unknown, None), ReachCapture::finish_with_functions);
     let quiet = quiet_of(&progress);
 
     #[expect(clippy::unwrap_used, reason = "the reader only panics if the whole process is unwinding")]
@@ -1647,6 +1649,7 @@ fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, ret
 
     Observation {
         verdict,
+        functions,
         reach,
         failure,
         quiet,
@@ -1664,8 +1667,9 @@ struct ReachCapture {
 
 impl ReachCapture {
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn new(work: &Workspace, attempt: Attempt<'_>) -> Option<Self> {
-        Self::new_with_sequence(work, attempt, &NEXT_REACH_CAPTURE)
+    fn new(work: &Workspace, attempt: Attempt<'_>, baseline: bool) -> Option<Self> {
+        let active = attempt.active.or_else(|| baseline.then_some(gamma_runtime::NONE));
+        Self::new_with_sequence(work, Attempt { active, ..attempt }, &NEXT_REACH_CAPTURE)
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1680,19 +1684,103 @@ impl ReachCapture {
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn finish(self) -> ReachObservation {
+    fn finish_with_functions(self) -> (ReachObservation, Option<crate::HashSet<u32>>) {
         let bytes = fs::read(self.path.as_std_path());
         let _removed = fs::remove_file(self.path.as_std_path());
         let Ok(bytes) = bytes else {
-            return ReachObservation::Unknown;
+            return (ReachObservation::Unknown, None);
         };
 
-        reach_from_records(&bytes, self.ordinal)
+        (reach_from_records(&bytes, self.ordinal), functions_from_records(&bytes))
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn finish(self) -> ReachObservation {
+        self.finish_with_functions().0
+    }
+}
+
+fn functions_from_records(bytes: &[u8]) -> Option<crate::HashSet<u32>> {
+    let (words, tail) = bytes.as_chunks::<{ core::mem::size_of::<u32>() }>();
+    let (first, rest) = words.split_first()?;
+    let (last, entries) = rest.split_last()?;
+    if !tail.is_empty() || u32::from_le_bytes(*first) != gamma_runtime::FUNCTIONS || u32::from_le_bytes(*last) != gamma_runtime::SEAL {
+        return None;
+    }
+    // #[gamma::skip(relational.ge_to_gt, try.propagate_to_unwrap, tag = "equivalent", reason = "Exactly FUNCTION_LIMIT entries must contain an invalid or duplicate id. FUNCTION_LIMIT is 1 << 20, which fits supported 32-bit and 64-bit usize values.")]
+    // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "At least FUNCTION_LIMIT entries contain a zero, out-of-range, or duplicate id, so decoding also rejects every oversized stream. This guard only avoids the allocation and scan.")]
+    if entries.len() >= usize::try_from(gamma_runtime::FUNCTION_LIMIT).ok()? {
+        return None;
+    }
+    let mut functions = crate::HashSet::default();
+    // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "Capacity is internal. Subsequent insertions produce the same validated function-id set.")]
+    functions.reserve(entries.len());
+    for entry in entries {
+        let id = u32::from_le_bytes(*entry);
+        if id == gamma_runtime::NONE || id >= gamma_runtime::FUNCTION_LIMIT || !functions.insert(id) {
+            return None;
+        }
+    }
+    Some(functions)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod function_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_function_streams_are_rejected_before_decoding_entries() {
+        let length = usize::try_from(gamma_runtime::FUNCTION_LIMIT).unwrap();
+        let mut bytes = Vec::with_capacity((length + 2) * size_of::<u32>());
+        bytes.extend_from_slice(&gamma_runtime::FUNCTIONS.to_le_bytes());
+        bytes.resize((length + 1) * size_of::<u32>(), 0);
+        bytes.extend_from_slice(&gamma_runtime::SEAL.to_le_bytes());
+        assert_eq!(functions_from_records(&bytes), None);
+    }
+
+    #[test]
+    fn only_a_complete_single_process_function_stream_can_prove_absence() {
+        let bytes = |records: &[u32]| records.iter().flat_map(|record| record.to_le_bytes()).collect::<Vec<_>>();
+        assert_eq!(
+            functions_from_records(&bytes(&[gamma_runtime::FUNCTIONS, 3, 9, gamma_runtime::SEAL])),
+            Some(crate::HashSet::from_iter([3, 9]))
+        );
+        assert_eq!(
+            functions_from_records(&bytes(&[gamma_runtime::FUNCTIONS, gamma_runtime::SEAL])),
+            Some(crate::HashSet::default())
+        );
+        for records in [
+            vec![],
+            vec![gamma_runtime::SEAL],
+            vec![gamma_runtime::NONE, 3, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, 3],
+            vec![gamma_runtime::FUNCTIONS, 3, 3, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, 0, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::FUNCTION_LIMIT, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::OVERFLOW, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::FUNCTIONS, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::SEAL, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, 3, gamma_runtime::SEAL, gamma_runtime::OVERFLOW],
+        ] {
+            assert_eq!(functions_from_records(&bytes(&records)), None, "{records:?}");
+        }
+        let mut truncated = bytes(&[gamma_runtime::FUNCTIONS, gamma_runtime::SEAL]);
+        truncated.push(0);
+        assert_eq!(functions_from_records(&truncated), None);
+        assert_eq!(
+            reach_from_records(&bytes(&[gamma_runtime::FUNCTIONS, 3, gamma_runtime::SEAL]), 3),
+            ReachObservation::Unknown
+        );
     }
 }
 
 /// Positive reach evidence wins; a negative proof requires complete, sealed records without overflow.
 fn reach_from_records(bytes: &[u8], ordinal: u32) -> ReachObservation {
+    if bytes.starts_with(&gamma_runtime::FUNCTIONS.to_le_bytes()) {
+        return ReachObservation::Unknown;
+    }
     let mut sealed = false;
     let mut reached = false;
     for record in bytes.as_chunks::<{ core::mem::size_of::<u32>() }>().0 {
@@ -1700,13 +1788,13 @@ fn reach_from_records(bytes: &[u8], ordinal: u32) -> ReachObservation {
         if value == ordinal {
             reached = true;
         }
-        if value == gamma_rt::OVERFLOW {
+        if value == gamma_runtime::OVERFLOW {
             sealed =
             // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
             false;
             break;
         }
-        if value == gamma_rt::SEAL {
+        if value == gamma_runtime::SEAL {
             if sealed {
                 sealed =
                 // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
@@ -1873,7 +1961,7 @@ mod pulse_wait_regression_tests {
 
     #[test]
     fn recovered_startup_marker_overlap_keeps_every_byte_before_a_one_byte_suffix() {
-        for marker in [gamma_rt::ENVIRONMENT_ERROR_MARKER, gamma_rt::PRE_INSTALL_ERROR_MARKER] {
+        for marker in [gamma_runtime::ENVIRONMENT_ERROR_MARKER, gamma_runtime::PRE_INSTALL_ERROR_MARKER] {
             let prefix = OUTPUT_CAP + 1 - (marker.len() - 1);
             let pipe = io::repeat(b'x')
                 .take(u64::try_from(prefix).unwrap())
@@ -1888,7 +1976,7 @@ mod pulse_wait_regression_tests {
 
     #[test]
     fn recovered_diagnostic_markers_beyond_the_overlap_prefix_still_publish_startup_failure() {
-        for marker in [gamma_rt::ENVIRONMENT_ERROR_MARKER, gamma_rt::PRE_INSTALL_ERROR_MARKER] {
+        for marker in [gamma_runtime::ENVIRONMENT_ERROR_MARKER, gamma_runtime::PRE_INSTALL_ERROR_MARKER] {
             let bytes = [
                 b"ordinary prefix that exceeds the marker overlap buffer: ".as_slice(),
                 marker,
@@ -2167,9 +2255,9 @@ fn drain<R: Read>(
     let mut line = Vec::new();
     let mut whole = true;
     let mut continuing = false;
-    let marker_overlap_cap = gamma_rt::ENVIRONMENT_ERROR_MARKER
+    let marker_overlap_cap = gamma_runtime::ENVIRONMENT_ERROR_MARKER
         .len()
-        .max(gamma_rt::PRE_INSTALL_ERROR_MARKER.len())
+        .max(gamma_runtime::PRE_INSTALL_ERROR_MARKER.len())
         .saturating_sub(
             // #[gamma::skip(literal.int_decrement, reason = "Changing overlap retention max_marker_len-1 to max_marker_len adds one prior byte only. Every new marker crossing a fragment boundary requires at most len-1 previous bytes, so original already detects all crossings. Any extra wholly-prior marker was already reflected in the idempotent environment-error Boolean; no counter/wakeup changes.", tag = "equivalent")]
             1,
@@ -2639,6 +2727,7 @@ mod final_survivor_tests {
                     assert!(matches!(attempt.only, Only::All));
                     control.advance_millis(7);
                     Observation {
+                        functions: None,
                         verdict: verdicts.next().expect("a kill must execute exactly once"),
                         reach: ReachObservation::Reached,
                         failure: None,
@@ -2701,6 +2790,7 @@ mod final_survivor_tests {
                         assert_eq!(actual.stall.budget, attempt.stall.budget);
                         assert_eq!(actual.request, attempt.request);
                         Observation {
+                            functions: None,
                             verdict: Verdict::Failed(test.clone()),
                             reach: ReachObservation::Reached,
                             failure: None,
@@ -2732,6 +2822,7 @@ mod final_survivor_tests {
             |_| {
                 control.advance_millis(17);
                 Observation {
+                    functions: None,
                     verdict: Verdict::Unmetered("runner unavailable; no child spawned".into()),
                     reach: ReachObservation::Unknown,
                     failure: None,
@@ -2785,6 +2876,7 @@ mod final_survivor_tests {
                     let (index, verdict) = verdicts.next().expect("only the scripted observations may be executed");
                     control.advance(Duration::from_millis(u64::try_from(index + 1).unwrap() * 7));
                     Observation {
+                        functions: None,
                         verdict,
                         reach: ReachObservation::Unknown,
                         failure: None,
@@ -2854,6 +2946,7 @@ mod final_survivor_tests {
                 |_| {
                     let (verdict, reach) = results.next().expect("one initial observation and one timeout confirmation");
                     Observation {
+                        functions: None,
                         verdict,
                         reach,
                         failure: None,
@@ -2884,6 +2977,7 @@ mod final_survivor_tests {
             |attempt| {
                 calls.push(attempt.active);
                 Observation {
+                    functions: None,
                     verdict: if attempt.active.is_some() {
                         Verdict::TestEnumerationFailed("original enumeration error".into())
                     } else {
@@ -3058,7 +3152,7 @@ mod final_survivor_tests {
         progress.heard("test alpha ... FAILED");
         progress.heard("test beta ... FAILED");
         if environment_error {
-            progress.heard(core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).unwrap());
+            progress.heard(core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap());
         }
         Arc::new(Mutex::new(progress))
     }
@@ -3189,7 +3283,7 @@ mod final_survivor_tests {
                 let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(code))), (false, false));
                 supervision.usage.peak = Some(19);
                 if startup_failure {
-                    supervision.output.borrow_mut().as_mut().unwrap().text = gamma_rt::ENVIRONMENT_ERROR_MARKER.to_vec();
+                    supervision.output.borrow_mut().as_mut().unwrap().text = gamma_runtime::ENVIRONMENT_ERROR_MARKER.to_vec();
                 }
                 let (verdict, usage, evidence) = supervise(
                     &mut supervision,
@@ -3741,7 +3835,7 @@ mod final_survivor_tests {
 
     #[test]
     fn environment_markers_wake_the_drain_once_even_when_repeated_on_a_diagnostic_stream() {
-        let marker = core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).unwrap();
+        let marker = core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap();
         for authoritative in [false, true] {
             for text in [format!("{marker}\n"), format!("{marker}\n{marker}\n")] {
                 let progress = Mutex::new(Progress::new(Watch::Libtest));
@@ -3889,15 +3983,15 @@ mod final_survivor_tests {
             request: MemoryRequest::default(),
             only: Only::All,
         };
-        let first = ReachCapture::new(&work, attempt).expect("an active mutant run needs its own capture");
+        let first = ReachCapture::new(&work, attempt, false).expect("an active mutant run needs its own capture");
         fs::write(&first.path, 37_u32.to_le_bytes()).unwrap();
-        let second = ReachCapture::new(&work, attempt).expect("a second in-flight run needs an independent capture");
+        let second = ReachCapture::new(&work, attempt, false).expect("a second in-flight run needs an independent capture");
         assert_ne!(first.path, second.path);
         assert_eq!(fs::read(&first.path).unwrap(), 37_u32.to_le_bytes());
-        fs::write(&second.path, gamma_rt::SEAL.to_le_bytes()).unwrap();
+        fs::write(&second.path, gamma_runtime::SEAL.to_le_bytes()).unwrap();
         assert_eq!(first.finish(), ReachObservation::Reached);
         assert_eq!(second.finish(), ReachObservation::NotReached);
-        assert!(ReachCapture::new(&work, Attempt { active: None, ..attempt }).is_none());
+        assert!(ReachCapture::new(&work, Attempt { active: None, ..attempt }, false).is_none());
     }
 
     #[test]
@@ -4009,13 +4103,13 @@ mod final_survivor_tests {
         let directory = tempfile::tempdir_in(".").unwrap();
         let root = Utf8Path::from_path(directory.path()).unwrap();
         for (index, records, fragment, expected) in [
-            (0, vec![7, gamma_rt::SEAL], false, ReachObservation::Reached),
-            (1, vec![8, gamma_rt::SEAL], false, ReachObservation::NotReached),
+            (0, vec![7, gamma_runtime::SEAL], false, ReachObservation::Reached),
+            (1, vec![8, gamma_runtime::SEAL], false, ReachObservation::NotReached),
             (2, vec![8], false, ReachObservation::Unknown),
-            (3, vec![gamma_rt::SEAL, gamma_rt::SEAL], false, ReachObservation::Unknown),
-            (4, vec![gamma_rt::SEAL, 8], false, ReachObservation::Unknown),
-            (5, vec![gamma_rt::OVERFLOW], false, ReachObservation::Unknown),
-            (6, vec![gamma_rt::SEAL], true, ReachObservation::Unknown),
+            (3, vec![gamma_runtime::SEAL, gamma_runtime::SEAL], false, ReachObservation::Unknown),
+            (4, vec![gamma_runtime::SEAL, 8], false, ReachObservation::Unknown),
+            (5, vec![gamma_runtime::OVERFLOW], false, ReachObservation::Unknown),
+            (6, vec![gamma_runtime::SEAL], true, ReachObservation::Unknown),
         ] {
             let path = root.join(format!("capture-{index}"));
             let mut bytes = records.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
@@ -4250,17 +4344,20 @@ mod tests {
     #[test]
     fn recovered_reach_records_stop_at_the_first_invalid_seal_and_never_reseal_overflow() {
         for (records, expected) in [
-            (vec![gamma_rt::SEAL], ReachObservation::NotReached),
-            (vec![9, gamma_rt::SEAL], ReachObservation::Reached),
-            (vec![gamma_rt::SEAL, gamma_rt::OVERFLOW], ReachObservation::Unknown),
-            (vec![gamma_rt::SEAL, gamma_rt::SEAL, gamma_rt::SEAL], ReachObservation::Unknown),
-            (vec![gamma_rt::SEAL, 3, gamma_rt::SEAL], ReachObservation::Unknown),
-            (vec![gamma_rt::SEAL, 3, 9], ReachObservation::Unknown),
+            (vec![gamma_runtime::SEAL], ReachObservation::NotReached),
+            (vec![9, gamma_runtime::SEAL], ReachObservation::Reached),
+            (vec![gamma_runtime::SEAL, gamma_runtime::OVERFLOW], ReachObservation::Unknown),
+            (
+                vec![gamma_runtime::SEAL, gamma_runtime::SEAL, gamma_runtime::SEAL],
+                ReachObservation::Unknown,
+            ),
+            (vec![gamma_runtime::SEAL, 3, gamma_runtime::SEAL], ReachObservation::Unknown),
+            (vec![gamma_runtime::SEAL, 3, 9], ReachObservation::Unknown),
         ] {
             let bytes = records.iter().flat_map(|record| record.to_le_bytes()).collect::<Vec<_>>();
             assert_eq!(reach_from_records(&bytes, 9), expected, "{records:?}");
         }
-        let mut partial = gamma_rt::SEAL.to_le_bytes().to_vec();
+        let mut partial = gamma_runtime::SEAL.to_le_bytes().to_vec();
         partial.push(1);
         assert_eq!(reach_from_records(&partial, 9), ReachObservation::Unknown);
     }
@@ -4300,7 +4397,7 @@ mod tests {
         progress
             .lock()
             .expect("the progress lock is not poisoned")
-            .heard(core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
+            .heard(core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
 
         assert!(matches!(environment_verdict(&progress), Some(Verdict::Unmetered(reason)) if reason.contains("startup")));
     }
@@ -4317,9 +4414,12 @@ mod tests {
     #[test]
     fn positive_reach_survives_an_incomplete_observation_but_negative_reach_does_not() {
         assert_eq!(reach_fixture(&[7], 7), ReachObservation::Reached);
-        assert_eq!(reach_fixture(&[gamma_rt::SEAL], 7), ReachObservation::NotReached);
+        assert_eq!(reach_fixture(&[gamma_runtime::SEAL], 7), ReachObservation::NotReached);
         assert_eq!(reach_fixture(&[], 7), ReachObservation::Unknown);
-        assert_eq!(reach_fixture(&[gamma_rt::OVERFLOW, gamma_rt::SEAL], 7), ReachObservation::Unknown);
+        assert_eq!(
+            reach_fixture(&[gamma_runtime::OVERFLOW, gamma_runtime::SEAL], 7),
+            ReachObservation::Unknown
+        );
     }
 
     #[test]
@@ -4354,7 +4454,7 @@ mod tests {
 
     #[test]
     fn an_ordinary_mutant_run_harvests_reach_without_an_extra_launch() {
-        let directive = format!("write-le:{}|7|{}", gamma_rt::REACH_VAR, gamma_rt::SEAL);
+        let directive = format!("write-le:{}|7|{}", gamma_runtime::REACH_VAR, gamma_runtime::SEAL);
         let (_directory, work) = crate::testing::helper_workspace("reach-observation", &[&directive]);
         let binary = crate::testing::helper();
 
@@ -4375,11 +4475,33 @@ mod tests {
     }
 
     #[test]
+    fn baseline_observation_harvests_function_coverage_without_an_active_mutant() {
+        let directive = format!(
+            "write-le:{}|{}|3|9|{}",
+            gamma_runtime::REACH_VAR,
+            gamma_runtime::FUNCTIONS,
+            gamma_runtime::SEAL
+        );
+        let (_directory, work) = crate::testing::helper_workspace("baseline-functions", &[&directive]);
+        let binary = crate::testing::helper();
+        let observed = observe_baseline(&work, &binary, plain_attempt());
+        assert_eq!(observed.verdict, Verdict::Passed);
+        assert_eq!(observed.functions, Some(crate::HashSet::from_iter([3, 9])));
+        assert_eq!(observed.reach, ReachObservation::Unknown);
+        let ordinary = observe(&work, &binary, plain_attempt());
+        assert_eq!(ordinary.verdict, Verdict::Passed);
+        assert_eq!(ordinary.functions, None);
+    }
+
+    #[test]
     fn malformed_reach_streams_are_never_negative_evidence() {
-        assert_eq!(reach_fixture(&[gamma_rt::SEAL, gamma_rt::SEAL], 7), ReachObservation::Unknown);
-        assert_eq!(reach_fixture(&[gamma_rt::SEAL, 9], 7), ReachObservation::Unknown);
-        assert_eq!(reach_fixture(&[9, gamma_rt::SEAL], 7), ReachObservation::NotReached);
-        assert_eq!(reach_fixture(&[9, gamma_rt::OVERFLOW], 7), ReachObservation::Unknown);
+        assert_eq!(
+            reach_fixture(&[gamma_runtime::SEAL, gamma_runtime::SEAL], 7),
+            ReachObservation::Unknown
+        );
+        assert_eq!(reach_fixture(&[gamma_runtime::SEAL, 9], 7), ReachObservation::Unknown);
+        assert_eq!(reach_fixture(&[9, gamma_runtime::SEAL], 7), ReachObservation::NotReached);
+        assert_eq!(reach_fixture(&[9, gamma_runtime::OVERFLOW], 7), ReachObservation::Unknown);
     }
 
     #[test]
@@ -4478,7 +4600,7 @@ mod tests {
         assert_eq!(set[INSTA_FORCE_PASS_VAR], "0");
         assert_eq!(
             environment["removed"],
-            serde_json::json!([gamma_rt::ACTIVE_VAR, gamma_rt::REACH_VAR, "NEXTEST", "NEXTEST_*"])
+            serde_json::json!([gamma_runtime::ACTIVE_VAR, gamma_runtime::REACH_VAR, "NEXTEST", "NEXTEST_*"])
         );
         assert_eq!(environment["valuesOmitted"], serde_json::json!([STACK_VAR]));
 
@@ -4511,8 +4633,8 @@ mod tests {
         assert_eq!(env[INSTA_UPDATE_VAR].as_deref(), Some("no"));
         assert_eq!(env[INSTA_FORCE_PASS_VAR].as_deref(), Some("0"));
         assert_eq!(env[TEST_THREADS_VAR].as_deref(), Some("3"));
-        assert_eq!(env[gamma_rt::ACTIVE_VAR].as_deref(), Some("11"));
-        assert_eq!(env[gamma_rt::REACH_VAR].as_deref(), Some("reach.bin"));
+        assert_eq!(env[gamma_runtime::ACTIVE_VAR].as_deref(), Some("11"));
+        assert_eq!(env[gamma_runtime::REACH_VAR].as_deref(), Some("reach.bin"));
         assert_eq!(env["CARGO_MANIFEST_DIR"].as_deref(), Some("manifest"));
     }
 
@@ -4655,7 +4777,7 @@ mod tests {
     fn output_discarded_past_the_cap_marks_the_stream_incomplete() {
         let mut output = vec![b'x'; OUTPUT_CAP];
         output.extend_from_slice(b"\ntest meaningful::killer ... FAILED\n");
-        output.extend_from_slice(gamma_rt::ENVIRONMENT_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::ENVIRONMENT_ERROR_MARKER);
         let progress = Mutex::new(Progress::new(Watch::Libtest));
         let pulse = Pulse::default();
 
@@ -4713,7 +4835,7 @@ mod tests {
 
     #[test]
     fn startup_markers_split_across_overlong_fragments_remain_diagnostic_evidence() {
-        for marker in [gamma_rt::ENVIRONMENT_ERROR_MARKER, gamma_rt::PRE_INSTALL_ERROR_MARKER] {
+        for marker in [gamma_runtime::ENVIRONMENT_ERROR_MARKER, gamma_runtime::PRE_INSTALL_ERROR_MARKER] {
             let pipe = io::repeat(b'x')
                 .take((OUTPUT_CAP + 1 - marker.len() / 2) as u64)
                 .chain(io::Cursor::new(marker))
@@ -6495,7 +6617,7 @@ mod tests {
     #[test]
     fn an_environment_acquisition_failure_never_convicts_a_mutant() {
         let mut output = b"test module::case ... FAILED\n".to_vec();
-        output.extend_from_slice(gamma_rt::ENVIRONMENT_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::ENVIRONMENT_ERROR_MARKER);
 
         for under_nextest in [false, true] {
             let (verdict, _usage) = settle(
@@ -6518,7 +6640,7 @@ mod tests {
     #[test]
     fn a_guard_before_runtime_installation_never_convicts_a_mutant() {
         let mut output = b"test module::case ... FAILED\n".to_vec();
-        output.extend_from_slice(gamma_rt::PRE_INSTALL_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::PRE_INSTALL_ERROR_MARKER);
 
         for under_nextest in [false, true] {
             let (verdict, _usage) = settle(
@@ -6552,11 +6674,11 @@ mod tests {
         assert!(matches!(unfinished_nextest_failure(true, &progress), Some(Verdict::Unmetered(_))));
 
         let mut output = b"        FAIL [   0.024s] (1/1) nxspike tests::case\n".to_vec();
-        output.extend_from_slice(gamma_rt::ENVIRONMENT_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::ENVIRONMENT_ERROR_MARKER);
         progress
             .lock()
             .expect("the progress lock is not poisoned")
-            .heard(core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
+            .heard(core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
 
         assert!(environment_failure(&progress));
 

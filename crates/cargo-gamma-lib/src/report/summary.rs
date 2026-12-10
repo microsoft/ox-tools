@@ -329,15 +329,6 @@ pub fn session_notes<H: Host>(host: &mut H, session: &Session, styler: Styler) -
         )?;
     }
 
-    if session.filtered > 0 {
-        writeln!(
-            stream,
-            "{} {} not consulted, so a survivor here may be one they would have caught",
-            styler.note("Oracle"),
-            quantity(session.filtered, "test target")
-        )?;
-    }
-
     Ok(())
 }
 
@@ -411,19 +402,19 @@ mod tests {
     }
 
     #[test]
-    fn survivor_session_notes_keep_the_zero_one_many_filtered_target_boundary_and_color() {
+    fn filtered_targets_do_not_change_session_notes_or_color() {
         for widened in [false, true] {
+            let mut expected = Sink::default();
+            session_notes(&mut expected, &session(widened), Styler::new(true)).expect("notes render");
             for filtered in [0, 1, 3] {
                 let mut session = session(widened);
                 session.filtered = filtered;
                 let mut host = Sink::default();
                 session_notes(&mut host, &session, Styler::new(true)).expect("notes render");
-                assert_eq!(host.err().contains("Oracle"), filtered > 0);
+                assert!(!host.err().contains("Oracle"));
                 assert_eq!(host.err().contains("Scope"), widened);
-                if filtered > 0 {
-                    assert!(host.err().contains(&format!("{} not consulted", quantity(filtered, "test target"))));
-                }
-                assert_eq!(host.err().contains("\u{1b}["), widened || filtered > 0);
+                assert_eq!(host.err(), expected.err());
+                assert_eq!(host.err().contains("\u{1b}["), widened);
             }
         }
     }
@@ -623,6 +614,8 @@ mod tests {
 
     fn session(widened: bool) -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             ordering: OrderingHints::default(),
             census: Vec::new(),
             baseline: Duration::from_secs(1),
@@ -643,22 +636,6 @@ mod tests {
             widened,
             phases: Phases::default(),
         }
-    }
-
-    /// A narrowed oracle changes what a survivor means, so it cannot be left to the reader to guess.
-    #[test]
-    fn an_oracle_that_lost_test_targets_says_how_many() {
-        let mut host = Sink::default();
-        let narrowed = Session {
-            filtered: 3,
-            ..session(false)
-        };
-
-        session_notes(&mut host, &narrowed, Styler::new(false)).expect("notes");
-
-        let printed = String::from_utf8(host.err).expect("utf-8");
-
-        assert!(printed.contains("3 test targets not consulted"), "{printed}");
     }
 
     #[test]
@@ -1277,37 +1254,5 @@ mod tests {
     #[test]
     fn a_closed_diagnostic_stream_fails_the_session_notes() {
         fails_at_every_line(1, |host| session_notes(host, &session(true), Styler::new(false)));
-    }
-
-    /// `session_notes` writes separate lines for each exceptional session condition
-    /// to say about, and every one of those writes ends in the same `?`. A pipe can close between
-    /// any two lines just as easily as before the first, so a suite that only ever closed it at
-    /// the very start would leave two more `?` operators that had never been shown to propagate
-    /// rather than silently swallow a write failure partway through the notes.
-    #[test]
-    fn a_pipe_that_closes_partway_through_fails_whichever_note_was_writing() {
-        let session = Session {
-            ordering: OrderingHints::default(),
-            census: Vec::new(),
-            baseline: Duration::from_secs(1),
-            baseline_wall: Duration::from_secs(1),
-            tests: None,
-            quiet: Duration::ZERO,
-            stall: None,
-            build: Duration::from_secs(3),
-            metered: false,
-            unbounded: Some("no cgroup delegation".to_owned()),
-            withdrawn: 0,
-            rounds: 1,
-            rounds_taken: Vec::new(),
-            binaries: Vec::new(),
-            peak: None,
-            scratch: Utf8PathBuf::new(),
-            filtered: 2,
-            widened: true,
-            phases: Phases::default(),
-        };
-
-        fails_at_every_line(2, |host| session_notes(host, &session, Styler::new(false)));
     }
 }
