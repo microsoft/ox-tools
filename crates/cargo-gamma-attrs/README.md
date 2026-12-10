@@ -342,14 +342,14 @@ any particular line.
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-gamma-attrs">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQblLYnJB56AyEbfbb2_t-JneYbibCopPaBtqQbUZoWvxNlBMRhZIGDcWNhcmdvLWdhbW1hLWF0dHJzZTAuOS4wcWNhcmdvX2dhbW1hX2F0dHJz
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQblLYnJB56AyEbfbb2_t-JneYbibCopPaBtqQbUZoWvxNlBMRhZIGDcWNhcmdvLWdhbW1hLWF0dHJzZTAuOS4xcWNhcmdvX2dhbW1hX2F0dHJz
  [__link0]: https://crates.io/crates/cargo-gamma
- [__link1]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.skip.html
- [__link2]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.test_timeout_multiplier.html
- [__link3]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.resource.html
- [__link4]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.resource.html
- [__link5]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.skip.html
- [__link6]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.expect_survived.html
- [__link7]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.expect_killed.html
- [__link8]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.value.html
- [__link9]: https://docs.rs/cargo-gamma-attrs/0.9.0/cargo_gamma_attrs/attr.value.html
+ [__link1]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.skip.html
+ [__link2]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.test_timeout_multiplier.html
+ [__link3]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.resource.html
+ [__link4]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.resource.html
+ [__link5]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.skip.html
+ [__link6]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.expect_survived.html
+ [__link7]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.expect_killed.html
+ [__link8]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.value.html
+ [__link9]: https://docs.rs/cargo-gamma-attrs/0.9.1/cargo_gamma_attrs/attr.value.html

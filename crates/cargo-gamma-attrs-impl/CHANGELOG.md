@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-10
+
+- ✔️ Tasks
+
+  - cargo-gamma: release v0.9.1 and backfill changelogs
+  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
+
 ## [0.9.0] - 2026-12-04
 
 - 🐛 Bug Fixes
