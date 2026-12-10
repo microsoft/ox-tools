@@ -2387,6 +2387,9 @@ pub(super) struct Sweep {
     /// Minimum timeout floor applied to test budgets.
     pub(super) timeout_floor: Duration,
 
+    /// Whether a confirmed stall or timeout ends this mutant's remaining selections.
+    pub(super) settle_on_timeout: bool,
+
     /// How long a test binary may go without saying anything before it is treated as stuck.
     pub(super) stall: Stall,
 
@@ -3342,6 +3345,7 @@ mod tests {
                 for meter in [false, true] {
                     let policy = Sweep {
                         timeout_floor: Duration::from_secs(2),
+                        settle_on_timeout: false,
                         stall,
                         jobs: 1,
                         meter,
@@ -4011,6 +4015,7 @@ mod tests {
         binary.memory = Some(4096);
         let sweep = Sweep {
             timeout_floor: Duration::from_millis(3),
+            settle_on_timeout: false,
             stall: Stall {
                 budget: Some(Duration::from_millis(11)),
             },
@@ -5679,6 +5684,7 @@ mod tests {
     pub(super) fn ranked_sweep() -> Sweep {
         Sweep {
             timeout_floor: Duration::from_millis(17),
+            settle_on_timeout: false,
             stall: Stall {
                 budget: Some(Duration::from_millis(23)),
             },
@@ -6657,6 +6663,7 @@ mod tests {
     fn sweep(stall: Stall) -> Sweep {
         Sweep {
             timeout_floor: Duration::ZERO,
+            settle_on_timeout: false,
             stall,
             jobs: 1,
             meter: false,
@@ -6865,6 +6872,7 @@ mod tests {
             &reach,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -6921,6 +6929,7 @@ mod tests {
             &reach,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -6971,6 +6980,7 @@ mod tests {
             &reach,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 2,
                 meter: false,
@@ -7337,6 +7347,7 @@ mod tests {
 
         let sweep = Sweep {
             timeout_floor: Duration::ZERO,
+            settle_on_timeout: false,
             stall: Stall::NONE,
             jobs: 1,
             meter: false,
@@ -7640,6 +7651,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -7687,6 +7699,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: true,
@@ -7725,6 +7738,7 @@ mod tests {
         let reach = Reachability::build(&plan, &binaries, &scope);
         let sweep = Sweep {
             timeout_floor: Duration::ZERO,
+            settle_on_timeout: false,
             stall: Stall::NONE,
             jobs: 4,
             meter: true,
@@ -7788,6 +7802,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: true,
@@ -7859,6 +7874,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -7913,6 +7929,7 @@ mod tests {
                     None,
                     Sweep {
                         timeout_floor: Duration::ZERO,
+                        settle_on_timeout: false,
                         stall: Stall::NONE,
                         jobs: 1,
                         meter: false,
@@ -7962,6 +7979,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall {
                     budget: Some(Duration::from_secs(10)),
                 },
@@ -7983,6 +8001,7 @@ mod tests {
         binary.budget = None;
         let base = Sweep {
             timeout_floor: Duration::ZERO,
+            settle_on_timeout: false,
             stall: Stall::NONE,
             jobs: 1,
             meter: false,
@@ -8053,6 +8072,7 @@ mod tests {
                     None,
                     Sweep {
                         timeout_floor: Duration::ZERO,
+                        settle_on_timeout: false,
                         stall: Stall::NONE,
                         jobs: 1,
                         meter: false,
@@ -8094,6 +8114,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8137,6 +8158,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8166,6 +8188,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8204,6 +8227,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8257,6 +8281,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8271,6 +8296,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8315,6 +8341,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8329,6 +8356,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -8356,6 +8384,7 @@ mod tests {
         let reach = Reachability::build(&plan, &binaries, &scope);
         let sweep = Sweep {
             timeout_floor: Duration::ZERO,
+            settle_on_timeout: false,
             stall: Stall::NONE,
             jobs: 1,
             meter: false,
@@ -8417,6 +8446,7 @@ mod tests {
 
         let sweep = Sweep {
             timeout_floor: Duration::ZERO,
+            settle_on_timeout: false,
             stall: Stall::NONE,
             jobs: 1,
             meter: false,
@@ -9386,6 +9416,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall {
                     budget: Some(Duration::from_secs(1)),
                 },
@@ -9662,6 +9693,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -9843,6 +9875,7 @@ mod tests {
                 None,
                 Sweep {
                     timeout_floor: Duration::ZERO,
+                    settle_on_timeout: false,
                     stall,
                     jobs: 1,
                     meter,
@@ -9882,6 +9915,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -9924,6 +9958,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -9966,6 +10001,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,
@@ -9998,6 +10034,7 @@ mod tests {
             None,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                settle_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,

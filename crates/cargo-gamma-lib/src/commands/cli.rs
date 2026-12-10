@@ -773,6 +773,12 @@ pub struct RunArgs {
     /// test legitimately goes silent for much longer under mutation than it ever does healthy.
     #[arg(long, help_heading = "Run control")]
     pub no_stall_detection: bool,
+
+    /// Settle each mutant at its first confirmed stall or timeout instead of seeking a later test failure.
+    ///
+    /// Resource confirmation still runs. The outcome remains a timeout, not a killed mutant.
+    #[arg(long, help_heading = "Run control")]
+    pub settle_on_timeout: bool,
 }
 
 /// Arguments for `completions`.
