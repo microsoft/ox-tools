@@ -13,7 +13,7 @@ use std::{fs, io};
 
 use camino::Utf8Path;
 
-use crate::persist::{DestinationLock, Persistence};
+use crate::persist::{Commit, DestinationLock, Persistence};
 
 /// Adds a word to a word list, keeping it sorted and free of duplicates.
 ///
@@ -25,7 +25,7 @@ use crate::persist::{DestinationLock, Persistence};
 /// target, so a process that dies partway through leaves the old list intact. This is written on a
 /// quick-fix keystroke, which is exactly when nobody is watching.
 pub(crate) fn append(persistence: &Persistence, path: &Utf8Path, word: &str) -> Result<(), io::Error> {
-    append_after_lock(|| persistence.lock(path), path, word, || {})
+    append_after_lock(|| persistence.lock(path), word, || {})
 }
 
 /// [`append`], taking the destination lock with `lock` and running `after_lock` once it is held,
@@ -33,24 +33,70 @@ pub(crate) fn append(persistence: &Persistence, path: &Utf8Path, word: &str) -> 
 /// replacing it.
 pub(crate) fn append_after_lock(
     lock: impl FnOnce() -> io::Result<DestinationLock>,
-    path: &Utf8Path,
     word: &str,
     after_lock: impl FnOnce(),
 ) -> Result<(), io::Error> {
     let lock = lock()?;
     after_lock();
+    append_with_policy(&lock, word, std::thread::sleep, DestinationLock::replace_matching)
+}
 
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
+/// Applies the platform's production retry policy to an insertion under the held lock.
+pub(crate) fn append_with_policy(
+    lock: &DestinationLock,
+    word: &str,
+    wait: impl FnMut(std::time::Duration),
+    commit: impl FnMut(&DestinationLock, &[u8], &[u8]) -> io::Result<Commit>,
+) -> io::Result<()> {
+    // Cover short-lived Windows readers without indefinitely delaying an interactive update.
+    #[cfg(windows)]
+    let retries = 10;
+    #[cfg(not(windows))]
+    let retries = 0;
+    append_locked(lock, word, retries, wait, commit)
+}
+
+/// Replays the insertion under the same lock, rebuilding staged bytes after a failed rename.
+pub(crate) fn append_locked(
+    lock: &DestinationLock,
+    word: &str,
+    retries: u8,
+    mut wait: impl FnMut(std::time::Duration),
+    mut commit: impl FnMut(&DestinationLock, &[u8], &[u8]) -> io::Result<Commit>,
+) -> io::Result<()> {
+    let mut previously_present = false;
+    let mut update = || {
+        let current = match fs::read_to_string(lock.path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !previously_present => {
+                lock.create(insert("", word).as_bytes())?;
+                return Ok(Commit::Written);
+            }
+            Err(error) => return Err(error),
+        };
+        previously_present = true;
+        if current.lines().any(|line| line.trim() == word) {
+            return Ok(Commit::Written);
+        }
+        commit(lock, current.as_bytes(), insert(&current, word).as_bytes())
     };
-
-    if existing.lines().any(|line| line.trim() == word) {
-        return Ok(());
+    let finish = |result| match result {
+        Commit::Written => Ok(()),
+        Commit::Changed => Err(io::Error::other("word list changed while adding a word")),
+        Commit::RenameFailed(error) => Err(error),
+    };
+    let mut result = update()?;
+    for _ in 0..retries {
+        match result {
+            // Only native ERROR_ACCESS_DENIED/ERROR_SHARING_VIOLATION may replay, not staging errors.
+            Commit::RenameFailed(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+                wait(std::time::Duration::from_millis(10));
+            }
+            other => return finish(other),
+        }
+        result = update()?;
     }
-
-    lock.replace(insert(&existing, word).as_bytes())
+    finish(result)
 }
 
 /// The contents of a word list with `word` inserted into its final word group.

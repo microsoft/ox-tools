@@ -29,7 +29,22 @@ Repository-controlled auxiliary paths are confined to the project. Edits validat
 spans and use staged replacement with destination locks; no failed write should leave a
 partial replacement. The `Host` names the directory those locks are kept under: the terminal
 uses the user cache directory, and `BufferHost` a directory of its own unless a test supplies
-one, so tests never contend with the user's runs. Dictionary and vocabulary installs publish
+one, so tests never contend with the user's runs. On Windows, word-list additions retry
+their insertion intent after native rename errors 5 or 32, keeping one destination lock.
+Each attempt re-reads the list and stages a fresh insertion, retaining editor additions
+saved during a retry wait rather than republishing stale bytes. Up to ten 10 ms waits
+bound requested delay to 100 ms, not native I/O or scheduling time. Exhaustion returns the
+final native error; staging, read and sync errors return immediately. Every failed stage
+is removed before waiting.
+
+Existing-list publication compares expected bytes immediately before the atomic commit.
+A detected conflict or deletion returns an error without overwriting or recreating the
+list; initial absence uses exclusive creation, refusing a competing creator. An editor
+that already added the word needs no rewrite. The final comparison is not filesystem
+compare-and-swap: an editor ignoring the advisory lock can still change the path between
+comparison and rename. Generic replacements, streaming writes, and conditional CSV/config
+correction saves and rollback remain one-shot and can still fail under reader contention.
+Dictionary and vocabulary installs publish
 each version into a fresh generation directory and switch to it under a manifest lock that
 readers share; the generation an install replaces is kept until the next install, so a reader
 that resolved it just before the switch can still read it. Cache entries are replaced by
