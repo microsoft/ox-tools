@@ -140,6 +140,7 @@ pub(crate) fn run_with_locks(
                 jobs: config.jobs,
                 mutators: Some(selection.sorted().join(",")),
                 timeout_floor: config.timeout_floor,
+                settle_on_timeout: config.settle_on_timeout,
                 narrowed,
                 incremental,
             },
@@ -155,6 +156,7 @@ pub(crate) fn run_with_locks(
 
     let sweep = Sweep {
         timeout_floor: config.timeout_floor,
+        settle_on_timeout: config.settle_on_timeout,
         stall,
         jobs: config.jobs,
         meter: built.session.metered,
@@ -206,6 +208,7 @@ pub(crate) fn resume_testing(
     let started = Instant::now();
     let sweep = Sweep {
         timeout_floor: state.settings.timeout_floor,
+        settle_on_timeout: state.settings.settle_on_timeout,
         stall: Stall {
             budget: state.session.stall,
         },
@@ -1680,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn recovered_native_run_passes_sorted_mutator_settings_and_propagates_checkpoint_start_failure() {
+    fn recovered_native_run_passes_sorted_mutator_settings_and_settle_on_timeout_before_checkpoint_failure() {
         let (state, survey, selection) = recovered_measured_plan();
         let record = state.record.clone();
         let work = Workspace::adopt("invalid\0measurement".into(), "invalid\0measurement/target".into());
@@ -1697,11 +1700,14 @@ mod tests {
         };
         let config = Config {
             incremental: super::super::incremental_mode::IncrementalMode::No,
+            settle_on_timeout: true,
             ..Config::default()
         };
         let result = super::super::testing_state::with_start_observer(
             |settings| {
                 assert_eq!(settings.mutators.as_deref(), Some("arith.add_to_sub,literal.bool_flip"));
+                let saved: super::super::testing_state::TestingSettings = from_slice(&to_vec(settings).unwrap()).unwrap();
+                assert!(saved.settle_on_timeout);
                 Err(error!("the in-memory testing-state start is deliberately refused"))
             },
             || {
@@ -1722,6 +1728,102 @@ mod tests {
             panic!("the testing-state observer returned a named error");
         };
         assert_eq!(failure.message(), "the in-memory testing-state start is deliberately refused");
+    }
+
+    #[test]
+    fn settle_on_timeout_reaches_fresh_sweeps_and_resumes_from_saved_or_legacy_settings() {
+        use std::sync::Mutex;
+
+        use super::super::verdict::{BinaryRun, ReachObservation, Verdict, with_shared_runner};
+
+        for (resume, saved_choice) in [
+            (false, Some(false)),
+            (false, Some(true)),
+            (true, Some(false)),
+            (true, Some(true)),
+            (true, None),
+        ] {
+            let (mut state, survey, selection) = recovered_measured_plan();
+            state.oracle.whole_workspace = true;
+            state.session.binaries = ["first", "later"]
+                .map(|target| TestBinary {
+                    package: "subject".into(),
+                    target: target.into(),
+                    ..crate::testing::test_binary(target)
+                })
+                .into();
+            state.settings.narrowed = false;
+            state.settings.settle_on_timeout = saved_choice.unwrap_or(false);
+            let mut encoded = to_value(state).unwrap();
+            if saved_choice.is_none() {
+                encoded["settings"].as_object_mut().unwrap().remove("settle_on_timeout");
+            }
+            let state: super::super::testing_state::TestingState = from_value(encoded).unwrap();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let work = Workspace::adopt("invalid\0measurement".into(), "invalid\0measurement/target".into());
+            let measured = with_shared_runner(
+                Arc::new({
+                    let calls = Arc::clone(&calls);
+                    move |binary, attempt| {
+                        assert_eq!(attempt.only, Only::All);
+                        calls.lock().unwrap().push(binary.target.clone());
+                        BinaryRun {
+                            verdict: if binary.target == "first" {
+                                Verdict::TimedOut
+                            } else {
+                                Verdict::Failed(Some("live_killer".into()))
+                            },
+                            reach: ReachObservation::Reached,
+                        }
+                    }
+                }),
+                || {
+                    if resume {
+                        resume_testing(state, work, &mut Recorder::default())
+                    } else {
+                        let config = Config {
+                            jobs: 1,
+                            settle_on_timeout: saved_choice.unwrap(),
+                            whole_test_binaries: true,
+                            incremental: super::super::incremental_mode::IncrementalMode::No,
+                            ..Config::default()
+                        };
+                        let measured = Measured {
+                            plan: state.plan,
+                            built: Some(Built {
+                                work,
+                                session: state.session,
+                                oracle: state.oracle,
+                            }),
+                            stuck: Vec::new(),
+                            dropped: Vec::new(),
+                            learning: None,
+                        };
+                        with_prepared_measurement(measured, || {
+                            run_with_locks(
+                                &survey,
+                                &selection,
+                                &config,
+                                &mut Recorder::default(),
+                                None,
+                                &mut FailedMeasurement::default(),
+                                None,
+                            )
+                        })
+                    }
+                },
+            )
+            .unwrap();
+            if saved_choice == Some(true) {
+                assert_eq!(*calls.lock().unwrap(), ["first"]);
+                assert_eq!(measured.plan.mutants[0].outcome, Outcome::Timeout);
+                assert!(measured.plan.mutants[0].killer.is_none());
+            } else {
+                assert_eq!(*calls.lock().unwrap(), ["first", "later"]);
+                assert_eq!(measured.plan.mutants[0].outcome, Outcome::Killed);
+                assert_eq!(measured.plan.mutants[0].killer.as_ref().unwrap().test, "live_killer");
+            }
+        }
     }
 
     #[test]
@@ -2385,6 +2487,7 @@ mod tests {
                 jobs: config.jobs,
                 mutators: Some(selection.sorted().join(",")),
                 timeout_floor: config.timeout_floor,
+                settle_on_timeout: config.settle_on_timeout,
                 narrowed: true,
                 incremental: config.incremental.is_enabled(),
             },

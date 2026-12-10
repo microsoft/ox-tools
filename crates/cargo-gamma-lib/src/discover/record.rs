@@ -2363,6 +2363,9 @@ pub struct Context<'a> {
     /// Whether silence can produce a stall verdict.
     pub stall: bool,
 
+    /// Whether a confirmed stall or timeout settles a mutant before later test selections.
+    pub settle_on_timeout: bool,
+
     /// The multiplier for baseline-derived test timeouts.
     pub test_timeout_multiplier: Option<f64>,
 
@@ -2489,12 +2492,13 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         .collect();
     resource_concurrency.sort_unstable();
     let policy = format!(
-        "baseline={};kill_confirmation=false;stall={};timeout_multiplier={:?};timeout_floor={:?};memory={:?};\
+        "baseline={};kill_confirmation=false;stall={};settle_on_timeout={};timeout_multiplier={:?};timeout_floor={:?};memory={:?};\
          memory_multiplier={:?};memory_headroom={:?};memory_limit={:?};baseline_memory_limit={:?};\
          no_relaunch={};copy_ignored={};jobs={:?};build_timeout={:?};build_timeout_multiplier={:?};\
          rollback_rounds={};resource_concurrency={:?}",
         of.baseline,
         of.stall,
+        of.settle_on_timeout,
         of.test_timeout_multiplier,
         of.minimum_test_timeout,
         of.memory,
@@ -5071,6 +5075,7 @@ mod tests {
             test_args: _ta,
             baseline: _b,
             stall: _s,
+            settle_on_timeout: _sot,
             test_timeout_multiplier: _ttm,
             minimum_test_timeout: _mtt,
             memory: _m,
@@ -5194,6 +5199,13 @@ mod tests {
                 },
             ),
             ("stall detection", Context { stall: false, ..plain() }),
+            (
+                "timeout settlement",
+                Context {
+                    settle_on_timeout: true,
+                    ..plain()
+                },
+            ),
             (
                 "test timeout multiplier",
                 Context {
@@ -5413,6 +5425,23 @@ mod tests {
             "the probe was thrown away with the unviability"
         );
         assert_eq!(record.ordering(), vec!["abc"], "the demoted unviability was thrown away too");
+    }
+
+    #[test]
+    fn settle_on_timeout_changes_the_verdict_reuse_policy() {
+        for enabled in [false, true] {
+            let before = context(&Context {
+                settle_on_timeout: enabled,
+                ..plain()
+            })
+            .unwrap();
+            let after = context(&Context {
+                settle_on_timeout: !enabled,
+                ..plain()
+            })
+            .unwrap();
+            assert!(!Tier::Verdict.admits(&before, &after));
+        }
     }
 
     /// A compiler change can alter test behaviour, so it invalidates verdicts as well as builds.
