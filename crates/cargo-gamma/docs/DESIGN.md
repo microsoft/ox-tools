@@ -368,6 +368,13 @@ so those failures can count as kills. Nextest enumeration failures are different
 an unmutated control must establish attribution. A failed or inconclusive control
 produces `flaky`, not a kill.
 
+The CLI-only `--settle-on-timeout` option settles a mutant at its first
+confirmed stall or timeout, skipping its remaining named and whole-binary
+selections. Confirmation retries remain unchanged, and a recovered pass
+continues normally. Other mutants still run. The result remains `timeout`,
+without a killer; default runs still seek a later test failure. Memory
+outcomes and scoring do not change. Testing-only resume retains the saved choice.
+
 Libtest-shaped lines printed by child code cannot themselves establish a kill.
 Gamma waits for the harness's exit status; a passing harness remains a pass even
 when captured user output resembles a named-test failure.
