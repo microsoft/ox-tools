@@ -85,20 +85,27 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    /// Whether the *plain* library or binary unit of any code target loaded
-    /// `name`.
+    /// Whether any default-target code unit loaded `name`.
     ///
-    /// This must be read from a run that built default targets only, where each
-    /// code target has exactly one unit and a report can only have come from it.
-    /// Reading it from an `--all-targets` run would be guesswork: the plain and
-    /// `cfg(test)` units of a target produce indistinguishable diagnostics, and
-    /// `#[cfg(not(test))]` code means the `cfg(test)` unit is not a superset of
-    /// the plain one, so "exactly one report must be the plain unit's" does not
-    /// hold.
-    pub fn used_by_plain_unit(&self, manifest_path: &Path, name: &str) -> bool {
-        self.targets_of(manifest_path)
-            .filter(|target| target.is_code())
-            .any(|target| self.reports_for(target, name) == 0)
+    /// In the plain pass, Cargo can compile one target multiple times with
+    /// different features, for example for a workspace member and a build
+    /// dependency. If the extern was in scope for every unit, fewer reports
+    /// than artifacts means at least one unit loaded it. For optional or
+    /// target-specific dependencies, a silent unit may not have had the extern
+    /// at all, so keep requiring zero reports for the target.
+    ///
+    /// Do not use the `--all-targets` pass here: its diagnostics cannot separate
+    /// plain units from `cfg(test)` units, which may use different dependencies.
+    pub fn used_by_plain_unit(&self, manifest_path: &Path, name: &str, always_in_scope: bool) -> bool {
+        self.targets_of(manifest_path).filter(|target| target.is_code()).any(|target| {
+            let reports = self.reports_for(target, name);
+            if always_in_scope {
+                let units = self.units.get(target).copied().unwrap_or_default();
+                reports < units
+            } else {
+                reports == 0
+            }
+        })
     }
 
     /// Whether any unit that had `name` in scope loaded it.
@@ -830,7 +837,7 @@ mod tests {
             });
             let evidence = parse(&artifact.to_string()).expect("valid Cargo artifact JSON");
 
-            assert_eq!(evidence.used_by_plain_unit(manifest, "dep"), plain, "{kind}");
+            assert_eq!(evidence.used_by_plain_unit(manifest, "dep", true), plain, "{kind}");
             assert_eq!(
                 evidence.used_by_any_unit(manifest, "dep", Scope::DevelopmentOnly),
                 development,
@@ -1092,14 +1099,14 @@ mod tests {
             let all = parse(&[plain_lib, plain_bin, test_lib, test_bin].concat()).expect("valid all-target evidence");
 
             assert!(
-                plain.used_by_plain_unit(manifest, "bin_only"),
+                plain.used_by_plain_unit(manifest, "bin_only", true),
                 "the {lib_kind} library's warning must not hide binary use"
             );
             assert!(
-                plain.used_by_plain_unit(manifest, "lib_only"),
+                plain.used_by_plain_unit(manifest, "lib_only", true),
                 "the binary's warning must not hide use by the {lib_kind} library"
             );
-            assert!(!plain.used_by_plain_unit(manifest, "misplaced"));
+            assert!(!plain.used_by_plain_unit(manifest, "misplaced", true));
             assert!(all.used_by_any_unit(manifest, "misplaced", Scope::Always));
             assert!(!all.used_by_any_unit(manifest, "dead", Scope::Always));
             assert!(all.used_by_any_unit(manifest, "test_dep", Scope::DevelopmentOnly));
@@ -1154,7 +1161,7 @@ mod tests {
     fn missing_evidence_never_claims_use() {
         let evidence = Evidence::default();
 
-        assert!(!evidence.used_by_plain_unit(Path::new("Cargo.toml"), "dep"));
+        assert!(!evidence.used_by_plain_unit(Path::new("Cargo.toml"), "dep", true));
         assert!(!evidence.used_by_any_unit(Path::new("Cargo.toml"), "dep", Scope::Always));
         assert!(!evidence.used_by_build_script(Path::new("Cargo.toml"), "dep"));
     }
