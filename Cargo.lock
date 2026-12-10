@@ -635,6 +635,7 @@ dependencies = [
  "cargo-gamma-lib",
  "clap",
  "rallocator",
+ "serde_json",
  "terminal_size",
 ]
 
