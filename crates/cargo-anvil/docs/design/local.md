@@ -22,6 +22,11 @@ Windows. Non-container recipes use portable Just logic and Cargo tools. Impact
 analysis uses cargo-delta. Setup installs catalog tools and Rust components;
 install the prerequisites needed by the selected recipes before invoking them.
 
+When adopting Anvil 0.34.0, check `just --version` in the same environment
+that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before
+running the regenerated recipes. For a Cargo installation, use
+`cargo install --locked --version ">=1.53.0" just`.
+
 ## 1. File layout
 
 | Path | Purpose |
