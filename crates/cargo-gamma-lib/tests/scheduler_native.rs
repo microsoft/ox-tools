@@ -47,7 +47,7 @@ impl Drop for Watchdog {
 #[test]
 #[ignore = "manual native smoke uses a wall-clock watchdog"]
 fn checkpoint_abandonment_broadcasts_to_native_resource_waiters() {
-    if gamma_rt::active() != gamma_rt::NONE {
+    if gamma_runtime::active() != gamma_runtime::NONE {
         return;
     }
     let _watchdog = Watchdog::new();

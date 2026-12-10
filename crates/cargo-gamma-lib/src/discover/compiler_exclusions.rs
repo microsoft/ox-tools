@@ -18,7 +18,7 @@ use crate::{HashSet, Result};
 
 const FILE: &str = "compiler-exclusions.json";
 const VERSION: u32 = 1;
-const EVIDENCE_REVISION: u32 = 5;
+const EVIDENCE_REVISION: u32 = 6;
 const HISTORICAL_REASON: &str = "historical compiler exclusion imported from earlier campaign evidence";
 
 /// Authoritative cumulative exclusion policy, not context-validated compiler-cache evidence.
@@ -187,6 +187,14 @@ fn legacy_isolated(reason: &str) -> bool {
 }
 
 fn repaired_schema(mutant: &Mutant, reason: &str) -> bool {
+    if mutant.shape == Shape::Expr
+        && (reason == HISTORICAL_REASON
+            || legacy_isolated(reason)
+            || reason.starts_with("rustc E0515:")
+            || reason.starts_with("rustc E0716:"))
+    {
+        return true;
+    }
     // Historical normalization erased the receiver type, including `!`. Reprove this
     // diagnostic cohort rather than treating an old inference consequence as permanent blame.
     if reason.starts_with("rustc E0599: no method named <value> found for type <value> in the current scope;") {
@@ -246,6 +254,33 @@ mod tests {
     use crate::testing::ci_fixture::mutant;
 
     #[test]
+    fn promotion_repair_revalidates_lifetime_and_isolated_expression_failures_once() {
+        let population = (1..=3).map(candidate).collect::<Vec<_>>();
+        let isolated = "rustc: isolated compiler failure; isolated by proof builds without diagnostic-span attribution";
+        let lifetime = "rustc E0515: cannot return reference to temporary value; primary span did not identify the replacement site";
+        let independent = "rustc E0369: cannot add <value> to <value>; primary span identified the replacement site";
+        let mut inventory: CompilerExclusions = serde_json::from_value(serde_json::json!({
+            "version": 1, "evidence_revision": 5,
+            "mutants": {
+                population[0].id.to_string(): isolated,
+                population[1].id.to_string(): lifetime,
+                population[2].id.to_string(): independent
+            }
+        }))
+        .unwrap();
+        assert!(inventory.migrate_evidence());
+        assert_eq!(inventory.reason(&population[0]), None);
+        assert_eq!(inventory.reason(&population[1]), None);
+        assert_eq!(inventory.reason(&population[2]), Some(independent));
+        assert!(inventory.remember(&population, &HashSet::from_iter([1]), |_| panic!("retain the recorded reason")));
+        assert_eq!(inventory.reason(&population[0]), Some(isolated));
+        let saved = serde_json::to_string(&inventory).unwrap();
+        let restored = CompilerExclusions::decode(&saved, Utf8Path::new(FILE)).unwrap();
+        assert_eq!(restored.reason(&population[0]), Some(isolated));
+        assert_eq!(restored.reason(&population[1]), None);
+    }
+
+    #[test]
     fn inference_cascade_migration_reproves_erased_receivers_but_keeps_independent_method_errors() {
         let population = (1..=3).map(candidate).collect::<Vec<_>>();
         let cascade = "rustc E0599: no method named <value> found for type <value> in the current scope; primary span identified the replacement site";
@@ -263,7 +298,7 @@ mod tests {
         .unwrap();
         assert_eq!(inventory.reason(&population[0]), None);
         assert_eq!(inventory.reason(&population[1]), Some(root));
-        assert_eq!(inventory.reason(&population[2]), Some(isolated));
+        assert_eq!(inventory.reason(&population[2]), None);
         assert!(inventory.migrate_evidence());
         assert_eq!(inventory.reason(&population[0]), None);
         assert!(inventory.remember(&population, &HashSet::from_iter([1]), |_| panic!(
@@ -368,6 +403,8 @@ mod tests {
         let mut population = (1..=5).map(candidate).collect::<Vec<_>>();
         population[0].replacement = "".into();
         population[3].replacement = "replacement".into();
+        population[1].shape = Shape::Stmt;
+        population[4].shape = Shape::Stmt;
         population
     }
 
@@ -723,7 +760,7 @@ mod tests {
         let population = schema_repair_population();
         let inventory = CompilerExclusions::from_historical(population.iter().map(|(mutant, _, _)| mutant.id.to_string()));
         for (mutant, _reason, affected) in population {
-            let affected = affected || mutant.mutator.as_ref() == "try.propagate_to_unwrap";
+            let affected = affected || mutant.mutator.as_ref() == "try.propagate_to_unwrap" || mutant.shape == Shape::Expr;
             assert_eq!(
                 inventory.reason(&mutant).is_none(),
                 affected,
@@ -742,7 +779,13 @@ mod tests {
                 original: "value?".into(),
                 ..candidate(1)
             },
-            candidate(2),
+            Mutant {
+                mutator: "stmt.delete_call".into(),
+                original: "consume();".into(),
+                replacement: "".into(),
+                shape: Shape::Stmt,
+                ..candidate(2)
+            },
         ];
         for revision in [0, 1, EVIDENCE_REVISION] {
             let mut inventory = CompilerExclusions::from_historical(population.iter().map(|mutant| mutant.id.to_string()));

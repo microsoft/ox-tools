@@ -93,6 +93,12 @@ pub struct TestBinary {
 
     /// The memory ceiling this binary's mutant runs are held to, when one applies.
     pub memory: Option<u64>,
+
+    /// Function groups entered by this binary's complete, passing baseline.
+    ///
+    /// Missing coverage retains whole-binary execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) functions: Option<crate::HashSet<u32>>,
 }
 
 impl TestBinary {
@@ -277,6 +283,7 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
 
             binaries.push(TestBinary {
                 path: Utf8PathBuf::from(path),
+                functions: None,
                 package,
                 package_id,
                 target,
@@ -772,6 +779,7 @@ pub(super) fn order_reachable(binaries: &mut [&TestBinary], mutant_package: &str
 #[derive(Debug, Default)]
 pub(super) struct Reachability<'binaries> {
     by_source: crate::HashMap<(Arc<str>, Arc<Utf8Path>), Vec<&'binaries TestBinary>>,
+    pub(super) functions: crate::HashMap<u32, u32>,
 }
 
 impl<'binaries> Reachability<'binaries> {
@@ -802,7 +810,17 @@ impl<'binaries> Reachability<'binaries> {
             let _fresh = by_source.insert(key, found);
         }
 
-        Self { by_source }
+        Self {
+            by_source,
+            functions: crate::HashMap::default(),
+        }
+    }
+
+    pub(super) fn with_functions(mut self, functions: &crate::HashMap<u32, u32>, enabled: bool) -> Self {
+        if enabled {
+            self.functions.clone_from(functions);
+        }
+        self
     }
 
     /// The binaries that can reach `package`'s mutants, or `None` when this index was never asked

@@ -1180,6 +1180,9 @@ pub struct Build {
 
     pub binaries: Vec<TestBinary>,
 
+    /// Run-local function group for each supported live mutation guard.
+    pub functions: HashMap<u32, u32>,
+
     /// The `--package` specs the test build was rooted at, exactly as cargo received them, or
     /// `None` when it built `--workspace`.
     ///
@@ -2079,6 +2082,7 @@ impl Converger {
                         history: self.history.clone(),
                         census: self.tally(plan),
                         binaries: Vec::new(),
+                        functions: HashMap::default(),
                         packages: None,
                         artifacts: String::new(),
                         withdrawn: self.historical_exclusions + self.withdrawn.len().saturating_sub(self.abandoned.len()),
@@ -2111,6 +2115,7 @@ impl Converger {
             history: self.history.clone(),
             census: self.tally(plan),
             binaries,
+            functions: self.splices.functions,
             packages,
             artifacts: stdout,
             withdrawn: self.historical_exclusions + self.withdrawn.len().saturating_sub(self.abandoned.len()),

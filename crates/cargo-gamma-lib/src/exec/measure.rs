@@ -129,7 +129,7 @@ pub(crate) fn run_with_locks(
     built.session.phases.initial_hints = Some(super::session::InitialHints::capture(&plan, &killers));
 
     // The package/binary shape stays fixed throughout the sweep.
-    let reach = Reachability::build(&plan, &built.session.binaries, &scope);
+    let reach = Reachability::build(&plan, &built.session.binaries, &scope).with_functions(&built.session.functions, narrowed);
 
     if let Some(record) = record {
         let state = super::testing_state::TestingState::start(
@@ -200,7 +200,8 @@ pub(crate) fn resume_testing(
     workspace.retain_sweep_cost(state.session.phases.sweep.clone());
     workspace.retain_initial_hints(state.session.phases.initial_hints.clone());
     events.sweep_planning(&state.plan, state.session.binaries.len(), state.settings.jobs);
-    let reach = Reachability::build(&state.plan, &state.session.binaries, &scope);
+    let reach =
+        Reachability::build(&state.plan, &state.session.binaries, &scope).with_functions(&state.session.functions, state.settings.narrowed);
 
     announce_measurement(events, &state.plan, &state.session);
     let started = Instant::now();
@@ -371,6 +372,7 @@ struct SessionContext {
 
 fn session_before_sweep(baseline: Baseline, build: Build, work: &Workspace, context: SessionContext, stall: Option<Duration>) -> Session {
     Session {
+        profile: work.reporting_profile().map(str::to_owned),
         baseline: baseline.elapsed,
         baseline_wall: baseline.wall,
         tests: baseline.tests,
@@ -385,6 +387,7 @@ fn session_before_sweep(baseline: Baseline, build: Build, work: &Workspace, cont
         rounds: build.rounds,
         rounds_taken: build.history,
         binaries: build.binaries,
+        functions: build.functions,
         scratch: work.base().to_owned(),
         filtered: context.filtered,
         widened: build.widened,
@@ -2329,7 +2332,7 @@ mod tests {
             },
             || {
                 super::super::build::with_compiler(
-                    move |work, _arguments, _timeout, _events| Ok(Some(retained_compiler_output(work, &executable))),
+                    move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
                     || {
                         run_with_locks(
                             &survey,
@@ -2354,14 +2357,7 @@ mod tests {
         assert!(record.base.join("testing-verdicts.jsonl").is_dir());
     }
 
-    fn retained_compiler_output(work: &Workspace, executable: &Utf8Path) -> std::process::Output {
-        fs::create_dir_all(&work.target).unwrap();
-        let retained = work.target.join(executable.file_name().unwrap());
-        fs::copy(executable, &retained).unwrap();
-        successful_compiler_output(work, &retained, true)
-    }
-
-    /// Publishes testing state for resume, retaining its executable and arming the durable journal.
+    /// Publishes testing state for resume with the shared helper and arms the durable journal.
     /// Compilation is scripted; publication, native baseline and subsequent resume remain real.
     fn prepared_testing_fixture(
         survey: &Survey,
@@ -2372,7 +2368,7 @@ mod tests {
         let record = prepared_record(survey, config);
         let executable = crate::testing::helper().path;
         let measured = super::super::build::with_compiler(
-            move |work, _arguments, _timeout, _events| Ok(Some(retained_compiler_output(work, &executable))),
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
             || measure(survey, selection, config, &mut Recorder::default()),
         )
         .unwrap();
@@ -2423,7 +2419,7 @@ mod tests {
         let record = prepared_record(&survey, &config);
         let executable = crate::testing::helper().path;
         let result = super::super::build::with_compiler(
-            move |work, _arguments, _timeout, _events| Ok(Some(retained_compiler_output(work, &executable))),
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
             || {
                 run_with_locks(
                     &survey,
@@ -2470,7 +2466,7 @@ mod tests {
                 let result = super::super::build::with_compiler(
                     move |work, _, _, _| {
                         initial.store(work.base(), &population);
-                        Ok(Some(retained_compiler_output(work, &executable)))
+                        Ok(Some(successful_compiler_output(work, &executable, true)))
                     },
                     || {
                         run_with_locks(
@@ -2818,12 +2814,12 @@ mod tests {
     }
 
     fn startup_failure_arguments() -> Vec<String> {
-        let marker = core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).unwrap();
+        let marker = core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap();
         vec![
             "--gamma-step=when-arg:--list|print:covered: test".to_owned(),
             "--gamma-step=when-arg:--list|exit:0".to_owned(),
-            format!("--gamma-step=when-env:{}|print:{marker}", gamma_rt::ACTIVE_VAR),
-            format!("--gamma-step=when-env:{}|exit:1", gamma_rt::ACTIVE_VAR),
+            format!("--gamma-step=when-env:{}|print:{marker}", gamma_runtime::ACTIVE_VAR),
+            format!("--gamma-step=when-env:{}|exit:1", gamma_runtime::ACTIVE_VAR),
             "--gamma-step=print:running 1 test".to_owned(),
             "--gamma-step=print:test covered ... ok".to_owned(),
             "--gamma-step=exit:0".to_owned(),
@@ -3209,6 +3205,7 @@ mod tests {
                 };
                 let build = Build {
                     history: Vec::new(),
+                    functions: HashMap::default(),
                     binaries: vec![crate::testing::test_binary("subject")],
                     packages: None,
                     artifacts: String::new(),

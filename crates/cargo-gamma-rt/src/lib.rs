@@ -247,4 +247,7 @@ pub use mutation::{Boundary, PanicOnFailure, decrement, default_after, default_l
 #[doc(hidden)]
 pub use runtime::run_loom_models;
 #[doc(inline)]
-pub use runtime::{ACTIVE_VAR, ENVIRONMENT_ERROR_MARKER, NONE, OVERFLOW, PRE_INSTALL_ERROR_MARKER, REACH_VAR, SEAL, a, active, any};
+pub use runtime::{
+    ACTIVE_VAR, ENVIRONMENT_ERROR_MARKER, FUNCTION_LIMIT, FUNCTIONS, NONE, OVERFLOW, PRE_INSTALL_ERROR_MARKER, REACH_VAR, SEAL, a, active,
+    any, f,
+};

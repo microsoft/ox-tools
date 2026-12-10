@@ -543,8 +543,8 @@ fn derived_string_vector_and_call_identities_withhold_oversized_results() {
         ("value[0]", Binding::VecChar, 8170),
         ("value[0]", Binding::VecChar, 8140),
         ("value[0]", Binding::VecString, 8170),
-        ("value[0..]", Binding::StrReference, 8165),
-        ("&value", Binding::StrReference, 8168),
+        ("value[1..]", Binding::StrReference, 8165),
+        ("&value", Binding::String, 8168),
         ("helper(value)", Binding::Bool, 8170),
         ("value.push('x')", Binding::Vec, 8175),
     ] {
@@ -1287,7 +1287,7 @@ fn symbolic_condition_branches_must_agree_on_values_writes_and_control_flow() {
     for (source, expected) in [
         ("1.0_f64 + 2.0_f64", float(3.0, Primitive::Float(64))),
         ("1.0_f64 < 2.0_f64", Some(Value::Bool(true))),
-        ("b'x'", None),
+        ("b'x'", Some(Value::Int(120, Primitive::Unsigned(8)))),
     ] {
         assert_eq!(machine().eval(&parse_str(source).unwrap(), None), expected, "{source}");
     }
@@ -1674,6 +1674,7 @@ fn symbolic_string_and_character_operations_preserve_identity_without_inventing_
     evaluator
         .values
         .insert("other".into(), Value::Symbol("other".into(), Binding::StrReference));
+    assert_eq!(evaluator.eval(&parse_quote!(text[..]), None), evaluator.values.get("text").cloned());
     let first = evaluator.eval(&parse_quote!(text.chars().next().expect("nonempty")), None).unwrap();
     assert_eq!(first.kind(), Binding::Char);
     assert_eq!(
@@ -1691,9 +1692,6 @@ fn symbolic_string_and_character_operations_preserve_identity_without_inventing_
         "text.bytes().next().expect(\"nonempty\")",
         "text.chars().last().expect(\"nonempty\")",
         "text.chars().next().expect()",
-        "text[..]",
-        "text[0..1]",
-        "text[0..=1]",
     ] {
         assert_eq!(evaluator.eval(&parse_str(expression).unwrap(), None), None, "{expression}");
     }
@@ -2070,13 +2068,18 @@ fn symbol_sources_require_matching_owned_receivers_and_known_character_facts() {
         ("strings".into(), Value::Symbol("strings".into(), Binding::VecString)),
         ("chars".into(), Value::Symbol("chars".into(), Binding::VecChar)),
     ]);
-    for expression in ["text[0..]", "strings[0]", "&strings[0]", "text.chars().next().expect(\"nonempty\")"] {
-        assert!(evaluator.eval(&parse_str(expression).unwrap(), None).is_some(), "{expression}");
-    }
     for expression in [
+        "text[0..]",
         "text[0..1]",
         "text[..]",
         "text[0..=1]",
+        "strings[0]",
+        "&strings[0]",
+        "text.chars().next().expect(\"nonempty\")",
+    ] {
+        assert!(evaluator.eval(&parse_str(expression).unwrap(), None).is_some(), "{expression}");
+    }
+    for expression in [
         "text.chars().next().expect(0)",
         "text.len().expect(\"x\")",
         "text.chars().len().expect(\"x\")",

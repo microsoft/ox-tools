@@ -46,6 +46,7 @@ use crate::model::MutantDefinition;
 use crate::ops::collect::Shape;
 use crate::{HashMap, Result};
 
+mod functions;
 mod syntax;
 
 /// The crate path of the guard predicate, as it appears in instrumented source.
@@ -307,6 +308,7 @@ fn positions(text: &str, spans: &HashMap<u32, (Range<usize>, Range<usize>)>) -> 
 struct Node<'a> {
     span: Range<usize>,
     shape: Shape,
+    function: Option<u32>,
 
     /// Every mutant sharing exactly this span, in ordinal order.
     mutants: Vec<(u32, &'a str)>,
@@ -338,6 +340,33 @@ pub fn instrument(text: &str, mutants: &[AssignedMutant<'_>]) -> Result<String> 
 ///
 /// Returns an error if two mutants have spans that overlap without nesting.
 pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Result<(String, HashMap<u32, Guard>)> {
+    instrument_schema(text, mutants, false).map(|(text, guards, _functions)| (text, guards))
+}
+
+/// Rewrites a campaign schema with function entry markers and run-local group membership.
+///
+/// Unsupported functions retain their mutation guards without a coverage group.
+///
+/// # Errors
+///
+/// Returns an error if mutation spans overlap without nesting.
+#[expect(
+    clippy::type_complexity,
+    reason = "text, diagnostic guards, and function membership describe one rendered schema"
+)]
+pub fn instrument_with_function_guards(
+    text: &str,
+    mutants: &[AssignedMutant<'_>],
+) -> Result<(String, HashMap<u32, Guard>, HashMap<u32, u32>)> {
+    instrument_schema(text, mutants, true)
+}
+
+#[expect(clippy::type_complexity, reason = "shared rendering retains the existing guard-only API")]
+fn instrument_schema(
+    text: &str,
+    mutants: &[AssignedMutant<'_>],
+    record_functions: bool,
+) -> Result<(String, HashMap<u32, Guard>, HashMap<u32, u32>)> {
     let mut sites: Vec<&AssignedMutant<'_>> = mutants.iter().filter(|mutant| spliceable(text, mutant.span)).collect();
 
     // Outermost first, and within one span the lowest ordinal first, so that the tree builds by a
@@ -350,8 +379,53 @@ pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Res
             .then_with(|| left.ordinal.cmp(&right.ordinal))
     });
 
-    let roots = build_tree(&sites)?;
+    let original_roots = build_tree(&sites)?;
     let syntax = syntax::Syntax::of(text);
+    let lifted = sites
+        .iter()
+        .map(|site| {
+            (site.shape == Shape::Expr)
+                .then(|| syntax.returned_borrow(site.span))
+                .flatten()
+                .filter(|borrow| **borrow != *site.span)
+                .map(|borrow| {
+                    let replacement = format!(
+                        "{}({}){}",
+                        copy(text, borrow.start..site.span.start),
+                        site.replacement,
+                        copy(text, site.span.end..borrow.end),
+                    );
+                    (borrow, replacement)
+                })
+        })
+        .collect::<Vec<_>>();
+    let relocated = sites
+        .iter()
+        .zip(&lifted)
+        .map(|(site, lifted)| {
+            lifted.as_ref().map_or(**site, |(span, replacement)| {
+                AssignedMutant::from_parts(site.ordinal, span, replacement, Shape::Expr)
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut roots = if lifted.iter().any(Option::is_some) {
+        let mut sites = relocated.iter().collect::<Vec<_>>();
+        sites.sort_by(|left, right| {
+            left.span
+                .start
+                .cmp(&right.span.start)
+                .then_with(|| right.span.end.cmp(&left.span.end))
+                .then_with(|| left.ordinal.cmp(&right.ordinal))
+        });
+        build_tree(&sites)?
+    } else {
+        original_roots
+    };
+    let functions = if record_functions {
+        functions::group(text, &sites, &mut roots)
+    } else {
+        HashMap::default()
+    };
     let text = syntax.without_forced_inlining(&sites);
     // #[gamma::skip(all, tag = "equivalent", reason = "Only the output buffer's initial capacity changes; every emitted byte is appended independently of capacity.")]
     let mut out = String::with_capacity(text.len() + text.len() / 4);
@@ -368,7 +442,7 @@ pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Res
 
     let guards = positions(&out, &spans);
 
-    Ok((out, guards))
+    Ok((out, guards, functions))
 }
 
 /// Whether a span names a region of `text` that can be replaced.
@@ -442,6 +516,7 @@ fn build_tree<'a>(sites: &[&'a AssignedMutant<'a>]) -> Result<Vec<Node<'a>>> {
         stack.push(Node {
             span: (*mutant.span).clone(),
             shape: mutant.shape,
+            function: None,
             mutants: vec![(mutant.ordinal.get(), mutant.replacement)],
             children: Vec::new(),
         });
@@ -480,6 +555,9 @@ fn render(
     returns: Option<&Returns>,
     syntax: &syntax::Syntax<'_>,
 ) {
+    if let Some(function) = node.function {
+        let _ = write!(out, "{{ ::gamma_rt::f({function}u32); ");
+    }
     let own_returns = iterator_returns(node, syntax);
     let returns = own_returns.as_ref().or(returns);
     let group_original = node.shape == Shape::Expr && syntax.block_leading(&node.span);
@@ -585,6 +663,9 @@ fn render(
 
     for (ordinal, region) in mutated {
         let _ = spans.insert(ordinal, (start..end, region));
+    }
+    if node.function.is_some() {
+        out.push_str(" }");
     }
 }
 
@@ -744,6 +825,7 @@ mod tests {
         let node = Node {
             span: 10..20,
             shape: Shape::Expr,
+            function: None,
             mutants: vec![(1, "unused")],
             children: Vec::new(),
         };
@@ -782,6 +864,7 @@ mod tests {
         let mut node = Node {
             span: 7..text.len(),
             shape: Shape::IterBlock,
+            function: None,
             mutants: vec![(19, "unused")],
             children: Vec::new(),
         };
@@ -1364,6 +1447,51 @@ fn unchanged() -> u8 { 22 }
             out,
             "fn f(a: i32, b: i32) -> bool { (if ::gamma_rt::a(7u32) { (a) <= (b) } else { a < b }) }"
         );
+    }
+
+    #[test]
+    fn returned_borrow_guards_preserve_branches_and_explicit_returns() {
+        for body in [
+            "&[Entry { id: 1 }]",
+            "return &[Entry { id: 1 }];",
+            "if flag { &[Entry { id: 1 }] } else { &[] }",
+            "match flag { true => &[Entry { id: 1 }], false => &[] }",
+        ] {
+            let text = format!("fn f(flag: bool) -> &'static [Entry] {{ {body} }}");
+            let mutation = mutant(span_of(&text, "1"), 7, "2", Shape::Expr);
+            let (out, guards) = instrument_with_guards(&text, &[&mutation]).unwrap();
+            parse_file(&out).unwrap();
+            assert!(
+                out.contains("(if ::gamma_rt::a(7u32) { &[Entry { id: (2) }] } else { &[Entry { id: 1 }] })"),
+                "{out}"
+            );
+            assert!(guards[&7].mutated.is_some());
+            if body.starts_with("return") {
+                assert!(out.contains("return (if"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn local_borrows_keep_temporary_lifetime_extension_and_runtime_operand_guards() {
+        for body in [
+            "let value = &[Entry { id: 1 }]; consume(value);",
+            "let value = &mut [Entry { id: 1 }]; consume(value);",
+            "consume(&[Entry { id: 1 }]);",
+        ] {
+            let text = format!("fn f() {{ {body} }}");
+            let out = apply(&text, &[mutant(span_of(&text, "1"), 7, "2", Shape::Expr)]);
+            parse_file(&out).unwrap();
+            assert!(out.contains("Entry { id: (if ::gamma_rt::a(7u32) { 2 } else { 1 }) }"), "{out}");
+        }
+    }
+
+    #[test]
+    fn borrowed_opaque_closures_do_not_duplicate_their_anonymous_types() {
+        let text = "fn f() -> &'static [impl Fn() -> u8] { &[|| 1] }";
+        let out = apply(text, &[mutant(span_of(text, "1"), 7, "2", Shape::Expr)]);
+        parse_file(&out).unwrap();
+        assert!(out.contains("&[|| (if ::gamma_rt::a(7u32) { 2 } else { 1 })]"), "{out}");
     }
 
     #[test]

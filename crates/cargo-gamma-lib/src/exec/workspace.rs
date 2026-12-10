@@ -375,6 +375,7 @@ impl Workspace {
         // Absolute from here on, so that the copy's own exclusion — which compares the scratch base
         // against the paths it walks — is comparing two paths of the same kind.
         let source = &absolute(source);
+        config.cargo.validate_profile(source)?;
         let scratch = gamma_base(source, config.cache_dir.as_deref());
         let base = campaign_base(source, target_directory, config.cache_dir.as_deref());
 
@@ -633,7 +634,7 @@ impl Workspace {
     }
 
     pub(crate) fn reporting_profile(&self) -> Option<&str> {
-        self.cargo.profile.as_deref()
+        self.cargo.effective_profile()
     }
 
     pub(super) fn testing_snapshot(&self) -> serde_json::Value {
@@ -903,7 +904,7 @@ impl Workspace {
         // there hangs the one build the whole run depends on, with no test to time it out. The
         // variable is scrubbed rather than trusted to be absent, since test processes set it and a
         // user debugging a mutant by hand may export it.
-        let _ = command.env_remove(gamma_rt::ACTIVE_VAR);
+        let _ = command.env_remove(gamma_runtime::ACTIVE_VAR);
         let _ = command
             .env_remove(super::rustc_replay::REPLAY_VAR)
             .env_remove(super::rustc_replay::ROOT_VAR)
@@ -1156,19 +1157,31 @@ impl Workspace {
             "test search paths must be settled before deriving the launch environment"
         );
         let mut paths = Vec::new();
+        let target = cfg::Build::requested_target_directory(&self.cargo.extra)
+            .map_or_else(|| normalize(&self.target), |directory| absolute(&self.root.join(directory)));
 
         for binary in binaries {
             let Some(directory) = binary.path.parent() else {
                 continue;
             };
-            if directory.file_name() == Some("deps")
-                && let Some(profile) = directory.parent()
-                && !paths.contains(&profile.to_owned())
+            let directory = normalize(directory);
+            if let Some(profile) = directory
+                .ancestors()
+                .take_while(|ancestor| *ancestor != target && ancestor.starts_with(&target))
+                .filter(|ancestor| {
+                    ancestor.file_name() == Some("build") || (*ancestor == directory && ancestor.file_name() == Some("deps"))
+                })
+                .last()
+                .and_then(Utf8Path::parent)
             {
-                paths.push(profile.to_owned());
+                for path in [profile.to_owned(), profile.join("deps")] {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
             }
-            if !paths.contains(&directory.to_owned()) {
-                paths.push(directory.to_owned());
+            if !paths.contains(&directory) {
+                paths.push(directory);
             }
         }
 
@@ -2035,9 +2048,13 @@ fn absolute_with_current_directory(path: &Utf8Path, current_directory: impl FnOn
             .map_or_else(|| path.to_owned(), |cwd| cwd.join(path))
     };
 
+    normalize(&rooted)
+}
+
+fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut normalised = Utf8PathBuf::new();
 
-    for component in rooted.components() {
+    for component in path.components() {
         match component {
             Utf8Component::CurDir => {}
 
@@ -3135,14 +3152,14 @@ fn vendor_runtime(at: &Utf8Path) -> Result<()> {
         "[package]\nname = \"{RUNTIME_PACKAGE}\"\nversion = \"0.0.0\"\nedition = \"{}\"\nrust-version = \"{}\"\npublish = false\n\n\
          [features]\nembedding = []\nloom = []\n\n[lints.rust]\nunexpected_cfgs = {{ level = \"warn\", check-cfg = ['cfg(coverage_nightly)', 'cfg(loom)'] }}\n\n\
          [lib]\nname = \"{RUNTIME_CRATE}\"\npath = \"src/lib.rs\"\n\n[workspace]\n",
-        gamma_rt::embedded::EDITION,
-        gamma_rt::embedded::RUST_VERSION
+        gamma_runtime::embedded::EDITION,
+        gamma_runtime::embedded::RUST_VERSION
     );
 
     fs::write(at.join("Cargo.toml").as_std_path(), manifest)
         .map_err(|cause| error!("could not write the runtime manifest in `{at}`").caused_by(cause))?;
 
-    for (name, contents) in gamma_rt::embedded::SOURCES {
+    for (name, contents) in gamma_runtime::embedded::SOURCES {
         let path = source.join(name);
 
         fs::write(path.as_std_path(), contents).map_err(|cause| error!("could not write the runtime source `{path}`").caused_by(cause))?;
@@ -3452,6 +3469,43 @@ mod testing_resume_tests {
             ]
         );
         let _fresh = restored.acquire_resources(&binary, Only::One("one"));
+    }
+
+    #[test]
+    fn testing_resume_retains_the_exact_owned_profile_configuration() {
+        let source = Utf8Path::new("source");
+        let base = Utf8Path::new("cache");
+        let mut original = workspace(base, base);
+        original.cargo = CargoOptions::default().with_default_profile();
+        original.cargo.profile_config = original
+            .cargo
+            .profile_config
+            .as_ref()
+            .map(|config| config.replace("opt-level = 2", "opt-level = 1"));
+        let encoded = original.testing_snapshot();
+        let restored = with_cache_home(|| {
+            Workspace::resume_testing(
+                source,
+                base,
+                encoded.clone(),
+                None,
+                0,
+                TestingResumeIo {
+                    default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| base.to_owned(),
+                    claim_cache: |_: &Utf8Path, _: &Utf8Path| Ok(None::<File>),
+                    open_journal: |_: &Utf8Path, _: Option<u64>| Ok(None::<TestingJournal>),
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(restored.testing_snapshot(), encoded);
+        assert_eq!(restored.reporting_profile(), original.reporting_profile());
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        original.cargo.extend_build_args(&mut expected);
+        restored.cargo.extend_build_args(&mut actual);
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|arg| arg.ends_with("opt-level = 1")));
     }
 
     #[test]
@@ -5150,10 +5204,14 @@ pub(super) mod tests {
     #[test]
     fn absent_binary_parents_do_not_hide_later_test_search_paths() {
         let mut work = unsettled_default();
+        work.target = "target".into();
         work.libraries.clear();
-        let binaries = [crate::testing::test_binary(""), crate::testing::test_binary("profile/deps/actual")];
+        let binaries = [
+            crate::testing::test_binary(""),
+            crate::testing::test_binary("target/profile/deps/actual"),
+        ];
         work.prepend_test_search_paths(&binaries);
-        assert_eq!(work.libraries, ["profile", "profile/deps"].map(Utf8PathBuf::from));
+        assert_eq!(work.libraries, ["target/profile", "target/profile/deps"].map(Utf8PathBuf::from));
     }
 
     #[test]
@@ -5279,7 +5337,8 @@ pub(super) mod tests {
         let directory = tempfile::tempdir_in(".").unwrap();
         let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
         let mut work = unsettled_at(root.clone(), root.join("runtime"));
-        let mut binary = crate::testing::test_binary("release/deps/prepared");
+        work.target = "target".into();
+        let mut binary = crate::testing::test_binary("target/release/deps/prepared");
         binary.package_id = "proof-package".into();
         let metadata = json!({
             "packages": [{
@@ -5302,7 +5361,7 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(work.cargo_metadata.as_deref(), Some(metadata.as_str()));
-        assert_eq!(work.libraries, ["release", "release/deps"].map(Utf8PathBuf::from));
+        assert_eq!(work.libraries, ["target/release", "target/release/deps"].map(Utf8PathBuf::from));
         assert_eq!(
             work.testing_roots().unwrap(),
             [root.clone(), root.join("runtime"), "generated-output".into()]
@@ -5347,7 +5406,8 @@ pub(super) mod tests {
         let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
         for transport in [false, true] {
             let mut work = unsettled_at(root.clone(), root.join("runtime"));
-            let binary = crate::testing::test_binary("release/deps/prepared");
+            work.target = "target".into();
+            let binary = crate::testing::test_binary("target/release/deps/prepared");
             work.cargo_metadata = Some("previous metadata".into());
             work.set_test_environment(&binary.package_id, "PREVIOUS", "retained");
             let result = with_capture_script(
@@ -5367,7 +5427,7 @@ pub(super) mod tests {
                 assert_eq!(failure.message(), "could not decode Cargo metadata for the test environment");
             }
             assert_eq!(work.cargo_metadata.as_deref(), Some("previous metadata"));
-            assert_eq!(work.libraries, ["release", "release/deps"].map(Utf8PathBuf::from));
+            assert_eq!(work.libraries, ["target/release", "target/release/deps"].map(Utf8PathBuf::from));
             let mut command = Command::new("not-executed");
             work.configure_test_environment(&mut command, &binary);
             assert_eq!(command_env(&command, "PREVIOUS"), "retained");
@@ -5960,8 +6020,8 @@ pub(super) mod tests {
             .collect();
         assert_eq!(env["CARGO_TARGET_DIR"].as_deref(), Some(target.as_str()));
         assert_eq!(env["CARGO_TERM_COLOR"].as_deref(), Some("always"));
-        assert!(env.contains_key(gamma_rt::ACTIVE_VAR));
-        assert_eq!(env[gamma_rt::ACTIVE_VAR], None);
+        assert!(env.contains_key(gamma_runtime::ACTIVE_VAR));
+        assert_eq!(env[gamma_runtime::ACTIVE_VAR], None);
 
         work.cargo.color = false;
         let command = work.cargo();
@@ -7057,7 +7117,7 @@ pub(super) mod tests {
     fn the_vendored_runtime_is_the_real_one() {
         // If these ever diverge, guards would be compiled against a runtime that is not the one
         // this build was tested with.
-        let runtime = gamma_rt::embedded::SOURCES
+        let runtime = gamma_runtime::embedded::SOURCES
             .iter()
             .find_map(|(name, source)| (*name == "runtime.rs").then_some(*source))
             .expect("runtime.rs is one of the embedded runtime sources");
@@ -7078,12 +7138,12 @@ pub(super) mod tests {
         assert!(manifest.contains("name = \"cargo-gamma-rt\""));
         assert!(manifest.contains("[lib]\nname = \"gamma_rt\""));
         assert!(manifest.contains("edition = \"2024\""));
-        assert!(manifest.contains(&format!("rust-version = \"{}\"", gamma_rt::embedded::RUST_VERSION)));
+        assert!(manifest.contains(&format!("rust-version = \"{}\"", gamma_runtime::embedded::RUST_VERSION)));
         assert!(manifest.contains("check-cfg = ['cfg(coverage_nightly)', 'cfg(loom)']"));
 
         // The `[workspace]` table keeps it from being adopted by whatever workspace it lands near.
         assert!(manifest.contains("[workspace]"));
-        for (name, _contents) in gamma_rt::embedded::SOURCES {
+        for (name, _contents) in gamma_runtime::embedded::SOURCES {
             assert!(at.join("src").join(name).as_std_path().is_file(), "{name} was not vendored");
         }
 
@@ -7424,9 +7484,9 @@ pub(super) mod tests {
         let command = work.cargo();
         let scrubbed = command
             .get_envs()
-            .any(|(key, value)| key == gamma_rt::ACTIVE_VAR && value.is_none());
+            .any(|(key, value)| key == gamma_runtime::ACTIVE_VAR && value.is_none());
 
-        assert!(scrubbed, "the build environment must not carry {}", gamma_rt::ACTIVE_VAR);
+        assert!(scrubbed, "the build environment must not carry {}", gamma_runtime::ACTIVE_VAR);
     }
 
     /// Selects which scenario an [`env_child_helper`] subprocess should run.
@@ -7903,16 +7963,147 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_search_paths_do_not_infer_profiles_above_the_target() {
+        for parent in ["build", "deps"] {
+            let mut work = unsettled_default();
+            work.target = Utf8PathBuf::from(format!("{parent}/workspace/target"));
+            work.libraries.clear();
+            let directory = work.target.join("gamma-default/examples");
+            let binaries = [crate::testing::test_binary(directory.join("example").as_str())];
+            work.prepend_test_search_paths(&binaries);
+            assert_eq!(work.libraries, [directory], "{parent}");
+        }
+    }
+
+    #[test]
+    fn target_directory_arguments_bound_test_loader_profile_inference() {
+        for relation in ["absolute", "relative", "parent"] {
+            for joined in [false, true] {
+                for layout in ["deps", "build/deps/hash/out", "examples"] {
+                    for emitted in [false, true] {
+                        let mut work = unsettled_default();
+                        work.libraries.clear();
+                        let target = if relation == "parent" {
+                            work.root.parent().unwrap().join("artifacts")
+                        } else {
+                            work.root.join("build/external-target")
+                        };
+                        let argument = match relation {
+                            "parent" => "../artifacts",
+                            "relative" => "build/external-target",
+                            _ => target.as_str(),
+                        };
+                        work.cargo.extra = if joined {
+                            vec![format!("--target-dir={argument}")]
+                        } else {
+                            vec!["--target-dir".to_owned(), argument.to_owned()]
+                        };
+                        let profile = target.join("gamma-default");
+                        let directory = profile.join(layout);
+                        let executable_target = if emitted { work.root.join(argument) } else { target.clone() };
+                        let binaries = [crate::testing::test_binary(
+                            executable_target.join("gamma-default").join(layout).join("subject").as_str(),
+                        )];
+                        work.prepend_test_search_paths(&binaries);
+                        let expected = match layout {
+                            "examples" => vec![directory],
+                            "deps" => vec![profile, directory],
+                            _ => vec![profile.clone(), profile.join("deps"), directory],
+                        };
+                        assert_eq!(
+                            work.libraries, expected,
+                            "relation={relation}, joined={joined}, layout={layout}, emitted={emitted}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_package_names_do_not_replace_the_cargo_output_boundary() {
+        for profile in ["target/gamma-default", "target/triple/gamma-default"] {
+            for package in ["build", "deps"] {
+                let mut work = unsettled_default();
+                work.target = "target".into();
+                work.libraries.clear();
+                let profile = Utf8PathBuf::from(profile);
+                let directory = profile.join("build").join(package).join("hash/out");
+                let binaries = [crate::testing::test_binary(directory.join("environment").as_str())];
+                work.prepend_test_search_paths(&binaries);
+                assert_eq!(work.libraries, [profile.clone(), profile.join("deps"), directory], "{package}");
+            }
+        }
+    }
+
+    #[test]
+    fn profile_names_do_not_replace_cargo_structural_directories() {
+        for (name, output) in [
+            ("deps", "deps"),
+            ("test", "debug"),
+            ("dev", "debug"),
+            ("bench", "release"),
+            ("gamma-default", "gamma-default"),
+        ] {
+            for target in ["target", "target/triple", "target/deps", "deps"] {
+                for layout in ["deps", "build/deps/hash/out", "build/build/hash/out", "examples"] {
+                    for passthrough in [false, true] {
+                        let mut work = unsettled_default();
+                        work.target = if target == "deps" { "deps" } else { "target" }.into();
+                        work.libraries.clear();
+                        if passthrough {
+                            work.cargo.extra = vec![format!("--profile={name}")];
+                        } else {
+                            work.cargo.profile = Some(name.to_owned());
+                        }
+                        let profile = Utf8Path::new(target).join(output);
+                        let directory = profile.join(layout);
+                        let binaries = [crate::testing::test_binary(directory.join("subject").as_str())];
+                        work.prepend_test_search_paths(&binaries);
+                        let expected = match layout {
+                            "examples" => vec![directory],
+                            "deps" => vec![profile, directory],
+                            _ => vec![profile.clone(), profile.join("deps"), directory],
+                        };
+                        assert_eq!(
+                            work.libraries, expected,
+                            "profile={name}, target={target}, layout={layout}, passthrough={passthrough}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn search_path_preparation_preserves_order_and_deduplicates_both_sources() {
         let mut work = unsettled_default();
+        work.target = "target".into();
         let root = work.root.clone();
         work.runtime = root.join("runtime");
         work.libraries = vec!["toolchain/deps".into(), "toolchain/deps".into(), "other".into()];
-        let binaries = ["profile/deps/one", "profile/deps/two", "elsewhere/three"].map(crate::testing::test_binary);
+        let binaries = [
+            "target/profile/deps/one",
+            "target/profile/deps/two",
+            "target/gamma-default/build/subject/hash/out/environment",
+            "elsewhere/three",
+        ]
+        .map(crate::testing::test_binary);
         work.prepend_test_search_paths(&binaries);
         assert_eq!(
             work.libraries,
-            ["profile", "profile/deps", "elsewhere", "toolchain", "toolchain/deps", "other"].map(Utf8PathBuf::from)
+            [
+                "target/profile",
+                "target/profile/deps",
+                "target/gamma-default",
+                "target/gamma-default/deps",
+                "target/gamma-default/build/subject/hash/out",
+                "elsewhere",
+                "toolchain",
+                "toolchain/deps",
+                "other",
+            ]
+            .map(Utf8PathBuf::from)
         );
         let once = work.libraries.clone();
         work.prepend_test_search_paths(&binaries);

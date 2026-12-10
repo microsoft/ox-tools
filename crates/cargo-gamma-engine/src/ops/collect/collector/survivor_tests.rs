@@ -999,7 +999,32 @@ fn ci_method_absence_checks_nested_module_lexical_imports() {
 }
 
 #[test]
-fn ci_multiple_source_method_inventory_cannot_prove_a_replacement_absent() {
+fn derived_ordering_keeps_supported_method_replacements() {
+    for declaration in [
+        "#[derive(Eq, PartialEq, Ord, PartialOrd)] struct Rank(u8);",
+        "#[derive(Eq, PartialEq, Ord, PartialOrd)] enum Rank { First, Last }",
+        "#[cfg_attr(all(), derive(Eq, PartialEq, Ord, PartialOrd))] struct Rank(u8);",
+    ] {
+        let file = SourceFile::parse("fixture.rs", format!("{declaration} fn f(a: Rank, b: Rank) -> Rank {{ a.min(b) }}")).unwrap();
+        let cfg = CfgSet::parse("");
+        let selection = Selection::parse("iter.min_to_max").unwrap();
+        for bound in [false, true] {
+            let mut defaults = Defaults::of_source_in(&file.ast, &cfg, "fixture.rs");
+            if bound {
+                defaults.bind_sources(&[("fixture.rs".into(), "fixture.rs".into(), Vec::new())]);
+            }
+            let found = collect_with(&file, &selection, &cfg, &defaults);
+            assert_eq!(
+                found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+                ["a.max(b)"],
+                "{declaration}; bound={bound}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ci_bound_source_method_inventory_can_prove_a_replacement_absent() {
     let source = "struct Owner; impl Owner { fn first(&self) -> bool { true } }";
     let file = SourceFile::parse("fixture.rs", source.into()).unwrap();
     let selection = Selection::everything();
@@ -1018,7 +1043,7 @@ fn ci_multiple_source_method_inventory_cannot_prove_a_replacement_absent() {
             .calls
             .method_absent(&parse_quote!(Owner), "last", &ROOT, collector.current_imports())
     );
-    assert!(!collector.method_substitution_unsupported(&parse_quote!(owner.first()), "last"));
+    assert!(collector.method_substitution_unsupported(&parse_quote!(owner.first()), "last"));
 }
 
 #[test]

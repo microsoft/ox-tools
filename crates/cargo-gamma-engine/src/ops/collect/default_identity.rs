@@ -617,6 +617,7 @@ struct BlockImplementations<'a> {
     paths: &'a DefaultPaths,
     cfg: &'a CfgSet,
     unknown: bool,
+    methods: bool,
 }
 
 #[expect(clippy::renamed_function_params, reason = "visitor parameters describe their syntax")]
@@ -624,10 +625,13 @@ impl<'ast> Visit<'ast> for BlockImplementations<'_> {
     fn visit_item(&mut self, node: &'ast Item) {
         if !self.cfg.skip_gate(item_attrs(node)) {
             visit::visit_item(self, node);
+        } else if self.cfg.test_gated(item_attrs(node)) {
+            self.methods = true;
         }
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        self.methods = true;
         self.unknown |= node.trait_.as_ref().is_some_and(|(path, _)| !self.paths.is_local_trait(path));
         visit::visit_item_impl(self, node);
     }
@@ -664,9 +668,11 @@ impl<'ast> Visit<'ast> for BlockImplementations<'_> {
             paths: &paths,
             cfg: self.cfg,
             unknown: false,
+            methods: false,
         };
         visit::visit_block(&mut nested, node);
         self.unknown |= nested.unknown;
+        self.methods |= nested.methods;
     }
 }
 
@@ -676,6 +682,8 @@ pub(super) struct Identities {
     links: HashMap<Vec<String>, Option<Vec<String>>>,
     modules: HashSet<Vec<String>>,
     implementations: Vec<(Vec<String>, bool)>,
+    methods: Vec<(Vec<String>, String)>,
+    open_methods: bool,
     generic: HashSet<Vec<String>>,
     enums: HashSet<Vec<String>>,
     enum_variants: HashSet<Vec<String>>,
@@ -772,6 +780,13 @@ impl Pending {
         identities.enum_variants.extend(other.enum_variants.iter().map(|path| local(path)));
         identities.generic.extend(other.generic.iter().map(|path| local(path)));
         identities.unexpanded_implementations |= other.unexpanded_implementations;
+        identities.open_methods |= other.open_methods;
+        identities.methods.extend(
+            other
+                .methods
+                .iter()
+                .filter_map(|(path, name)| target(path).map(|path| (path, name.clone()))),
+        );
         identities.exports.extend(other.exports.iter().map(|path| local(path)));
         identities
             .complete_modules
@@ -960,6 +975,23 @@ impl Identities {
             .filter(|default| *default || !self.unexpanded_implementations)
     }
 
+    pub(super) fn method_absent(&self, path: &[String], name: &str) -> bool {
+        if self.unexpanded_implementations
+            || self.open_methods
+            || !self.opaque_modules.is_empty()
+            || self.modules.iter().any(|module| !self.complete_modules.contains(module))
+        {
+            return false;
+        }
+        let Some(owner) = self.resolve_path(path) else {
+            return false;
+        };
+        self.methods
+            .iter()
+            .filter(|(_, method)| method == name)
+            .all(|(path, _)| self.resolve_path(path).is_some_and(|target| target != owner))
+    }
+
     pub(super) fn local_module(&self, module: &[String], name: &str) -> bool {
         let mut path = module.to_vec();
         path.push(name.to_owned());
@@ -1124,6 +1156,9 @@ impl Walk<'_> {
             let _inserted = self.identities.generic.insert(key.clone());
         }
         let attrs = nominal_expansion(attrs, self.cfg);
+        self.identities.open_methods |= attrs
+            .as_ref()
+            .is_some_and(|attrs| attrs.iter().any(|attribute| attribute.path().is_ident("derive")));
         let default = attrs
             .as_ref()
             .filter(|attrs| {
@@ -1172,6 +1207,8 @@ impl<'ast> Visit<'ast> for Walk<'_> {
                 && nominal_expansion(item_attrs(node), self.cfg).is_some_and(|attrs| nominal_attributes(&attrs));
             visit::visit_item(self, node);
             self.certain = certain;
+        } else if self.cfg.test_gated(item_attrs(node)) {
+            self.identities.open_methods = true;
         }
     }
 
@@ -1247,6 +1284,24 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if node.trait_.is_some() {
+            self.identities.open_methods = true;
+        } else if let Type::Path(ty) = &*node.self_ty
+            && ty.qself.is_none()
+            && let Some(target) = self.target(ty.path.segments.iter().map(|segment| segment.ident.to_string()).collect())
+        {
+            for item in &node.items {
+                if let syn::ImplItem::Fn(function) = item
+                    && (!self.cfg.skip_gate(&function.attrs) || self.cfg.test_gated(&function.attrs))
+                {
+                    self.identities.open_methods |=
+                        nominal_expansion(&function.attrs, self.cfg).is_none_or(|attrs| !nominal_attributes(&attrs));
+                    self.identities.methods.push((target.clone(), function.sig.ident.to_string()));
+                }
+            }
+        } else {
+            self.identities.open_methods = true;
+        }
         if let Some((path, _)) = &node.trait_
             && self.paths.is_standard_trait(path)
             && let Type::Path(ty) = &*node.self_ty
@@ -1283,9 +1338,11 @@ impl<'ast> Visit<'ast> for Walk<'_> {
             paths: &self.paths,
             cfg: self.cfg,
             unknown: false,
+            methods: false,
         };
         implementations.visit_block(node);
         self.identities.unexpanded_implementations |= implementations.unknown;
+        self.identities.open_methods |= implementations.methods;
     }
 }
 

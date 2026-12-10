@@ -2,7 +2,6 @@
 # Licensed under the MIT License.
 
 all-features = true
-profile = "mutants"
 cargo-args = ["--locked"]
 
 exclude-files = [

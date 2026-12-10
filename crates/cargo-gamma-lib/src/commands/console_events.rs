@@ -1165,6 +1165,8 @@ mod tests {
 
     fn empty_session() -> crate::exec::Session {
         crate::exec::Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             baseline: Duration::ZERO,
             baseline_wall: Duration::ZERO,
             tests: None,

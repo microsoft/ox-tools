@@ -278,7 +278,7 @@ fn unoptimized_execution(timing: &Timing, profile: CargoProfile<'_>) -> Option<F
             "the build is paid once, while the selected test code is executed for every mutant".to_owned(),
         ],
         remedy: "if the named test targets are CPU-bound, compare a representative shard with the \
-                 documented optimized profile: `cargo gamma run --profile gamma`. Keep that profile \
+                 optimized default: omit an explicit profile from `cargo gamma run`. Keep that profile \
                  fixed for every shard whose reports will be merged."
             .to_owned(),
         cost: "optimization makes the build slower, does not help I/O-bound tests, and can change \
@@ -743,11 +743,11 @@ mod tests {
     }
 
     #[test]
-    fn execution_dominance_under_the_default_profile_suggests_the_gamma_profile() {
+    fn execution_dominance_under_the_test_profile_suggests_the_optimized_default() {
         let finding = unoptimized_execution(&timing(10, 5, 100), CargoProfile::Default).expect("execution dominates");
 
         assert_eq!(finding.code, "unoptimized-execution");
-        assert!(finding.remedy.contains("cargo gamma run --profile gamma"), "{}", finding.remedy);
+        assert!(finding.remedy.contains("omit an explicit profile"), "{}", finding.remedy);
         assert!(finding.remedy.contains("CPU-bound"), "{}", finding.remedy);
         assert!(finding.cost.contains("I/O-bound"), "{}", finding.cost);
         assert!(finding.cost.contains("not comparable"), "{}", finding.cost);

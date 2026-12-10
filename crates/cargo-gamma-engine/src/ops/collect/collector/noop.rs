@@ -3,6 +3,7 @@
 
 //! Whether a proposed replacement would leave the program as it was.
 
+use proc_macro2::{Group, TokenStream, TokenTree};
 use rustc_lexer::{LiteralKind, TokenKind};
 use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
@@ -19,12 +20,17 @@ use crate::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct LocalCalls {
     declarations: HashMap<String, Option<ScopePath>>,
+    unit_functions: HashSet<String>,
+    pending_attributes: Vec<(ScopePath, Vec<Attribute>)>,
     bound_names: HashSet<String>,
     opaque_scopes: HashSet<ScopePath>,
     default_opaque_scopes: HashSet<ScopePath>,
+    unit_opaque_scopes: HashSet<ScopePath>,
     macro_calls: HashMap<ScopePath, Vec<syn::Macro>>,
+    local_macros: HashMap<(ScopePath, String), bool>,
     module_scopes: HashSet<ScopePath>,
     imported_names: HashSet<String>,
+    glob_scopes: HashSet<ScopePath>,
 }
 
 /// Proves only the unused, effect-free primitive part of omitting a parameter shadow.
@@ -223,15 +229,13 @@ impl LocalCalls {
         let unit = node.sig.asyncness.is_none()
             && (matches!(&node.sig.output, ReturnType::Default)
                 || matches!(&node.sig.output, ReturnType::Type(_, ty) if matches!(&**ty, Type::Tuple(tuple) if tuple.elems.is_empty())));
-        let ordinary_attributes = Self::nontransforming_attributes(&node.attrs);
-        if !ordinary_attributes {
-            self.opaque(scope);
+        if !Self::nontransforming_attributes(&node.attrs) {
+            self.pending_attributes.push((scope.clone(), node.attrs.clone()));
         }
-        let declaration = (
-            // #[gamma::skip(logical.and_remove_right, reason = "Nonordinary declaration attributes already mark the enclosing declaration scope opaque; returns_unit separately requires a transparent scope, so removing the repeated unit flag attribute check cannot make that declaration usable.", tag = "equivalent")]
-            unit && ordinary_attributes
-        )
-            .then(|| scope.clone());
+        if unit {
+            let _unit = self.unit_functions.insert(node.sig.ident.to_string());
+        }
+        let declaration = node.sig.asyncness.is_none().then(|| scope.clone());
         let _previous = self
             .declarations
             .entry(node.sig.ident.to_string())
@@ -240,6 +244,10 @@ impl LocalCalls {
     }
 
     pub(super) fn nontransforming_attributes(attributes: &[syn::Attribute]) -> bool {
+        Self::nontransforming_attributes_with(attributes, |_| false)
+    }
+
+    fn nontransforming_attributes_with(attributes: &[syn::Attribute], verified: impl Fn(&syn::Meta) -> bool) -> bool {
         let mut pending = attributes.iter().map(|attribute| attribute.meta.clone()).collect::<Vec<_>>();
         while let Some(attribute) = pending.pop() {
             match attribute.path().get_ident().map(ToString::to_string).as_deref() {
@@ -259,6 +267,7 @@ impl LocalCalls {
                     "cfg" | "doc" | "allow" | "expect" | "warn" | "deny" | "forbid" | "inline" | "cold" | "track_caller" | "must_use"
                     | "coverage",
                 ) => {}
+                _ if verified(&attribute) => {}
                 _ => return false,
             }
         }
@@ -276,15 +285,33 @@ impl LocalCalls {
     pub(super) fn opaque(&mut self, scope: &ScopePath) {
         let _opaque = self.opaque_scopes.insert(scope.clone());
         let _opaque = self.default_opaque_scopes.insert(scope.clone());
+        let _opaque = self.unit_opaque_scopes.insert(scope.clone());
     }
 
     pub(super) fn macro_call(&mut self, scope: &ScopePath, mac: &syn::Macro) {
         let _opaque = self.opaque_scopes.insert(scope.clone());
+        if let Some(name) = mac.path.get_ident() {
+            for depth in (0..=scope.len()).rev() {
+                if let Some(preserves) = self.local_macros.get(&(scope[..depth].to_vec(), name.to_string())) {
+                    if *preserves {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
         self.macro_calls.entry(scope.clone()).or_default().push(mac.clone());
     }
 
-    pub(super) fn macro_definition(&mut self, scope: &ScopePath) {
+    pub(super) fn macro_definition(&mut self, scope: &ScopePath, node: &syn::ItemMacro, guaranteed: bool) {
         let _opaque = self.opaque_scopes.insert(scope.clone());
+        if let Some(name) = &node.ident {
+            let preserves = guaranteed
+                && Self::nontransforming_attributes(&node.attrs)
+                && node.mac.path.is_ident("macro_rules")
+                && scoped_macro_body(&node.mac);
+            let _previous = self.local_macros.insert((scope.clone(), name.to_string()), preserves);
+        }
     }
 
     pub(super) fn resolve_default_macros(
@@ -294,8 +321,26 @@ impl LocalCalls {
         defaults: &super::super::Defaults,
         source: &str,
     ) {
+        for (scope, attributes) in core::mem::take(&mut self.pending_attributes) {
+            let imports = indexes.scope_imports.get(&scope).unwrap_or(&indexes.root_imports);
+            let transparent = Self::nontransforming_attributes_with(&attributes, |attribute| {
+                let path = attribute.path();
+                if path.segments.len() != 2 || matches!(attribute, syn::Meta::NameValue(_)) {
+                    return false;
+                }
+                let alias = path.segments[0].ident.to_string();
+                path.segments[1].ident == "skip"
+                    && !imports.contains_key("*")
+                    && !imports.contains_key(&alias)
+                    && defaults.dependency_for(source, &alias, "mutants", "0.0.4")
+            });
+            if !transparent {
+                self.opaque(&scope);
+            }
+        }
         for (scope, calls) in core::mem::take(&mut self.macro_calls) {
             let imports = indexes.scope_imports.get(&scope).unwrap_or(&indexes.root_imports);
+            let mut unit_transparent = true;
             let transparent = calls.iter().all(|mac| {
                 let root = mac
                     .path
@@ -313,6 +358,7 @@ impl LocalCalls {
                 if paths.known_value_macro(&mac.path) {
                     return true;
                 }
+                unit_transparent = false;
                 let names = mac
                     .path
                     .segments
@@ -328,6 +374,9 @@ impl LocalCalls {
                     if matches!(name.as_str(), "error" | "warn" | "info" | "debug" | "trace" | "log" | "log_enabled")
                         && defaults.dependency_for(source, alias, "log", "0.4.35"))
             });
+            if !transparent || !unit_transparent {
+                let _opaque = self.unit_opaque_scopes.insert(scope.clone());
+            }
             if !transparent {
                 let _opaque = self.default_opaque_scopes.insert(scope);
             }
@@ -336,18 +385,26 @@ impl LocalCalls {
 
     pub(super) fn default_scope_is_transparent(&self, scope: &ScopePath) -> bool {
         !self.default_opaque_scopes.iter().any(|opaque| scope.starts_with(opaque))
+            && !self.pending_attributes.iter().any(|(opaque, _)| scope.starts_with(opaque))
     }
 
     pub(super) fn module(&mut self, scope: &ScopePath) {
         let _module = self.module_scopes.insert(scope.clone());
     }
 
-    pub(super) fn imported(&mut self, name: &str) {
+    pub(super) fn imported(&mut self, name: &str, scope: &ScopePath) {
+        if name == "*" {
+            let _glob = self.glob_scopes.insert(scope.clone());
+        }
         let _imported = self.imported_names.insert(name.to_owned());
     }
 
     pub(super) fn scope_is_transparent(&self, scope: &ScopePath) -> bool {
-        !self.opaque_scopes.iter().any(|opaque| scope.starts_with(opaque))
+        !self
+            .opaque_scopes
+            .iter()
+            .chain(self.pending_attributes.iter().map(|(scope, _)| scope))
+            .any(|opaque| scope.starts_with(opaque))
     }
 
     pub(super) fn resource_scope_is_transparent(&self, scope: &ScopePath, modules_verified: bool) -> bool {
@@ -356,6 +413,7 @@ impl LocalCalls {
         !self
             .opaque_scopes
             .iter()
+            .chain(self.pending_attributes.iter().map(|(scope, _)| scope))
             .any(|opaque| scope.starts_with(opaque) && !(modules_verified && (opaque.is_empty() || self.module_scopes.contains(opaque))))
     }
 
@@ -363,31 +421,129 @@ impl LocalCalls {
         let Expr::Path(path) = callee else {
             return false;
         };
+        path.path
+            .get_ident()
+            .is_some_and(|name| self.unit_functions.contains(&name.to_string()))
+            && self.known_scope(callee, scope, visible_imports).is_some()
+    }
+
+    pub(super) fn known_scope(
+        &self,
+        callee: &Expr,
+        scope: &ScopePath,
+        visible_imports: &HashMap<String, Option<Vec<String>>>,
+    ) -> Option<&ScopePath> {
+        let Expr::Path(path) = callee else {
+            return None;
+        };
         if
         // #[gamma::skip(cond.always_false, logical.or_remove_left, logical.or_to_and, reason = "These sites independently require Path::get_ident/is_ident after the qself guard. On parsed syn paths, <Owner>::Name has a leading_colon, so get_ident/is_ident rejects it independently; <Owner as Trait>::Name contains at least two segments and is also rejected independently. The prior simple qualified-name negative assertions therefore never distinguished this guard. The proof is for parsed production inputs, not artificially inconsistent manually constructed paths.", tag = "equivalent")]
         // #[gamma::skip(logical.or_remove_right, reason = "syn::Path::get_ident independently returns None for ::local; the local-unit-call regression checks that exact dependency behavior. Removing the earlier leading-colon guard cannot make an absolute path pass get_ident.", tag = "equivalent")]
         path.qself.is_some() || path.path.leading_colon.is_some() {
-            return false;
+            return None;
         }
-        let Some(ident) = path.path.get_ident() else {
-            return false;
-        };
+        let ident = path.path.get_ident()?;
         let name = ident.to_string();
         if self.bound_names.contains(&name)
             || self.imported_names.contains(&name)
-            || visible_imports.contains_key("*")
-            || !self.scope_is_transparent(scope)
+            || visible_imports.contains_key(&name)
+            || self.unit_opaque_scopes.iter().any(|opaque| scope.starts_with(opaque))
+            || self.pending_attributes.iter().any(|(opaque, _)| scope.starts_with(opaque))
+            || self.macro_calls.keys().any(|pending| scope.starts_with(pending))
         {
-            return false;
+            return None;
         }
-        self.declarations.get(&name).and_then(Option::as_ref).is_some_and(|declaration| {
+        self.declarations.get(&name).and_then(Option::as_ref).filter(|declaration| {
             scope.starts_with(declaration)
+                && !self
+                    .glob_scopes
+                    .iter()
+                    .any(|glob| glob.len() > declaration.len() && scope.starts_with(glob))
                 && !self
                     .module_scopes
                     .iter()
                     .any(|module| module.len() > declaration.len() && scope.starts_with(module))
         })
     }
+}
+
+fn scoped_macro_body(mac: &Macro) -> bool {
+    let tokens = mac.tokens.clone().into_iter().take(257).collect::<Vec<_>>();
+    if tokens.is_empty() || tokens.len() > 256 {
+        return false;
+    }
+    let mut cursor = 0;
+    while cursor < tokens.len() {
+        let Some(
+            [
+                TokenTree::Group(matcher),
+                TokenTree::Punct(equal),
+                TokenTree::Punct(arrow),
+                TokenTree::Group(body),
+            ],
+        ) = tokens.get(cursor..cursor + 4)
+        else {
+            return false;
+        };
+        if equal.as_char() != '=' || arrow.as_char() != '>' {
+            return false;
+        }
+        let matcher = matcher.stream().into_iter().collect::<Vec<_>>();
+        let capture = match matcher.as_slice() {
+            [] => None,
+            [
+                TokenTree::Punct(dollar),
+                TokenTree::Ident(name),
+                TokenTree::Punct(colon),
+                TokenTree::Ident(kind),
+            ] if dollar.as_char() == '$' && colon.as_char() == ':' && kind == "expr" => Some(name.to_string()),
+            _ => return false,
+        };
+        let Some(body) = substitute_macro_expression(body.stream(), capture.as_deref(), &mut 512) else {
+            return false;
+        };
+        let Ok(expression) = syn::parse2::<Expr>(body) else {
+            return false;
+        };
+        // These roots keep every generated declaration inside a lexical scope, regardless of
+        // the captured expression's value or any calls made by the expansion.
+        if !super::predicates::expr_attrs(&expression).is_empty() || !matches!(expression, Expr::Block(_) | Expr::If(_)) {
+            return false;
+        }
+        // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without advancing past the accepted arm, the same opening matcher is processed forever.")]
+        cursor += 4;
+        if matches!(tokens.get(cursor), Some(TokenTree::Punct(separator)) if matches!(separator.as_char(), ';' | ',')) {
+            cursor += 1;
+        }
+    }
+    true
+}
+
+fn substitute_macro_expression(stream: TokenStream, capture: Option<&str>, remaining: &mut usize) -> Option<TokenStream> {
+    let mut result = TokenStream::new();
+    let mut tokens = stream.into_iter();
+    while let Some(token) = tokens.next() {
+        *remaining = remaining.checked_sub(1)?;
+        let token = match token {
+            TokenTree::Group(group) => TokenTree::Group(Group::new(
+                group.delimiter(),
+                substitute_macro_expression(group.stream(), capture, remaining)?,
+            )),
+            TokenTree::Punct(dollar) if dollar.as_char() == '$' => {
+                *remaining = remaining.checked_sub(1)?;
+                let TokenTree::Ident(name) = tokens.next()? else {
+                    return None;
+                };
+                if capture != Some(name.to_string().as_str()) {
+                    return None;
+                }
+                TokenTree::Ident(Ident::new("true", name.span()))
+            }
+            token => token,
+        };
+        result.extend([token]);
+    }
+    Some(result)
 }
 
 /// Returns whether a replacement reproduces the code it would replace.
@@ -754,6 +910,35 @@ mod tests {
     use crate::ops::collect::collector::indexes::{ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX};
 
     #[test]
+    fn scoped_macro_proofs_reject_escaping_or_unknown_expansions() {
+        for (arms, expected) in [
+            ("() => { if true {} };", true),
+            ("() => {{}}", true),
+            ("() => {{ struct Default; }};", true),
+            ("() => {{}}; ($value:expr) => { if ($value) { let _ = ($value); } },", true),
+            ("", false),
+            ("() -> {{}};", false),
+            ("() => value;", false),
+            ("() => { let value = 0; };", false),
+            ("($value:ident) => {{}};", false),
+            ("($value:expr) => { if $other {} };", false),
+            ("($value:expr) => { if $($value)* {} };", false),
+            ("() => { #[custom] {} };", false),
+            ("() => { if true {} struct Default; };", false),
+            ("() => { unknown!() };", false),
+        ] {
+            let node: syn::ItemMacro = syn::parse_str(&format!("macro_rules! scoped {{ {arms} }}")).unwrap();
+            assert_eq!(scoped_macro_body(&node.mac), expected, "{arms}");
+        }
+        for arms in [
+            "() => {{}};".repeat(60),
+            format!("() => {{ if true {{ {} }} }};", "let _ = 0;".repeat(130)),
+        ] {
+            let node: syn::ItemMacro = syn::parse_str(&format!("macro_rules! scoped {{ {arms} }}")).unwrap();
+            assert!(!scoped_macro_body(&node.mac));
+        }
+    }
+    #[test]
     fn malformed_conditional_attributes_do_not_establish_unit_call_proofs() {
         let scope = vec![(1, 0)];
         for attribute in ["#[cfg_attr]", "#[cfg_attr(flag, =)]"] {
@@ -766,6 +951,15 @@ mod tests {
                 "{attribute}"
             );
         }
+    }
+
+    #[test]
+    fn unnamed_macro_invocations_cannot_register_a_preserving_definition() {
+        let scope = vec![(1, 0)];
+        let mut calls = LocalCalls::default();
+        calls.macro_definition(&scope, &parse_quote!(emit!();), true);
+        assert!(calls.local_macros.is_empty());
+        assert!(!calls.scope_is_transparent(&scope));
     }
 
     #[test]
@@ -807,6 +1001,8 @@ mod tests {
         let absolute: Expr = parse_quote!(::local);
         assert!(matches!(&absolute, Expr::Path(path) if path.path.get_ident().is_none()));
         assert!(!calls.returns_unit(&absolute, &root, &imports));
+        assert!(calls.known_scope(&parse_quote!(local()), &root, &imports).is_none());
+        assert!(calls.known_scope(&parse_quote!(<Owner>::local), &root, &imports).is_none());
         let mut calls = LocalCalls::default();
         calls.function(
             &parse_quote!(
@@ -1149,8 +1345,11 @@ mod tests {
             &root,
         );
         let imports = HashMap::from_iter([("*".into(), None)]);
-        assert!(!calls.returns_unit(&expression, &root, &imports));
-        calls.imported("local");
+        assert!(calls.returns_unit(&expression, &root, &imports));
+        calls.imported("*", &child);
+        assert!(!calls.returns_unit(&expression, &grandchild, &imports));
+        assert!(calls.returns_unit(&expression, &root, &imports));
+        calls.imported("local", &root);
         assert!(!calls.returns_unit(&expression, &root, &empty));
         let mut calls = LocalCalls::default();
         calls.function(

@@ -9,10 +9,10 @@ use syn::visit::Visit;
 use syn::{Expr, Item, Member, Stmt};
 
 use super::super::{Defaults, check_stated_and_collect_with, collect_in, collect_with};
-use super::{Collector, Confidence, Shape, compact_path};
+use super::{Collector, Confidence, Shape, compact_path, resource};
 use crate::cfg::CfgSet;
 use crate::ops::registry::Selection;
-use crate::parse::SourceFile;
+use crate::parse::{Extent as _, SourceFile};
 
 pub(super) fn syn_dependency(root: &str) -> crate::ops::collect::ResourceDependency {
     crate::ops::collect::ResourceDependency {
@@ -28,6 +28,258 @@ pub(super) fn syn_dependency(root: &str) -> crate::ops::collect::ResourceDepende
     }
 }
 
+#[test]
+fn test_only_method_providers_preserve_replacement_mutations() {
+    let cfg = CfgSet::parse("").with_test();
+    let selection = Selection::parse("iter.take_to_skip").unwrap();
+    for (provider, expected) in [
+        ("#[cfg(test)] impl Reader { pub fn skip(self, _: usize) -> usize { 2 } }", 1),
+        ("impl Reader { #[cfg(test)] pub fn skip(self, _: usize) -> usize { 2 } }", 1),
+        (
+            "#[cfg(test)] mod tests { impl super::Reader { pub fn skip(self, _: usize) -> usize { 2 } } }",
+            1,
+        ),
+        (
+            "#[cfg(test)] fn support() { impl Reader { pub fn skip(self, _: usize) -> usize { 2 } } }",
+            1,
+        ),
+        (
+            "fn support() { #[cfg(test)] impl Reader { pub fn skip(self, _: usize) -> usize { 2 } } }",
+            1,
+        ),
+        ("", 0),
+    ] {
+        for separate_file in [false, true] {
+            let body = format!("pub struct Reader; impl Reader {{ pub fn take(self, _: usize) -> usize {{ 1 }} }} {provider}");
+            let (source, companion) = if separate_file {
+                ("mod reader; use reader::Reader;".to_owned(), body)
+            } else {
+                (body, String::new())
+            };
+            let file = SourceFile::parse("lib.rs", format!("{source} fn f(value: Reader) -> usize {{ value.take(1) }}")).unwrap();
+            let reader = SourceFile::parse("reader.rs", companion).unwrap();
+            let mut defaults = Defaults::of_source_in(file.ast(), &cfg, "lib.rs");
+            if separate_file {
+                defaults.absorb(Defaults::of_source_in(reader.ast(), &cfg, "reader.rs"));
+            }
+            let mut sources = vec![("lib.rs".into(), "lib.rs".into(), Vec::new())];
+            if separate_file {
+                sources.push(("reader.rs".into(), "lib.rs".into(), vec!["reader".into()]));
+            }
+            defaults.bind_sources(&sources);
+            for candidates in [
+                collect_with(&file, &selection, &cfg, &defaults),
+                check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+            ] {
+                assert_eq!(candidates.len(), expected, "{provider}, separate_file={separate_file}");
+                assert!(candidates.iter().all(|candidate| candidate.replacement.contains(".skip(")));
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_file_character_index_producers_preserve_real_progress_mutations() {
+    let cfg = CfgSet::unconditional();
+    let selection = Selection::parse("stmt.delete_call").unwrap();
+    let producer = SourceFile::parse(
+        "producer.rs",
+        "pub trait Producer { fn char_indices(self) -> Cursor; } \
+         impl Producer for &str { fn char_indices(self) -> Cursor { Cursor { remaining: 3, calls: 0 } } } \
+         pub struct Cursor { remaining: u8, pub calls: usize } \
+         impl Cursor { \
+             pub fn peekable(self) -> Self { self } \
+             pub fn peek(&mut self) -> Option<(usize, char)> { \
+                 self.calls += 1; self.remaining = self.remaining.saturating_sub(1); \
+                 if self.remaining == 0 { None } else { Some((0, 'x')) } \
+             } \
+             pub fn next(&mut self) -> Option<(usize, char)> { \
+                 self.remaining = self.remaining.saturating_sub(1); Some((0, 'x')) \
+             } \
+         }"
+        .into(),
+    )
+    .unwrap();
+    for (imports, result, expected) in [
+        ("use producer::Producer;", "chars.calls", vec!["chars.next();"]),
+        ("", "0", Vec::new()),
+    ] {
+        let file = SourceFile::parse(
+            "lib.rs",
+            format!(
+                "mod producer; {imports} fn f(text: &str) -> usize {{ \
+                 let mut chars = text.char_indices().peekable(); \
+                 while chars.peek().is_some() {{ chars.next(); }} {result} }}"
+            ),
+        )
+        .unwrap();
+        let mut defaults = Defaults::of_source_in(file.ast(), &cfg, "lib.rs");
+        defaults.absorb(Defaults::of_source_in(producer.ast(), &cfg, "producer.rs"));
+        defaults.bind_sources(&[
+            ("lib.rs".into(), "lib.rs".into(), Vec::new()),
+            ("producer.rs".into(), "lib.rs".into(), vec!["producer".into()]),
+        ]);
+        let candidates = collect_with(&file, &selection, &cfg, &defaults);
+        assert_eq!(
+            candidates.iter().map(|candidate| file.slice(&candidate.span)).collect::<Vec<_>>(),
+            expected,
+            "{imports}"
+        );
+    }
+}
+
+#[test]
+fn cross_file_array_extension_methods_remain_fallible() {
+    let cfg = CfgSet::unconditional();
+    let selection = Selection::parse("try.propagate_to_unwrap").unwrap();
+    for (method, parameters, arguments) in [("first", "", ""), ("first_mut", "", ""), ("get_mut", ", index: usize", "0")] {
+        let file = SourceFile::parse(
+            "lib.rs",
+            format!(
+                "mod extension; use extension::Extension; fn f(values: [u8; 1]) -> Option<u8> {{ Some(values.{method}({arguments})?) }}"
+            ),
+        )
+        .unwrap();
+        let extension = SourceFile::parse(
+            "extension.rs",
+            format!(
+                "pub trait Extension {{ fn {method}(self{parameters}) -> Option<u8>; }} \
+                 impl Extension for [u8; 1] {{ fn {method}(self{parameters}) -> Option<u8> {{ None }} }}"
+            ),
+        )
+        .unwrap();
+        let mut defaults = Defaults::of_source_in(file.ast(), &cfg, "lib.rs");
+        defaults.absorb(Defaults::of_source_in(extension.ast(), &cfg, "extension.rs"));
+        defaults.bind_sources(&[
+            ("lib.rs".into(), "lib.rs".into(), Vec::new()),
+            ("extension.rs".into(), "lib.rs".into(), vec!["extension".into()]),
+        ]);
+        let candidates = collect_with(&file, &selection, &cfg, &defaults);
+        assert_eq!(candidates.len(), 1, "{method}: {candidates:?}");
+    }
+}
+
+#[test]
+fn verified_skip_attributes_preserve_unit_result_identity_proofs() {
+    let cfg = CfgSet::parse("").with_test();
+    let selection = Selection::parse("call_result.default,call.replace_with_default").unwrap();
+    for (source, transparent) in [
+        ("#[cfg_attr(test, mutations::skip)] fn advance() {} fn f() { advance(); }", true),
+        ("#[mutations::skip] fn advance() {} fn f() { advance(); }", true),
+        ("#[mutations::skip] fn ignored() {} fn advance() {} fn f() { advance(); }", true),
+        ("mod mutations {} #[mutations::skip] fn advance() {} fn f() { advance(); }", false),
+        (
+            "use foreign as mutations; #[mutations::skip] fn advance() {} fn f() { advance(); }",
+            false,
+        ),
+        ("use foreign::*; #[mutations::skip] fn advance() {} fn f() { advance(); }", false),
+        ("#[unknown] #[mutations::skip] fn advance() {} fn f() { advance(); }", false),
+        (
+            "#[unknown] fn other() {} #[mutations::skip] fn advance() {} fn f() { advance(); }",
+            false,
+        ),
+        ("#[mutations::other] fn advance() {} fn f() { advance(); }", false),
+    ] {
+        let file = SourceFile::parse("lib.rs", source.into()).unwrap();
+        for (package, version, registry, closed) in [
+            ("mutants", "0.0.4", true, true),
+            ("other", "0.0.4", true, true),
+            ("mutants", "0.0.3", true, true),
+            ("mutants", "0.0.4", false, true),
+            ("mutants", "0.0.4", true, false),
+        ] {
+            let mut defaults = Defaults::of_source_in(file.ast(), &cfg, "lib.rs");
+            defaults.bind_sources(&[("lib.rs".into(), "lib.rs".into(), Vec::new())]);
+            defaults.bind_resource_dependencies(&[crate::ops::collect::ResourceDependency {
+                crate_root: "lib.rs".into(),
+                import_name: "mutations".into(),
+                package_id: format!("{package}@{version}"),
+                package_name: package.into(),
+                version: version.into(),
+                source: if registry {
+                    "registry+https://github.com/rust-lang/crates.io-index".into()
+                } else {
+                    "path+file:///replacement".into()
+                },
+                features: Vec::new(),
+                registry_closure: closed,
+                library_root: None,
+            }]);
+            for found in [
+                collect_with(&file, &selection, &cfg, &defaults),
+                check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+            ] {
+                let proven = transparent && package == "mutants" && version == "0.0.4" && registry && closed;
+                assert_eq!(
+                    found.iter().any(|candidate| candidate.mutator == "call_result.default"),
+                    !proven,
+                    "{source}: {package} {version} {registry} {closed}: {found:?}"
+                );
+                assert!(found.iter().any(|candidate| candidate.mutator == "call.replace_with_default"));
+            }
+        }
+        assert!(
+            collect_in(&file, &selection, &cfg)
+                .iter()
+                .any(|candidate| candidate.mutator == "call_result.default")
+        );
+    }
+}
+
+#[test]
+fn discarded_primitive_results_keep_consumed_results_and_nested_argument_mutations() {
+    let file = SourceFile::parse(
+        "lib.rs",
+        "fn width() -> usize { 1 } fn flag(_: usize) -> bool { false } \
+             fn f() { flag(width()); (flag(1)); let used = flag(2); if flag(3) {} } \
+             fn tail() -> bool { flag(4) }"
+            .into(),
+    )
+    .unwrap();
+    let selection = Selection::parse("call_result.default,call.replace_with_default,stmt.delete_call").unwrap();
+    let found = collect_in(&file, &selection, &CfgSet::unconditional());
+    let defaults = found
+        .iter()
+        .filter(|candidate| candidate.mutator == "call_result.default")
+        .map(|candidate| file.slice(&candidate.span))
+        .collect::<Vec<_>>();
+    assert_eq!(defaults, ["width()", "flag(2)", "flag(3)", "flag(4)"]);
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "call.replace_with_default" && file.slice(&candidate.span) == "flag(width())")
+    );
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "stmt.delete_call" && file.slice(&candidate.span) == "flag(width());")
+    );
+}
+
+#[test]
+fn discarded_result_proofs_reject_custom_types_generics_and_transformations() {
+    for source in [
+        "struct Owned; impl Default for Owned { fn default() -> Self { panic!(\"observable default\") } } \
+         fn produce() -> Owned { Owned } fn f() { produce(); }",
+        "#[derive(Default)] struct Owned; impl Drop for Owned { fn drop(&mut self) {} } \
+             fn produce() -> Owned { Owned } fn f() { produce(); }",
+        "#[derive(Default)] struct bool; fn produce() -> bool { bool } fn f() { produce(); }",
+        "fn produce<T>(value: T) -> bool { false } fn f() { produce(1u8); }",
+        "#[unknown] fn produce() -> bool { false } fn f() { produce(); }",
+        "fn produce() -> bool { false } #[unknown] fn f() { produce(); }",
+        "fn produce() -> bool { false } fn f() { #[unknown] other(); produce(); }",
+        "#[derive(Default)] struct Owned; type Value = Owned; \
+             fn produce() -> Value { Owned } fn f() { type Value = bool; produce(); }",
+    ] {
+        let file = SourceFile::parse("lib.rs", source.into()).unwrap();
+        let selection = Selection::parse("call_result.default").unwrap();
+        let found = collect_in(&file, &selection, &CfgSet::unconditional());
+        assert!(
+            found.iter().any(|candidate| file.slice(&candidate.span).starts_with("produce")),
+            "{source}: {found:?}"
+        );
+    }
+}
 // Initializes source-derived facts without traversal; callbacks drive selected visitor and binding transitions.
 fn with_source_facts(source: &str, selector: &str, check: impl FnOnce(&mut Collector<'_>)) {
     let file = SourceFile::parse("fixture.rs", source.into()).unwrap();
@@ -36,6 +288,316 @@ fn with_source_facts(source: &str, selector: &str, check: impl FnOnce(&mut Colle
     let defaults = Defaults::of(&file.ast);
     let mut collector = Collector::new(&file, &selection, selection.errors(), &cfg, &defaults);
     check(&mut collector);
+}
+
+#[test]
+fn infallible_try_proofs_respect_lexical_macro_expansion_barriers() {
+    let selection = Selection::parse("try.propagate_to_unwrap").unwrap();
+    for (declarations, body) in [
+        ("type u64 = u8;", "shadow!(); Some(u64::try_from(256u16).ok()?)"),
+        (
+            "type u64 = u8;",
+            "let converted = u64::try_from(256u16).ok()?; shadow!(); Some(converted)",
+        ),
+        (
+            "type u64 = u8;",
+            "shadow!(); if value > 65535 { return None; } let converted = u64::try_from(value).ok()?; Some(converted)",
+        ),
+        (
+            "trait Extension { fn first(self) -> Option<u8>; } \
+             impl Extension for [u8; 1] { fn first(self) -> Option<u8> { None } }",
+            "shadow!(); Some(values.first()?)",
+        ),
+    ] {
+        let source = format!(
+            "use core::convert::TryFrom; \
+             fn f(value: u16, values: [u8; 1]) -> Option<u8> {{ \
+                 macro_rules! shadow {{ () => {{ {declarations} }}; }} {body} \
+             }} \
+             fn unaffected() -> Option<u64> {{ Some(u64::try_from(256u16).ok()?) }}"
+        );
+        let file = SourceFile::parse("lib.rs", source).unwrap();
+        let candidates = collect_in(&file, &selection, &CfgSet::unconditional());
+        assert_eq!(candidates.len(), 1, "{declarations} {body}: {candidates:?}");
+        assert_eq!(candidates[0].item_path.as_ref(), "f");
+    }
+}
+
+#[test]
+fn infallible_integer_proofs_do_not_retype_builtin_suffixes_or_lengths_through_aliases() {
+    let selection = Selection::parse("try.propagate_to_unwrap").unwrap();
+    for (alias, expression, expected) in [
+        ("type u64 = u8;", "u32::try_from(4294967296u64)", 1),
+        ("type u128 = u8;", "u32::try_from(4294967296u128)", 1),
+        ("type usize = u8;", "u32::try_from(bytes.len())", 1),
+        ("", "u32::try_from(4294967296u64)", 1),
+        ("type u64 = u8;", "u32::try_from(1u8)", 0),
+        ("type u8 = core::primitive::u8;", "u32::try_from(1u8)", 0),
+    ] {
+        let source = format!(
+            "use core::convert::TryFrom; {alias} \
+             fn f(bytes: &[u8]) -> Option<u32> {{ Some({expression}.ok()?) }}"
+        );
+        let file = SourceFile::parse("lib.rs", source).unwrap();
+        let candidates = collect_in(&file, &selection, &CfgSet::unconditional());
+        assert_eq!(candidates.len(), expected, "{alias} {expression}: {candidates:?}");
+    }
+}
+
+#[test]
+fn infallible_try_proofs_require_transparent_closed_typed_operands() {
+    with_source_facts(
+        "use core::convert::TryFrom; fn f<const N:usize>(value:u8,fixed:&[u8;2],dynamic:&[u8;N],scalar:u8){}",
+        "try.propagate_to_unwrap",
+        |collector| {
+            let Item::Fn(function) = collector.file.ast.items[1].clone() else {
+                unreachable!()
+            };
+            collector.in_function(&function.sig, |collector| {
+                for (source, expected) in [
+                    ("fixed.get(0)", true),
+                    ("fixed.first()", true),
+                    ("u32::try_from(value)", true),
+                    ("u32::try_from(value as u16)", true),
+                    ("u32::try_from(1u8)", true),
+                    ("fixed.len()", false),
+                    ("dynamic.first()", false),
+                    ("u32::from(value)", false),
+                    ("u32::try_from(1.0f32)", false),
+                    ("u32::try_from(value + 1)", false),
+                    ("u32::try_from(scalar.len())", false),
+                    ("u32::try_from(missing.len())", false),
+                    ("u32::try_from(fixed.clone().len())", false),
+                    ("(factory())(value)", false),
+                    ("#[unknown] fixed.first()", false),
+                ] {
+                    assert_eq!(collector.try_is_infallible(&syn::parse_str(source).unwrap()), expected, "{source}");
+                }
+                let grouped = Expr::Group(syn::ExprGroup {
+                    attrs: Vec::new(),
+                    group_token: Group::default(),
+                    expr: Box::new(syn::parse_quote!((fixed.first()))),
+                });
+                assert!(collector.try_is_infallible(&grouped));
+                collector.resource_transparent = false;
+                assert!(!collector.try_is_infallible(&grouped));
+            });
+        },
+    );
+}
+
+#[test]
+fn guarded_try_proofs_require_matching_values_and_a_guaranteed_exit() {
+    for (guard, statement, proven) in [
+        ("if index >= bytes.len() { return None; }", "let x = bytes.get(index)?;", true),
+        (
+            "if index >= bytes.len() { return None; } else {}",
+            "let x = bytes.get(index)?;",
+            false,
+        ),
+        (
+            "if index >= bytes.len() { return None; }",
+            "let x = (#[unknown] bytes.get(index))?;",
+            false,
+        ),
+        (
+            "if other.len() >= bytes.len() { return None; }",
+            "let x = bytes.get(index)?;",
+            false,
+        ),
+        ("if 0 >= bytes.len() { return None; }", "let x = bytes.get(0)?;", true),
+        ("if value > 255 { return None; }", "let x = u8::try_from(value).ok()?;", true),
+        ("if value == 255 { return None; }", "let x = u8::try_from(value).ok()?;", false),
+        ("if index >= bytes.len() { let _ = 0; }", "let x = bytes.get(index)?;", false),
+        ("let marker = 0;", "let x = bytes.get(index)?;", false),
+        ("if index >= bytes.len() { return None; }", "struct Marker;", false),
+        ("if ready { return None; }", "let x = bytes.get(index)?;", false),
+        (
+            "if index >= bytes.len() { #[cfg(unix)] return None; }",
+            "let x = bytes.get(index)?;",
+            false,
+        ),
+        ("if index >= bytes.len() { return None; }", "let x = bytes.get(index + 1)?;", false),
+        (
+            "if (#[unknown] index) >= bytes.len() { return None; }",
+            "let x = bytes.get(index)?;",
+            false,
+        ),
+        ("if index >= 0 { return None; }", "let x = bytes.get(index)?;", false),
+        (
+            "if other.len() >= bytes.len() { return None; }",
+            "let x = bytes.get(other.capacity())?;",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "use core::convert::TryFrom; fn f(bytes:&[u8],other:&[u8],index:usize,value:u32,ready:bool)->Option<u8>{{{guard}{statement}None}}"
+        );
+        with_source_facts(&source, "try.propagate_to_unwrap", |collector| {
+            let Item::Fn(function) = collector.file.ast.items[1].clone() else {
+                unreachable!()
+            };
+            collector.in_function(&function.sig, |collector| {
+                collector.record_infallible_try(&function.block.stmts[0], &function.block.stmts[1]);
+                assert_eq!(collector.infallible_tries.len(), usize::from(proven), "{guard} {statement}");
+            });
+        });
+    }
+}
+
+#[test]
+fn resource_option_guards_reject_attributed_calls_and_qualified_receivers() {
+    with_source_facts("", "stmt.delete_assign", |collector| {
+        for expression in ["let Some(value) = #[unknown] iter.next()", "let Some(value) = module::iter.next()"] {
+            assert!(!collector.resource_option_loop(&syn::parse_str(expression).unwrap()));
+        }
+    });
+}
+
+#[test]
+fn local_type_names_do_not_inherit_outer_generic_default_assumptions() {
+    with_source_facts("", "fn_value.default", |collector| {
+        collector.ownership_generics.push("T".into());
+        let _old = collector
+            .root_imports
+            .insert(super::types::BLOCK_TYPES.into(), Some(vec!["T".into()]));
+        collector.bind_type_with_trust("value".into(), syn::parse_quote!(T), true);
+        assert!(!collector.expression_is_unbounded_generic(&syn::parse_quote!(value)));
+    });
+}
+
+#[test]
+fn borrowed_boolean_results_do_not_receive_owned_boolean_replacements() {
+    with_source_facts(
+        "fn truth()->&'static bool{&true} fn f(flag:bool){}",
+        "bool_expr.negate",
+        |collector| {
+            let Item::Fn(function) = collector.file.ast.items[1].clone() else {
+                unreachable!()
+            };
+            collector.in_function(&function.sig, |collector| {
+                for expression in ["&flag", "truth()"] {
+                    collector.boolean_expression(&syn::parse_str(expression).unwrap(), &syn::parse_quote!(bool));
+                    assert!(collector.candidates.is_empty());
+                }
+            });
+        },
+    );
+}
+
+#[test]
+fn discarded_unit_signatures_and_unqualified_enum_variants_do_not_imply_primitive_results() {
+    with_source_facts("fn unit(){}", "call_result.default", |collector| {
+        let Item::Fn(function) = collector.file.ast.items[0].clone() else {
+            unreachable!()
+        };
+        let call: syn::ExprCall = syn::parse_quote!(unit());
+        assert!(
+            collector
+                .local_calls
+                .known_scope(&call.func, &collector.scope_path, collector.current_imports())
+                .is_some()
+        );
+        collector.discarded_result = Some(call.extent().byte_range());
+        assert!(!collector.discarded_primitive_result(&call, &function.sig));
+    });
+    with_source_facts("enum E{Variant} use E::Variant;", "call_result.default", |collector| {
+        assert!(
+            collector
+                .calls
+                .enum_constructor(&syn::parse_quote!(Variant), &collector.scope_path, collector.current_imports())
+        );
+        assert!(
+            collector
+                .inferred_constructor_type(&syn::parse_quote!(Variant), &collector.scope_path)
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn discarded_grouped_calls_keep_only_the_effectful_call_replacement() {
+    let mut file = SourceFile::parse("fixture.rs", "fn flag()->bool{false} fn f(){flag();}".into()).unwrap();
+    let Item::Fn(function) = &mut file.ast.items[1] else {
+        unreachable!()
+    };
+    let Stmt::Expr(expression, _) = &mut function.block.stmts[0] else {
+        unreachable!()
+    };
+    *expression = Expr::Group(syn::ExprGroup {
+        attrs: Vec::new(),
+        group_token: Group::default(),
+        expr: Box::new(expression.clone()),
+    });
+    let found = collect_in(
+        &file,
+        &Selection::parse("call_result.default,call.replace_with_default").unwrap(),
+        &CfgSet::unconditional(),
+    );
+    assert!(!found.iter().any(|candidate| candidate.mutator == "call_result.default"));
+    assert!(found.iter().any(|candidate| candidate.mutator == "call.replace_with_default"));
+}
+
+#[test]
+fn helper_proof_inventory_stops_retaining_partial_evidence_after_its_limit() {
+    let source = format!("fn f(n:usize){{let mut i:usize=0;{}}}", "while i<n{i+=1;}".repeat(65));
+    let file = SourceFile::parse("fixture.rs", source).unwrap();
+    let cfg = CfgSet::unconditional();
+    let selection = Selection::parse("stmt.delete_assign").unwrap();
+    let mut defaults = Defaults::of_source_in(&file.ast, &cfg, "fixture.rs");
+    defaults.bind_sources(&[("fixture.rs".into(), "fixture.rs".into(), Vec::new())]);
+    let mut collector = Collector::new(&file, &selection, &[], &cfg, &defaults);
+    assert!(collector.resource_callers.is_some());
+    collector.visit_file(&file.ast);
+    assert!(collector.resource_callers.is_none());
+}
+
+#[test]
+fn helper_resolution_rejects_exhausted_or_unknown_source_evidence() {
+    for (source, function_index, loop_index) in [
+        ("use foreign::*;fn f(){while step()>0{}}".into(), 1, 0),
+        (
+            format!("fn step()->usize{{1}} fn f(){{while [{}].is_empty(){{}}}}", "step(),".repeat(256)),
+            1,
+            0,
+        ),
+        ("fn step()->usize{1} fn f(){fn local(){}while step()>0{}}".into(), 1, 1),
+        (
+            "struct Owner;impl Owner{default fn step()->usize{1}}fn f(){while Owner::step()>0{}}".into(),
+            2,
+            0,
+        ),
+    ] {
+        with_source_facts(&source, "stmt.delete_assign", |collector| {
+            let Item::Fn(function) = &collector.file.ast.items[function_index] else {
+                unreachable!()
+            };
+            let Stmt::Expr(expression, _) = &function.block.stmts[loop_index] else {
+                unreachable!()
+            };
+            assert!(collector.resource_resolved_helpers(expression).is_empty(), "{source}");
+        });
+    }
+}
+
+#[test]
+fn byte_source_provenance_accepts_owned_and_borrowed_strings_but_not_unknown_types() {
+    for (ty, expected) in [("String", true), ("&String", true), ("&Unknown", false)] {
+        let source = format!("fn f(text:{ty}){{let bytes=text.as_bytes();while true{{}}}}");
+        with_source_facts(&source, "stmt.delete_assign", |collector| {
+            let Item::Fn(function) = collector.file.ast.items[0].clone() else {
+                unreachable!()
+            };
+            let Stmt::Expr(expression, _) = &function.block.stmts[1] else {
+                unreachable!()
+            };
+            collector.in_function(&function.sig, |collector| {
+                let mut bindings = crate::HashMap::default();
+                collector.resource_source_bindings(expression, &mut bindings);
+                assert_eq!(bindings.get("bytes"), expected.then_some(&resource::Binding::Bytes), "{ty}");
+            });
+        });
+    }
 }
 
 #[test]
@@ -1466,13 +2028,13 @@ fn iterator_bindings_restore_prior_membership_and_cannot_escape_nested_functions
                 }
                 collector.in_scope(|collector| {
                     collector.visit_local(second);
-                    assert!(collector.resource_iterators.contains("iter"));
+                    assert!(collector.resource_iterators.contains_key("iter"));
                     collector.in_function(&nested.sig, |collector| {
-                        assert!(!collector.resource_iterators.contains("iter"));
+                        assert!(!collector.resource_iterators.contains_key("iter"));
                     });
-                    assert!(collector.resource_iterators.contains("iter"));
+                    assert!(collector.resource_iterators.contains_key("iter"));
                 });
-                assert_eq!(collector.resource_iterators.contains("iter"), had_prior);
+                assert_eq!(collector.resource_iterators.contains_key("iter"), had_prior);
             });
         });
     }
@@ -1489,7 +2051,7 @@ fn diverging_let_else_initializers_do_not_supply_resource_iterator_evidence() {
                 unreachable!()
             };
             collector.visit_local(local);
-            assert!(!collector.resource_iterators.contains("iter"));
+            assert!(!collector.resource_iterators.contains_key("iter"));
         });
     });
 }
@@ -2748,14 +3310,18 @@ fn resource_iterator_initializers_reject_attributes_on_each_receiver_layer() {
             "{text}"
         );
     }
-    let _inserted = collector.resource_iterators.insert("outer".into());
+    let _inserted = collector
+        .resource_iterators
+        .insert("outer".into(), resource::Binding::PeekableChars);
     collector.in_function(&syn::parse_quote!(fn nested(item @ _: &str)), |collector| {
         assert!(collector.resource_iterators.is_empty());
         assert!(!collector.binding_types["item"].resource_trusted);
-        let _inserted = collector.resource_iterators.insert("inner".into());
+        let _inserted = collector
+            .resource_iterators
+            .insert("inner".into(), resource::Binding::PeekableChars);
     });
-    assert!(collector.resource_iterators.contains("outer"));
-    assert!(!collector.resource_iterators.contains("inner"));
+    assert!(collector.resource_iterators.contains_key("outer"));
+    assert!(!collector.resource_iterators.contains_key("inner"));
 }
 
 #[test]
@@ -2944,24 +3510,15 @@ fn a_conservative_then_block_does_not_disable_resource_proofs_in_its_else_block(
 }
 
 #[test]
-fn module_prelude_policy_is_inherited_and_restored_for_unit_result_proofs() {
-    for (source, expected) in [
-        (
-            "#[no_implicit_prelude] mod limited{use core::default::Default;fn inner_unit(){}fn inner(){inner_unit();}} \
-             fn root_unit(){} fn root(){root_unit();}",
-            "limited::inner",
-        ),
-        (
-            "#![no_implicit_prelude] mod limited{use core::default::Default;fn inner_unit(){}fn inner(){inner_unit();}}",
-            "limited::inner",
-        ),
+fn unit_result_identity_does_not_require_the_implicit_prelude() {
+    for source in [
+        "#[no_implicit_prelude] mod limited{use core::default::Default;fn inner_unit(){}fn inner(){inner_unit();}} \
+         fn root_unit(){} fn root(){root_unit();}",
+        "#![no_implicit_prelude] mod limited{use core::default::Default;fn inner_unit(){}fn inner(){inner_unit();}}",
     ] {
         let file = SourceFile::parse("fixture.rs", source.into()).unwrap();
         let found = collect_in(&file, &Selection::parse("call_result.default").unwrap(), &CfgSet::unconditional());
-        assert_eq!(found.len(), 1, "{source}: {found:?}");
-        assert_eq!(&*found[0].item_path, expected);
-        assert_eq!(file.slice(&found[0].span), "inner_unit()");
-        assert_eq!(found[0].replacement, "::gamma_rt::default_after(inner_unit())");
+        assert!(found.is_empty(), "{source}: {found:?}");
     }
 }
 
@@ -5629,15 +6186,22 @@ fn ambiguous_unit_callees_and_nonunit_results_stay_in_the_population() {
         "fn helper() {} #[custom_attribute] fn f() { helper(); }",
         "#[cfg_attr(feature = \"transform\", custom_attribute)] fn helper() {} fn f() { helper(); }",
         "type Unit = (); fn helper() -> Unit {} fn f() { helper(); }",
-        "fn helper() -> u8 { 1 } fn f() { helper(); }",
+        "fn helper() -> u8 { 1 } fn f() { let _ = helper(); }",
         "#[derive(Default)] struct Guard; impl Drop for Guard { fn drop(&mut self) {} } fn helper() -> Guard { Guard } fn f() { helper(); }",
         "#[derive(Default)] struct Unknown; fn helper() -> Unknown { Unknown } fn f() { helper(); }",
+    ] {
+        let found = mutators(source, "call_result.default", &CfgSet::unconditional());
+        assert_eq!(found, ["call_result.default"], "{source}: {found:?}");
+    }
+    for source in [
         "struct Default; impl Default { fn default() { observable(); } } fn helper() {} fn f() { helper(); }",
         "fn helper() {} fn f<Default: Custom>() { helper(); }",
         "#![no_implicit_prelude] fn helper() {} fn f() { helper(); }",
     ] {
-        let found = mutators(source, "call_result.default", &CfgSet::unconditional());
-        assert_eq!(found, ["call_result.default"], "{source}: {found:?}");
+        assert!(
+            mutators(source, "call_result.default", &CfgSet::unconditional()).is_empty(),
+            "{source}"
+        );
     }
     for source in [
         "fn helper() {} fn f(helper: fn() -> u8) { helper(); }",

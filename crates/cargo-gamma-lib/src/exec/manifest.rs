@@ -64,6 +64,33 @@ mod final_survivor_tests {
     use super::*;
 
     #[test]
+    fn injecting_guards_preserves_the_coordinators_matching_runtime_dependency() {
+        let mut manifest = Manifest {
+            path: "coordinator/Cargo.toml".into(),
+            document: include_str!("../../Cargo.toml").parse().unwrap(),
+            changed: false,
+            within: Utf8PathBuf::new(),
+        };
+        let coordinator_runtime = manifest.document["dependencies"]["gamma-runtime"].to_string();
+        let injected = Utf8Path::new(if cfg!(windows) {
+            "C:/injected-runtime"
+        } else {
+            "/injected-runtime"
+        });
+        manifest.redirect_runtime(injected, &WorkspaceRuntimeFeatures::default()).unwrap();
+        manifest.link_runtime(injected).unwrap();
+        assert_eq!(manifest.document["dependencies"]["gamma-runtime"].to_string(), coordinator_runtime);
+        assert_eq!(
+            manifest.document["dependencies"]["gamma_rt"]["package"].as_str(),
+            Some("cargo-gamma-rt")
+        );
+        assert_eq!(
+            manifest.document["dependencies"]["gamma_rt"]["path"].as_str(),
+            Some(injected.as_str())
+        );
+    }
+
+    #[test]
     fn workspace_runtime_redirection_persists_feature_settings_and_change_tracking() {
         let directory = tempfile::tempdir_in(".").unwrap();
         let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();

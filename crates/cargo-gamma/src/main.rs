@@ -468,19 +468,18 @@
 //! ```bash
 //! cargo gamma run --all-features
 //! cargo gamma run --features serde,rayon --no-default-features
-//! cargo gamma run --profile gamma           # use an optimized profile defined in Cargo.toml
+//! cargo gamma run --profile test            # use ordinary Cargo test builds instead of Gamma's optimized default
 //! cargo gamma run --cargo-arg --offline
 //! cargo gamma run --cargo-test-arg --skip --cargo-test-arg slow_
 //! cargo gamma run -- --skip slow_           # the same thing, for arguments that need no escaping
 //! cargo gamma run --nextest                 # a process per test, for suites that need the isolation
 //! ```
 //!
-//! An optimized profile can be the right trade because code generation is normally paid once for the
-//! converged binaries and thousands of mutants run against them. Avoid using `release` without
-//! considering its semantics: it normally turns
-//! `debug_assertions` and overflow checks off, so mutants those checks would have caught may survive
-//! instead. [Optimizing compute-heavy suites](#optimizing-compute-heavy-suites) defines a safer
-//! opt-in profile and explains when it pays.
+//! Gamma optimizes mutation test binaries by default while retaining debug assertions and overflow checks.
+//! The build happens once, while the tests run for each mutant.
+//! Explicit profiles retain their configuration. The `release` profile normally disables those checks,
+//! so mutants that the checks catch can survive instead.
+//! [Optimizing compute-heavy suites](#optimizing-compute-heavy-suites) explains the costs and behavior changes.
 //!
 //! Three flags pass arguments through, and they go to two different places. `--cargo-arg` is handed to
 //! **cargo**, so it controls the build: `--offline`, `--locked`, `--frozen` and anything else cargo
@@ -1262,36 +1261,37 @@
 //! floor under it, so on a fast suite one hang can cost what several thousand judged mutants cost.
 //! `--minimum-test-timeout` lowers the floor and makes every hang cheaper.
 //!
-//! **Instrumented code is not free.** Every mutation site becomes a runtime branch, and tests build
-//! without optimizations by default, where those branches are real calls rather than something the
-//! optimizer folds away. A crate whose tests drive a hot path through mutated code pays that on every
-//! mutant run. If your suite is compute-heavy and your crate builds quickly, this is the case where an
-//! optimized profile can recover the most time.
+//! **Instrumented code is not free.** Every mutation site becomes a runtime branch.
+//! Gamma optimizes test binaries by default to reduce the cost of those branches.
+//! Compute-heavy suites can benefit because they execute the instrumented code for every mutant.
 //!
 //! ### Optimizing compute-heavy suites
 //!
-//! Use a custom profile when the diagnostics show that mutant execution, rather than builds or I/O,
-//! dominates the run. Parser, regex, cryptography, schema, numeric, and transformation suites are
-//! common candidates. Put this profile in the workspace root `Cargo.toml`:
+//! Without an explicit profile, Gamma supplies this Cargo configuration for its own invocations:
 //!
 //! ```toml
-//! [profile.gamma]
+//! [profile.gamma-default]
 //! inherits = "dev"
 //! opt-level = 2
 //! debug-assertions = true
 //! overflow-checks = true
 //! ```
 //!
-//! Then select it explicitly:
+//! Gamma does not edit your manifest. Other profile settings retain their inherited values.
+//! If Cargo already defines `gamma-default`, select that profile or another profile explicitly.
+//! This also applies to matching `CARGO_PROFILE_GAMMA_DEFAULT_*` environment variables.
+//! Gamma never silently replaces your profile.
+//!
+//! Use an explicit profile to override the default. For ordinary test builds, run:
 //!
 //! ```bash
-//! cargo gamma run --profile gamma
+//! cargo gamma run --profile test
 //! ```
 //!
-//! The profile keeps development-mode assertions and overflow checks while optimizing the code paid
-//! once per mutant. It remains opt-in because it is not a universal win: a build-heavy narrow run
-//! may spend more compiling than it saves, and an I/O-bound suite has little CPU time to recover.
-//! Compare a representative shard before adopting it for a long campaign.
+//! The default keeps development-mode assertions and overflow checks while optimizing code that runs for each mutant.
+//! Optimization increases compilation cost. A narrow, build-heavy run can spend more compiling than it saves.
+//! An I/O-bound suite has little CPU time to recover.
+//! Compare a representative shard before choosing a profile for a long campaign.
 //!
 //! The active Cargo profile is part of a run's build context. Changing it invalidates ordinary
 //! unviability reuse, but not the compiler-exclusion inventory. Changed code generation can change which mutants tests catch even

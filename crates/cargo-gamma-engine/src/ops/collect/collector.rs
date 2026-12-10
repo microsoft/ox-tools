@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use core::fmt::Display;
+use core::iter::once;
 use core::mem::{replace, take};
 use core::num::NonZeroU8;
 use core::ops::Range;
@@ -34,6 +35,7 @@ mod api_identity;
 mod calls;
 mod enum_semantics;
 mod indexes;
+mod infallible;
 mod lexical;
 mod noop;
 mod operators;
@@ -192,7 +194,7 @@ enum Undo {
     BindingType(String, Option<Box<BindingType>>),
     InferredUnsigned(String, bool),
     InferredFloating(String, bool),
-    ResourceIterator(String, bool),
+    ResourceIterator(String, Option<resource::Binding>),
 
     /// Restores whether `deferred` contained `name` before the block changed it.
     Deferred(String, bool),
@@ -234,6 +236,7 @@ pub(super) struct Collector<'a> {
     trait_impl: Option<Arc<str>>,
 
     candidates: Vec<Candidate>,
+    discarded_result: Option<Range<usize>>,
     expression_contents: HashMap<Range<usize>, Range<usize>>,
     statement_blocks: HashSet<Range<usize>>,
     consuming_sites: HashMap<Range<usize>, Range<usize>>,
@@ -475,7 +478,9 @@ pub(super) struct Collector<'a> {
     /// Enclosing loops, used to reject a valueless `break` when its target requires a value.
     loops: Vec<LoopContext>,
     resource_transparent: bool,
-    resource_iterators: HashSet<String>,
+    resource_iterators: HashMap<String, resource::Binding>,
+    resource_callers: Option<Vec<resource::LoopProof>>,
+    infallible_tries: HashSet<Range<usize>>,
 }
 
 impl<'a> Collector<'a> {
@@ -506,10 +511,7 @@ impl<'a> Collector<'a> {
         let declarations = defaults.declarations_for(file, cfg);
         let calls = calls::Calls::with_declarations(&file.ast, cfg, &indexes, Arc::clone(&declarations));
         calls.annotate_imports(&mut indexes.scope_imports);
-        let _old = indexes
-            .root_imports
-            .insert(types::SOURCE_FILE.to_owned(), Some(vec![file.path.as_str().to_owned()]));
-        for imports in indexes.scope_imports.values_mut() {
+        for imports in once(&mut indexes.root_imports).chain(indexes.scope_imports.values_mut()) {
             let _old = imports.insert(types::SOURCE_FILE.to_owned(), Some(vec![file.path.as_str().to_owned()]));
         }
         let mut local_calls = core::mem::take(&mut indexes.local_calls);
@@ -524,6 +526,7 @@ impl<'a> Collector<'a> {
             outermost: Arc::from(""),
             trait_impl: None,
             candidates: Vec::new(),
+            discarded_result: None,
             expression_contents: read_only.expressions,
             statement_blocks: read_only.statement_blocks,
             consuming_sites: read_only.temporaries,
@@ -601,7 +604,9 @@ impl<'a> Collector<'a> {
             seen: HashMap::default(),
             loops: Vec::new(),
             resource_transparent: super::resource_namespaces::declaration_attributes(&file.ast.attrs),
-            resource_iterators: HashSet::default(),
+            resource_iterators: HashMap::default(),
+            resource_callers: defaults.resource_sources().complete_single_source(file.path.as_ref()).then(Vec::new),
+            infallible_tries: HashSet::default(),
         }
     }
 
@@ -619,6 +624,11 @@ impl<'a> Collector<'a> {
         }
         for (candidate, site) in self.candidates.iter_mut().zip(self.candidate_identity_sites) {
             candidate.identity_occurrence = reserved.get(&site).copied();
+        }
+        if self.defaults.resource_sources().complete_single_source(self.file.path.as_ref())
+            && let Some(proofs) = &self.resource_callers
+        {
+            resource::callers::retain(self.file, &mut self.candidates, proofs);
         }
         self.candidates
     }
@@ -665,9 +675,7 @@ impl<'a> Collector<'a> {
         !self.wants(mutator) {
             return;
         }
-        let included = confidence != Confidence::Optimistic
-            || !crate::ops::registry::optimistic_requires_explicit(mutator)
-            || self.selection.includes_optimistic(mutator);
+        let included = self.confidence_is_selected(mutator, confidence);
 
         self.emit_at_conditionally(
             mutator,
@@ -678,6 +686,12 @@ impl<'a> Collector<'a> {
             confidence,
             included,
         );
+    }
+
+    fn confidence_is_selected(&self, mutator: &str, confidence: Confidence) -> bool {
+        confidence != Confidence::Optimistic
+            || !crate::ops::registry::optimistic_requires_explicit(mutator)
+            || self.selection.includes_optimistic(mutator)
     }
 
     /// Records a candidate over an explicit byte range.
@@ -873,6 +887,15 @@ impl<'a> Collector<'a> {
     }
 
     fn resource_legacy_proof(&self, expression: &Expr) -> Option<resource::LoopProof> {
+        struct MethodCalls(bool);
+        impl<'ast> Visit<'ast> for MethodCalls {
+            fn visit_expr(&mut self, i: &'ast Expr) {
+                self.0 |= matches!(i, Expr::MethodCall(_));
+                if !self.0 {
+                    visit::visit_expr(self, i);
+                }
+            }
+        }
         let imports = self.scope_imports.get(&self.scope_path).unwrap_or(&self.root_imports);
         let inline = imports
             .get(types::LOCAL_MODULE)
@@ -885,7 +908,7 @@ impl<'a> Collector<'a> {
         let mut bindings = self
             .resource_iterators
             .iter()
-            .map(|name| (name.clone(), resource::Binding::PeekableChars))
+            .map(|(name, kind)| (name.clone(), *kind))
             .collect::<HashMap<_, _>>();
         for (name, binding) in &self.binding_types {
             if !binding.resource_trusted {
@@ -920,11 +943,13 @@ impl<'a> Collector<'a> {
             let Some(kind) = self.resource_binding(&ty, &self.scope_path) else {
                 continue;
             };
-            if matches!(kind, resource::Binding::Bool | resource::Binding::Integer)
-                || matches!(
-                    kind,
-                    resource::Binding::Vec | resource::Binding::VecChar | resource::Binding::VecString
-                ) && matches!(&binding.ty, Type::Reference(reference) if reference.mutability.is_none())
+            if matches!(
+                kind,
+                resource::Binding::Bool | resource::Binding::Integer | resource::Binding::String
+            ) || matches!(
+                kind,
+                resource::Binding::Vec | resource::Binding::VecChar | resource::Binding::VecString
+            ) && matches!(&binding.ty, Type::Reference(reference) if reference.mutability.is_none())
             {
                 let _prior = bindings.insert(name, kind);
             }
@@ -933,23 +958,30 @@ impl<'a> Collector<'a> {
         for name in resource::enclosing_pattern_shadows(&self.file.ast, &expression.extent().byte_range())? {
             let _shadowed = bindings.remove(&name);
         }
-        if bindings.values().any(|binding| {
-            matches!(
-                binding,
-                resource::Binding::Vec
-                    | resource::Binding::VecChar
-                    | resource::Binding::VecString
-                    | resource::Binding::String
-                    | resource::Binding::StrReference
-                    | resource::Binding::PeekableChars
-            )
-        }) && !self.defaults.resource_sources().closed_methods_for(self.file.path.as_ref(), inline)
+        let mut methods = MethodCalls(false);
+        methods.visit_expr(expression);
+        if (methods.0
+            || bindings.values().any(|binding| {
+                matches!(
+                    binding,
+                    resource::Binding::Vec
+                        | resource::Binding::VecChar
+                        | resource::Binding::VecString
+                        | resource::Binding::String
+                        | resource::Binding::StrReference
+                        | resource::Binding::PeekableChars
+                        | resource::Binding::PeekableCharIndices
+                        | resource::Binding::Bytes
+                )
+            }))
+            && !self.defaults.resource_sources().closed_methods_for(self.file.path.as_ref(), inline)
         {
             return None;
         }
         resource::LoopProof::new(expression, bindings, self.types().supports_char_api()).map(|proof| {
             proof
                 .initializers(&self.file.ast)
+                .resolved_helpers(self.resource_resolved_helpers(expression))
                 .stable_calls(self.resource_stable_calls(expression))
                 .grouping(&self.file.ast, self.defaults.resource_sources(), self.file.path.as_ref(), inline)
         })
@@ -982,11 +1014,18 @@ impl<'a> Collector<'a> {
         if types.supports_str_reference(ty) {
             return Some(resource::Binding::StrReference);
         }
+        if let Type::Reference(reference) = ty
+            && reference.mutability.is_none()
+            && let Type::Slice(slice) = &*reference.elem
+            && types.supports_primitive_type(&slice.elem, "u8")
+        {
+            return Some(resource::Binding::Bytes);
+        }
         if let Type::Reference(reference) = ty {
             let kind = self.resource_binding_with(&reference.elem, scope, on_scope)?;
             return match kind {
                 resource::Binding::Vec | resource::Binding::VecChar | resource::Binding::VecString => Some(kind),
-                resource::Binding::PeekableChars if reference.mutability.is_some() => Some(kind),
+                resource::Binding::PeekableChars | resource::Binding::PeekableCharIndices if reference.mutability.is_some() => Some(kind),
                 _ => None,
             };
         }
@@ -1017,6 +1056,8 @@ impl<'a> Collector<'a> {
         }
         if types.supports_peekable_chars(ty) {
             Some(resource::Binding::PeekableChars)
+        } else if types.supports_peekable_char_indices(ty) {
+            Some(resource::Binding::PeekableCharIndices)
         } else if types.supports_primitive_kind(ty, Kind::Bool) {
             Some(resource::Binding::Bool)
         } else if types.supports_primitive_kind(ty, Kind::Signed) || types.supports_primitive_kind(ty, Kind::Unsigned) {
@@ -1055,6 +1096,20 @@ impl<'a> Collector<'a> {
     }
 
     fn resource_iterator_initializer(&self, expression: &Expr) -> bool {
+        self.resource_iterator_initializer_named(expression, "chars")
+    }
+
+    fn resource_iterator_kind(&self, expression: &Expr) -> Option<resource::Binding> {
+        if self.resource_iterator_initializer(expression) {
+            Some(resource::Binding::PeekableChars)
+        } else if self.resource_iterator_initializer_named(expression, "char_indices") {
+            Some(resource::Binding::PeekableCharIndices)
+        } else {
+            None
+        }
+    }
+
+    fn resource_iterator_initializer_named(&self, expression: &Expr, iterator: &str) -> bool {
         let Expr::MethodCall(peekable) = expression else {
             return false;
         };
@@ -1064,7 +1119,7 @@ impl<'a> Collector<'a> {
         let Expr::MethodCall(chars) = &*peekable.receiver else {
             return false;
         };
-        if !chars.attrs.is_empty() || chars.turbofish.is_some() || !chars.args.is_empty() || chars.method != "chars" {
+        if !chars.attrs.is_empty() || chars.turbofish.is_some() || !chars.args.is_empty() || chars.method != iterator {
             return false;
         }
         let Expr::Path(source) = &*chars.receiver else {
@@ -1082,6 +1137,47 @@ impl<'a> Collector<'a> {
             return false;
         };
         self.resource_binding(&binding.ty, &binding.scope) == Some(resource::Binding::StrReference)
+    }
+
+    fn resource_option_loop(&self, condition: &Expr) -> bool {
+        let Expr::Let(condition) = condition else { return false };
+        let Expr::MethodCall(call) = &*condition.expr else { return false };
+        if !condition.attrs.is_empty() || !call.attrs.is_empty() || call.turbofish.is_some() {
+            return false;
+        }
+
+        let Expr::Path(receiver) = &*call.receiver else { return false };
+        let Some(name) = receiver
+            .path
+            .get_ident()
+            .filter(|_| receiver.qself.is_none())
+            .map(ToString::to_string)
+        else {
+            return false;
+        };
+        let kind = self.resource_iterators.get(&name).copied().or_else(|| {
+            let binding = self.binding_types.get(&name).filter(|binding| binding.resource_trusted)?;
+            self.resource_binding(&binding.ty, &binding.scope)
+        });
+        matches!(
+            (kind, call.method.to_string().as_str(), call.args.len()),
+            (
+                Some(resource::Binding::PeekableChars | resource::Binding::PeekableCharIndices),
+                "peek",
+                0
+            ) | (Some(resource::Binding::StrReference | resource::Binding::String), "find", 1)
+        ) && matches!(&*condition.pat, Pat::TupleStruct(pattern) if pattern.attrs.is_empty() && pattern.qself.is_none() && pattern.path.is_ident("Some") && pattern.elems.len()==1)
+    }
+
+    fn resource_attributes(&self, attributes: &[syn::Attribute]) -> bool {
+        let imports = self.current_imports();
+        let inline = imports
+            .get(types::LOCAL_MODULE)
+            .and_then(Option::as_ref)
+            .map_or(&[][..], Vec::as_slice);
+        self.defaults
+            .resource_sources()
+            .declaration_attributes_for(self.file.path.as_ref(), inline, attributes)
     }
 
     /// Returns the source text a span covers, or an empty string if the span is not in the file.
@@ -1801,22 +1897,12 @@ impl<'a> Collector<'a> {
         if receiver.is_some_and(|receiver| self.dependency_method_missing(receiver, replacement)) {
             return true;
         }
-        if !self.defaults.has_single_source_evidence() {
-            return false;
-        }
         let Some(receiver) = receiver else {
             return false;
         };
         let types = self.types();
         let imports = self.current_imports();
         let receiver = types.resolve_alias(receiver);
-        if self
-            .calls
-            .method_signature(receiver, &node.method.to_string(), &self.scope_path, imports)
-            .is_none()
-        {
-            return false;
-        }
         let inline = imports
             .get(types::LOCAL_MODULE)
             .and_then(Option::as_ref)
@@ -1833,7 +1919,13 @@ impl<'a> Collector<'a> {
                     })
                     .map(|(_, path)| path.as_deref().map(indexes::import_target)),
             )
-            && self.calls.method_absent(receiver, replacement, &self.scope_path, imports)
+            && (types.source_method_absent(receiver, replacement)
+                || self.defaults.has_single_source_evidence()
+                    && self
+                        .calls
+                        .method_signature(receiver, &node.method.to_string(), &self.scope_path, imports)
+                        .is_some()
+                    && self.calls.method_absent(receiver, replacement, &self.scope_path, imports))
     }
 
     fn character_receiver(&self, receiver: &Expr) -> bool {
@@ -2110,6 +2202,31 @@ impl<'a> Collector<'a> {
             && self.types().supports_bare_default_trait()
     }
 
+    fn expression_is_unbounded_generic(&self, expression: &Expr) -> bool {
+        let Some((ty, scope, imports)) = self.type_of_place_in_scope(expression, &self.scope_path) else {
+            return false;
+        };
+        let types = self.types_with_in_scope(scope, imports);
+        let Type::Path(path) = values::strip(types.resolve_alias(ty)) else {
+            return false;
+        };
+        path.qself.is_none()
+            && path.path.get_ident().is_some_and(|name| {
+                let name = name.to_string();
+                self.ownership_generics.contains(&name)
+                    && !imports
+                        .get(types::BLOCK_TYPES)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|names| names.contains(&name))
+                    && self
+                        .generic_declarations
+                        .iter()
+                        .rev()
+                        .find(|(parameter, _)| parameter == &name)
+                        .is_some_and(|(_, origin)| !self.calls.has_inner_import(&name, &self.scope_path, origin))
+            })
+    }
+
     fn expression_can_directly_default(&self, expression: &Expr) -> bool {
         match expression {
             Expr::Lit(ExprLit {
@@ -2314,6 +2431,20 @@ impl<'a> Collector<'a> {
         {
             return;
         }
+        let imports = HashMap::default();
+        let types = self.frozen_types(&imports);
+        let borrowed_boolean = match expression {
+            Expr::Reference(reference) => self
+                .inferred_expression_type(&reference.expr)
+                .is_some_and(|ty| types.supports_primitive_kind(&ty, Kind::Bool)),
+            _ => self.inferred_expression_type(expression).is_some_and(|ty| {
+                matches!(values::strip(&ty), Type::Reference(reference)
+                    if types.supports_primitive_kind(&reference.elem, Kind::Bool))
+            }),
+        };
+        if borrowed_boolean {
+            return;
+        }
 
         let whole = expression.extent().byte_range();
         let range = self.expression_contents.get(&whole).unwrap_or(&whole);
@@ -2427,6 +2558,9 @@ impl<'a> Collector<'a> {
         } else {
             Confidence::Optimistic
         };
+        let result_identity = self.wants("call_result.default")
+            && (self.local_calls.returns_unit(&node.func, &self.scope_path, self.current_imports())
+                || self.discarded_primitive_result(node, signature));
         if
         // #[gamma::skip(cond.always_true, reason = "These mutations relax only a mutator-selection prefilter. All eventual emit paths recheck wants(mutator) before allocating an occurrence or recording a candidate. For the parameter-prefilter combinations, its only production caller function() already returns for const functions, making the removed const guard redundant too. The remaining syntax/type guards and selected candidates are unchanged.", tag = "equivalent")]
         self.wants("call.replace_with_default") {
@@ -2436,8 +2570,6 @@ impl<'a> Collector<'a> {
         // #[gamma::skip(cond.always_true, reason = "These mutations relax only a mutator-selection prefilter. All eventual emit paths recheck wants(mutator) before allocating an occurrence or recording a candidate. For the parameter-prefilter combinations, its only production caller function() already returns for const functions, making the removed const guard redundant too. The remaining syntax/type guards and selected candidates are unchanged.", tag = "equivalent")]
         self.wants("call_result.default") {
             let call = self.text_of(node.extent());
-            let included = !self.standard_default_replacement()
-                || !self.local_calls.returns_unit(&node.func, &self.scope_path, self.current_imports());
             self.emit_at_conditionally(
                 "call_result.default",
                 node.extent().byte_range(),
@@ -2445,9 +2577,27 @@ impl<'a> Collector<'a> {
                 0,
                 Shape::Expr,
                 confidence,
-                included,
+                !result_identity,
             );
         }
+    }
+
+    fn discarded_primitive_result(&self, node: &ExprCall, signature: &Signature) -> bool {
+        if self.discarded_result.as_ref() != Some(&node.extent().byte_range()) || !signature.generics.params.is_empty() {
+            return false;
+        }
+        let Some(scope) = self.local_calls.known_scope(&node.func, &self.scope_path, self.current_imports()) else {
+            return false;
+        };
+        let Some(ty) = return_type(&signature.output) else {
+            return false;
+        };
+        let types = self.types_with_in_scope(scope, self.imports_in_scope(scope));
+        matches!(types.resolve_alias(ty), Type::Path(_))
+            && matches!(
+                types.supported_primitive_kind(ty),
+                Some(Kind::Bool | Kind::Signed | Kind::Unsigned | Kind::Float)
+            )
     }
 
     fn regex_semantics(&mut self, node: &ExprCall) {
@@ -2721,16 +2871,15 @@ impl<'a> Collector<'a> {
             let types = self.types_with_in_scope(scope, imports);
             return Some(types.frozen_type(ty));
         }
+        if let Some(ty) = self.inferred_constructor_type(expression, scope) {
+            return Some(ty);
+        }
         match expression {
             Expr::MethodCall(call) => return self.inferred_method_type(call, scope),
             Expr::Binary(binary) => return self.binary_expression_type_in_scope(binary, scope),
             Expr::Block(block) => return self.inferred_block_type_in_scope(block, scope),
             Expr::Match(matched) => {
                 return self.inferred_branch_type(matched.arms.iter().filter(|arm| !self.skipped(&arm.attrs)), scope);
-            }
-            Expr::Struct(structure) if structure.qself.is_none() => {
-                let path = &structure.path;
-                return Some(self.types_in_scope(scope).frozen_type(&syn::parse_quote!(#path)));
             }
             Expr::Path(path)
                 if !path
@@ -2805,6 +2954,35 @@ impl<'a> Collector<'a> {
         }
 
         self.inferred_call_type_in_scope(expression, scope)
+    }
+
+    fn inferred_constructor_type(&self, expression: &Expr, scope: &ScopePath) -> Option<Type> {
+        let path = match expression {
+            Expr::Path(path) if path.qself.is_none() => &path.path,
+            Expr::Call(call) => called_path(&call.func)?,
+            Expr::Struct(structure) if structure.qself.is_none() => &structure.path,
+            _ => return None,
+        };
+        let types = self.types_in_scope(scope);
+        let constructor = Type::Path(syn::TypePath {
+            attrs: Vec::new(),
+            qself: None,
+            path: path.clone(),
+        });
+        if !self.calls.enum_constructor(path, scope, self.imports_in_scope(scope)) && !types.source_enum_constructor(&constructor) {
+            return matches!(expression, Expr::Struct(_)).then(|| types.frozen_type(&constructor));
+        }
+        let mut owner = path.clone();
+        let _variant = owner.segments.pop()?;
+        let _separator = owner.segments.pop_punct();
+        if owner.segments.is_empty() {
+            return None;
+        }
+        Some(types.frozen_type(&Type::Path(syn::TypePath {
+            attrs: Vec::new(),
+            qself: None,
+            path: owner,
+        })))
     }
 
     fn inferred_field_type(&self, field: &ExprField, scope: &ScopePath) -> Option<Type> {
@@ -3625,8 +3803,24 @@ impl<'a> Collector<'a> {
             format_compact!("({text}) - {unit}")
         };
 
-        self.emit_confident("expr.increment", span, incremented, 0, confidence);
-        self.emit_confident("expr.decrement", span, decremented, 1, confidence);
+        self.emit_at_conditionally(
+            "expr.increment",
+            span.byte_range(),
+            incremented,
+            0,
+            Shape::Expr,
+            confidence,
+            self.confidence_is_selected("expr.increment", confidence) && !self.unsupported_range_unit(expression, "+"),
+        );
+        self.emit_at_conditionally(
+            "expr.decrement",
+            span.byte_range(),
+            decremented,
+            1,
+            Shape::Expr,
+            confidence,
+            self.confidence_is_selected("expr.decrement", confidence) && !self.unsupported_range_unit(expression, "-"),
+        );
     }
 
     /// Classifies the evidence that made [`Self::is_known_numeric`] accept an expression.
@@ -4425,10 +4619,10 @@ impl<'a> Collector<'a> {
                 Undo::InferredFloating(name, false) => {
                     let _dropped = self.inferred_floating.remove(&name);
                 }
-                Undo::ResourceIterator(name, true) => {
-                    let _restored = self.resource_iterators.insert(name);
+                Undo::ResourceIterator(name, Some(kind)) => {
+                    let _restored = self.resource_iterators.insert(name, kind);
                 }
-                Undo::ResourceIterator(name, false) => {
+                Undo::ResourceIterator(name, None) => {
                     let _dropped = self.resource_iterators.remove(&name);
                 }
                 Undo::Deferred(name, true) => {
@@ -5162,21 +5356,21 @@ fn regex_mutations(pattern: &str) -> Vec<(&'static str, String)> {
 impl<'ast> Visit<'ast> for Collector<'_> {
     fn visit_item(&mut self, node: &'ast Item) {
         let transparent = self.resource_transparent;
-        self.resource_transparent &= super::resource_namespaces::declaration_attributes(item_attrs(node));
+        self.resource_transparent &= self.resource_attributes(item_attrs(node));
         visit::visit_item(self, node);
         self.resource_transparent = transparent;
     }
 
     fn visit_impl_item(&mut self, node: &'ast ImplItem) {
         let transparent = self.resource_transparent;
-        self.resource_transparent &= super::resource_namespaces::declaration_attributes(impl_item_attrs(node));
+        self.resource_transparent &= self.resource_attributes(impl_item_attrs(node));
         visit::visit_impl_item(self, node);
         self.resource_transparent = transparent;
     }
 
     fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
         let transparent = self.resource_transparent;
-        self.resource_transparent &= super::resource_namespaces::declaration_attributes(trait_item_attrs(node));
+        self.resource_transparent &= self.resource_attributes(trait_item_attrs(node));
         visit::visit_trait_item(self, node);
         self.resource_transparent = transparent;
     }
@@ -5222,9 +5416,10 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             let iterator = node
                 .init
                 .as_ref()
-                .is_some_and(|init| init.diverge.is_none() && self.resource_iterator_initializer(&init.expr));
-            let prior = if iterator {
-                !self.resource_iterators.insert(name.clone())
+                .filter(|init| init.diverge.is_none())
+                .and_then(|init| self.resource_iterator_kind(&init.expr));
+            let prior = if let Some(kind) = iterator {
+                self.resource_iterators.insert(name.clone(), kind)
             } else {
                 self.resource_iterators.remove(&name)
             };
@@ -5796,6 +5991,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
         self.scope_path.push(block_id(node));
         self.in_scope(|collector| {
+            let mut previous_statement = None;
             for (index, statement) in node.stmts.iter().enumerate() {
                 // A statement behind a predicate that does not hold is discarded after parsing, so
                 // it is not in the build being measured. Mutating it emits changes to text the
@@ -5803,9 +5999,16 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 // scored as a survivor — telling the reader their tests miss a line that is not in
                 // their program, and inflating the denominator with mutants nothing could kill.
                 if collector.skipped(stmt_attrs(statement)) {
+                    previous_statement = None;
                     continue;
                 }
 
+                if collector.wants("try.propagate_to_unwrap")
+                    && let Some(previous) = previous_statement
+                {
+                    collector.record_infallible_try(previous, statement);
+                }
+                previous_statement = Some(statement);
                 collector.statement(statement);
 
                 // Recorded as the block is judged rather than when `visit_local` later fires, because
@@ -5824,7 +6027,30 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 {
                     collector.in_unsigned_expression(expression, |collector| collector.visit_expr(expression));
                 } else {
+                    let previous = collector.discarded_result.take();
+                    if let Stmt::Expr(expression, Some(_)) = statement {
+                        let mut expression = expression;
+                        while LocalCalls::nontransforming_attributes(expr_attrs(expression)) {
+                            // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "timeout", reason = "An exit leaves expression unchanged, so continuing inspects the same call or terminal expression forever.")]
+                            match expression {
+                                Expr::Paren(paren) => {
+                                    // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without reassignment the same parenthesized expression is inspected forever.")]
+                                    expression = &paren.expr;
+                                }
+                                Expr::Group(group) => {
+                                    // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without reassignment the same grouped expression is inspected forever.")]
+                                    expression = &group.expr;
+                                }
+                                Expr::Call(_) => {
+                                    collector.discarded_result = Some(expression.extent().byte_range());
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                     visit::visit_stmt(collector, statement);
+                    collector.discarded_result = previous;
                 }
             }
         });
@@ -5843,11 +6069,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         }
 
         let transparent = self.resource_transparent;
-        self.resource_transparent &= super::resource_namespaces::declaration_attributes(expr_attrs(node))
+        self.resource_transparent &= self.resource_attributes(expr_attrs(node))
             && !matches!(node, Expr::Closure(_) | Expr::Async(_) | Expr::ForLoop(_))
             && !matches!(node, Expr::Match(node) if !resource::supported_match(node))
             && !matches!(node, Expr::If(node) if binds_a_pattern(&node.cond))
-            && !matches!(node, Expr::While(node) if binds_a_pattern(&node.cond));
+            && !matches!(node, Expr::While(node) if binds_a_pattern(&node.cond) && !self.resource_option_loop(&node.cond));
         visit::visit_expr(self, node);
         self.resource_transparent = transparent;
     }
@@ -5985,7 +6211,16 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             collector.visit_expr(&node.cond);
             collector.visit_block(&node.body);
         });
-        let _ = self.loops.pop();
+        if let Some(context) = self.loops.pop()
+            && let Some(proof) = context.proof
+            && let Some(proofs) = &mut self.resource_callers
+        {
+            if proofs.len() == 64 {
+                self.resource_callers = None;
+            } else {
+                proofs.push(proof);
+            }
+        }
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
@@ -6154,9 +6389,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             self.emit_shaped("loop.break_to_continue", node.extent(), "continue", 0, Shape::Break);
         }
         if let Some(value) = node.expr.as_ref()
-            && !self
-                .inferred_expression_type(value)
-                .is_some_and(|ty| self.types().lacks_default(&ty))
+            && !(self.standard_default_replacement()
+                && (self.expression_is_unbounded_generic(value)
+                    || self
+                        .inferred_expression_type(value)
+                        .is_some_and(|ty| self.types().lacks_default(&ty))))
         {
             self.emit("loop.break_value_default", value.extent(), "Default::default()", 0);
         }
@@ -6553,11 +6790,14 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         // #[gamma::skip(cond.always_true, reason = "These are allocation/text-construction prefilters for selected mutators. Their final emit path rechecks wants before recording a candidate or advancing identity state. The newly executed text construction and eligibility queries are read-only; an unselected mutator remains unselected at the authoritative emission gate.", tag = "equivalent")]
         self.wants("try.propagate_to_unwrap") {
             let value = self.text_of(node.expr.extent());
-            self.emit(
+            self.emit_at_conditionally(
                 "try.propagate_to_unwrap",
-                node.extent(),
+                node.extent().byte_range(),
                 format_compact!("::gamma_rt::panic_on_failure({value})?"),
                 0,
+                Shape::Expr,
+                Confidence::Proven,
+                !self.infallible_tries.contains(&node.extent().byte_range()) && !self.try_is_infallible(&node.expr),
             );
         }
         visit::visit_expr_try(self, node);

@@ -554,6 +554,8 @@ fn digest(bytes: &[u8]) -> String {
 
 fn session() -> Session {
     Session {
+        functions: HashMap::default(),
+        profile: None,
         census: Vec::new(),
         baseline: Duration::from_millis(20),
         baseline_wall: Duration::from_millis(20),

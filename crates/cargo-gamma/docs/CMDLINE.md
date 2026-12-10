@@ -1,18 +1,20 @@
 # Command-line reference
 
-Every subcommand and every option `cargo-gamma` accepts.
-
 ## Contents
 
 * [Invoking the tool](#invoking-the-tool)
 * [The subcommands](#the-subcommands)
+* [Exact-first adaptive scheduling](#exact-first-adaptive-scheduling)
+* [Resuming interrupted testing](#resuming-interrupted-testing)
 * [The option categories](#the-option-categories)
 * [Where settings come from](#where-settings-come-from)
 * [Passing arguments through](#passing-arguments-through)
-* [Resuming interrupted testing](#resuming-interrupted-testing)
-* [Exact-first adaptive scheduling](#exact-first-adaptive-scheduling)
+* [Compiler exclusions](#compiler-exclusions)
 * [Understanding uncovered mutants](#understanding-uncovered-mutants)
+* [Test environment](#test-environment)
 * [Exit status](#exit-status)
+* [Diff scope and limitations](#diff-scope-and-limitations)
+* [Baseline and kill attribution](#baseline-and-kill-attribution)
 * [Editing source safely](#editing-source-safely)
 * [Merging historical results](#merging-historical-results)
 * [Full option reference](#full-option-reference)
@@ -31,6 +33,8 @@ Every subcommand and every option `cargo-gamma` accepts.
   * [`gamma clean`](#gamma-clean)
   * [`gamma completions`](#gamma-completions)
 
+This reference describes every subcommand and option that `cargo-gamma` accepts.
+
 ## Invoking the tool
 
 `cargo-gamma` is a cargo subcommand, so it is spelled with a space:
@@ -46,8 +50,9 @@ cargo gamma
 cargo gamma run
 ```
 
-That shorthand only applies when the first argument is not itself a subcommand. `cargo gamma --workspace`
-is a run over the whole workspace; `cargo gamma list` is the `list` subcommand and not a run.
+This shorthand applies only when the first argument is not a subcommand.
+`cargo gamma --workspace` runs mutation testing over the whole workspace.
+`cargo gamma list` invokes the `list` subcommand instead.
 
 ## The subcommands
 
@@ -76,13 +81,17 @@ is a run over the whole workspace; `cargo gamma list` is the `list` subcommand a
 | `mutators` | List registered mutators and their selection state. |
 | `presets` | List named mutator presets. |
 
-`--re` selects mutants for `run` and `list`; `list files` shows files containing a selected mutant.
-`unsuppress` rejects `--re`, because a name filter cannot establish that a skip directive is idle
-across its full source file.
+`--re` selects mutants for `run` and `list`.
+`list files` shows files that contain a selected mutant.
+`unsuppress` rejects `--re`.
+A name filter cannot establish that a skip directive affects no mutants across
+its full source file.
 
 An unsharded report generated with `--re` contains only matching mutants. `merge` retains older
-verdicts for other mutants in the same file; use an unfiltered run or `list mutants --json-report`
-to establish the current complete population and withdraw retired mutants.
+verdicts for other mutants in the same file.
+To establish the complete current population, use an unfiltered run or
+`list mutants --json-report`.
+That complete population lets merge withdraw retired mutants.
 
 ## Exact-first adaptive scheduling
 
@@ -92,7 +101,9 @@ Every campaign uses exact-first adaptive scheduling:
 cargo gamma run --diag
 ```
 
-Exact hinted tests drain across the population first. Each worker then takes
+An exact hint names a previously observed killing test for one mutant.
+Gamma tries exact hints across the population first.
+Each worker then takes
 one unresolved mutant through the remaining stages before claiming another:
 
 1. Run exact hinted killing tests.
@@ -101,29 +112,37 @@ one unresolved mutant through the remaining stages before claiming another:
 3. Run all inferred full binaries, best-first.
 4. Run remaining reachable full binaries, reusing full-binary results from phase 3.
 
-Fallback tries own-package binaries first, then other eligible binaries. Within
-each tier, binaries with more distinct mutant kills run first; baseline runtime
-and stable identity break ties. Counts include known exact hints and observed
-kills discovered during this campaign, without crediting the same mutant twice.
-The ordering is refreshed when each mutant enters fallback and does not change
-final non-killing outcome precedence.
+Whole-binary inference and fallback share one ordering. Binaries with killing
+evidence for the same function run first, followed by evidence from the same
+source file. Remaining binaries from the mutant's package precede other packages.
+Within each tier, Gamma divides kills by one plus observed whole-binary passes,
+then by execution time. Larger values run first. It uses function timings, then
+file timings, then the baseline. Shorter time and stable reachable order break ties.
+Counts include exact hints and kills observed during the campaign, without
+crediting the same mutant twice. Each whole-binary stage takes a fresh snapshot.
+Execution order does not change final non-killing outcome precedence.
 
-Full-binary discoveries immediately supply hints for queued mutants. Assignment
-preserves package fairness, exploits fresh effective same-function killers, and
-spreads discovery across independent functions according to sibling benefit per
-estimated cost. Repeated transfer misses reduce the function's priority boost
-without retiring its candidates. Same-function siblings remain runnable when
-there is no independent work.
+Full-binary discoveries immediately supply hints for queued mutants.
+Assignment preserves package fairness and prioritizes fresh, effective killing
+tests from the same function.
+It spreads discovery across independent functions according to expected benefit
+for related mutants per estimated cost.
+Repeated misses against other mutants reduce a function's priority boost without
+retiring its candidates.
+Same-function mutants remain eligible when there is no independent work.
 
 Every kill settles immediately, without waiting for earlier binaries.
-Each mutant runs one selection at a time; parallelism is across mutants, up to
+Each mutant runs one selection at a time. Parallelism is across mutants, up to
 the configured job count in every phase. Gamma imposes no additional CPU-count cap
-or aggregate memory reservation. Reduce `--jobs` if concurrent runs exhaust system
+or aggregate memory reservation.
+
+Reduce `--jobs` if concurrent runs exhaust system
 memory. Per-process memory limits and declared named-resource capacities remain
 enforced. Nextest retains
 process-per-test isolation and executes one test process at a time per mutant.
-Resource retries, nextest enumeration controls, and configured nextest retries are separate from phase-2
-candidate limits. Passing selected cases never establishes survival.
+Resource retries, nextest enumeration controls, and configured nextest retries
+are separate from phase-2 candidate limits.
+Passing selected cases never establishes survival.
 
 Baseline harness-thread settings, memory ceilings, named-resource limits, resource retries, and
 nextest enumeration controls remain in force. Diagnostic accounting records execution-tier
@@ -138,45 +157,59 @@ After CTRL+C during the mutant-testing phase, continue that same campaign with:
 cargo gamma run --resume-testing
 ```
 
-The prepared workspace and test binaries are reused as-is. Discovery, copying,
-instrumentation, builds, and baseline measurement do not
-run again. All completed verdicts are retained; unfinished mutants are retried.
-Selection and test settings are frozen, so live source changes, execution settings
-in `gamma.toml`, new hints, and suppression edits do not alter the resumed
-campaign. Reporting options remain live; `min-score` and `max-flaky` gates are
-read from current configuration unless overridden on the command line. Unrelated
-execution values are not validated on resume, but unknown top-level configuration
-keys are rejected. Use `--dir` and, if necessary,
-`--cache-dir` to identify the existing campaign.
+Gamma reuses the prepared workspace and test binaries unchanged.
+It does not repeat discovery, copying, instrumentation, builds, or baseline measurement.
+It retains completed verdicts and retries unfinished mutants.
+Selection and test configuration remain fixed.
+Live source changes, execution values in `gamma.toml`, new hints, and suppression
+edits do not alter the resumed campaign.
 
-Prepared snapshot schema version 3 rejects older reachability- or kill-confirmation-policy snapshots;
-their settled no-coverage verdicts cannot be safely reused. Start a fresh
-campaign instead of resuming those snapshots.
+Reporting options remain adjustable.
+Gamma reads `min-score` and `max-flaky` from current configuration unless the
+command line overrides them.
+Resume does not assess unrelated execution values, but rejects unknown top-level
+configuration keys.
+Use `--dir` and, if necessary, `--cache-dir` to identify the existing campaign.
 
-Resume reports an error if the campaign did not reach testing, already published
-its completed ledger, or has incompatible or corrupt state. When tests remain
-pending, prepared artifacts and the inherited environment must remain unchanged,
-and the host must still support the campaign's execution requirements. If testing finished
-but completed-ledger publication was interrupted, resume publishes the result
-without rerunning mutants, requiring prepared files or binaries, or requiring host
-execution capabilities or the current inherited environment to match. The saved
-snapshot, verdict checksums, campaign identity, and captured source generation
-are still validated; reports use the captured source, not the live checkout.
-It never falls back to starting a new campaign. Only
-campaigns started by a version supporting this option have resumable state;
-older diagnostic progress logs cannot be resumed.
+Prepared snapshot schema version 3 rejects older snapshots with different
+reachability or kill-confirmation policies.
+Their recorded no-coverage verdicts cannot be safely reused.
+Start a fresh campaign instead.
 
-Before starting a new campaign, cargo-gamma checks whether its previous completed
-ledger can be updated. An unsupported record format is refused before discovery
-or execution. Move the named `last-gamma-run.json` to a separate archive path to
-preserve its evidence, then retry. If an older ledger blocked publication after
-testing finished, archive that ledger and use `--resume-testing` to publish the
-new results without rerunning tests. Do not remove the testing snapshot or journal.
+Resume rejects campaigns that did not reach testing or already published their
+completed ledger, the durable campaign record.
+It also rejects incompatible or corrupt state.
+If tests remain pending, prepared artifacts and the inherited environment must
+remain unchanged.
+The host must still support the campaign's execution requirements.
+
+If testing finished but ledger publication was interrupted, resume publishes
+the recorded result without rerunning mutants.
+That recovery needs neither prepared files nor matching host execution capabilities
+or inherited environment.
+Gamma still assesses the saved snapshot, verdict checksums, campaign identity,
+and captured source generation.
+Reports use captured source, not the live checkout.
+Resume never silently starts a new campaign.
+
+Only campaigns started by a version supporting resume contain the required state.
+Older diagnostic progress logs cannot be resumed.
+
+Before a new campaign, Gamma makes sure that it can update the previous completed
+ledger.
+It refuses unsupported record formats before discovery or execution.
+Move the named `last-gamma-run.json` to a separate archive path.
+Then retry.
+This preserves the earlier evidence.
+
+If an older ledger blocked publication after testing, archive that ledger.
+Then use `--resume-testing` to publish the new results without rerunning tests.
+Do not remove the testing snapshot or journal.
 
 `cargo gamma hints`, `cargo gamma suppress`, and `cargo gamma unsuppress` can
 also be used after interruption. Hints and suppressions use the current partial
 campaign's recorded evidence rather than an older completed campaign. Pending
-mutants supply no verdict. Suppression and unsuppression preview edits unless
+mutants supply no verdict. `suppress` and `unsuppress` preview edits unless
 `--apply` is passed, and their source-validation safeguards still apply.
 `hints --replace` is the exception: whole-artifact replacement requires a valid
 completed campaign ledger and never uses the interrupted checkpoint.
@@ -186,47 +219,51 @@ Completed diagnostics contain optional `phases.sweep.accounting`, and the privat
 campaign base contains `gamma-sweep-live.json` with current accounting and
 `sweepWallMs`. Measurements distinguish initial exact-hint coverage, observed
 confirmation of original killers, runner attempts and time by execution tier,
-confirmation work, and duplicate attempts avoided. Runner attempts are not a
-physical process count; summed concurrent execution time is not wall-clock time.
+confirmation work, and duplicate attempts avoided.
+
+Runner attempts are not a physical process count.
+Summed concurrent execution time is not wall-clock time.
 Resume retains cumulative measurements without counting replayed snapshots twice.
 Unknown legacy coverage remains unknown.
 
 ## The option categories
 
-The same categories appear in `--help` and in the reference below. Knowing which category a setting
-lives in is usually enough to find it:
+The same option categories appear in `--help` and the reference below:
 
 | Category | What it governs |
 | --- | --- |
-| **Selecting what to mutate** | Which files, packages, lines and mutators make up the population. Applied before anything is built. |
-| **Cargo features** | The feature set to compile under. Discovery and the build must agree, so these apply to both. |
-| **Configuration** | Where settings are read from, and whether the file is read at all. |
-| **Building** | Compiler convergence and test-binary generation: profile, arguments to Cargo, timeouts, and how many withdrawal rounds are allowed. |
-| **Running tests** | How the suite is executed per mutant: parallelism, timeouts, which test targets may decide a verdict, and which runner. |
-| **Memory** | The ceiling each test binary runs under, and how it is derived. A mutant can turn bounded allocation into unbounded allocation, which a timeout catches only slowly. |
-| **Scratch tree** | Where the instrumented copy of the workspace lives, and what is copied into it. |
-| **Run control** | What the run does as a whole: gate on a score, reuse safe knowledge from a previous run, or stop early. |
-| **Reporting** | What is written where, and how much detail the console prints. |
-| **Global options** | Color, accepted by every subcommand. Progress display settings are run control. |
+| Selecting what to mutate | Files, packages, lines, and mutators in the population. Gamma applies these before building. |
+| Cargo features | Features used for both discovery and compilation. |
+| Configuration | Configuration file selection, including whether Gamma reads a file. |
+| Building | Profiles, Cargo arguments, compiler timeouts, and allowed withdrawal rounds. |
+| Running tests | Mutant parallelism, test timeouts, admitted test targets, and runner selection. |
+| Memory | Each test binary's memory ceiling and its derivation. |
+| Scratch tree | Location and contents of the instrumented workspace copy. |
+| Run control | Score gates, safe reuse of earlier knowledge, and early stopping. |
+| Reporting | Output locations and console detail. |
+| Global options | Color, accepted by every subcommand. Progress display options belong to run control. |
 
-Two categories are specific to one subcommand: **Suppressing** (`suppress`, `unsuppress`) and
-**Merging** (`merge`).
+Two categories apply only to particular subcommands.
+Suppressing applies to `suppress` and `unsuppress`.
+Merging applies to `merge`.
 
 ## Where settings come from
 
-A setting can be given in three places. Later beats earlier:
+A value can come from three sources. Later sources take precedence:
 
-1. **The built-in default.**
-2. **The configuration file**, `gamma.toml` by default — see [CONFIG.md](CONFIG.md) for every
+1. The built-in default.
+2. The configuration file, `gamma.toml` by default. See [CONFIG.md](CONFIG.md) for every
    key, and [`gamma.toml`](gamma.toml) for a documented file to copy.
-3. **The command line.**
+3. The command line.
 
-So a flag always wins over the file, and `--no-config` ignores the file entirely — which is what
-makes a scripted run reproducible regardless of what the project happens to have committed.
+Command-line values take precedence according to each key's merge rules.
+`--no-config` ignores the file entirely.
+Scripts can therefore run independently of committed project configuration.
 
-Not every option has a configuration key, and not every key has an option. A key with no flag is
-noted in [CONFIG.md](CONFIG.md); an option with no key is generally one that makes no sense to
-persist, such as `--dry-run`.
+Not every option has a configuration key, and not every key has an option.
+[CONFIG.md](CONFIG.md) identifies keys with no flag.
+Options such as `--dry-run` have no configuration key because they describe one
+invocation rather than persistent policy.
 
 ## Passing arguments through
 
@@ -234,13 +271,14 @@ Three options forward arguments to something else, and they are not interchangea
 
 | Option | Reaches | Use it for |
 | --- | --- | --- |
-| `--cargo-arg`, `-C` | every **cargo** invocation | `--offline`, `--locked`, `--target`, and other build arguments (not Cargo `--config`; use a configuration file gamma can inspect) |
-| `--cargo-test-arg` | every **test binary** | harness arguments, in a form a configuration file can hold |
-| `--` (trailing) | every **test binary** | the same thing, typed at the shell |
+| `--cargo-arg`, `-C` | Every Cargo invocation | Build arguments such as `--offline`, `--locked`, and `--target`. For Cargo `--config`, use a configuration file that Gamma can inspect instead. |
+| `--cargo-test-arg` | Every test binary | Harness arguments, also expressible in configuration. |
+| `--` (trailing) | Every test binary | The same harness arguments, entered at the shell. |
 
-`--cargo-test-arg` and `--` mean the same thing to the harness and are concatenated. Both exist
-because a configuration file cannot express a positional `--`, and because `--` must come last, so
-nothing can follow it:
+Gamma concatenates `--cargo-test-arg` values and trailing `--` arguments.
+They mean the same thing to the harness, which runs the tests.
+A configuration file cannot express a positional `--`.
+The separator must also come last because everything after it goes to test binaries:
 
 ```bash
 cargo gamma run --cargo-arg --offline -- --test-threads=1
@@ -253,30 +291,37 @@ Before generating mutation guards, campaigns filter exact mutant IDs in
 unviable without being applied or recompiled. The inventory accumulates
 individually established compiler failures across campaigns, including interrupted
 preparation, and is initialized from earlier completed/incomplete campaign records.
-Checked-in compiler hints in `gamma-hints.yaml` only affect build ordering;
-they do not initialize exclusions or withdraw fresh candidates.
-Compiler-interaction removals do not enter it.
+Checked-in compiler hints in `gamma-hints.yaml` only affect build ordering.
+They do not initialize exclusions or withdraw fresh candidates.
+Removals caused only by interactions between mutations do not enter the inventory.
 
 This is an explicit exclusion policy, not an incremental-cache optimization:
 `--incremental no`, feature changes, and toolchain changes do not disable it.
 To retry a repaired mutant, remove its entry and use `--incremental no` to avoid
-ordinary cached compiler outcomes. An existing inventory is authoritative;
-removing the entire file permits old evidence to be imported again. `--dry-run`
-applies the policy without modifying the inventory; raw candidate listings do not.
+ordinary cached compiler outcomes. An existing inventory is authoritative.
+Removing the entire file permits old evidence to be imported again.
+`--dry-run` applies the policy without modifying the inventory.
+Raw candidate listings do not apply this policy.
 
 The Excluding display shows confirmed counts as they are discovered, including
 historical exclusions, without check or proof counters. Compilation keeps the
-initial pristine validation's package roots and target scope throughout; isolation
+initial pristine validation's package roots and target scope throughout. Isolation
 does not repeatedly compile pristine source or widen the feature graph.
 
 ## Understanding uncovered mutants
 
-`uncovered` means cargo-gamma obtained complete, deterministic evidence that no selected runtime
-test activated the mutation site's guard. That evidence comes from sealed, passing whole-binary
-observations learned while testing another replacement at the
-same stable site. It does not mean that every external coverage report must show the source line as
-missed. `--whole-test-binaries` disables deterministic reach narrowing, so this case-level
-classification is unavailable.
+`uncovered` means that no reachable runtime test remains for the site.
+This includes an empty admitted reachable test set.
+Gamma can also establish non-reach from sealed, passing whole-binary observations
+of another replacement at the same stable site.
+A sealed observation has a complete, trusted end marker.
+Using non-reach requires deterministic execution and the applicable resource-policy
+conditions.
+See [Selection and reach](DESIGN.md#selection-and-reach) for those conditions.
+
+An external coverage report can still mark that source line as covered.
+`--whole-test-binaries` disables learned deterministic reach narrowing.
+It does not create tests for a site with no admitted reachable test.
 
 For example, code annotated `#[coverage(off)]` is removed from a coverage tool's denominator but
 remains production code that gamma mutates. A project can therefore report 100% line coverage while
@@ -285,53 +330,68 @@ platforms, features or test targets can create the same difference, as can cfg-d
 compile-time proc-macro code. Line coverage can also mark a line while a particular expression or
 branch on it never ran.
 
-Respond according to intent: add a runtime test, align the run's features/platform/test-targets with
-the coverage job, or use a reviewed [suppression](../README.md#suppressing-mutations) for code that
-is intentionally outside the mutation oracle. Gamma does not automatically exclude
+Choose a response that matches the code's intended role.
+Add a runtime test or align features, platform, and test targets with the coverage
+job.
+For intentional exclusions, use a reviewed
+[suppression](../README.md#suppressing-mutations).
+Gamma does not automatically exclude
 `#[coverage(off)]`, because deliberately uncounted code can still contain behavior worth testing.
 
 ## Test environment
 
-Cargo-gamma builds test targets through Cargo and then reuses those binaries directly or through
-nextest. Direct launches reproduce Cargo's runtime environment, including package and manifest
-metadata, build-script environment and `OUT_DIR`, integration-test `CARGO_BIN_EXE_*` paths, the
-selected Cargo/rustup toolchain, the package working directory, and executable and dynamic-library
-search paths. With `--nextest`, cargo-gamma supplies the Cargo context and nextest adds its
-runner-specific `NEXTEST_*` variables.
+Gamma builds test targets through Cargo, then reuses those binaries directly or
+through nextest.
+Direct launches reproduce Cargo's runtime environment.
+This includes package and manifest metadata, build-script variables, `OUT_DIR`,
+and integration-test `CARGO_BIN_EXE_*` paths.
+It also includes the selected Cargo/rustup toolchain, package working directory,
+and executable and dynamic-library search paths.
+With `--nextest`, Gamma supplies the Cargo context.
+Nextest adds runner-specific `NEXTEST_*` variables.
 
 ## Exit status
 
-The process status distinguishes a rejected invocation, a completed campaign whose correctness
-gate failed, and a campaign that could not obtain a complete answer:
+The exit status distinguishes invalid usage, failed gates, and inability to
+complete the requested work:
 
 | Status | Meaning |
 | ---: | --- |
 | `0` | The command completed and every requested gate or expectation passed. Help and version also return success. |
 | `1` | The command line, configuration, or effective selection was invalid. |
 | `2` | The command completed, but a score gate or source expectation failed, or a requested gate had no complete population to grade. |
-| `3` | The command could not proceed or could not produce the requested complete result. |
+| `3` | The command did not proceed or did not produce the requested complete result. |
 | `70` | An internal cargo-gamma panic reached the top-level boundary. |
 
-A run that selects no mutants succeeds, even with `--min-score` or `--max-flaky`
-configured, whether it is a full run or uses `--in-diff`. This applies to the final selection
-after combining all filters, such as `--exclude-file`, `--re` and sharding.
-A nonempty population consisting entirely of excluded or
-otherwise ungradeable mutants still fails the applicable gate, including with `--in-diff`. A partially
-completed population fails when either `--min-score` or `--max-flaky` is configured; with no strict
-gate it remains a reportable result. Build convergence that leaves stuck mutants is still status
-`3`, because the selected population was not built completely enough to answer.
+A final selection with no mutants succeeds, even with `--min-score` or `--max-flaky`.
+This applies to full runs and `--in-diff` after all filters and sharding.
+A nonempty population with only excluded or ungradeable mutants fails the
+applicable gate.
+The same rule applies with `--in-diff`.
 
-A run that selects no mutants still writes its reports and diagnostics bundle, describing an empty
-population, so a previous run's reports are not left behind to be read as this run's.
+A partially completed population fails a configured `--min-score` or `--max-flaky`
+gate.
+Without a strict gate, that population remains reportable.
+A build stuck during convergence still returns status `3`.
+It did not build enough of the selected population to answer.
 
-A failing baseline also returns status `3`. Cargo-gamma lets completing baseline binaries report
-all their test failures, writes each failure under
+A run with no selected mutants still writes reports and a diagnostics bundle.
+These describe an empty population and replace earlier reports.
+
+A failing baseline also returns status `3`.
+Gamma lets completing baseline binaries report all their test failures.
+It writes each failure under
 `target/cargo-gamma/baseline-failures/<package>/<target>/` (or the equivalent beneath
-`--artifact-dir`). It prints a platform-native `Wrote` path for the canonical diagnostics and each
-failure's `failure.json` and `diags.json`, then one aggregate error directing the reader there. A
-new build clears that directory first, so every retained record belongs to the current run. Because
-the instrumented build has already converged before baselining, these diagnostics retain the full
-mutant population and its known unviable and still-pending outcomes even when the baseline fails.
+`--artifact-dir`).
+It prints platform-native `Wrote` paths for the canonical diagnostics and each
+failure's `failure.json` and `diags.json`.
+One aggregate error then directs the reader to those files.
+
+A new build clears the directory first, so retained records belong to the current
+run.
+The instrumented build completes before baseline execution.
+Diagnostics therefore retain the full mutant population and its known unviable
+and pending outcomes even when the baseline fails.
 
 ## Diff scope and limitations
 
@@ -343,20 +403,27 @@ Deletions alone provide no new lines to mutate.
 
 A passing diff-scoped run establishes nothing about test protection outside its selected mutation
 sites. Use it for faster feedback, not as a substitute for full mutation testing. To detect lost
-protection in unchanged code, run without `--in-diff`; CI can do this whenever tests or test
-configuration change, in addition to periodic full runs.
+protection in unchanged code, run without `--in-diff`.
+CI can do this whenever tests or test configuration change, in addition to periodic
+full runs.
 
 ## Baseline and kill attribution
 
 Baseline runs the selected healthy tests before the sweep. Ordinary failures with a mutant active
 then count as kills without an additional unmutated run, including failures from hinted tests.
 A passing baseline does not rule out intermittent assertion failures later, which can count as
-kills. New flaky verdicts arise only from unmutated nextest enumeration controls: a failed test or
-a control that times out, stalls or exceeds its memory ceiling leaves the mutant unjudged in that
-score-neutral bucket. `--max-flaky` gates those verdicts, not ordinary intermittent assertion failures.
-Merge also retains and gates flaky verdicts in historical reports. Timeout, stall and memory
+kills.
+
+Only unmutated nextest enumeration controls produce new flaky verdicts.
+A failing control or a timeout, stall, or memory violation leaves the mutant
+unjudged and score-neutral.
+`--max-flaky` gates those verdicts, not ordinary intermittent assertion failures.
+Merge also retains and gates flaky verdicts in historical reports.
+
+Timeout, stall and memory
 suspicions retain their retries.
-`--no-confirm` and `no-confirm` are unsupported; omit them from commands and configuration.
+`--no-confirm` and `no-confirm` are unsupported.
+Omit them from commands and configuration.
 
 ## Editing source safely
 
@@ -367,8 +434,9 @@ including when Git is unavailable or its status check fails.
 
 ## Merging historical results
 
-JSON publication is refused if a historical verdict would be omitted from the
-selected source. Include a current unfiltered listing, such as
+Gamma refuses JSON publication when the selected source cannot represent a
+historical verdict.
+Include a current unfiltered listing, such as
 `cargo gamma list mutants --json-report reports/current.json`, as a merge input.
 Console or HTML-only output can still report those historical verdicts.
 
@@ -477,7 +545,7 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 
 | Option | Value | What it does |
 | --- | --- | --- |
-| `--profile` | `<NAME>` | Which Cargo profile to build with. |
+| `--profile` | `<NAME>` | Which Cargo profile to build with. Default: gamma-default (opt-level 2, development checks). |
 | `-C`, `--cargo-arg` | `<ARG>` | Pass an argument through to every cargo invocation. |
 | `--build-timeout` | `<SECONDS>` | Seconds a compiler invocation may take before the run is abandoned. |
 | `--build-timeout-multiplier` | `<FACTOR>` | Multiple of the first compiler round's duration that a later round is allowed. |
