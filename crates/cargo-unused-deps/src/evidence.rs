@@ -1113,7 +1113,7 @@ mod tests {
     fn feature_split_verdicts_preserve_development_unused_and_conditional_findings() {
         use std::collections::BTreeSet;
 
-        use crate::detect::{Declared, Section};
+        use crate::detect::declared_dependencies;
         use crate::doctests::DoctestEvidence;
         use crate::verdict::{Package, Verdict, judge};
 
@@ -1123,20 +1123,23 @@ mod tests {
         let plain = parse(&[first.as_str(), &second].concat()).expect("scripted default-target JSON is valid");
         let all = parse(&[first, second, development].concat()).expect("scripted all-targets JSON is valid");
         let manifest_path = PathBuf::from("Cargo.toml");
+        let manifest = r#"
+            [dependencies]
+            production = "1"
+            dev_only = "1"
+            dead = "1"
+            optional = { version = "1", optional = true }
+
+            [target.'cfg(unix)'.dependencies]
+            targeted = "1"
+        "#
+        .parse::<toml_edit::DocumentMut>()
+        .expect("scripted dependency manifest is valid TOML");
         let package = Package {
             name: "fixture".to_owned(),
             version: "1.0.0".to_owned(),
             manifest_path: manifest_path.clone(),
-            declared: ["production", "dev_only", "dead", "optional", "targeted"]
-                .into_iter()
-                .map(|name| Declared {
-                    name: name.to_owned(),
-                    section: Section::Normal,
-                    target: (name == "targeted").then(|| "cfg(unix)".to_owned()),
-                    optional: name == "optional",
-                    feature_referenced: false,
-                })
-                .collect(),
+            declared: declared_dependencies(&manifest),
             allowed: BTreeSet::new(),
             has_doctests: false,
         };
