@@ -296,6 +296,7 @@ if ($args.Count -gt 10 -and $args[0] -eq 'run' -and $args -contains 'image-owned
 $record = @{
     Args = @($args); Credential = $env:PREPARATION_TOKEN
     SecondCredential = $env:SECOND_PREPARATION_TOKEN
+    TokenCredential = $env:TOKEN; SecondTokenCredential = $env:SECOND_TOKEN
     Unexpected = -not $allowed
 }
 Add-Content -LiteralPath $env:FAKE_ENGINE_LOG -Value (ConvertTo-Json -InputObject $record -Compress)
@@ -378,7 +379,7 @@ function Anvil-PrepareEnv {
             FAKE_PREPARATION_LARGE = '0'
         }
         foreach ($name in @('ANVIL_IN_CONTAINER', 'ANVIL_IMPACT', 'ANVIL_IMPACT_INPUT_DIR',
-                            'PREPARATION_TOKEN', 'SECOND_PREPARATION_TOKEN',
+                            'PREPARATION_TOKEN', 'SECOND_PREPARATION_TOKEN', 'TOKEN', 'token', 'SECOND_TOKEN',
                             'PR_TITLE', 'BASE_REF', 'GITHUB_BASE_REF', 'SYSTEM_PULLREQUEST_TARGETBRANCH', 'ANVIL_MIRI_JOBS')) {
             $environment[$name] = $null
         }
@@ -543,6 +544,37 @@ function Anvil-PrepareEnv {
                  $case.Result.StdErr.Contains($expectedError)) `
                 "exit=$($case.Result.ExitCode); records=$($case.Records.Count)`n$($case.Result.StdErr)"
         }
+
+        $ordinalHook = @'
+function Anvil-PrepareEnv {
+    Add-Content -LiteralPath $env:HOOK_ACQUISITIONS -Value 'acquired'
+    $values = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $values.Add('TOKEN', 'first.synthetic.ordinal.credential')
+    $values.Add('token', 'second.synthetic.ordinal.credential')
+    @{ Env = $values }
+}
+'@
+        $case = Invoke-LauncherCase $ordinalHook
+        Assert-That 'case-insensitive credential-name collision rejects before invocation operations' `
+            ($case.Result.ExitCode -eq 1 -and $case.Acquisitions -eq 1 -and $case.Records.Count -eq 0 -and
+             $case.Result.StdErr.Contains('case-insensitive duplicate environment names')) `
+            "exit=$($case.Result.ExitCode); acquisitions=$($case.Acquisitions); records=$($case.Records.Count)"
+        $diagnostic = $case.Result.StdOut + $case.Result.StdErr
+        Assert-That 'credential-name collision diagnostics withhold both values' `
+            (-not $diagnostic.Contains('first.synthetic.ordinal.credential') -and
+             -not $diagnostic.Contains('second.synthetic.ordinal.credential'))
+        $case = Invoke-LauncherCase $ordinalHook.Replace("'token'", "'SECOND_TOKEN'")
+        Assert-That 'distinct case-sensitive dictionary names reach successful validation' `
+            ($case.Result.ExitCode -eq 0 -and $case.Acquisitions -eq 1)
+        $runs = @($case.Records | Where-Object { $_.Args[0] -eq 'run' })
+        Assert-Equal 'distinct case-sensitive dictionary names start both phases' 2 $runs.Count
+        if ($runs.Count -eq 2) {
+            Assert-That 'distinct case-sensitive dictionary preserves both credentials in preparation only' `
+                ($runs[0].TokenCredential -ceq 'first.synthetic.ordinal.credential' -and
+                 $runs[0].SecondTokenCredential -ceq 'second.synthetic.ordinal.credential' -and
+                 $null -eq $runs[1].TokenCredential -and $null -eq $runs[1].SecondTokenCredential)
+        }
+        Assert-CacheRemoval 'distinct case-sensitive dictionary' $case.Records
 
         $scannerParts = $launcher.Split("`$prepareScript = @'`n", 2, [StringSplitOptions]::None)
         if ($scannerParts.Count -ne 2) { throw 'actual preparation body missing' }

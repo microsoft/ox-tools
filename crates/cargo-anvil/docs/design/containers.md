@@ -266,9 +266,9 @@ function Anvil-PrepareEnv {
 Anvil runs exactly `cargo fetch --locked` in a disposable container with a
 read-only checkout/history and fresh invocation-scoped registry/git caches.
 The hook supplies environment only, not a command, file or mount. Every
-returned value is sensitive; blank values and driver-control overrides are
-rejected. Defining `Anvil-RunEnv` as well, or passing `--github-token`, fails
-before acquiring preparation credentials.
+returned value is sensitive; blank values, names differing only by case and
+driver-control overrides are rejected. Defining `Anvil-RunEnv` as well, or
+passing `--github-token`, fails before acquiring preparation credentials.
 
 Preparation output is captured rather than streamed to the caller. Both
 streams are drained and inspected incrementally, retaining only enough text
