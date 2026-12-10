@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cargo-gamma-attrs",
  "cargo-gamma-lib",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-lib"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-process"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bolero",
  "camino",

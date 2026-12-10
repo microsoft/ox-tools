@@ -14,6 +14,12 @@
 
   - cargo-gamma: address audit findings ([#381](https://github.com/microsoft/ox-tools/pull/381))
 
+## [0.7.0] - 2026-11-19
+
+- ✔️ Tasks
+
+  - cargo-gamma: bump all crates to 0.7.0 ([#374](https://github.com/microsoft/ox-tools/pull/374))
+
 ## [0.6.0] - 2026-11-06
 
 - ✨ Features
@@ -40,6 +46,16 @@
 - 🧩 Miscellaneous
 
   - Address Sander's 'Tsunami of Feedback' ([#221](https://github.com/microsoft/ox-tools/pull/221))
+
+## [0.2.1] - 2026-09-09
+
+- ✨ Features
+
+  - anvil: replace legacy CI with aggregate gate ([#158](https://github.com/microsoft/ox-tools/pull/158))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: stabilize builds and baseline diagnostics ([#163](https://github.com/microsoft/ox-tools/pull/163))
 
 ## [0.2.0] - 2026-09-03
 

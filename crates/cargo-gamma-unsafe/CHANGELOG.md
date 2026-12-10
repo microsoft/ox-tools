@@ -64,6 +64,16 @@
   - Release cargo-gamma 0.3.0 ([#227](https://github.com/microsoft/ox-tools/pull/227))
   - Address Sander's 'Tsunami of Feedback' ([#221](https://github.com/microsoft/ox-tools/pull/221))
 
+## [0.2.1] - 2026-09-09
+
+- ✨ Features
+
+  - anvil: replace legacy CI with aggregate gate ([#158](https://github.com/microsoft/ox-tools/pull/158))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: stabilize builds and baseline diagnostics ([#163](https://github.com/microsoft/ox-tools/pull/163))
+
 ## [0.2.0] - 2026-09-03
 
 - 🐛 Bug Fixes
