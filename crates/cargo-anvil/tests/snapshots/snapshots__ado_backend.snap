@@ -2049,6 +2049,10 @@ anvil-container *command:
                     Write-Error 'anvil: Anvil-PrepareEnv contains an invalid or reserved environment name'
                     exit 1
                 }
+                if ($prepareVars.psbase.ContainsKey($name)) {
+                    Write-Error 'anvil: Anvil-PrepareEnv contains case-insensitive duplicate environment names'
+                    exit 1
+                }
                 $value = $hook['Env'][$name]
                 if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value) -or $value.Contains([char]0)) {
                     Write-Error 'anvil: Anvil-PrepareEnv contains an empty or invalid environment value'
