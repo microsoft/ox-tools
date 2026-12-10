@@ -1641,7 +1641,6 @@ mod tests {
             let first = scope.spawn(move || {
                 append_after_lock(
                     || persistence.lock(path),
-                    path,
                     "beta",
                     || {
                         first_locked_tx.send(()).expect("the coordinator is waiting");
@@ -1663,7 +1662,7 @@ mod tests {
                         second_resolved_tx.send(()).expect("the coordinator is waiting");
                     })
                 };
-                append_after_lock(lock, path, "gamma", || {
+                append_after_lock(lock, "gamma", || {
                     entered_early = !first_left.load(Ordering::SeqCst);
                 })
                 .map(|()| entered_early)
