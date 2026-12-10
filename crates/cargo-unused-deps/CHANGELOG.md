@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-10
+
+- 🐛 Bug Fixes
+
+  - cargo-unused-deps: preserve production use across feature-split units
+
 ## [0.3.3] - 2026-12-08
 
 - 🐛 Bug Fixes
