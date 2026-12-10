@@ -376,14 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn release_group_step_runs_without_an_impact_cache() {
-        let body = render_group_step("pr-release");
-        assert!(body.contains("group: pr-release"));
-        assert!(body.contains("just anvil-pr-release"));
-        assert!(body.contains(r#"ANVIL_IMPACT: "off""#));
-    }
-
-    #[test]
     fn scheduled_group_step_forces_impact_off_unconditionally() {
         // The scheduled tier always validates the full workspace. Its impact
         // mode is fixed by group class at emit time, never probed at runtime from

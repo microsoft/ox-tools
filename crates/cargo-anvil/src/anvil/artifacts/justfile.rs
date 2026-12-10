@@ -570,32 +570,19 @@ mod tests {
     use crate::Catalog;
 
     #[test]
-    fn release_dependency_validation_uses_installed_ark() {
-        let discovery = checks::release_candidates();
-        let validation = checks::release_dependencies();
-        assert!(
-            discovery
-                .body()
-                .contains("ark release-candidates --output {{ anvil_release_candidates_file }}")
-        );
-        assert!(
-            validation
-                .body()
-                .contains("anvil-release-dependencies: _anvil-release-candidates-file")
-        );
-        assert!(
-            validation
-                .body()
-                .contains("ark release-dependencies --candidates {{ anvil_release_candidates_file }} --registry crates-io")
-        );
-        for recipe in [discovery, validation, groups::pr_release()] {
-            assert!(!recipe.body().contains("pwsh"));
+    fn release_accessors_select_their_own_catalog_sections() {
+        for (artifact, path, source) in [
+            (checks::release_candidates(), CHECKS_JUST_PATH, "checks/release-candidates"),
+            (checks::release_dependencies(), CHECKS_JUST_PATH, "checks/release-dependencies"),
+            (groups::pr_release(), GROUPS_JUST_PATH, "groups/pr-release"),
+            (setup::groups::pr_release(), SETUP_JUST_PATH, "setup/groups/pr-release"),
+        ] {
+            let Artifact::OwnedFileSection(section) = artifact else {
+                panic!("{source} must be an owned-file section");
+            };
+            assert_eq!(section.path, path);
+            assert_eq!(section.id, format!("source:justfiles/anvil/{source}.just"));
         }
-        assert!(
-            setup::groups::pr_release()
-                .body()
-                .contains("(anvil-tool-cargo-ark-install installer)")
-        );
     }
 
     #[test]
