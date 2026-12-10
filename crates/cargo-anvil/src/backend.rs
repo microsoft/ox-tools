@@ -57,6 +57,7 @@ impl Backend {
 #[must_use]
 pub fn detect_from_url(url: &str) -> Vec<Backend> {
     if let Some(host) = extract_host(url) {
+        let host = host.to_ascii_lowercase();
         if host == "github.com" || host.ends_with(".github.com") {
             return vec![Backend::GitHub];
         }
@@ -274,6 +275,9 @@ mod tests {
         assert_eq!(detect_from_url("https://github.com/foo/bar.git"), vec![Backend::GitHub]);
         assert_eq!(detect_from_url("git@github.com:foo/bar.git"), vec![Backend::GitHub]);
         assert_eq!(detect_from_url("https://enterprise.github.com/foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("https://GitHub.com/foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("git@GitHub.com:foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("https://enterprise.GitHub.com/foo/bar.git"), vec![Backend::GitHub]);
         assert_eq!(detect_from_url("https://github.com.example/foo/bar.git").len(), 0);
     }
 
@@ -282,6 +286,9 @@ mod tests {
         assert_eq!(detect_from_url("https://dev.azure.com/org/proj/_git/repo"), vec![Backend::Ado]);
         assert_eq!(detect_from_url("https://acme.visualstudio.com/proj/_git/repo"), vec![Backend::Ado]);
         assert_eq!(detect_from_url("ssh://git@ssh.dev.azure.com/v3/org/proj/repo"), vec![Backend::Ado]);
+        assert_eq!(detect_from_url("https://Dev.Azure.com/org/proj/_git/repo"), vec![Backend::Ado]);
+        assert_eq!(detect_from_url("https://acme.VisualStudio.com/proj/_git/repo"), vec![Backend::Ado]);
+        assert_eq!(detect_from_url("ssh://git@SSH.Dev.Azure.com/v3/org/proj/repo"), vec![Backend::Ado]);
     }
 
     #[test]
