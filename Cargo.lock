@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.33.5"
+version = "0.33.6"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -545,13 +545,15 @@ dependencies = [
 
 [[package]]
 name = "cargo-ark"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
+ "dunce",
  "flate2",
  "git-conventional",
  "ohno",
  "semver",
+ "serde",
  "serde_json",
  "tar",
  "tempfile",

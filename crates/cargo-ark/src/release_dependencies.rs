@@ -55,38 +55,42 @@ impl Candidates {
 
 /// Validates release candidates by packaging and testing their archives.
 ///
+/// The named `registry` is passed to `cargo package --registry` and is the
+/// only dependency source patched with candidate archives during testing.
+///
 /// The check consumes `cargo` and uses its scratch directory. An empty
 /// candidate set succeeds without launching Cargo; callers can skip preparing
 /// `cargo` in that case.
 ///
 /// # Errors
 ///
-/// Returns an error if scratch cannot be used, packaging fails, an archive is
-/// missing or cannot be extracted, or a shipped test fails.
+/// Returns an error if scratch cannot be used, Cargo rejects the registry or
+/// packaging otherwise fails, an archive is missing or cannot be extracted, or
+/// a shipped test fails.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Taking ownership keeps the invoker and its scratch directory single-use."
 )]
-pub fn check(candidates: Candidates, cargo: CargoInvoker) -> Result<()> {
+pub fn check(candidates: Candidates, registry: &str, cargo: CargoInvoker) -> Result<()> {
     if candidates.is_empty() {
         return Ok(());
     }
 
-    let archives = package_candidates(&cargo, &candidates.packages)?;
-    validate_packages(&cargo, &archives, candidates.packages)
+    let archives = package_candidates(&cargo, registry, &candidates.packages)?;
+    validate_packages(&cargo, registry, &archives, candidates.packages)
 }
 
-fn package_candidates(cargo: &CargoInvoker, candidates: &BTreeMap<String, String>) -> Result<PathBuf> {
+fn package_candidates(cargo: &CargoInvoker, registry: &str, candidates: &BTreeMap<String, String>) -> Result<PathBuf> {
     // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "Both Cargo and archive lookup use this private directory under fresh scratch; neither replacement collides with other scratch paths.")]
     let artifacts = cargo.scratch.path().join("artifacts");
-    let mut package = cargo.package_command(candidates);
+    let mut package = cargo.package_command(registry, candidates);
     run(&mut package, "cargo package for release candidates", cargo.run_status)?;
     Ok(artifacts.join("package"))
 }
 
-fn validate_packages(cargo: &CargoInvoker, archives: &Path, candidates: BTreeMap<String, String>) -> Result<()> {
+fn validate_packages(cargo: &CargoInvoker, registry: &str, archives: &Path, candidates: BTreeMap<String, String>) -> Result<()> {
     let sources = unpack_candidates(archives, cargo.scratch.path(), candidates)?;
-    test_archives(cargo, &sources)
+    test_archives(cargo, registry, &sources)
 }
 
 fn unpack_candidates(archives: &Path, scratch: &Path, candidates: BTreeMap<String, String>) -> Result<BTreeMap<String, PathBuf>> {
@@ -105,10 +109,10 @@ fn unpack_candidates(archives: &Path, scratch: &Path, candidates: BTreeMap<Strin
     Ok(sources)
 }
 
-fn test_archives(cargo: &CargoInvoker, sources: &BTreeMap<String, PathBuf>) -> Result<()> {
+fn test_archives(cargo: &CargoInvoker, registry: &str, sources: &BTreeMap<String, PathBuf>) -> Result<()> {
     // #[gamma::skip(literal.str_to_xyzzy, reason = "The same private file is written and passed to Cargo by explicit --config path.")]
     let patch = cargo.scratch.path().join("candidates.toml");
-    fs::write(&patch, patch_config(sources)?.to_string())?;
+    fs::write(&patch, patch_config(registry, sources)?.to_string())?;
     for (name, source) in sources {
         let manifest = source.join("Cargo.toml");
         for feature_flag in ARCHIVE_FEATURE_MODES {
@@ -131,12 +135,11 @@ fn archive_test_command(cargo: &CargoInvoker, patch: &Path, manifest: &Path, fea
     command
 }
 
-fn patch_config(sources: &BTreeMap<String, PathBuf>) -> Result<DocumentMut> {
+fn patch_config(registry: &str, sources: &BTreeMap<String, PathBuf>) -> Result<DocumentMut> {
     let mut config = DocumentMut::new();
     for (name, source) in sources {
         let path = source.to_str().ok_or("candidate archive path must be UTF-8")?;
-        // Patch the dependency source, not a publish destination or mirror.
-        config["patch"]["crates-io"][name.as_str()]["path"] = value(path);
+        config["patch"][registry][name.as_str()]["path"] = value(path);
     }
     Ok(config)
 }
@@ -203,10 +206,11 @@ impl CargoInvoker {
         command
     }
 
-    fn package_command(&self, candidates: &BTreeMap<String, String>) -> Command {
+    fn package_command(&self, registry: &str, candidates: &BTreeMap<String, String>) -> Command {
         let artifacts = self.scratch.path().join("artifacts");
         let mut command = self.command();
         command.args(["package", "--allow-dirty", "--target-dir"]).arg(&artifacts);
+        command.args(["--registry", registry]);
         for (name, version) in candidates {
             command.arg("--package").arg(format!("{name}@{version}"));
         }

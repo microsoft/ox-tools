@@ -2,11 +2,23 @@
 
 ## [Unreleased]
 
-## [0.33.5] - 2026-12-10
+## [0.33.6] - 2026-12-10
 
 - 🐛 Bug Fixes
 
   - cargo-anvil: consume Spellotron repository-boundary fix
+
+- ✔️ Tasks
+
+  - cargo-anvil: prepare 0.33.5 and regenerate catalog outputs
+
+## [0.33.5] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: normalize Git remote hostnames in backend detection
+  - cargo-anvil: preserve Miri profile flags across cargo-each dispatch ([#458](https://github.com/microsoft/ox-tools/pull/458))
+  - cargo-anvil: align CodeQL actions and prepare 0.33.3 ([#425](https://github.com/microsoft/ox-tools/pull/425))
 
 ## [0.33.4] - 2026-12-09
 

@@ -139,7 +139,7 @@ fn run_check(report: &str, fail_shipped_test: bool) -> Result<(), Box<dyn std::e
         ),
     ]);
     let cargo = CargoInvoker::new(&workspace, child_env, Some(home.path()))?;
-    check(Candidates::from_report(report)?, cargo)
+    check(Candidates::from_report(report)?, "crates-io", cargo)
 }
 
 fn assert_error(error: &dyn std::error::Error, message: &str) {
