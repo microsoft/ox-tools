@@ -13,11 +13,10 @@
 
 </div>
 
-`cargo-each`: run a command over Cargo workspace members or JSON Lines
-records.
+`cargo-each`: run a command over Cargo workspace members or JSON records.
 
 `cargo-each` resolves either a package selection expressed with the same
-selectors as `cargo build` or a stream of JSON objects. It optionally
+selectors as `cargo build` or a collection of JSON objects. It optionally
 narrows Cargo selections with package predicates and runs a command once per
 member, matching Cargo target, whole selected set, or JSON record. It
 replaces hand-rolled shell loops with one cross-platform command.
@@ -39,7 +38,7 @@ cargo each [SELECTION | JSON INPUT] [FILTERS] [EXECUTION] -- <COMMAND> [ARG...]
 
 Everything after `--` is the command template; `cargo-each` spawns it
 directly (argv, not a shell string) after substituting placeholders.
-Input is either a Cargo workspace selection or JSON Lines records; the two
+Input is either a Cargo workspace selection or JSON records; the two
 sources are deliberately mutually exclusive.
 
 ### Selection (mirrors `cargo build`)
@@ -122,7 +121,8 @@ Repeated `--json-filter` options are AND-combined. Filtering preserves input
 order and duplicates and runs before placeholder and working-directory
 validation, so a mixed stream can select one record shape without unrelated
 records failing those later checks. A post-filter empty set is a successful
-no-op. `--json-filter` requires `--json-lines` or `--json-lines-file`.
+no-op. `--json-filter` requires `--json-lines`, `--json-lines-file`, or
+`--json-array-file`.
 
 ### Execution modes
 
@@ -130,12 +130,14 @@ no-op. `--json-filter` requires `--json-lines` or `--json-lines-file`.
   name order, substituting the per-package placeholders below.
 * `--once`: run the command exactly once when the set is non-empty (skip
   when empty), using the `{packages}` placeholder to inject the selection.
-* `--json-lines` / `--json-lines-file`: bypass Cargo selection and run once
-  per selected JSON object. Nested string fields use dotted paths through
-  `{json:dotted.path}`. `--json-filter` selects records
-  with Boolean expressions over dotted paths and typed scalar equality.
-  `--json-work-dir` and `--json-work-dir-parent` derive each invocation’s
-  working directory from a string field.
+* *JSON-record mode*: bypass Cargo selection and run once per selected JSON
+  object. Use `--json-lines` or `--json-lines-file` for one object per
+  nonempty line, or `--json-array-file <PATH>` for a UTF-8 file containing
+  one array of objects. These options are repeatable and can be combined:
+  inline inputs come first, then JSON Lines files, then JSON array files.
+  Nested string fields use `{json:dotted.path}`. `--json-filter` selects
+  records, and `--json-work-dir` and `--json-work-dir-parent` derive each
+  invocation’s working directory from a string field.
 * `--each-target <KIND>`: run once per matching Cargo target, using
   `{target}` plus the package placeholders. Repeated kinds are OR-combined;
   repeated `--target-filter` expressions are AND-combined after kind
@@ -212,8 +214,9 @@ selected package before any child command is spawned. A failure lists every
 package without a matching target in deterministic package order and exits
 2, regardless of `--jobs`, `--keep-going`, `--timeout`, or `--chdir`.
 
-JSON-record mode requires one JSON object per nonempty input line and does
-not load Cargo metadata. JSON filters run before selected records are
+JSON-record mode does not load Cargo metadata. An empty array contributes
+no records. Array record diagnostics use one-based element positions.
+JSON filters run before selected records are
 validated. Referenced `{json:dotted.path}` and working-directory fields
 must exist and be strings. Invalid input is rejected before any command is
 spawned, records retain input order and duplicates, and an empty
@@ -309,6 +312,15 @@ cargo each --json-lines-file target/test-artifacts.jsonl \
     --json-filter 'reason=compiler-artifact and profile.test=true and executable' \
     --json-work-dir-parent manifest_path -- \
     {json:executable}
+```
+
+Read a JSON array of release candidates and print one command per
+compatible candidate:
+
+```text
+cargo each --json-array-file target/candidates.json \
+    --json-filter 'classification=compatible' --dry-run -- \
+    cargo semver-checks --package '{json:name}' --baseline-version '{json:old_version}'
 ```
 
 
