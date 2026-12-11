@@ -29,6 +29,7 @@
 
 use crate::error::{EachError, JsonRecordFieldError, PlaceholderMisuseError};
 use crate::filter::lookup_fields;
+use crate::json_records::RecordPosition;
 use crate::plan::Mode;
 
 /// Per-package placeholder tokens.
@@ -130,22 +131,22 @@ fn replace_json_arg(
     arg: &str,
     fields: &serde_json::Map<String, serde_json::Value>,
     source: &str,
-    line: usize,
+    position: RecordPosition,
 ) -> Result<String, EachError> {
     let mut replaced = String::with_capacity(arg.len());
     let mut cursor = 0;
     visit_json_tokens(arg, |start, end, key| {
         replaced.push_str(&arg[cursor..start]);
         let Some(value) = lookup_fields(fields, key) else {
-            return Err(JsonRecordFieldError::new(source.to_owned(), line, key.to_owned(), "field is missing".to_owned()).into());
+            return Err(JsonRecordFieldError::new(source.to_owned(), position, key.to_owned(), "field is missing".to_owned()).into());
         };
         let Some(value) = value.as_str() else {
-            return Err(JsonRecordFieldError::new(source.to_owned(), line, key.to_owned(), "field is not a string".to_owned()).into());
+            return Err(JsonRecordFieldError::new(source.to_owned(), position, key.to_owned(), "field is not a string".to_owned()).into());
         };
         if value.contains('\0') {
             return Err(JsonRecordFieldError::new(
                 source.to_owned(),
-                line,
+                position,
                 key.to_owned(),
                 "field contains a NUL byte, which cannot be passed in a process argument".to_owned(),
             )
@@ -269,9 +270,9 @@ pub(crate) fn substitute_json_prevalidated(
     args: &[String],
     fields: &serde_json::Map<String, serde_json::Value>,
     source: &str,
-    line: usize,
+    position: RecordPosition,
 ) -> Result<Vec<String>, EachError> {
-    args.iter().map(|arg| replace_json_arg(arg, fields, source, line)).collect()
+    args.iter().map(|arg| replace_json_arg(arg, fields, source, position)).collect()
 }
 
 /// Substitute placeholders in `args` for one invocation.
@@ -366,7 +367,7 @@ mod tests {
             (serde_json::json!({"key": "a\u{0}b"}), "field contains a NUL byte"),
         ] {
             let fields = fields.as_object().expect("fixture is an object");
-            let error = substitute_json_prevalidated(&args(&["prefix-{json:key}"]), fields, "campaign.jsonl", 37)
+            let error = substitute_json_prevalidated(&args(&["prefix-{json:key}"]), fields, "campaign.jsonl", RecordPosition::Line(37))
                 .expect_err("invalid fields must be rejected");
             let text = error.to_string();
             assert!(
@@ -748,7 +749,7 @@ mod tests {
         let command = args(&["{json:package}:{json:target.name}:{json:package}"]);
         validate_json_placeholders(&command).expect("valid JSON placeholders");
         assert_eq!(
-            substitute_json_prevalidated(&command, &fields, "records.jsonl", 4).expect("JSON substitution"),
+            substitute_json_prevalidated(&command, &fields, "records.jsonl", RecordPosition::Line(4)).expect("JSON substitution"),
             ["alpha:{json:package}:alpha"]
         );
     }
@@ -792,7 +793,7 @@ mod tests {
         ] {
             let command = args(&[command]);
             let error = validate_json_placeholders(&command)
-                .and_then(|()| substitute_json_prevalidated(&command, &fields, "records.jsonl", 2))
+                .and_then(|()| substitute_json_prevalidated(&command, &fields, "records.jsonl", RecordPosition::Line(2)))
                 .expect_err("invalid JSON placeholder must fail");
             assert_eq!(error.to_string(), expected, "{command:?}");
         }

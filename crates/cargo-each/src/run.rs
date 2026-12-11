@@ -23,7 +23,7 @@ use tempfile::NamedTempFile;
 use crate::cli::EachArgs;
 use crate::error::{EachError, InvalidTargetKindError, JobsConflictWithOnceError, JsonInputConflictError, JsonInputRequiredError};
 use crate::filter::{JsonPredicate, PackagePredicate, TargetPredicate};
-use crate::json_lines;
+use crate::json_records;
 use crate::plan::{BuildOptions, Invocation, JsonWorkDir, Mode, PackagesExpansion, Plan};
 use crate::select::Selection;
 use crate::substitute::uses_workspace_rust_version;
@@ -144,7 +144,8 @@ fn run_json_with(
 ) -> Result<ExitCode, AppError> {
     validate_json_mode(args)?;
     let filters = parse_json_predicates(&args.json_filters)?;
-    let mut records = json_lines::load(&args.json_lines, &args.json_lines_files).into_app_err("failed to read JSON Lines input")?;
+    let mut records = json_records::load(&args.json_lines, &args.json_lines_files, &args.json_array_files)
+        .into_app_err("failed to read JSON record input")?;
     records.retain(|record| filters.iter().all(|filter| filter.matches(&record.fields)));
     let work_dir = args
         .json_work_dir
@@ -167,15 +168,15 @@ fn run_json_with(
 }
 
 fn json_mode_requested(args: &EachArgs) -> bool {
-    !args.json_lines.is_empty()
-        || !args.json_lines_files.is_empty()
-        || !args.json_filters.is_empty()
-        || args.json_work_dir.is_some()
-        || args.json_work_dir_parent.is_some()
+    has_json_input(args) || !args.json_filters.is_empty() || args.json_work_dir.is_some() || args.json_work_dir_parent.is_some()
+}
+
+fn has_json_input(args: &EachArgs) -> bool {
+    !args.json_lines.is_empty() || !args.json_lines_files.is_empty() || !args.json_array_files.is_empty()
 }
 
 fn validate_json_mode(args: &EachArgs) -> Result<(), AppError> {
-    if args.json_lines.is_empty() && args.json_lines_files.is_empty() {
+    if !has_json_input(args) {
         let option = if !args.json_filters.is_empty() {
             "--json-filter"
         } else if args.json_work_dir.is_some() {
@@ -1074,7 +1075,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     #[cfg(windows)]
     use std::os::windows::process::ExitStatusExt as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
@@ -1231,7 +1232,9 @@ mod tests {
                 .expect("AppError context always includes its captured source location");
             assert_eq!(
                 normalized,
-                format!("`{option}` requires `--json-lines` or `--json-lines-file`\n> invalid execution configuration")
+                format!(
+                    "`{option}` requires `--json-lines`, `--json-lines-file`, or `--json-array-file`\n> invalid execution configuration"
+                )
             );
         }
     }
@@ -1447,6 +1450,43 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reads a checked-in fixture; Miri isolation forbids filesystem access")]
+    fn json_array_file_uses_existing_filters_and_command_planning() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/release-candidates.json");
+        let CargoCli::Each(args) = CargoCli::try_parse_from([
+            "cargo",
+            "each",
+            "--json-array-file",
+            fixture,
+            "--json-filter",
+            "classification=compatible",
+            "--json-work-dir-parent",
+            "paths.manifest",
+            "--",
+            "checker",
+            "--package",
+            "{json:name}",
+            "--baseline-version",
+            "{json:old_version}",
+        ])
+        .expect("valid array-file arguments");
+        assert!(super::json_mode_requested(&args));
+        let result = super::run_json_with(&args, |plan, _, _, _| {
+            let [widget, peer] = plan.invocations.as_slice() else {
+                panic!("expected exactly two compatible candidates: {plan:?}");
+            };
+            assert_eq!(widget.argv, ["checker", "--package", "widget", "--baseline-version", "1.2.3"]);
+            assert_eq!(widget.work_dir.as_deref(), Some(Path::new("crates/widget")));
+            assert_eq!(widget.label.as_deref(), Some(format!("{fixture}:element 1").as_str()));
+            assert_eq!(peer.argv, ["checker", "--package", "peer", "--baseline-version", "0.1.0"]);
+            assert_eq!(peer.work_dir.as_deref(), Some(Path::new("crates/peer")));
+            Ok(ExitCode::FAILURE)
+        })
+        .expect("compatible candidates reach the executor");
+        assert_eq!(result, ExitCode::FAILURE);
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "uses filesystem paths to exercise JSON input errors")]
     fn file_only_json_mode_returns_input_context_before_loading_cargo() {
         let directory = tempfile::tempdir().expect("test workspace can be created");
@@ -1461,7 +1501,7 @@ mod tests {
         ])
         .expect("file-only JSON arguments are valid");
         let error = run(&args).expect_err("a missing JSON file is a usage error, not a Cargo invocation");
-        assert!(error.to_string().contains("failed to read JSON Lines input"), "{error}");
+        assert!(error.to_string().contains("failed to read JSON record input"), "{error}");
     }
 
     fn invocation(argv: &[&str]) -> Invocation {
