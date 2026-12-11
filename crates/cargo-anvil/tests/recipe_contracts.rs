@@ -465,6 +465,15 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     assert!(helper.contains(
         r#""--cfg\u{1f}anvil_miri_exhaustive" + if anvil_miri_encoded_rustflags_set == "false" { "" } else if anvil_miri_encoded_rustflags == "" { "" } else { "\u{1f}" + anvil_miri_encoded_rustflags }"#
     ));
+    for (profile, encoded_flags) in [
+        ("miri_tree_borrows", "anvil_miri_tree_borrows_encoded_rustflags"),
+        ("miri_strict_provenance", "anvil_miri_strict_provenance_encoded_rustflags"),
+        ("miri_race_coverage", "anvil_miri_race_coverage_encoded_rustflags"),
+    ] {
+        assert!(helper.contains(&format!(
+            r#"{encoded_flags} := "--cfg\u{{1f}}{profile}\u{{1f}}" + anvil_miri_exhaustive_encoded_rustflags"#
+        )));
+    }
     assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
     assert!(helper.contains(r#"[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]"#));
     assert!(helper.contains(
@@ -482,6 +491,18 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     ));
     for recipe in ["_anvil-scheduled-miri-rustflags:", "_anvil-scheduled-miri-encoded-rustflags:"] {
         assert!(helper.contains(recipe));
+    }
+    for (profile, recipe) in [
+        ("standard-", "anvil-miri"),
+        ("tree-borrows-", "anvil-miri-tree-borrows"),
+        ("strict-provenance-", "anvil-miri-strict-provenance"),
+        ("race-coverage-", "anvil-miri-race-coverage"),
+    ] {
+        assert!(helper.contains(&format!(
+            "_anvil-scheduled-miri-{profile}encoded:\n    \
+             {{{{ just_executable() }}}} --justfile {{{{ quote(justfile()) }}}} \
+             --set anvil_impact_override off {recipe}"
+        )));
     }
     assert!(helper.contains(
         "_anvil-scheduled-miri-checks: \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    \
