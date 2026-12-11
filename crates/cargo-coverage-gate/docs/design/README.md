@@ -981,7 +981,7 @@ rule above: a package listed in `--package` but with no attributed files
 is treated as a configuration error, so the most common
 contract-violating shape (the impact tool omits A package's
 reverse-dep that owns the only test binary covering it) surfaces as a
-hard failure rather than a quietly mis-gated number.
+hard failure rather than a quietly misgated number.
 
 Repos that do not impact-scope their coverage runs are unaffected:
 running every test binary every time trivially satisfies the contract.

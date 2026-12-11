@@ -16,8 +16,8 @@
 Validates Rust release candidates by testing their packaged archives.
 
 Use [`release_dependencies::Candidates`][__link0] to parse a candidate report and
-[`release_dependencies::CargoInvoker`][__link1] to prepare Cargo, then pass both to
-[`release_dependencies::check`][__link2].
+[`release_dependencies::CargoInvoker`][__link1] to prepare Cargo, then pass both and
+the destination registry to [`release_dependencies::check`][__link2].
 
 For command-line usage, see the [CLI guide][__link3].
 
@@ -30,7 +30,7 @@ use cargo_ark::release_dependencies::{Candidates, CargoInvoker, check};
 
 let candidates = Candidates::from_report(r#"[{"name":"my-crate","new_version":"1.2.0"}]"#)?;
 let cargo = CargoInvoker::new(std::path::Path::new("."), Default::default(), None)?;
-check(candidates, cargo)?;
+check(candidates, "crates-io", cargo)?;
 ```
 
 
@@ -39,8 +39,8 @@ check(candidates, cargo)?;
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-ark">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb9PSGY_pkIqobgNmuKlb9-Tkb3PBBmtvQIwMbA96gBsSKvnZhZIGDaWNhcmdvLWFya2UwLjIuMGljYXJnb19hcms
- [__link0]: https://docs.rs/cargo-ark/0.2.0/cargo_ark/?search=release_dependencies::Candidates
- [__link1]: https://docs.rs/cargo-ark/0.2.0/cargo_ark/?search=release_dependencies::CargoInvoker
- [__link2]: https://docs.rs/cargo-ark/0.2.0/cargo_ark/?search=release_dependencies::check
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbge9_NySNSHsb-yvNvA1ym7wbKZp9Z-7bJuEbBew2MMYtSl1hZIGDaWNhcmdvLWFya2UwLjMuMGljYXJnb19hcms
+ [__link0]: https://docs.rs/cargo-ark/0.3.0/cargo_ark/?search=release_dependencies::Candidates
+ [__link1]: https://docs.rs/cargo-ark/0.3.0/cargo_ark/?search=release_dependencies::CargoInvoker
+ [__link2]: https://docs.rs/cargo-ark/0.3.0/cargo_ark/?search=release_dependencies::check
  [__link3]: https://github.com/microsoft/ox-tools/blob/main/crates/cargo-ark/docs/cli.md

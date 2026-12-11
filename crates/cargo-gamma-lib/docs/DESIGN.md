@@ -64,6 +64,12 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 - A direct-harness filter that excludes a hinted test makes that probe
   inconclusive before any process starts. Inferred and canonical selection
   remain eligible; refusing an empty selection is not a containment failure.
+- Nextest exit 4 for an exact or inferred named probe is likewise inconclusive:
+  a deleted, renamed, or filtered-out test hint establishes neither a pass nor
+  a kill. The ordinary sweep continues and publishes its report using current
+  tests. Every whole-binary nextest launch retains `--no-tests pass`, including
+  empty intersections with default filters. Settlement still rejects an explicit
+  whole-binary exit 4 defensively; genuine runner failures continue to abort.
 - Runtime derived selections are called inferred tests. Persisted knowledge
   retains its `generalized` schema and existing checkpoint and diagnostic
   `generalized*` field names for compatibility.
@@ -84,7 +90,7 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 - The crate forbids unsafe code.
 
 Replaceable facade, cache, supervision, and test mechanics are recorded in the
-[implementation guide](../IMPLEMENTATION.md).
+[implementation guide](IMPLEMENTATION.md).
 
 Mutation selection and declaration evidence have separate scopes. `--file`,
 `--exclude-file` (including configuration exclusions), and `--in-diff` restrict
@@ -841,7 +847,7 @@ a fresh run but ignores the values of known execution settings, even when they
 would be invalid for a fresh run. Unknown keys, reporting gates and TOML syntax
 still require valid input.
 Resume announces `Planning` and completes with `Planned` for the remaining
-mutants before testing starts; it does not print an unlabelled population count.
+mutants before testing starts; it does not print an unlabeled population count.
 The testing running total and outcome counters include verdicts retained from
 earlier testing segments. Planning still counts only the remaining work.
 The resume announcement uses the same restored progress counters as the status

@@ -943,7 +943,7 @@ async fn rejects_a_dump_with_an_unknown_owner_kind() {
     let now = Timestamp::now();
 
     // crates.io only has user (0) and team (1) owners; anything else means the table layout
-    // changed under us, which must be reported instead of silently mis-decoded.
+    // changed under us, which must be reported instead of silently misdecoded.
     let mut files = Dump::sample(now).csv_files();
     append_rows(&mut files, "crate_owners.csv", "1,3,2016-06-01 10:00:00.000000+00,1,7\n");
 

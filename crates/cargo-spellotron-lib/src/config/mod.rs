@@ -22,6 +22,8 @@ mod source;
 mod user;
 
 pub use config::Config;
+#[cfg(test)]
+pub(crate) use file::find_project_file_with;
 pub use file::{FILE_NAME, find_project_file, layers_for, parse, read, template};
 pub use manifest::{MANIFEST_NAME, manifest_layers};
 pub use raw::RawConfig;

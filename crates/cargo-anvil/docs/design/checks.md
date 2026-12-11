@@ -57,7 +57,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `deny-test-features` | Rejects denied feature requests on production dependencies and in the default features of publishable packages. |
 | `doc-build` | Builds all-features documentation for selected packages without dependency documentation; rustdoc warnings fail. Local `--open` opens the result. |
 | `readme-check` | Checks generated READMEs for publishable crates except `[package.metadata.ox-gen-readme]` opt-outs. Library/proc-macro rustdoc takes precedence over binary rustdoc. |
-| `spellcheck` | Checks spelling with cargo-spellcheck and repository configuration. |
+| `spellcheck` | Checks spelling across the repository root with cargo-spellotron, ignoring per-user configuration. Anvil manages the built-in technical vocabularies in `Cargo.toml` metadata; the repository owns `spellotron.toml` and its word lists. Spellotron searches parent directories for `spellotron.toml`, so a repository without its own root `spellotron.toml` can inherit a parent directory's file selection; adopters should keep one at the repository root. Planning notes report a leftover cargo-spellcheck `spellcheck.toml`, and a `.spelling` word list that no `vocabulary.word-files` setting Spellotron reads names (in `spellotron.toml` or the root `Cargo.toml`'s `[workspace.metadata.spellotron]` and `[package.metadata.spellotron]` tables, at the top level or in an override), as migration work. |
 | `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
 | `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
 | `audit` | Explicit-only alternative for checking the lockfile against security advisories; not included in default groups. |
@@ -66,9 +66,8 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
 `unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
-`cargo-unused-deps 0.3.0` pin. Workspaces that keep uninherited paths to their own
-members can allow-list those entries with 0.3.0, or install 0.3.1 or later,
-which preserves them without an allow-list. The recipe passes the required impact tier directly
+`cargo-unused-deps 0.3.3` pin. Uninherited paths to workspace members are
+preserved without an allow-list. The recipe passes the required impact tier directly
 with `--package-file`, or `--workspace` when impact is disabled, without a
 PowerShell wrapper. An empty package file still runs the workspace inheritance
 check; malformed or unreadable files fail before checks or fixes. The checker

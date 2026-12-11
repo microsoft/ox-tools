@@ -84,7 +84,7 @@ async fn get_repo_core_with_preparation(
     log::info!(target: LOG_TARGET, "Syncing repository '{repo_url}'");
 
     // First, try to fetch new commits
-    // --filter=blob:none downloads only commit/tree objects, not file contents
+    // `--filter=blob:none` downloads only commit/tree objects, not file contents
     // --prune removes refs that no longer exist on remote
     // --force allows updating refs even if they're not fast-forward
     let output = run_git_executable_with_timeout(
@@ -142,7 +142,7 @@ fn is_repo_not_found(stderr: &str) -> bool {
 
 async fn clone_repo_with_executable(repo_path: &str, repo_url: &Url, timeout: Duration, git_executable: &Path) -> Result<RepoStatus> {
     log::info!(target: LOG_TARGET, "Syncing repository '{repo_url}'");
-    // --filter=blob:none creates a partial clone with full history but no blob contents
+    // `--filter=blob:none` creates a partial clone with full history but no blob contents
     let output = run_git_executable_with_timeout(
         git_executable,
         &[

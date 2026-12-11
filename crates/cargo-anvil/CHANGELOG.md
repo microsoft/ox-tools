@@ -2,39 +2,62 @@
 
 ## [Unreleased]
 
-## [0.33.0] - 2026-12-08
-
-- ✨ Features
-
-  - cargo-anvil: add exhaustive scheduled Miri cfg
+## [0.33.5] - 2026-12-09
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: handle empty encoded Rust flags
-  - cargo-anvil: preserve encoded Rust flags
-  - cargo-anvil: validate scheduled tools before Miri
-  - cargo-anvil: preserve Loom flags in scheduled analysis
-  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
+  - cargo-anvil: normalize Git remote hostnames in backend detection
+  - cargo-anvil: preserve Miri profile flags across cargo-each dispatch ([#458](https://github.com/microsoft/ox-tools/pull/458))
+  - cargo-anvil: align CodeQL actions and prepare 0.33.3 ([#425](https://github.com/microsoft/ox-tools/pull/425))
 
-- 📚 Documentation
+## [0.33.4] - 2026-12-09
 
-  - cargo-anvil: regenerate README
+- 🐛 Bug Fixes
+
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+  - cargo-anvil: preserve Miri profile environment across dispatch
 
 - ✔️ Tasks
 
-  - cargo-anvil: refresh 0.33.0 release
-  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
-  - cargo-anvil: prepare 0.29.14 release
+  - cargo-anvil: merge main and reconcile 0.33.3 catalog
+  - cargo-anvil: merge main and reconcile 0.33.2 catalog
+  - cargo-anvil: merge main and reconcile 0.33.1 catalog
+  - cargo-anvil: merge main and reconcile 0.32.3 catalog
+  - cargo-anvil: merge main and reconcile patch version
+  - cargo-anvil: release 0.32.1 and regenerate Miri recipes
 
-- 🔄 Continuous Integration
+## [0.33.3] - 2026-12-09
 
-  - cargo-anvil: remove redundant audit from default check groups ([#457](https://github.com/microsoft/ox-tools/pull/457))
+- 🐛 Bug Fixes
 
-- 🧩 Miscellaneous
+  - cargo-anvil: align CodeQL SARIF upload with v4.39.5
+  - cargo-anvil: flag test-only build script scaffolding ([#424](https://github.com/microsoft/ox-tools/pull/424))
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
 
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge origin/main into scheduled exhaustive Miri
+## [0.33.2] - 2026-12-09
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: require isolated test resources or serial_test
+  - cargo-anvil: flag test-only build script scaffolding
+  - cargo-anvil: pin cargo-unused-deps 0.3.3 ([#465](https://github.com/microsoft/ox-tools/pull/465))
+
+- 📚 Documentation
+
+  - cargo-anvil: scope test setup guidance to Cargo build scripts
+
+## [0.33.1] - 2026-12-08
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-unused-deps 0.3.3
+
+## [0.33.0] - 2026-12-08
+
+- ⚠️ Breaking
+
+  - cargo-anvil: replace cargo-spellcheck with cargo-spellotron 0.1.1; move spellcheck.toml settings and .spelling words into spellotron.toml word-files; use cargo-gamma 0.9.0
 
 ## [0.32.2] - 2026-12-08
 

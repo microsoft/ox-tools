@@ -2122,7 +2122,7 @@ jobs:
         write_file(&listable.join("hidden.rs"), FIXTURE_UTIL_RS);
 
         // Readable but not searchable: the directory can be listed, so the walk finds the
-        // file, but the file itself cannot be stat'ed.
+        // file, but the file itself cannot be queried with `stat`.
         fs::set_permissions(&listable, fs::Permissions::from_mode(0o444)).expect("dropping the execute bit");
 
         if fs::metadata(listable.join("hidden.rs")).is_ok() {

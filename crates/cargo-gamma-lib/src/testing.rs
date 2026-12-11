@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::{fs, panic, thread};
@@ -38,6 +39,78 @@ mod project;
 
 #[doc(inline)]
 pub use project::{write_fixture, write_project};
+
+/// Removes repository-local Git variables from an owned fixture subprocess.
+#[cfg(not(miri))]
+pub fn clear_git_environment(command: &mut Command) {
+    // Match `git rev-parse --local-env-vars` without starting another process.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+}
+
+/// Runs Git in the fixture, independent of repository-local environment inherited from a hook.
+#[cfg(not(miri))]
+pub fn git_fixture_command(root: &Utf8Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    clear_git_environment(&mut command);
+    command
+}
+
+/// Commits `pathspec` in a new fixture repository without inherited hooks or signing.
+///
+/// Returns its HEAD and panics if native Git cannot complete fixture setup.
+#[cfg(not(miri))]
+pub fn commit_git_fixture(root: &Utf8Path, pathspec: &str) -> String {
+    let git = |args: &[&str]| {
+        let output = git_fixture_command(root)
+            .args(args)
+            .output()
+            .expect("the native Git fixture requires git on PATH");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    git(&["init", "--quiet", "--template="]);
+    // Override user hooks in this throwaway repository, including for linked worktrees.
+    git(&["config", "--local", "core.hooksPath", ".git/fixture-hooks"]);
+    // Fixture files are written with LF. Linked worktrees must also check them out unchanged.
+    git(&["config", "--local", "core.autocrlf", "input"]);
+    git(&["add", "--", pathspec]);
+    git(&[
+        "-c",
+        "user.name=cargo-gamma test",
+        "-c",
+        "user.email=cargo-gamma@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "--quiet",
+        "-m",
+        "fixture",
+        "-m",
+        "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+    ]);
+    String::from_utf8(git(&["rev-parse", "HEAD"]))
+        .expect("Git object names are ASCII")
+        .trim()
+        .to_owned()
+}
 
 type PauseChannels = (mpsc::SyncSender<usize>, mpsc::Receiver<()>);
 
@@ -621,11 +694,42 @@ fn step(directive: &str) -> Option<i32> {
 }
 "#;
 
+/// Environment variable supplying a prebuilt stand-in test helper executable.
+///
+/// When set, [`helper_binary_path`] validates that the value is an absolute UTF-8 path to an
+/// existing file and skips on-demand compilation with `rustc`.
+const TEST_HELPER_VAR: &str = "CARGO_GAMMA_TEST_HELPER";
+
 /// Bumped whenever [`HELPER_SOURCE`] changes, so a binary left behind by an older tree is replaced
 /// rather than reused.
 const HELPER_VERSION: u32 = 7;
 
-/// The compiled stand-in test binary, built on first use and shared by every test in the process.
+/// Resolves a prebuilt helper path from [`TEST_HELPER_VAR`] or delegates to `build`.
+///
+/// A configured override must be an absolute UTF-8 path to an existing file; invalid or missing
+/// overrides fail loudly rather than falling back to compilation or `PATH`.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn resolve_helper_binary_path(
+    prebuilt: Option<OsString>,
+    is_file: impl FnOnce(&Path) -> bool,
+    build: impl FnOnce() -> Utf8PathBuf,
+) -> Utf8PathBuf {
+    if let Some(raw) = prebuilt {
+        let path = Utf8PathBuf::from_path_buf(raw.into()).unwrap_or_else(|non_utf8| {
+            panic!("{TEST_HELPER_VAR} must be a valid UTF-8 path: {}", non_utf8.display());
+        });
+        assert!(path.is_absolute(), "{TEST_HELPER_VAR} must be an absolute path: {path}");
+        assert!(
+            is_file(path.as_std_path()),
+            "{TEST_HELPER_VAR} does not name an existing file: {path}"
+        );
+        return path;
+    }
+
+    build()
+}
+
+/// The compiled stand-in test binary, provided via `CARGO_GAMMA_TEST_HELPER` or built on first use.
 ///
 /// Built rather than declared as a second `[[bin]]` target so that the fixture is entirely a
 /// property of the test scaffolding: a binary target would be produced for every `cargo build` any
@@ -636,56 +740,59 @@ pub fn helper_binary_path() -> &'static camino::Utf8Path {
     static BUILT: OnceLock<Utf8PathBuf> = OnceLock::new();
 
     BUILT
-        .get_or_init(|| {
-            let work = test_work();
-
-            fs::create_dir_all(work.as_std_path()).expect("the test work directory should be creatable");
-
-            let suffix = if cfg!(windows) { ".exe" } else { "" };
-            let helper = work.join(format!("gamma-helper-{HELPER_VERSION}{suffix}"));
-
-            if helper.exists() {
-                return helper;
-            }
-
-            // Compiled to a name nothing else can be holding and then moved into place, because
-            // another test process may be doing the same thing at the same moment and a half-written
-            // executable is refused with `ETXTBSY` on Unix and a sharing violation on Windows.
-            let staging = tempfile::Builder::new()
-                .prefix("gamma-helper-build")
-                .tempdir_in(work.as_std_path())
-                .expect("the staging directory should be creatable");
-            let source = staging.path().join("helper.rs");
-            let staged = staging.path().join(format!("helper{suffix}"));
-
-            fs::write(&source, HELPER_SOURCE).expect("the helper source should be writable");
-
-            let built = Command::new("rustc")
-                .arg("--edition")
-                .arg("2024")
-                .arg("-C")
-                .arg("debuginfo=0")
-                .arg("-o")
-                .arg(&staged)
-                .arg(&source)
-                .output()
-                .expect("rustc should be on the path of anything running these tests");
-
-            assert!(
-                built.status.success(),
-                "the test helper should compile: {}",
-                String::from_utf8_lossy(&built.stderr)
-            );
-
-            // A rename that loses the race is not an error: whoever won wrote the same bytes from the
-            // same source, and the loser's copy goes with the staging directory.
-            let _moved = fs::rename(&staged, helper.as_std_path());
-
-            assert!(helper.exists(), "the test helper should be in place at {helper}");
-
-            helper
-        })
+        .get_or_init(|| resolve_helper_binary_path(std::env::var_os(TEST_HELPER_VAR), Path::is_file, build_helper_binary))
         .as_path()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn build_helper_binary() -> Utf8PathBuf {
+    let work = test_work();
+
+    fs::create_dir_all(work.as_std_path()).expect("the test work directory should be creatable");
+
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let helper = work.join(format!("gamma-helper-{HELPER_VERSION}{suffix}"));
+
+    if helper.exists() {
+        return helper;
+    }
+
+    // Compiled to a name nothing else can be holding and then moved into place, because
+    // another test process may be doing the same thing at the same moment and a half-written
+    // executable is refused with `ETXTBSY` on Unix and a sharing violation on Windows.
+    let staging = tempfile::Builder::new()
+        .prefix("gamma-helper-build")
+        .tempdir_in(work.as_std_path())
+        .expect("the staging directory should be creatable");
+    let source = staging.path().join("helper.rs");
+    let staged = staging.path().join(format!("helper{suffix}"));
+
+    fs::write(&source, HELPER_SOURCE).expect("the helper source should be writable");
+
+    let built = Command::new("rustc")
+        .arg("--edition")
+        .arg("2024")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-o")
+        .arg(&staged)
+        .arg(&source)
+        .output()
+        .expect("rustc should be on the path of anything running these tests");
+
+    assert!(
+        built.status.success(),
+        "the test helper should compile: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // A rename that loses the race is not an error: whoever won wrote the same bytes from the
+    // same source, and the loser's copy goes with the staging directory.
+    let _moved = fs::rename(&staged, helper.as_std_path());
+
+    assert!(helper.exists(), "the test helper should be in place at {helper}");
+
+    helper
 }
 
 /// Wraps a scratch directory as a workspace whose test binary is the portable helper.
@@ -1064,8 +1171,57 @@ pub fn fails_at_every_line<E: fmt::Display>(lines: usize, run: impl Fn(&mut Flak
 }
 
 #[cfg(test)]
+mod resolver_tests {
+    use super::*;
+
+    #[test]
+    fn prebuilt_helper_skips_compilation() {
+        let helper = if cfg!(windows) {
+            r"C:\target\gamma-helper.exe"
+        } else {
+            "/target/gamma-helper"
+        };
+
+        let resolved = resolve_helper_binary_path(
+            Some(OsString::from(helper)),
+            |_path| true,
+            || panic!("a prebuilt helper must skip compilation"),
+        );
+
+        assert_eq!(resolved, Utf8Path::new(helper));
+    }
+
+    #[test]
+    #[should_panic(expected = "must be an absolute path")]
+    fn relative_prebuilt_helper_is_rejected() {
+        _ = resolve_helper_binary_path(
+            Some(OsString::from("gamma-helper")),
+            |_path| true,
+            || panic!("a configured helper must skip compilation"),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not name an existing file")]
+    fn missing_prebuilt_helper_is_rejected() {
+        let helper = if cfg!(windows) {
+            r"C:\target\missing-helper.exe"
+        } else {
+            "/target/missing-helper"
+        };
+
+        _ = resolve_helper_binary_path(
+            Some(OsString::from(helper)),
+            |_path| false,
+            || panic!("a configured helper must skip compilation"),
+        );
+    }
+}
+
+#[cfg(test)]
 #[cfg(not(miri))]
 mod tests {
+    use super::*;
 
     #[test]
     #[cfg(windows)]
@@ -1168,8 +1324,6 @@ mod tests {
 
         assert_eq!(message, "the assertion the body made");
     }
-
-    use super::*;
 
     /// A default sink looks like a redirected pipe and captures both streams.
     #[test]

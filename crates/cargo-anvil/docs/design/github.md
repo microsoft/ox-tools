@@ -57,7 +57,18 @@ secrets in the shell environment rather than interpolating them into Just
 command text. Local Just runs are unchanged.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
+under `.github/skills/code-review/`. The rules flag added or changed Cargo
+crate build script steps when only test code consumes the output or setting. Steps
+needed by production builds are outside this rule, even when tests also use
+their output. The rules prefer per-test mutable resources. When the behavior
+under test requires sharing a mutable resource, every reader and writer must
+use the same `serial_test` lock from setup through cleanup. Use `serial` within
+one process; for a resource shared across test processes, every accessing
+process must use `file_serial` with the same lock file. Custom locks and
+workarounds for serializing tests are forbidden; production synchronization
+being tested is outside this restriction.
+
+These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
 are emitted for all backends.
 
@@ -113,9 +124,8 @@ dedicated MSRV group uses the root MSRV and skips when none is declared.
 
 Setup expects rustup proxies on `PATH`, bootstraps cargo-binstall and Just, and
 installs the selected group's tools and public toolchains. Custom/path
-toolchains remain the runner owner's responsibility. GitHub-hosted Linux setup
-installs `libclang-dev` for spellcheck groups; self-hosted runners must provision
-system dependencies themselves.
+toolchains remain the runner owner's responsibility. Self-hosted runners must
+provision system dependencies themselves.
 
 The cargo-binstall action receives up to three outer attempts with bounded
 delays. Any action failure is retryable, including HTTP responses that the

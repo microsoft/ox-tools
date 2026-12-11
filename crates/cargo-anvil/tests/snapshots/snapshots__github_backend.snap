@@ -192,8 +192,7 @@ anvil-readme-check: (_anvil-readme "check")
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
-    cargo spellcheck-helper prepare-dictionary --input .spelling --output target/spelling.dic
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} spellcheck --cfg spellcheck.toml check --code 1
+    cargo spellotron --no-user-config check .
 
 # Check required packages for unused normal and development dependencies.
 anvil-udeps: anvil-udeps-validate-prereqs anvil-impact
@@ -239,12 +238,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # <<< anvil-managed: anvil-container-base
 
 # >>> anvil-managed: anvil-container-tools
-# clang/libclang are required by cargo-spellcheck; the rest is the usual Rust
-# link-time set. A bare base has no C runtime development files, so every link
-# step fails without build-essential.
+# The usual Rust link-time set. A bare base has no C runtime development files,
+# so every link step fails without build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang libclang-dev curl git git-lfs libicu-dev \
+        build-essential ca-certificates curl git git-lfs libicu-dev \
         libssl-dev pkg-config tar \
     && rm -rf /var/lib/apt/lists/*
 
@@ -1789,7 +1787,7 @@ runs:
       if: >-
         always() && (inputs.group == 'pr-mutants' || inputs.group == 'scheduled-exhaustive')
         && hashFiles('target/cargo-gamma/gamma-report.sarif') != ''
-      uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: target/cargo-gamma/gamma-report.sarif
         category: cargo-gamma-${{ inputs.group }}-${{ runner.os }}-${{ runner.arch }}
@@ -1932,15 +1930,6 @@ runs:
     - name: Install checkout Rust toolchain
       shell: bash
       run: rustup toolchain install --profile minimal
-
-    # cargo-spellcheck links libclang when cargo-binstall falls back to a source
-    # build. Install it eagerly on Linux jobs whose selected setup group includes
-    # spellcheck, keeping package-manager policy in the GitHub runner adapter
-    # rather than in the portable Just catalog.
-    - name: Install libclang (Linux spellcheck groups)
-      if: runner.environment == 'github-hosted' && runner.os == 'Linux' && (inputs.group == '' || inputs.group == 'spellcheck' || inputs.group == 'pr-fast' || inputs.group == 'pr' || inputs.group == 'full')
-      shell: bash
-      run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
     - name: Install just
       shell: pwsh -NoProfile -Command ". '{0}'"
@@ -2322,13 +2311,13 @@ anvil_miri_race_seed_window := replace_regex(anvil_miri_race_seed_windows, ".*(?
 [env(anvil_miri_library_path_name, anvil_miri_library_path)]
 [env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", anvil_miri_build_dir_layout_opt_out)]
 [private]
-_anvil-miri-test profile package="" test_filter="" example="" selection=(if package == "" { anvil_affected_selection } else { "--package " + quote(package) }) miri_flags=(trim(if profile == "tree-borrows" { "-Zmiri-tree-borrows " + env("MIRIFLAGS", "") } else if profile == "strict-provenance" { "-Zmiri-strict-provenance " + env("MIRIFLAGS", "") } else if profile == "race-coverage" { "-Zmiri-many-seeds=" + anvil_miri_race_seed_window + " " + env("MIRIFLAGS", "") } else { env("MIRIFLAGS", "") })) rust_flags=(trim(if profile == "tree-borrows" { "--cfg miri_tree_borrows " + env("RUSTFLAGS", "") } else if profile == "strict-provenance" { "--cfg miri_strict_provenance " + env("RUSTFLAGS", "") } else if profile == "race-coverage" { "--cfg miri_race_coverage " + env("RUSTFLAGS", "") } else { env("RUSTFLAGS", "") })) miri_toml=('"' + replace(replace(replace(replace(miri_flags, '\', '\\'), '"', '\"'), "\r", '\r'), "\n", '\n') + '"') rust_toml=('"' + replace(replace(replace(replace(rust_flags, '\', '\\'), '"', '\"'), "\r", '\r'), "\n", '\n') + '"') miri_config=("--config " + quote("env.MIRIFLAGS.value=" + miri_toml) + " --config " + quote("env.MIRIFLAGS.force=true")) rust_config=("--config " + quote("env.RUSTFLAGS.value=" + rust_toml) + " --config " + quote("env.RUSTFLAGS.force=true")): anvil-impact _ensure-target-dir
+_anvil-miri-test profile package="" test_filter="" example="" selection=(if package == "" { anvil_affected_selection } else { "--package " + quote(package) }) $MIRIFLAGS=(trim(if profile == "tree-borrows" { "-Zmiri-tree-borrows " + env("MIRIFLAGS", "") } else if profile == "strict-provenance" { "-Zmiri-strict-provenance " + env("MIRIFLAGS", "") } else if profile == "race-coverage" { "-Zmiri-many-seeds=" + anvil_miri_race_seed_window + " " + env("MIRIFLAGS", "") } else { env("MIRIFLAGS", "") })) $RUSTFLAGS=(trim(if profile == "tree-borrows" { "--cfg miri_tree_borrows " + env("RUSTFLAGS", "") } else if profile == "strict-provenance" { "--cfg miri_strict_provenance " + env("RUSTFLAGS", "") } else if profile == "race-coverage" { "--cfg miri_race_coverage " + env("RUSTFLAGS", "") } else { env("RUSTFLAGS", "") })): anvil-impact _ensure-target-dir
     {{ if profile == "standard" { "# valid Miri profile" } else if profile == "tree-borrows" { "# valid Miri profile" } else if profile == "strict-provenance" { "# valid Miri profile" } else if profile == "race-coverage" { "# valid Miri profile" } else { error("anvil miri: unknown profile '" + profile + "'") } }}
     {{ if test_filter == "" { "# valid test/example selection" } else if example == "" { "# valid test/example selection" } else { error("anvil-miri: choose exactly one of --test or --example") } }}
     {{ if example == "" { "# valid example package selection" } else if package == "" { error("anvil-miri: --example requires --package to avoid workspace ambiguity") } else { "# valid example package selection" } }}
-    {{ if example == "" { "# " } else { "" } }}cargo +{{ rust_nightly }} {{ miri_config }} {{ rust_config }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri run '{cargo-specs}' --all-features --locked --example {{ quote(example) }}
-    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} {{ miri_config }} {{ rust_config }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri test '{cargo-specs}' --all-features --tests --no-run --locked --message-format=json,json-render-diagnostics > {{ quote(anvil_miri_artifacts_file) }}
-    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} {{ miri_config }} each --json-lines-file {{ quote(anvil_miri_artifacts_file) }} --json-filter {{ quote("reason=compiler-artifact and profile.test=true and executable") }} --json-work-dir-parent manifest_path --jobs {{ quote(env("ANVIL_MIRI_JOBS", "auto")) }} --keep-going -- rustup run {{ rust_nightly }} cargo-miri runner '{json:executable}' {{ if test_filter == "" { "" } else { quote(test_filter) } }}
+    {{ if example == "" { "# " } else { "" } }}cargo +{{ rust_nightly }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri run '{cargo-specs}' --all-features --locked --example {{ quote(example) }}
+    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} each {{ selection }} --filter {{ quote("not metadata:anvil.miri.exclude=true") }} --once -- cargo +{{ rust_nightly }} miri test '{cargo-specs}' --all-features --tests --no-run --locked --message-format=json,json-render-diagnostics > {{ quote(anvil_miri_artifacts_file) }}
+    {{ if example != "" { "# " } else { "" } }}cargo +{{ rust_nightly }} each --json-lines-file {{ quote(anvil_miri_artifacts_file) }} --json-filter {{ quote("reason=compiler-artifact and profile.test=true and executable") }} --json-work-dir-parent manifest_path --jobs {{ quote(env("ANVIL_MIRI_JOBS", "auto")) }} --keep-going -- rustup run {{ rust_nightly }} cargo-miri runner '{json:executable}' {{ if test_filter == "" { "" } else { quote(test_filter) } }}
     {{ if example != "" { "# " } else { "" } }}rm {{ quote(anvil_miri_artifacts_file) }}
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
@@ -2487,11 +2476,6 @@ anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-
 anvil_nightly_rust_src_dir := anvil_nightly_sysroot / "lib/rustlib/src/rust/library"
 anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nightly_host / "bin" / (if os() == "windows" { "llvm-profdata.exe" } else { "llvm-profdata" })
 
-# Check cargo-spellcheck source-build prerequisites.
-[private]
-anvil-tool-cargo-spellcheck-source-deps-check: anvil-tool-cargo-spellcheck-helper-validate-prereqs
-    cargo spellcheck-helper check-source-deps
-
 # Install exactly the catalog version when the installed version is too old.
 # A newer local version is accepted. `binstall` prefers a prebuilt binary and
 # lets cargo-binstall compile when no binary strategy succeeds; installer mode
@@ -2502,18 +2486,6 @@ anvil-tool-cargo-spellcheck-source-deps-check: anvil-tool-cargo-spellcheck-helpe
 _install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
     {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
-
-[env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
-[private]
-_install-source-tool name minimum prerequisite extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) satisfied=(if found == "true" { semver_matches(extracted, ">=" + minimum) } else { "false" }):
-    {{ if satisfied == "true" { "# binary install satisfied the requirement" } else { just_executable() + " " + prerequisite } }}
-    {{ if satisfied == "true" { "# source fallback not needed" } else { "cargo install --locked --version =" + minimum + " " + name } }}
-
-[env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
-_binstall-with-source-fallback name minimum prerequisite:
-    {{ if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } }}
-    -{{ cargo_binstall_command }} --no-confirm --locked --disable-strategies compile --version ={{ minimum }} {{ name }}
-    {{ just_executable() }} _install-source-tool {{ name }} {{ minimum }} {{ prerequisite }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 [private]
@@ -2746,18 +2718,10 @@ anvil-tool-cargo-sort-validate-prereqs: (_check-tool "cargo-sort" cargo_sort_ver
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellcheck-install installer="install": (anvil-tool-cargo-spellcheck-helper-install installer)
-    {{ if installer == "install" { just_executable() + " _install-source-tool cargo-spellcheck " + cargo_spellcheck_version + " anvil-tool-cargo-spellcheck-source-deps-check" } else if installer == "binstall" { just_executable() + " _binstall-with-source-fallback cargo-spellcheck " + cargo_spellcheck_version + " anvil-tool-cargo-spellcheck-source-deps-check" } else { error("invalid installer '" + installer + "'; expected install or binstall") } }}
+anvil-tool-cargo-spellotron-install installer="install": (_install-tool "cargo-spellotron" cargo_spellotron_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellcheck-validate-prereqs: (_check-tool "cargo-spellcheck" cargo_spellcheck_version)
-
-[group("anvil-setup")]
-[private]
-anvil-tool-cargo-spellcheck-helper-install installer="install": (_install-tool "cargo-spellcheck-helper" cargo_spellcheck_helper_version installer)
-[group("anvil-setup")]
-[private]
-anvil-tool-cargo-spellcheck-helper-validate-prereqs: (_check-tool "cargo-spellcheck-helper" cargo_spellcheck_helper_version)
+anvil-tool-cargo-spellotron-validate-prereqs: (_check-tool "cargo-spellotron" cargo_spellotron_version)
 
 [group("anvil-setup")]
 [private]
@@ -2798,14 +2762,13 @@ cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
 cargo_hack_version := "0.6.45"
 cargo_heather_version := "0.3.0"
-cargo_gamma_version := "0.8.0"
+cargo_gamma_version := "0.9.0"
 cargo_llvm_cov_version := "0.9.1"
 cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
-cargo_spellcheck_version := "0.15.7"
-cargo_spellcheck_helper_version := "0.1.0"
+cargo_spellotron_version := "0.1.1"
 cargo_udeps_version := "0.1.61"
-cargo_unused_deps_version := "0.3.0"
+cargo_unused_deps_version := "0.3.3"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
@@ -3175,12 +3138,12 @@ anvil-readme-check-validate-prereqs: anvil-tool-cargo-doc2readme-validate-prereq
 # Install prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellcheck-install installer) (anvil-tool-cargo-each-install installer)
+anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellotron-install installer)
 
 # Validate prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellcheck-helper-validate-prereqs anvil-tool-cargo-spellcheck-validate-prereqs anvil-tool-cargo-each-validate-prereqs
+anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs
 
 # Install prerequisites for the `anvil-udeps` recipe.
 [group("anvil-setup")]
@@ -3541,7 +3504,7 @@ Resolve differences at the policy source:
   rustfmt, and Clippy configuration outside Anvil-managed regions.
 - Preserve license, source, advisory, ban, and duplicate-dependency policy in
   `deny.toml` or the relevant tool configuration.
-- Move spelling exceptions into `.spelling`.
+- Move spelling exceptions into a word list named by `spellotron.toml`.
 - Express coverage thresholds and opt-outs through cargo-coverage-gate metadata
   or narrowly scoped source attributes. Do not preserve a second coverage
   exclusion list when the Anvil gate cannot read it.
@@ -3661,7 +3624,7 @@ license: MIT
 This skill applies when reviewing pull requests. It does not apply to the coding
 agent when it writes code — see `AGENTS.md` for that.
 
-When reviewing tests, test helpers, or tests in `examples/`, apply [Test review rules](test-review.md).
+Apply [Test review rules](test-review.md) to tests (including tests in `examples/`) and test helpers. Also apply them when a Cargo crate build script (`build.rs` or the `package.build` path in `Cargo.toml`) changes how it supplies inputs or settings used only by test code, even if no test file changes.
 
 Every rule below exists because a review comment was filed, argued, and
 withdrawn. The cost of a wrong comment is not zero: the author has to reproduce
@@ -3743,7 +3706,7 @@ If a convention is real but only partly applied, say so and scope the request �
 filing it on five of twenty sites leaves the codebase less consistent than
 before, not more.
 
-## 5. Do not generalise a local pattern past the policy that governs it
+## 5. Do not generalize a local pattern past the policy that governs it
 
 "This entry should also include X, like the others" requires checking *all* the
 others. Two withdrawn comments asked for an exception to be added to a list that
@@ -3807,7 +3770,7 @@ for it, leave it out.
 
 Scope: every test target that `cargo test` runs (unit tests in `src/`, integration tests under `tests/`, and doctests), their helpers, and tests in Cargo example targets under `<crate>/examples/`. Benchmarks are out of scope. End-to-end or system tests that need provisioned services, credentials, or dedicated CI jobs are also out of scope: such coverage requires a separate design document defining purpose, boundaries, prerequisites, isolation, and runtime budget, so do not suggest it ad hoc.
 
-This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to tests that the pull request adds and to changed behavior within existing tests; adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
+This guide is the repository's test policy. Within its scope it takes precedence over the convention rule in `SKILL.md`: request these forms even where Clippy permits alternatives. Apply them to new or changed test behavior and setup, including test-only work in Cargo crate build scripts. Adding an entry to an existing test's data does not require rewriting its setup. Do not request cleanup of unrelated existing tests.
 
 ## Determinism first
 
@@ -3877,13 +3840,25 @@ Tests must not write input fixtures to disk during setup. Prefer in-memory value
 
 Markers: `fs::write`, `File::create`, `create_dir_all`.
 
+### Cargo crate build scripts
+
+In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added or changed step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
+
+Request in-memory inputs or checked-in fixtures, ordinary test helper code, or injected configuration and tool results. Moving a prohibited fixture write or subprocess from a test into a build step is not a fix.
+
+Markers: `OUT_DIR`, `rustc-env`, `rustc-cfg`.
+
 ### Shared mutable state
 
 Tests must not share mutable fixtures, caches, or output directories. Each test owns its mutable state; share only immutable inputs. When writing files is the behavior under test, give each test its own output directory, such as a `tempfile::TempDir` that is removed when the test ends.
 
+Exception: When the behavior under test requires a shared mutable resource, use the `serial_test` crate. Every reader and writer must hold the same lock from setup through cleanup. Each test must establish its own required initial state without relying on another test to run first. Do not serialize tests with custom locks or workarounds, such as a static `Mutex` guard or a handwritten lockfile. This restriction does not apply to production synchronization being tested.
+
+`#[serial(resource)]` locks only within one process. Anvil uses nextest, which runs each test in a separate process even for tests in the same binary. If those processes must share an external mutable resource, use `serial_test`'s `file_serial` with the same lock file in every process that accesses it.
+
 ### Global state
 
-Atomics, save/restore, or partial locks do not prevent global-state interference or first-use ordering between parallel tests. Inject owned state instead. Initialize unavoidable shared infrastructure deterministically before concurrent tests, and isolate observations per test. Thread-local state works only if all observed work stays on that thread. Resetting state afterward does not prevent concurrent interference; unavoidable global mutation needs a separate test design.
+Inject owned state where possible. Initialize unavoidable shared infrastructure deterministically before concurrent tests. Isolate each test's observations or, when the behavior requires sharing, follow the shared mutable state rule above. Atomics, save/restore, and partial locks alone do not provide isolation. Thread-local state works only if all observed work stays on that thread. Serialization does not permit tests to mutate the process environment or working directory.
 
 Markers: `static`, `AtomicUsize`, `thread_local!`, `set_hook`, `set_global_default`.
 
@@ -4023,7 +3998,7 @@ permissions:
 # the workflow's identity — adopters who need a different shape (add
 # macOS, drop ARM, mix in exotic targets) fork this file. Input-driven
 # matrices were rejected because they added a silent failure mode
-# (mis-formatted inputs produced empty matrices) without meaningfully
+# (misformatted inputs produced empty matrices) without meaningfully
 # expanding what adopters could customize.
 
 jobs:
@@ -4070,7 +4045,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # See impact-linux: impact needs only path/metadata inputs, not LFS
+          # See `impact-linux`: impact needs only path/metadata inputs, not LFS
           # payloads, so it checks out without lfs: true.
           fetch-depth: 0
       - uses: ./.anvil/github/actions/impact
@@ -4860,6 +4835,14 @@ significant_drop_tightening = "allow"
 wildcard_imports = "allow"
 # <<< anvil-managed: anvil-workspace-clippy-lints
 
+# >>> anvil-managed: anvil-workspace-spellotron
+[workspace.metadata.spellotron.vocabulary]
+# Technical vocabularies built into Spellotron, so common programming and Rust
+# terms are not reported. Spellotron adds these to the word lists configured in
+# the repository's spellotron.toml.
+domain-vocabularies = ["code", "rust"]
+# <<< anvil-managed: anvil-workspace-spellotron
+
 === Justfile ===
 set windows-shell := ["pwsh.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
 
@@ -4995,53 +4978,3 @@ imports_granularity = "Module"
 # the convention used across the surveyed Microsoft Rust repos.
 group_imports = "StdExternalCrate"
 # <<< anvil-managed: anvil-rustfmt
-
-=== spellcheck.toml ===
-# >>> anvil-managed: anvil-spellcheck-root
-# Check spelling in code comments marked as dev/developer comments
-# (e.g., `// TODO:`, `// FIXME:`). Set to false to skip them.
-dev_comments = false
-
-# Whether to skip spell checking README files. Set to false to include
-# README files in spell checking.
-skip_readme = false
-# <<< anvil-managed: anvil-spellcheck-root
-
-# >>> anvil-managed: anvil-spellcheck-hunspell
-[Hunspell]
-# Language dictionary. "en_US" uses the built-in English (US) dictionary.
-lang = "en_US"
-
-# Directories searched for `extra_dictionaries` paths. The default
-# repo-root entry lets adopters keep their custom dictionary next to
-# the .spelling source.
-search_dirs = ["."]
-
-# Additional dictionary files loaded after the language dictionary.
-# Format: first line is the word count, remaining lines are sorted
-# words (one per line). `target/spelling.dic` is generated by the
-# `anvil-spellcheck` recipe from the repo's `.spelling` file.
-extra_dictionaries = ["target/spelling.dic"]
-
-# Don't consult OS-provided dictionaries. Keeps results consistent
-# across Linux/macOS/Windows runners.
-skip_os_lookups = true
-
-# Use cargo-spellcheck's built-in language dictionaries (independent of
-# system hunspell installation). Required for the cross-platform
-# reproducibility guarantee above.
-use_builtin = true
-
-# Treat common typographic dashes, arrows, and the minus sign as token
-# boundaries in addition to cargo-spellcheck's defaults. Unicode characters
-# use escapes so the generated configuration stays ASCII.
-tokenization_splitchars = "\",;:.!?#(){}[]|/_-\u2012\u2013\u2014\u2015\u2190\u2192\u2212'`&@\u00A7\u00B6\u2026"
-# <<< anvil-managed: anvil-spellcheck-hunspell
-
-# >>> anvil-managed: anvil-spellcheck-quirks
-[Hunspell.quirks]
-# Treat CamelCase identifiers as concatenations of dictionary words
-# (e.g., `TcpStream` = `Tcp` + `Stream`). Lowers false-positive rate
-# substantially on Rust codebases.
-allow_concatenation = true
-# <<< anvil-managed: anvil-spellcheck-quirks
