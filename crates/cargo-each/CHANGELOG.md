@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
+- ✨ Features
+
+  - cargo-each: accept JSON array files
+
 ## [0.9.0] - 2026-11-24
 
 - ✨ Features
