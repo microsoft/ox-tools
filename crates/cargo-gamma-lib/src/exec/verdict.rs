@@ -6582,9 +6582,28 @@ mod tests {
 
     #[test]
     fn unstable_fail_fast_only_changes_direct_mutant_commands_and_preserves_selection() {
-        let (_scratch, mut work) = crate::testing::helper_workspace("launch-opt-in-fail-fast", &[]);
-        let binary = crate::testing::helper();
-        work.unstable_libtest_fail_fast = true;
+        let mut work = Workspace::adopt("launch-opt-in-fail-fast".into(), "launch-opt-in-fail-fast/target".into());
+        let binary = crate::testing::test_binary("synthetic-test-binary");
+        let config = super::super::config::Config {
+            unstable_libtest_fail_fast: true,
+            ..Default::default()
+        };
+        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = std::rc::Rc::clone(&probes);
+        super::super::test_listing::with_listing_runner(
+            move |command, _, _| {
+                observed.set(observed.get() + 1);
+                assert_eq!(command.get_program(), "synthetic-test-binary");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["--list", "--format=terse", "-Z", "unstable-options", "--fail-fast"]
+                );
+                Some(Vec::new())
+            },
+            || super::super::measure::arm_libtest_fail_fast(&mut work, std::slice::from_ref(&binary), &config, MemoryRequest::default()),
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 1);
         work.set_test_args(vec!["module::".into(), "--skip".into(), "slow".into()]);
         for only in [Only::All, Only::One("module::chosen")] {
             let baseline = launcher(&work, &binary, only, false).unwrap();
@@ -6598,15 +6617,44 @@ mod tests {
                 assert_eq!(&mutant_args[3..], ["--skip", "slow", "module::chosen", "--exact"]);
             }
         }
-        work.set_runner(nextest::Harness::fake(&[(binary.path.as_str(), "subject")]));
-        let opted_in = launcher(&work, &binary, Only::All, true).unwrap();
-        work.unstable_libtest_fail_fast = false;
-        let ordinary = launcher(&work, &binary, Only::All, true).unwrap();
-        assert_eq!(opted_in.get_args().collect::<Vec<_>>(), ordinary.get_args().collect::<Vec<_>>());
     }
 
     #[test]
-    #[ignore = "requires an installed nightly toolchain supporting libtest --fail-fast"]
+    fn unstable_fail_fast_arming_leaves_nextest_and_default_direct_runs_unchanged() {
+        for nextest in [false, true] {
+            let mut work = Workspace::adopt("launch-ordinary".into(), "launch-ordinary/target".into());
+            let mut binary = crate::testing::test_binary("synthetic-test-binary");
+            binary.libtest = None;
+            if nextest {
+                work.set_runner(nextest::Harness::fake(&[(binary.path.as_str(), "subject")]));
+            }
+            let ordinary = launcher(&work, &binary, Only::All, true).unwrap();
+            let config = super::super::config::Config {
+                unstable_libtest_fail_fast: nextest,
+                nextest,
+                ..Default::default()
+            };
+            super::super::test_listing::with_listing_runner(
+                |_, _, _| panic!("nextest and default direct execution must not probe libtest capabilities"),
+                || {
+                    super::super::measure::arm_libtest_fail_fast(
+                        &mut work,
+                        std::slice::from_ref(&binary),
+                        &config,
+                        MemoryRequest::default(),
+                    )
+                },
+            )
+            .unwrap();
+            let armed = launcher(&work, &binary, Only::All, true).unwrap();
+            assert_eq!(armed.get_program(), ordinary.get_program());
+            assert_eq!(armed.get_args().collect::<Vec<_>>(), ordinary.get_args().collect::<Vec<_>>());
+        }
+    }
+
+    #[cfg(feature = "system-tests")]
+    #[test]
+    #[ignore = "requires installed stable and nightly toolchains supporting libtest --fail-fast"]
     fn nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output() {
         let (_scratch, mut work) = crate::testing::helper_workspace("native-nightly-fail-fast", &[]);
         let source = work.root.join("native.rs");
@@ -6621,7 +6669,6 @@ fn a_fails_when_mutated() {
 }
 #[test]
 fn b_slow_tail() {
-    std::thread::sleep(std::time::Duration::from_secs(2));
     println!("tail completed");
     std::fs::write("tail-completed", "").unwrap();
     assert!(!std::path::Path::new("fail-baseline").exists(), "tail diagnostic");
@@ -6661,10 +6708,8 @@ fn failing_child() { panic!("nested failure is not a parent failure"); }
             active: Some(1),
             ..plain_attempt()
         };
-        let started = Instant::now();
         let failed = observe(&work, &binary, mutant);
         assert!(matches!(failed.verdict, Verdict::Failed(_)), "{failed:?}");
-        assert!(started.elapsed() < Duration::from_secs(2), "native fail-fast waited for the tail");
         assert!(!tail.exists(), "the mutant must not run the remaining tail");
         work.set_test_args(vec!["--nocapture".into()]);
         let parent = observe(

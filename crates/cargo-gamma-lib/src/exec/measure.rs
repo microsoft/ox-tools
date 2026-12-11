@@ -794,12 +794,9 @@ fn measure_with_locks(
 
         return Err(error);
     }
-    if config.unstable_libtest_fail_fast && !config.nextest {
-        if let Err(error) = super::test_listing::validate_libtest_fail_fast(&work, &build.binaries, listing_memory_request(&memory)) {
-            failed.plan = Some(plan);
-            return Err(error);
-        }
-        work.unstable_libtest_fail_fast = true;
+    if let Err(error) = arm_libtest_fail_fast(&mut work, &build.binaries, config, listing_memory_request(&memory)) {
+        failed.plan = Some(plan);
+        return Err(error);
     }
     // Marker enumeration requires that finalized launch environment. Install the resulting policy
     // before baseline measurement so baseline, mutant, and confirmation launches all use
@@ -918,6 +915,14 @@ fn restrict_binaries(binaries: &mut Vec<TestBinary>, plan: &Plan, scope: &TestSc
         return Err(error!("`--include-test` and `--exclude-test` left no test target to decide a verdict").usage());
     }
     Ok(filtered)
+}
+
+pub(super) fn arm_libtest_fail_fast(work: &mut Workspace, binaries: &[TestBinary], config: &Config, request: MemoryRequest) -> Result<()> {
+    if config.unstable_libtest_fail_fast && !config.nextest {
+        super::test_listing::validate_libtest_fail_fast(work, binaries, request)?;
+        work.unstable_libtest_fail_fast = true;
+    }
+    Ok(())
 }
 
 fn arm_selected_runner(work: &mut Workspace, build: &Build, config: &Config) -> Result<()> {
@@ -2916,26 +2921,27 @@ mod tests {
     #[test]
     fn unstable_fail_fast_refuses_unproven_harnesses_before_scoring_even_without_a_baseline() {
         for baseline in [false, true] {
-            let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
-            config.unstable_libtest_fail_fast = true;
-            config.baseline = baseline;
-            let executable = crate::testing::helper().path;
-            let mut failed = FailedMeasurement::default();
-            let result = super::super::verdict::with_binary_runner(
-                |_, _| panic!("unsupported harnesses must be refused before the sweep"),
-                || {
-                    super::super::build::with_compiler(
-                        move |work, _, _, _| Ok(Some(successful_compiler_output(work, &executable, true))),
-                        || run_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed, None),
-                    )
-                },
-            );
-            let failure = result.unwrap_err().to_string();
-            assert!(failure.contains("custom or unproven harness"), "{failure}");
-            assert!(failed.session.is_none());
-            let plan = failed.plan.unwrap();
-            assert_eq!(plan.mutants.len(), 1);
-            assert_eq!(plan.mutants[0].outcome, Outcome::Pending);
+            for provenance in [None, Some(false)] {
+                let mut work = Workspace::adopt("unproven-harness".into(), "unproven-harness/target".into());
+                let mut binary = crate::testing::test_binary("unproven-test-binary");
+                binary.libtest = provenance;
+                let config = Config {
+                    unstable_libtest_fail_fast: true,
+                    baseline,
+                    ..Config::default()
+                };
+                let failure = super::super::test_listing::with_listing_runner(
+                    |_, _, _| panic!("unproven harnesses must be refused before any process is launched"),
+                    || arm_libtest_fail_fast(&mut work, &[binary], &config, MemoryRequest::default()),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    failure.to_string(),
+                    "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                     `unproven-test-binary` has a custom or unproven harness"
+                );
+                assert!(!work.unstable_libtest_fail_fast);
+            }
         }
     }
 

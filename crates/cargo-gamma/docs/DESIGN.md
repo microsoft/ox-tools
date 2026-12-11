@@ -351,9 +351,10 @@ environment remains nextest's responsibility.
 
 `run --unstable-libtest-fail-fast` optionally adds nightly libtest's native
 `-Z unstable-options --fail-fast` to direct mutant attempts only. Selected
-binaries must have compiler-proven libtest provenance and pass a contained,
-memory-bounded capability listing before any mutant is scored, even without a
-baseline. The caller must build them with a supporting nightly toolchain;
+binaries must have compiler-proven libtest provenance and pass a time-bounded,
+process-contained capability listing before any mutant is scored, even without
+a baseline. Listing memory is capped only when `--baseline-memory-limit` is set.
+The caller must build them with a supporting nightly toolchain;
 Gamma itself may be stable-built. Custom or unproven harnesses are rejected.
 Baselines remain complete, nextest is unchanged, and process exit remains
 authoritative regardless of failure-shaped stdout from tests or subprocesses.
