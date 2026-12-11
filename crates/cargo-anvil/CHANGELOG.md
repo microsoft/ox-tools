@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-11
+
+- ✨ Features
+
+  - cargo-anvil: add exhaustive scheduled Miri cfg
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve encoded Miri profile cfgs
+  - cargo-anvil: normalize remote hostnames in backend detection and bump to 0.33.5 ([#468](https://github.com/microsoft/ox-tools/pull/468))
+  - cargo-anvil: handle empty encoded Rust flags
+  - cargo-anvil: preserve encoded Rust flags
+  - cargo-anvil: validate scheduled tools before Miri
+  - cargo-anvil: preserve Loom flags in scheduled analysis
+
+- 📚 Documentation
+
+  - cargo-anvil: regenerate README
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.33.0 release
+  - cargo-anvil: prepare 0.29.14 release
+
+- 🧩 Miscellaneous
+
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge origin/main into scheduled exhaustive Miri
+
 ## [0.33.5] - 2026-12-09
 
 - 🐛 Bug Fixes
