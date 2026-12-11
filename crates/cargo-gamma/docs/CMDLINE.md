@@ -116,6 +116,14 @@ without retiring its candidates. Same-function siblings remain runnable when
 there is no independent work.
 
 Every kill settles immediately, without waiting for earlier binaries.
+Use `cargo gamma run --settle-on-timeout` to also settle each mutant at its
+first confirmed stall or timeout, skipping its remaining named probes and
+whole-binary selections. Resource confirmation still runs, and a suspicion
+that recovers on retry continues normally. Other mutants are unaffected.
+The outcome remains `timeout`, not `killed`; memory handling and scoring do
+not change. Without this CLI-only option, later selections can still kill
+a mutant after an earlier stall or timeout.
+
 Each mutant runs one selection at a time; parallelism is across mutants, up to
 the configured job count in every phase. Gamma imposes no additional CPU-count cap
 or aggregate memory reservation. Reduce `--jobs` if concurrent runs exhaust system
@@ -148,6 +156,10 @@ read from current configuration unless overridden on the command line. Unrelated
 execution values are not validated on resume, but unknown top-level configuration
 keys are rejected. Use `--dir` and, if necessary,
 `--cache-dir` to identify the existing campaign.
+
+The CLI-only `--settle-on-timeout` choice is frozen too: resume uses the value
+saved when the campaign started, not the current flag. Older snapshots without
+the field retain the default continuation policy.
 
 Prepared snapshot schema version 3 rejects older reachability- or kill-confirmation-policy snapshots;
 their settled no-coverage verdicts cannot be safely reused. Start a fresh
@@ -410,6 +422,7 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 | `--no-baseline` |  | Skip the baseline run. |
 | `--dry-run` |  | Find and report mutants without building or running anything. |
 | `--no-stall-detection` |  | Wait out the whole budget for every mutant instead of cutting off one that has stopped making progress. |
+| `--settle-on-timeout` |  | Settle each mutant at its first confirmed stall or timeout instead of seeking a later test failure. |
 
 **Selecting what to mutate**
 

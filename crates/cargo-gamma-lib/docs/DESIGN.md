@@ -342,7 +342,7 @@ the same harness-thread configuration.
 
 Full-binary outcomes from phase 3 are reused in phase 4, including inconclusive
 outcomes; selected-case passes do not replace a full-binary run. An observed
-failure in any binary takes precedence over earlier timeout, memory, or flaky
+failure in any binary takes precedence by default over earlier timeout, memory, or flaky
 observations. Without a kill, the first non-passing full-binary result in stable
 reachable order determines the reported resource/flakiness/inconclusive outcome.
 Only mutants whose required full-binary runs all pass are survivors. An empty
@@ -361,6 +361,14 @@ control also occupies the score-neutral flaky bucket but names its resource fail
 claiming the test failed twice. This enumeration-control path is
 the only remaining producer of new flaky verdicts, not a general flaky-test detector. Historical flaky
 verdicts remain readable and mergeable. Neither flaky nor incomplete controls establish a kill or a survivor.
+
+The CLI-only `--settle-on-timeout` option instead settles a mutant at the first
+confirmed timeout or stall in any stage. The common execution boundary applies
+it after resource confirmation and observation bookkeeping, skipping the mutant's
+remaining named and whole-binary selections without stopping other mutants.
+It preserves the `timeout` outcome, absent killer, and stall note; memory
+outcomes and the default later-failure precedence are unchanged. The choice is
+part of the existing execution-policy fingerprint.
 
 Settled kills publish learning before their assignment is released. Named
 inference can use every exact-pass kill and full-binary discoveries from earlier
@@ -840,8 +848,9 @@ and learned reach evidence remain frozen. Live checkout edits, including
 promoted hints and suppression edits, do not change the resumed campaign.
 Reporting flags and score gates apply to the resumed result. Live `gamma.toml`
 is loaded only for `min-score` and `max-flaky`, with command-line gates taking
-precedence; execution settings remain frozen. Repeated interrupts and resumes
-are supported.
+precedence; execution settings remain frozen, including `--settle-on-timeout`.
+Snapshots predating that setting use its default, false. Repeated interrupts
+and resumes are supported.
 The reporting-only configuration schema recognizes the same top-level keys as
 a fresh run but ignores the values of known execution settings, even when they
 would be invalid for a fresh run. Unknown keys, reporting gates and TOML syntax

@@ -693,6 +693,7 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         test_args: &args.measure.test_args,
         baseline: !args.no_baseline,
         stall: !args.no_stall_detection,
+        settle_on_timeout: args.settle_on_timeout,
         test_timeout_multiplier: args.measure.test_timeout_multiplier,
         minimum_test_timeout: args.measure.minimum_test_timeout,
         memory: args.measure.memory,
@@ -864,6 +865,7 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         test_timeout_multiplier: args.measure.test_timeout_multiplier.unwrap_or(DEFAULT_TEST_TIMEOUT_MULTIPLIER),
         baseline: !args.no_baseline,
         stall: !args.no_stall_detection,
+        settle_on_timeout: args.settle_on_timeout,
         cargo: exec::CargoOptions {
             features: args.select.features.to_cargo_args(),
             profile: args.measure.profile.clone(),
@@ -5495,6 +5497,22 @@ mod tests {
 
         assert_eq!(cargo.profile.as_deref(), Some("release"));
         assert_eq!(build.target.as_deref(), Some("x86_64-pc-solaris"));
+    }
+
+    #[test]
+    fn settle_on_timeout_cli_is_opt_in_and_reaches_execution_config() {
+        use clap::Parser as _;
+
+        for enabled in [false, true] {
+            let mut argv = vec!["cargo-gamma", "run"];
+            if enabled {
+                argv.push("--settle-on-timeout");
+            }
+            let super::super::Command::Run(args) = super::super::Cli::try_parse_from(argv).unwrap().command else {
+                panic!("the run command must parse as run arguments");
+            };
+            assert_eq!(run_config(&args, Styler::new(false)).settle_on_timeout, enabled);
+        }
     }
 
     #[test]

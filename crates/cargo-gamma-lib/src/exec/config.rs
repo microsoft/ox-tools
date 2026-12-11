@@ -48,6 +48,9 @@ pub struct Config {
     /// Whether to cut a mutant off as soon as its test binary stops reporting progress.
     pub stall: bool,
 
+    /// Whether a confirmed stall or timeout settles the mutant without further test selections.
+    pub settle_on_timeout: bool,
+
     /// Multiple of the longest silence the baseline produced that a mutant is allowed.
     ///
     /// An order of magnitude, and deliberately not a tight one. Unlike the timeout, this is
@@ -134,6 +137,7 @@ impl Config {
             timeout_floor: Duration::from_secs(20),
             baseline: true,
             stall: true,
+            settle_on_timeout: false,
             stall_factor: 10.0,
             stall_floor: Duration::from_secs(5),
             cargo: CargoOptions::default(),

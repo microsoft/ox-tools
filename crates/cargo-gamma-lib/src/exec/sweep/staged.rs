@@ -204,6 +204,9 @@ impl Execution<'_> {
         if let Verdict::Unmetered(reason) = &run.verdict {
             return Err(Judgement::Abandoned(reason.clone()));
         }
+        if self.sweep.settle_on_timeout && matches!(run.verdict, Verdict::TimedOut | Verdict::Stalled(_)) {
+            return Err(terminal_judgement(binary, run.verdict).expect("a timeout or stall always has a terminal judgement"));
+        }
         Ok(run)
     }
 
