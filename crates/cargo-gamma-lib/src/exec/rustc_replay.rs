@@ -1382,6 +1382,7 @@ pub(in crate::exec) mod compiler_campaign_tests {
                     crate_name: "subject".into(),
                     crate_types: vec!["lib".into()],
                     test: false,
+                    libtest: Some(false),
                     source: source.clone(),
                     out_dir: target.clone(),
                     extra_filename: "-unit".into(),

@@ -21,6 +21,8 @@ pub(crate) struct RustcInvocation {
     pub(crate) crate_name: String,
     pub(crate) crate_types: Vec<String>,
     pub(crate) test: bool,
+    #[serde(default)]
+    pub(crate) libtest: Option<bool>,
     pub(crate) source: Utf8PathBuf,
     pub(crate) out_dir: Utf8PathBuf,
     pub(crate) extra_filename: String,
@@ -36,12 +38,13 @@ pub(crate) struct RustcInvocation {
 /// scripted process and environment collaborators.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn run_if_requested(args: impl IntoIterator<Item = OsString>) -> Option<ExitCode> {
-    run_if_requested_with(
+    run_if_requested_with_source(
         args,
         wrapper_environment,
         || std::env::vars_os().map(|(name, _value)| name),
         compiler_status,
         publish_capture,
+        |path| fs::read_to_string(path.as_std_path()),
     )
 }
 
@@ -74,12 +77,13 @@ fn compiler_status(command: &mut Command) -> std::io::Result<Option<i32>> {
     super::rustc_replay::compiler_status(command)
 }
 
-fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
+fn run_if_requested_with_source<I: IntoIterator<Item = OsString>>(
     args: impl IntoIterator<Item = OsString>,
     mut environment: impl FnMut(&str) -> Option<OsString>,
     binary_environment: impl FnOnce() -> I,
     run: impl FnOnce(&mut Command) -> std::io::Result<Option<i32>>,
     publish: impl FnOnce(&camino::Utf8Path, &[u8]) -> std::io::Result<()>,
+    read_source: impl FnOnce(&camino::Utf8Path) -> std::io::Result<String>,
 ) -> Option<ExitCode> {
     let directory = environment(CAPTURE_DIR_VAR).filter(|directory| !directory.is_empty());
     if directory.is_none() && environment(CAP_LINTS_VAR).is_none() {
@@ -116,6 +120,13 @@ fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
         && let Some(directory) = directory
         && let Some(mut invocation) = parse_invocation(&forwarded[1..])
     {
+        invocation.libtest = if invocation.test {
+            read_source(&invocation.source)
+                .ok()
+                .and_then(|source| native_libtest_source(&source, &forwarded[1..]))
+        } else {
+            Some(false)
+        };
         invocation.opaque_extern |= binary_environment()
             .into_iter()
             .any(|name| name.to_string_lossy().starts_with("CARGO_BIN_EXE_"));
@@ -129,6 +140,55 @@ fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
         code.and_then(|code| u8::try_from(code).ok())
             .map_or(ExitCode::FAILURE, ExitCode::from),
     )
+}
+
+#[cfg(test)]
+fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
+    args: impl IntoIterator<Item = OsString>,
+    environment: impl FnMut(&str) -> Option<OsString>,
+    binary_environment: impl FnOnce() -> I,
+    run: impl FnOnce(&mut Command) -> std::io::Result<Option<i32>>,
+    publish: impl FnOnce(&camino::Utf8Path, &[u8]) -> std::io::Result<()>,
+) -> Option<ExitCode> {
+    run_if_requested_with_source(args, environment, binary_environment, run, publish, |_| Ok(String::new()))
+}
+
+fn native_libtest_source(source: &str, args: &[OsString]) -> Option<bool> {
+    // Injected crate attributes can replace the source's harness configuration.
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        let option = if arg == "-Z" {
+            args.next().map(|arg| arg.to_string_lossy())
+        } else {
+            arg.strip_prefix("-Z").map(std::borrow::Cow::Borrowed)
+        };
+        if option.is_some_and(|option| option.starts_with("crate-attr=")) {
+            return None;
+        }
+    }
+    let file = syn::parse_file(source).ok()?;
+    Some(!file.attrs.iter().any(|attr| {
+        attr.path().is_ident("test_runner")
+            || attr.path().is_ident("no_main")
+            || match &attr.meta {
+                syn::Meta::List(list) => custom_harness_tokens(list.tokens.clone()),
+                _ => false,
+            }
+    }))
+}
+
+fn custom_harness_tokens(tokens: proc_macro2::TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => {
+            matches!(
+                ident.to_string().as_str(),
+                "test_runner" | "custom_test_frameworks" | "custom_inner_attributes" | "no_main"
+            )
+        }
+        proc_macro2::TokenTree::Group(group) => custom_harness_tokens(group.stream()),
+        _ => false,
+    })
 }
 
 /// Starts one compiler-capture generation with no entries from an earlier build.
@@ -326,6 +386,7 @@ pub(crate) fn parse_invocation(args: &[OsString]) -> Option<RustcInvocation> {
         crate_name: crate_name?,
         crate_types,
         test,
+        libtest: None,
         source: source?,
         out_dir: out_dir?,
         extra_filename,
@@ -415,6 +476,87 @@ mod tests {
     use camino::Utf8Path;
 
     use super::*;
+
+    #[test]
+    fn libtest_provenance_requires_default_harness_source_after_compiler_success() {
+        for (source, expected) in [
+            ("#[test] fn ordinary() {}", Some(true)),
+            ("#![doc = \"custom_test_frameworks\"]\n#[test] fn ordinary() {}", Some(true)),
+            ("#![feature(custom_test_frameworks)]\n#![test_runner(custom)]", Some(false)),
+            ("#![test_runner(custom)]", Some(false)),
+            (
+                "#![cfg_attr(test, feature(custom_test_frameworks), test_runner(custom))]",
+                Some(false),
+            ),
+            ("#![feature(custom_inner_attributes)]\n#![custom_macro]", Some(false)),
+            ("#![cfg_attr(test, feature(custom_test_frameworks))]", Some(false)),
+            (
+                "#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { 0 }",
+                Some(false),
+            ),
+            ("#![cfg_attr(test, no_main)]", Some(false)),
+            ("not valid Rust", None),
+        ] {
+            let ran = Cell::new(false);
+            let read = Cell::new(false);
+            let result = run_if_requested_with_source(
+                args(&["gamma", "rustc", "--crate-name=subject", "--test", "src/lib.rs", "--out-dir=target"]),
+                |name| (name == CAPTURE_DIR_VAR).then(|| "captures".into()),
+                Vec::<OsString>::new,
+                |_| {
+                    ran.set(true);
+                    Ok(Some(0))
+                },
+                |_, bytes| {
+                    assert!(
+                        read.get(),
+                        "source provenance is recorded before publishing the successful invocation"
+                    );
+                    let capture: RustcInvocation = serde_json::from_slice(bytes).unwrap();
+                    assert!(capture.test, "custom frameworks also compile with --test");
+                    assert_eq!(capture.libtest, expected, "{source}");
+                    Ok(())
+                },
+                |path| {
+                    assert!(ran.get(), "source proof belongs to the successful compiler invocation");
+                    assert_eq!(path, camino::Utf8Path::new("src/lib.rs"));
+                    read.set(true);
+                    Ok(source.into())
+                },
+            );
+            assert_eq!(result, Some(ExitCode::SUCCESS));
+        }
+    }
+
+    #[test]
+    fn injected_or_unreadable_harness_configuration_is_not_libtest_proof() {
+        for flags in [
+            vec!["-Zcrate-attr=feature(custom_test_frameworks)"],
+            vec!["-Z", "crate-attr=test_runner(custom)"],
+        ] {
+            assert_eq!(native_libtest_source("#[test] fn ordinary() {}", &args(&flags)), None);
+        }
+        assert_eq!(
+            native_libtest_source("", &args(&["-Zunstable-options", "crate-attr.rs"])),
+            Some(true)
+        );
+        let result = run_if_requested_with_source(
+            args(&["gamma", "rustc", "--crate-name=subject", "--test", "src/lib.rs", "--out-dir=target"]),
+            |name| (name == CAPTURE_DIR_VAR).then(|| "captures".into()),
+            Vec::<OsString>::new,
+            |_| Ok(Some(0)),
+            |_, bytes| {
+                assert_eq!(serde_json::from_slice::<RustcInvocation>(bytes).unwrap().libtest, None);
+                Ok(())
+            },
+            |_| Err(std::io::ErrorKind::NotFound.into()),
+        );
+        assert_eq!(
+            result,
+            Some(ExitCode::SUCCESS),
+            "missing proof must not change the compiler's result"
+        );
+    }
 
     #[test]
     fn the_final_lint_cap_wins_over_cargo_resolved_target_flags_even_without_captures() {
@@ -978,6 +1120,7 @@ mod tests {
             crate_name: "recovered".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: Utf8PathBuf::from("src/lib.rs"),
             out_dir: Utf8PathBuf::from("target"),
             extra_filename: "-recovered".to_owned(),
@@ -1204,6 +1347,7 @@ mod tests {
                                 crate_name: "wrapped".into(),
                                 crate_types: vec!["lib".into()],
                                 test: false,
+                                libtest: Some(false),
                                 source: "src/real.rs".into(),
                                 out_dir: "target".into(),
                                 extra_filename: String::new(),

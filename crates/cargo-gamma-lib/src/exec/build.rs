@@ -778,6 +778,7 @@ mod final_survivor_tests {
                 crate_name: name.into(),
                 crate_types: vec!["bin".into()],
                 test: true,
+                libtest: Some(true),
                 source: root.join(path),
                 out_dir: out_dir.clone(),
                 extra_filename: "-0123456789abcdef".into(),

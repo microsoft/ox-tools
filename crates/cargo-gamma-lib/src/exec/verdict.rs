@@ -2309,6 +2309,131 @@ mod final_survivor_tests {
     use crate::exec::resources::Resources;
 
     #[test]
+    fn unstable_fail_fast_only_changes_direct_mutant_commands_and_preserves_selection() {
+        let mut work = Workspace::adopt("launch-opt-in-fail-fast".into(), "launch-opt-in-fail-fast/target".into());
+        let binary = crate::testing::test_binary("synthetic-test-binary");
+        let config = super::super::config::Config {
+            unstable_libtest_fail_fast: true,
+            ..Default::default()
+        };
+        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = std::rc::Rc::clone(&probes);
+        super::super::test_listing::with_listing_runner(
+            move |command, _, _| {
+                observed.set(observed.get() + 1);
+                assert_eq!(command.get_program(), "synthetic-test-binary");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["--list", "--format=terse", "-Z", "unstable-options", "--fail-fast"]
+                );
+                Some(Vec::new())
+            },
+            || super::super::measure::arm_libtest_fail_fast(&mut work, std::slice::from_ref(&binary), &config, MemoryRequest::default()),
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 1);
+        work.set_test_args(vec!["module::".into(), "--skip".into(), "slow".into()]);
+        for only in [Only::All, Only::One("module::chosen")] {
+            let baseline = launcher(&work, &binary, only, false).unwrap();
+            let mutant = launcher(&work, &binary, only, true).unwrap();
+            let baseline_args = baseline.get_args().collect::<Vec<_>>();
+            let mutant_args = mutant.get_args().collect::<Vec<_>>();
+            assert_eq!(&mutant_args[..3], ["-Z", "unstable-options", "--fail-fast"]);
+            assert_eq!(&mutant_args[3..], baseline_args);
+            assert!(!baseline_args.contains(&std::ffi::OsStr::new("--fail-fast")));
+            if only == Only::One("module::chosen") {
+                assert_eq!(&mutant_args[3..], ["--skip", "slow", "module::chosen", "--exact"]);
+            }
+        }
+    }
+
+    #[test]
+    fn unstable_fail_fast_reuses_user_options_in_preflight_and_mutant_commands() {
+        for unstable in [vec!["-Z", "unstable-options"], vec!["-Zunstable-options"]] {
+            for existing_fail_fast in [false, true] {
+                let mut work = Workspace::adopt("launch-user-unstable".into(), "launch-user-unstable/target".into());
+                let binary = crate::testing::test_binary("synthetic-test-binary");
+                let mut raw = unstable.clone();
+                if existing_fail_fast {
+                    raw.push("--fail-fast");
+                }
+                let mut expected_listing = vec!["--list", "--format=terse"];
+                if !existing_fail_fast {
+                    expected_listing.push("--fail-fast");
+                }
+                expected_listing.extend_from_slice(&raw);
+                raw.push("--format=json");
+                work.set_test_args(raw.iter().map(|arg| (*arg).to_owned()).collect());
+                let config = super::super::config::Config {
+                    unstable_libtest_fail_fast: true,
+                    ..Default::default()
+                };
+                super::super::test_listing::with_listing_runner(
+                    move |command, _, _| {
+                        assert_eq!(command.get_args().collect::<Vec<_>>(), expected_listing);
+                        Some(Vec::new())
+                    },
+                    || {
+                        super::super::measure::arm_libtest_fail_fast(
+                            &mut work,
+                            std::slice::from_ref(&binary),
+                            &config,
+                            MemoryRequest::default(),
+                        )
+                    },
+                )
+                .unwrap();
+                for only in [Only::All, Only::One("selected")] {
+                    let baseline = launcher(&work, &binary, only, false).unwrap();
+                    let mutant = launcher(&work, &binary, only, true).unwrap();
+                    let mut expected = raw.clone();
+                    if only == Only::One("selected") {
+                        expected.extend(["selected", "--exact"]);
+                    }
+                    assert_eq!(baseline.get_args().collect::<Vec<_>>(), expected);
+                    if !existing_fail_fast {
+                        expected.insert(0, "--fail-fast");
+                    }
+                    assert_eq!(mutant.get_args().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unstable_fail_fast_arming_leaves_nextest_and_default_direct_runs_unchanged() {
+        for nextest in [false, true] {
+            let mut work = Workspace::adopt("launch-ordinary".into(), "launch-ordinary/target".into());
+            let mut binary = crate::testing::test_binary("synthetic-test-binary");
+            binary.libtest = None;
+            if nextest {
+                work.set_runner(nextest::Harness::fake(&[(binary.path.as_str(), "subject")]));
+            }
+            let ordinary = launcher(&work, &binary, Only::All, true).unwrap();
+            let config = super::super::config::Config {
+                unstable_libtest_fail_fast: nextest,
+                nextest,
+                ..Default::default()
+            };
+            super::super::test_listing::with_listing_runner(
+                |_, _, _| panic!("nextest and default direct execution must not probe libtest capabilities"),
+                || {
+                    super::super::measure::arm_libtest_fail_fast(
+                        &mut work,
+                        std::slice::from_ref(&binary),
+                        &config,
+                        MemoryRequest::default(),
+                    )
+                },
+            )
+            .unwrap();
+            let armed = launcher(&work, &binary, Only::All, true).unwrap();
+            assert_eq!(armed.get_program(), ordinary.get_program());
+            assert_eq!(armed.get_args().collect::<Vec<_>>(), ordinary.get_args().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     #[cfg(not(loom))]
     fn oct25_native_supervision_preserves_observations_and_waits_only_until_the_nearer_deadline() {
         #[derive(Default)]
@@ -6578,131 +6703,6 @@ mod tests {
         assert_eq!(&args[args.len() - 3..], ["module::selected", "--skip", "module::slow"]);
         assert!(!args.iter().any(|arg| arg == "--fail-fast"), "{args:?}");
         assert!(!args.iter().any(|arg| arg.starts_with("--test-threads")), "{args:?}");
-    }
-
-    #[test]
-    fn unstable_fail_fast_only_changes_direct_mutant_commands_and_preserves_selection() {
-        let mut work = Workspace::adopt("launch-opt-in-fail-fast".into(), "launch-opt-in-fail-fast/target".into());
-        let binary = crate::testing::test_binary("synthetic-test-binary");
-        let config = super::super::config::Config {
-            unstable_libtest_fail_fast: true,
-            ..Default::default()
-        };
-        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
-        let observed = std::rc::Rc::clone(&probes);
-        super::super::test_listing::with_listing_runner(
-            move |command, _, _| {
-                observed.set(observed.get() + 1);
-                assert_eq!(command.get_program(), "synthetic-test-binary");
-                assert_eq!(
-                    command.get_args().collect::<Vec<_>>(),
-                    ["--list", "--format=terse", "-Z", "unstable-options", "--fail-fast"]
-                );
-                Some(Vec::new())
-            },
-            || super::super::measure::arm_libtest_fail_fast(&mut work, std::slice::from_ref(&binary), &config, MemoryRequest::default()),
-        )
-        .unwrap();
-        assert_eq!(probes.get(), 1);
-        work.set_test_args(vec!["module::".into(), "--skip".into(), "slow".into()]);
-        for only in [Only::All, Only::One("module::chosen")] {
-            let baseline = launcher(&work, &binary, only, false).unwrap();
-            let mutant = launcher(&work, &binary, only, true).unwrap();
-            let baseline_args = baseline.get_args().collect::<Vec<_>>();
-            let mutant_args = mutant.get_args().collect::<Vec<_>>();
-            assert_eq!(&mutant_args[..3], ["-Z", "unstable-options", "--fail-fast"]);
-            assert_eq!(&mutant_args[3..], baseline_args);
-            assert!(!baseline_args.contains(&std::ffi::OsStr::new("--fail-fast")));
-            if only == Only::One("module::chosen") {
-                assert_eq!(&mutant_args[3..], ["--skip", "slow", "module::chosen", "--exact"]);
-            }
-        }
-    }
-
-    #[test]
-    fn unstable_fail_fast_reuses_user_options_in_preflight_and_mutant_commands() {
-        for unstable in [vec!["-Z", "unstable-options"], vec!["-Zunstable-options"]] {
-            for existing_fail_fast in [false, true] {
-                let mut work = Workspace::adopt("launch-user-unstable".into(), "launch-user-unstable/target".into());
-                let binary = crate::testing::test_binary("synthetic-test-binary");
-                let mut raw = unstable.clone();
-                if existing_fail_fast {
-                    raw.push("--fail-fast");
-                }
-                let mut expected_listing = vec!["--list", "--format=terse"];
-                if !existing_fail_fast {
-                    expected_listing.push("--fail-fast");
-                }
-                expected_listing.extend_from_slice(&raw);
-                raw.push("--format=json");
-                work.set_test_args(raw.iter().map(|arg| (*arg).to_owned()).collect());
-                let config = super::super::config::Config {
-                    unstable_libtest_fail_fast: true,
-                    ..Default::default()
-                };
-                super::super::test_listing::with_listing_runner(
-                    move |command, _, _| {
-                        assert_eq!(command.get_args().collect::<Vec<_>>(), expected_listing);
-                        Some(Vec::new())
-                    },
-                    || {
-                        super::super::measure::arm_libtest_fail_fast(
-                            &mut work,
-                            std::slice::from_ref(&binary),
-                            &config,
-                            MemoryRequest::default(),
-                        )
-                    },
-                )
-                .unwrap();
-                for only in [Only::All, Only::One("selected")] {
-                    let baseline = launcher(&work, &binary, only, false).unwrap();
-                    let mutant = launcher(&work, &binary, only, true).unwrap();
-                    let mut expected = raw.clone();
-                    if only == Only::One("selected") {
-                        expected.extend(["selected", "--exact"]);
-                    }
-                    assert_eq!(baseline.get_args().collect::<Vec<_>>(), expected);
-                    if !existing_fail_fast {
-                        expected.insert(0, "--fail-fast");
-                    }
-                    assert_eq!(mutant.get_args().collect::<Vec<_>>(), expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn unstable_fail_fast_arming_leaves_nextest_and_default_direct_runs_unchanged() {
-        for nextest in [false, true] {
-            let mut work = Workspace::adopt("launch-ordinary".into(), "launch-ordinary/target".into());
-            let mut binary = crate::testing::test_binary("synthetic-test-binary");
-            binary.libtest = None;
-            if nextest {
-                work.set_runner(nextest::Harness::fake(&[(binary.path.as_str(), "subject")]));
-            }
-            let ordinary = launcher(&work, &binary, Only::All, true).unwrap();
-            let config = super::super::config::Config {
-                unstable_libtest_fail_fast: nextest,
-                nextest,
-                ..Default::default()
-            };
-            super::super::test_listing::with_listing_runner(
-                |_, _, _| panic!("nextest and default direct execution must not probe libtest capabilities"),
-                || {
-                    super::super::measure::arm_libtest_fail_fast(
-                        &mut work,
-                        std::slice::from_ref(&binary),
-                        &config,
-                        MemoryRequest::default(),
-                    )
-                },
-            )
-            .unwrap();
-            let armed = launcher(&work, &binary, Only::All, true).unwrap();
-            assert_eq!(armed.get_program(), ordinary.get_program());
-            assert_eq!(armed.get_args().collect::<Vec<_>>(), ordinary.get_args().collect::<Vec<_>>());
-        }
     }
 
     #[cfg(feature = "system-tests")]
