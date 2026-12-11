@@ -417,11 +417,13 @@ Unviable, never-built, unknown, and never-run work must not become survivors or
 kills merely to complete the table.
 
 Requested score and flaky gates fail on pending work or when a nonempty
-population provides no outcomes to grade. `--max-flaky` independently limits
+population provides no outcomes to grade, except for the excluded-only diff case below. `--max-flaky` independently limits
 inconclusive flaky outcomes; it is not general intermittent-test detection.
 An empty final selection is a successful no-op, even with gates, whether the
-run is full or uses `--in-diff`. Nonempty populations containing only excluded
-outcomes still fail the applicable gates.
+run is full or uses `--in-diff`. A nonempty `--in-diff` population also succeeds
+when every mutation has an explicit source or configuration suppression and none has a source expectation.
+Its gates are not applicable, and reports retain the suppression counts.
+Other nonempty populations containing only excluded outcomes still fail the applicable gates, including full campaigns.
 
 | Exit | Meaning |
 | ---: | --- |

@@ -1,0 +1,9 @@
+diff --git a/tests/fixtures/policy-excluded-diff/lib.rs b/tests/fixtures/policy-excluded-diff/lib.rs
+--- a/tests/fixtures/policy-excluded-diff/lib.rs
++++ b/tests/fixtures/policy-excluded-diff/lib.rs
+@@ -0,0 +1,5 @@
++// Copyright (c) Microsoft Corporation.
++// Licensed under the MIT License.
++
++// #[gamma::skip(relational)]
++pub fn less(a: i32, b: i32) -> bool { a < b }
