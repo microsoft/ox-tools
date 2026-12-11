@@ -9,6 +9,73 @@ use crate::exec::sweep::tests::{NARROW, one_mutant_plan, ranked_binaries, ranked
 use crate::exec::verdict::{with_binary_runner, with_shared_runner};
 
 #[test]
+fn function_coverage_excludes_every_sibling_mutant_but_preserves_unknown_and_entered_functions() {
+    for (enabled, coverage, expected_calls) in [
+        (true, Some(crate::HashSet::default()), 0),
+        (true, Some(crate::HashSet::from_iter([5])), 1),
+        (true, None, 1),
+        (false, Some(crate::HashSet::default()), 1),
+    ] {
+        for ordinal in [7, 8] {
+            let mut binaries = binaries(1);
+            binaries[0].functions = coverage.clone();
+            let tally = Tally {
+                functions: if enabled {
+                    crate::HashMap::from_iter([(7, 5), (8, 5)])
+                } else {
+                    crate::HashMap::default()
+                },
+                ..Tally::default()
+            };
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed_calls = std::rc::Rc::clone(&calls);
+            let hint = killer_for(&binaries[0], "hint");
+            let candidates = [
+                Candidate::Exact(hint.clone()),
+                Candidate::ItemBinary(BinaryIdentity::from_killer(&hint)),
+            ];
+            let mut state = ProbeState::default();
+            let judged = with_binary_runner(
+                move |_, _| {
+                    observed_calls.set(observed_calls.get() + 1);
+                    passed()
+                },
+                || {
+                    for &stage in Stage::sequence() {
+                        if let Some(judged) = judge(
+                            &workspace(),
+                            ordinal,
+                            &[&binaries[0]],
+                            Some(&hint),
+                            &candidates,
+                            None,
+                            None,
+                            None,
+                            ranked_sweep(),
+                            &tally,
+                            stage,
+                            &mut state,
+                        ) {
+                            return judged;
+                        }
+                    }
+                    panic!("fallback must settle the mutant");
+                },
+            );
+            let expected = if expected_calls == 0 {
+                Outcome::NoCoverage
+            } else {
+                Outcome::Survived
+            };
+            assert!(matches!(judged, Judgement::Reached(outcome, None, None) if outcome == expected));
+            // An entered or unknown function requires a named probe and a whole-binary run.
+            assert_eq!(calls.get(), expected_calls * 2);
+            assert_eq!(tally.reach_saved.load(Ordering::Relaxed), usize::from(expected_calls == 0));
+        }
+    }
+}
+
+#[test]
 fn oct25_inferred_cases_continue_after_a_negative_reach_exclusion() {
     let mut binaries = binaries(2);
     for (index, binary) in binaries.iter_mut().enumerate() {
@@ -146,39 +213,6 @@ fn recovered_inferred_probes_preserve_case_rank_primary_tier_and_only_successful
     assert_eq!(tally.exact_candidates.load(Ordering::Relaxed), 1);
 }
 
-#[test]
-fn recovered_final_named_credit_uses_the_original_ordinal_to_deduplicate_an_existing_kill() {
-    let binaries = binaries(1);
-    let killer = killer_for(&binaries[0], "z-killer");
-    let tally = Tally::default();
-    {
-        let mut kills = tally.named_kills.lock().unwrap();
-        kills.record(7, &killed_by(killer.clone()));
-        kills.record(99, &killed_by(killer_for(&binaries[0], "a-control")));
-    }
-    let judged = with_binary_runner(
-        |_, _| BinaryRun {
-            verdict: Verdict::Failed(Some("z-killer".into())),
-            reach: ReachObservation::Reached,
-        },
-        || {
-            step(
-                &workspace(),
-                &binaries,
-                Some(&killer),
-                &[],
-                Stage::Exact,
-                &mut ProbeState::default(),
-                &tally,
-            )
-        },
-    );
-    assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, Some(_), None))));
-    let mut selections = [(0, "z-killer"), (0, "a-control")];
-    tally.named_kills.lock().unwrap().rank(&mut selections, &[&binaries[0]]);
-    assert_eq!(selections, [(0, "a-control"), (0, "z-killer")]);
-}
-
 fn workspace() -> Workspace {
     Workspace::adopt(r"C:\gamma-stage-fixture".into(), r"C:\gamma-stage-fixture\target".into())
 }
@@ -230,6 +264,212 @@ fn binaries(count: usize) -> Vec<TestBinary> {
         .collect()
 }
 
+#[test]
+fn opportunistic_named_passes_learn_without_extra_launches() {
+    let mut binaries = binaries(1);
+    binaries[0].baseline = Duration::from_secs(10);
+    binaries[0].budget = Some(Duration::from_secs(30));
+    let work = workspace();
+    let tally = Tally::default();
+    let reachable = [&binaries[0]];
+    let case = killer_for(&binaries[0], "selected");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    let control = tick::ClockControl::new();
+    let clock = control.to_simple_clock();
+    let mut durations = [2, 1, 3].into_iter();
+    with_binary_runner(
+        move |_, attempt| {
+            assert_eq!(attempt.active, Some(7));
+            assert_eq!(attempt.only, Only::One("selected"));
+            observed.lock().unwrap().push(attempt.timeout);
+            control.advance(Duration::from_secs(durations.next().expect("only three named runs are scripted")));
+            passed()
+        },
+        || {
+            let execution = Execution {
+                work: &work,
+                ordinal: 7,
+                reachable: &reachable,
+                learning: None,
+                negative: None,
+                timeout_multiplier: None,
+                sweep: ranked_sweep(),
+                tally: &tally,
+                clock: &clock,
+            };
+            for (kind, minimum) in [(ProbeKind::Exact, 2), (ProbeKind::Item, 1), (ProbeKind::Item, 1)] {
+                let Ok(run) = execution.execute(0, Only::One("selected"), Some(kind), 1) else {
+                    panic!("the scripted passing run cannot abandon execution");
+                };
+                assert!(matches!(
+                    run,
+                    BinaryRun {
+                        verdict: Verdict::Passed,
+                        reach: ReachObservation::Reached
+                    }
+                ));
+                assert_eq!(tally.case_timings.minimum(&case), Some(Duration::from_secs(minimum)));
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                [
+                    Some(Duration::from_secs(30)),
+                    Some(Duration::from_secs(6)),
+                    Some(Duration::from_secs(3))
+                ]
+            );
+        },
+    );
+    assert_eq!(tally.launches.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn opportunistic_named_timeouts_leave_required_fallback_and_its_budget_unchanged() {
+    for (verdict, expected) in [
+        (Verdict::Passed, Outcome::Survived),
+        (Verdict::Failed(Some("caught".into())), Outcome::Killed),
+        (Verdict::TimedOut, Outcome::Timeout),
+    ] {
+        let mut binaries = binaries(1);
+        binaries[0].baseline = Duration::from_secs(10);
+        binaries[0].budget = Some(Duration::from_secs(30));
+        let tally = Tally::default();
+        let case = killer_for(&binaries[0], "selected");
+        tally.case_timings.observe(case.clone(), &Verdict::Passed, Duration::from_secs(1));
+        let candidates = [Candidate::Exact(case.clone())];
+        let mut state = ProbeState::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let mut fallback = Some(verdict);
+        with_binary_runner(
+            move |_, attempt| {
+                observed.lock().unwrap().push(matches!(attempt.only, Only::All));
+                let verdict = match attempt.only {
+                    Only::One("selected") => {
+                        assert_eq!(attempt.timeout, Some(Duration::from_secs(3)));
+                        Verdict::TimedOut
+                    }
+                    Only::All => {
+                        assert_eq!(attempt.timeout, Some(Duration::from_secs(30)));
+                        fallback.take().expect("the required whole-binary fallback runs once")
+                    }
+                    other @ Only::One(_) => panic!("unexpected case: {other:?}"),
+                };
+                BinaryRun {
+                    verdict,
+                    reach: ReachObservation::Reached,
+                }
+            },
+            || {
+                for phase in [Stage::Exact, Stage::Inferred] {
+                    assert!(step(&workspace(), &binaries, Some(&case), &candidates, phase, &mut state, &tally).is_none());
+                    assert!(state.passed_tests.is_empty());
+                    assert!(state.binary_runs.iter().all(Option::is_none));
+                }
+                let judged = step(
+                    &workspace(),
+                    &binaries,
+                    Some(&case),
+                    &candidates,
+                    Stage::Fallback,
+                    &mut state,
+                    &tally,
+                );
+                assert!(matches!(judged, Some(Judgement::Reached(outcome, _, _)) if outcome == expected));
+            },
+        );
+        assert_eq!(*calls.lock().unwrap(), [false, false, true]);
+        assert_eq!(tally.case_timings.minimum(&case), Some(Duration::from_secs(1)));
+    }
+}
+
+#[test]
+fn opportunistic_case_cost_breaks_transfer_ties_without_overriding_killing_evidence() {
+    let binary = &binaries(1)[0];
+    let slow = killer_for(binary, "slow");
+    let fast = killer_for(binary, "fast");
+    let timings = CaseTimings::default();
+    timings.observe(slow.clone(), &Verdict::Passed, Duration::from_secs(5));
+    timings.observe(fast.clone(), &Verdict::Passed, Duration::from_secs(1));
+    for item in ["first_file", "second_file"] {
+        let learning = FileLearning::new();
+        learning.publish(item, &killed_by(slow.clone()));
+        learning.publish(item, &killed_by(fast.clone()));
+        let selected = learning.select_candidates(item, &timings);
+        assert_eq!(&selected[..2], [Candidate::Exact(fast.clone()), Candidate::Exact(slow.clone())]);
+        learning.observe(item, &Candidate::Exact(slow.clone()), true, Duration::from_secs(5));
+        let selected = learning.select_candidates(item, &timings);
+        assert_eq!(&selected[..2], [Candidate::Exact(slow.clone()), Candidate::Exact(fast.clone())]);
+    }
+}
+
+#[test]
+fn cost_aware_whole_binary_order_preserves_exact_hints_and_complete_survivor_fallback() {
+    for killed in [false, true] {
+        let binaries = binaries(3);
+        let learning = FileLearning::new();
+        learning.reached("function", &binaries[0], Duration::from_millis(100));
+        learning.publish("neighbor", &killed_by(killer_for(&binaries[1], "caught")));
+        let hint = killer_for(&binaries[0], "exact");
+        let candidates = learning.candidates("function");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let mut state = ProbeState::default();
+        let tally = Tally::default();
+        let judged = with_binary_runner(
+            move |binary, attempt| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((binary.target.clone(), matches!(attempt.only, Only::All)));
+                if killed && binary.target == "binary-1" && matches!(attempt.only, Only::All) {
+                    BinaryRun {
+                        verdict: Verdict::Failed(Some("caught".to_owned())),
+                        reach: ReachObservation::Reached,
+                    }
+                } else {
+                    passed()
+                }
+            },
+            || {
+                for &stage in Stage::sequence() {
+                    if let Some(judged) = judge(
+                        &workspace(),
+                        7,
+                        &binaries.iter().collect::<Vec<_>>(),
+                        Some(&hint),
+                        &candidates,
+                        Some((&learning, "function")),
+                        None,
+                        None,
+                        ranked_sweep(),
+                        &tally,
+                        stage,
+                        &mut state,
+                    ) {
+                        return judged;
+                    }
+                }
+                panic!("fallback must settle the mutant");
+            },
+        );
+        let expected = if killed { Outcome::Killed } else { Outcome::Survived };
+        assert!(matches!(judged, Judgement::Reached(outcome, _, _) if outcome == expected));
+        let expected_calls = if killed {
+            vec![("binary-0".to_owned(), false), ("binary-1".to_owned(), true)]
+        } else {
+            vec![
+                ("binary-0".to_owned(), false),
+                ("binary-1".to_owned(), true),
+                ("binary-0".to_owned(), true),
+                ("binary-2".to_owned(), true),
+            ]
+        };
+        assert_eq!(*calls.lock().unwrap(), expected_calls);
+    }
+}
+
 fn learning_probe(
     learning: &FileLearning,
     binary: &TestBinary,
@@ -243,6 +483,7 @@ fn learning_probe(
     let work = workspace();
     let reachable = [binary];
     let tally = Tally::default();
+    let clock = tick::ClockControl::new().to_simple_clock();
     with_binary_runner(
         move |_, attempt| {
             assert_eq!(attempt.active, Some(7));
@@ -259,6 +500,7 @@ fn learning_probe(
                 timeout_multiplier: None,
                 sweep: ranked_sweep(),
                 tally: &tally,
+                clock: &clock,
             };
             let Ok(result) = execution.execute(0, only, kind, 1) else {
                 panic!("the scripted result must not abandon containment")
@@ -312,7 +554,7 @@ fn whole_binary_feedback_separates_reach_observations_passes_failures_and_timeou
 fn full_binary_inference_updates_only_the_tier_that_selected_it() {
     let binary = &binaries(1)[0];
     for (kind, item, file, binary_feedback) in [
-        (None, (0, 0, 1, 1), (0, 0, 1, 1), (0, 0, 1, 0)),
+        (None, (0, 0, 1, 1), (0, 0, 1, 1), (0, 1, 1, 1)),
         (Some(ProbeKind::Item), (0, 1, 1, 2), (0, 0, 1, 1), (0, 0, 1, 0)),
         (Some(ProbeKind::Reach), (0, 0, 1, 1), (0, 1, 1, 2), (0, 0, 1, 0)),
         (Some(ProbeKind::File), (0, 0, 1, 1), (0, 0, 1, 1), (0, 1, 1, 1)),
@@ -417,12 +659,12 @@ fn staged_libtest_runs_six_ranked_cases_individually_and_skips_passing_duplicate
                     calls,
                     [
                         ("binary-1".into(), "One(\"passed-exact\")".into()),
+                        ("binary-2".into(), "One(\"best\")".into()),
                         ("binary-0".into(), "One(\"passed-exact\")".into()),
+                        ("binary-3".into(), "One(\"third\")".into()),
+                        ("binary-2".into(), "One(\"another\")".into()),
                         ("binary-0".into(), "One(\"tail\")".into()),
                         ("binary-1".into(), "One(\"sixth\")".into()),
-                        ("binary-2".into(), "One(\"also-after-six\")".into()),
-                        ("binary-2".into(), "One(\"another\")".into()),
-                        ("binary-2".into(), "One(\"best\")".into()),
                     ]
                 );
             }
@@ -478,6 +720,44 @@ fn staged_case_cap_ignores_unreachable_filtered_duplicate_and_binary_candidates(
 }
 
 #[test]
+fn empty_inferred_binary_order_does_not_rank_the_oracle() {
+    let binaries = binaries(2);
+    let tally = Tally::default();
+    let panic = std::panic::catch_unwind(|| {
+        let _guard = tally.binary_kills.lock().unwrap();
+        panic!("ranking must not be consulted for an empty inferred order");
+    })
+    .unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"ranking must not be consulted for an empty inferred order")
+    );
+    let missing = Candidate::FileBinary(BinaryIdentity {
+        package: "unreachable".into(),
+        target: "missing".into(),
+    });
+    for candidates in [&[][..], core::slice::from_ref(&missing)] {
+        with_binary_runner(
+            |_, _| panic!("an empty inferred order must not run a binary"),
+            || {
+                assert!(
+                    step(
+                        &workspace(),
+                        &binaries,
+                        None,
+                        candidates,
+                        Stage::Binaries,
+                        &mut ProbeState::default(),
+                        &tally,
+                    )
+                    .is_none()
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn staged_six_case_cap_keeps_every_candidate_for_full_binary_inference() {
     let binaries = binaries(9);
     let candidates: Vec<_> = binaries
@@ -525,7 +805,7 @@ fn staged_nextest_runs_six_ranked_individual_cases_without_a_binary_group_limit(
         .map(|index| Candidate::Exact(killer_for(&binaries[index % 4], &format!("test-{index}"))))
         .collect::<Vec<_>>();
     let mut index = 0;
-    let expected = [(0, 0), (0, 4), (0, 8), (1, 1), (1, 5), (2, 2)];
+    let expected = [(0, 0), (1, 1), (2, 2), (3, 3), (0, 4), (1, 5)];
     let tally = Tally::default();
     with_binary_runner(
         move |binary, attempt| {
@@ -564,7 +844,6 @@ fn staged_inconclusive_exact_case_can_be_retried_but_inferred_kills_settle_immed
     ];
     let mut state = ProbeState::default();
     let tally = Tally::default();
-    tally.named_kills.lock().unwrap().record(99, &killed_by(hint.clone()));
     let mut first = true;
     let judged = with_binary_runner(
         move |binary, attempt| {
@@ -643,7 +922,7 @@ fn stale_hint_probes_leave_no_pass_or_kill_evidence_but_runner_failures_still_ab
 fn staged_inferred_binary_phase_has_no_cap_and_fallback_reuses_every_full_outcome() {
     let binaries = binaries(5);
     let candidates = [3, 1, 4, 0, 3].map(|index| Candidate::FileBinary(BinaryIdentity::from_binary(&binaries[index])));
-    let expected = ["binary-3", "binary-1", "binary-4", "binary-0", "binary-2"];
+    let expected = ["binary-0", "binary-1", "binary-3", "binary-4", "binary-2"];
     let mut index = 0;
     let mut state = ProbeState::default();
     let tally = Tally::default();
@@ -796,7 +1075,7 @@ fn only_confirmed_kill_verdicts_train_fallback_order_including_unnamed_kills() {
                 )
             },
         );
-        let order = tally.binary_kills.lock().unwrap().order(8, &reachable);
+        let order = tally.binary_kills.lock().unwrap().order(8, &reachable, None);
         assert_eq!(order, if killed { [1, 0] } else { [0, 1] });
     }
 }
@@ -870,7 +1149,7 @@ fn staged_candidate_ranking_keeps_all_candidates_without_legacy_admission_filter
         candidates[0].misses = 10;
         candidates[1].hits = 5;
     }
-    let candidates = learning.select_candidates("function");
+    let candidates = learning.candidates("function");
     let named = candidates
         .iter()
         .filter_map(|candidate| match candidate {
@@ -883,7 +1162,7 @@ fn staged_candidate_ranking_keeps_all_candidates_without_legacy_admission_filter
     assert_eq!(named[9].test, "test-0");
     let tally = Tally::default();
     tally.item_probes.store(8, Ordering::Relaxed);
-    let mut index = 0;
+    let mut index = 1;
     with_binary_runner(
         move |binary, attempt| {
             assert_eq!(binary.target, format!("binary-{index}"));
@@ -910,7 +1189,88 @@ fn staged_candidate_ranking_keeps_all_candidates_without_legacy_admission_filter
 }
 
 #[test]
-fn inferred_cases_merge_promoted_candidates_and_rank_global_kills_before_the_six_case_cap() {
+fn inferred_shortlist_preserves_local_misses_and_cost_despite_historical_popularity() {
+    for misses in [0, 8] {
+        let (work, plan, binaries) = scripted_harness(binaries(1));
+        let learning = FileLearning::new();
+        for name in ["popular", "local-0", "local-1", "local-2", "local-3", "local-4", "local-5"] {
+            learning.publish("function", &killed_by(killer_for(&binaries[0], name)));
+        }
+        {
+            let mut state = learning.locked();
+            for candidate in &mut state.items.get_mut("function").unwrap().exact {
+                candidate.samples = 1;
+                candidate.hits = 1;
+                candidate.measured = Duration::from_millis(10);
+                if candidate.identity.test == "popular" {
+                    candidate.misses = misses;
+                    candidate.hits = if misses == 0 { 1 } else { 1000 };
+                    candidate.measured = if misses == 0 { Duration::from_secs(1) } else { Duration::ZERO };
+                }
+            }
+        }
+        let mut killers = Killers::default();
+        for ordinal in 100..110 {
+            killers.record(format!("history-{ordinal}").into(), killer_for(&binaries[0], "popular"));
+        }
+        let tally = tally_for_sweep(&plan, &killers, None, BTreeSet::new());
+        let mut state = ProbeState::default();
+        let mut calls = 0;
+        let judged = with_binary_runner(
+            move |_, attempt| {
+                if calls < 6 {
+                    assert_eq!(attempt.only, Only::One(&format!("local-{calls}")));
+                    calls += 1;
+                    passed()
+                } else {
+                    assert_eq!(calls, 6);
+                    assert_eq!(attempt.only, Only::All);
+                    calls += 1;
+                    BinaryRun {
+                        verdict: Verdict::Failed(Some("local-0".into())),
+                        reach: ReachObservation::Reached,
+                    }
+                }
+            },
+            || {
+                assert!(
+                    judge_learning_step(
+                        &work,
+                        7,
+                        &binaries.iter().collect::<Vec<_>>(),
+                        None,
+                        &[],
+                        &learning,
+                        "function",
+                        &SiteIdentity::from_mutant(&plan.mutants[0]),
+                        &NegativeLearning::default(),
+                        true,
+                        None,
+                        ranked_sweep(),
+                        &tally,
+                        Stage::Inferred,
+                        &mut state,
+                    )
+                    .is_none()
+                );
+                step(
+                    &work,
+                    &binaries,
+                    None,
+                    &learning.candidates("function"),
+                    Stage::Binaries,
+                    &mut state,
+                    &tally,
+                )
+            },
+        );
+        assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, Some(killer), None)) if killer.test == "local-0"));
+        assert_eq!(tally.launches.load(Ordering::Relaxed), 7);
+    }
+}
+
+#[test]
+fn inferred_cases_preserve_local_order_before_promoted_candidates_and_the_six_case_cap() {
     let binaries = binaries(1);
     let learning = FileLearning::new();
     for name in ["zero-c", "zero-b", "zero-a", "fresh", "tie-b", "tie-a", "z-high"] {
@@ -933,25 +1293,6 @@ fn inferred_cases_merge_promoted_candidates_and_rank_global_kills_before_the_six
         }
     }
     let tally = Tally::default();
-    let mut ordinal = 100;
-    for (name, kills) in [("z-promoted", 9), ("z-high", 8), ("tie-b", 2), ("tie-a", 2), ("fresh", 1)] {
-        for _ in 0..kills {
-            tally
-                .named_kills
-                .lock()
-                .unwrap()
-                .record(ordinal, &killed_by(killer_for(&binaries[0], name)));
-            ordinal += 1;
-        }
-    }
-    for _ in 0..20 {
-        tally
-            .named_kills
-            .lock()
-            .unwrap()
-            .record(ordinal, &killed_by(killer_for(&binaries[0], "not-eligible")));
-        ordinal += 1;
-    }
     let promoted = ["z-promoted", "z-high"].map(|name| Candidate::Exact(killer_for(&binaries[0], name)));
     let mut calls = Vec::new();
     with_binary_runner(
@@ -961,7 +1302,7 @@ fn inferred_cases_merge_promoted_candidates_and_rank_global_kills_before_the_six
             };
             calls.push(name.to_owned());
             if calls.len() == 6 {
-                assert_eq!(calls, ["z-promoted", "z-high", "tie-a", "tie-b", "fresh", "zero-a"]);
+                assert_eq!(calls, ["zero-c", "zero-b", "zero-a", "fresh", "tie-b", "tie-a"]);
             }
             passed()
         },
@@ -992,9 +1333,8 @@ fn inferred_cases_merge_promoted_candidates_and_rank_global_kills_before_the_six
 }
 
 #[test]
-fn every_stage_credits_only_the_final_named_killer_not_resource_or_enumeration_failures() {
+fn every_stage_preserves_final_named_killer_attribution() {
     let binaries = ranked_binaries();
-    let reachable = binaries.iter().collect::<Vec<_>>();
     let hint = killer_for(&binaries[1], "probe");
     for &stage in Stage::sequence() {
         for (verdict, named) in [
@@ -1014,7 +1354,7 @@ fn every_stage_credits_only_the_final_named_killer_not_resource_or_enumeration_f
             let tally = Tally::default();
             let mut verdict = Some(verdict);
             let candidates = [Candidate::Exact(hint.clone())];
-            with_binary_runner(
+            let judged = with_binary_runner(
                 move |binary, _| {
                     if binary.target == "earlier" {
                         return passed();
@@ -1036,30 +1376,31 @@ fn every_stage_credits_only_the_final_named_killer_not_resource_or_enumeration_f
                     )
                 },
             );
-            let mut selections = [(0, named.unwrap_or("probe")), (1, named.unwrap_or("probe"))];
-            tally.named_kills.lock().unwrap().rank(&mut selections, &reachable);
+            let attributed = match judged {
+                Some(Judgement::Reached(Outcome::Killed, Some(killer), _)) => {
+                    assert_eq!(killer.target, hint.target);
+                    Some(killer.test)
+                }
+                _ => None,
+            };
             assert_eq!(
-                selections[0].0,
-                usize::from(named.is_some()),
-                "only a final named attribution should change named-test ordering in {stage:?}"
+                attributed.as_deref(),
+                named,
+                "only a final named attribution should identify a killer in {stage:?}"
             );
         }
     }
 }
 
 #[test]
-fn global_named_ranking_does_not_reorder_inferred_whole_binaries() {
+fn inferred_named_order_does_not_reorder_inferred_whole_binaries() {
     let binaries = ranked_binaries();
     let candidates = [
-        Candidate::Exact(killer_for(&binaries[0], "first")),
+        Candidate::ItemBinary(BinaryIdentity::from_binary(&binaries[0])),
         Candidate::Exact(killer_for(&binaries[1], "successful")),
+        Candidate::Exact(killer_for(&binaries[0], "first")),
     ];
     let tally = Tally::default();
-    tally
-        .named_kills
-        .lock()
-        .unwrap()
-        .record(99, &killed_by(killer_for(&binaries[1], "successful")));
     let mut calls = Vec::new();
     let mut state = ProbeState::default();
     with_binary_runner(
@@ -1087,7 +1428,7 @@ fn global_named_ranking_does_not_reorder_inferred_whole_binaries() {
 }
 
 #[test]
-fn restored_named_kills_train_global_ranking_before_the_next_inferred_selection() {
+fn restored_named_kills_preserve_local_candidate_order_before_the_next_inferred_selection() {
     let (work, mut plan, binaries) = scripted_harness(ranked_binaries().to_vec());
     plan.mutants = (1..=2)
         .map(|ordinal| Mutant {
@@ -1107,14 +1448,25 @@ fn restored_named_kills_train_global_ranking_before_the_next_inferred_selection(
     killers.replace_generalized(generalized);
     let reach = Reachability::build(&plan, &binaries, &NARROW);
     let mut events = Recorder::default();
+    let calls = Arc::new(AtomicUsize::new(0));
     with_shared_runner(
-        Arc::new(|binary, attempt| {
-            assert_eq!(attempt.active, Some(2));
-            assert_eq!(binary.target, "later");
-            assert_eq!(attempt.only, Only::One("z-successful"));
-            BinaryRun {
-                verdict: Verdict::Failed(Some("z-successful".into())),
-                reach: ReachObservation::Reached,
+        Arc::new({
+            let calls = Arc::clone(&calls);
+            move |binary, attempt| {
+                assert_eq!(attempt.active, Some(2));
+                let index = calls.fetch_add(1, Ordering::Relaxed);
+                if index == 0 {
+                    assert_eq!(binary.target, "earlier");
+                    assert_eq!(attempt.only, Only::One("a-uncredited"));
+                    return passed();
+                }
+                assert_eq!(index, 1);
+                assert_eq!(binary.target, "later");
+                assert_eq!(attempt.only, Only::One("z-successful"));
+                BinaryRun {
+                    verdict: Verdict::Failed(Some("z-successful".into())),
+                    reach: ReachObservation::Reached,
+                }
             }
         }),
         || {
@@ -1136,6 +1488,7 @@ fn restored_named_kills_train_global_ranking_before_the_next_inferred_selection(
     )
     .unwrap()
     .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert!(plan.mutants.iter().all(|mutant| mutant.outcome == Outcome::Killed));
     assert_eq!(killers.hint(&plan.mutants[1].id), Some(&successful));
 }

@@ -786,6 +786,10 @@ impl Defaults {
         self.is_complete().then(|| self.sources.default_for(source, inline, path)).flatten()
     }
 
+    pub(crate) fn source_method_absent(&self, source: &str, inline: &[String], path: &[String], name: &str) -> bool {
+        self.is_complete() && self.sources.method_absent(source, inline, path, name)
+    }
+
     pub(crate) fn source_is_enum(&self, source: &str, inline: &[String], path: &[String]) -> bool {
         self.sources.is_enum(source, inline, path)
     }

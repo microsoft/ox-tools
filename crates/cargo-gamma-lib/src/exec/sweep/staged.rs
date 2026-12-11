@@ -3,8 +3,6 @@
 
 //! Per-mutant execution stages and intermediate probe state.
 
-use std::time::Instant;
-
 use super::*;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -58,6 +56,7 @@ struct Execution<'a> {
     timeout_multiplier: Option<f64>,
     sweep: Sweep,
     tally: &'a Tally,
+    clock: &'a SimpleClock,
 }
 
 /// Runs one stage, retaining probe evidence and returning a judgement only when that stage settles it.
@@ -90,6 +89,7 @@ pub(super) fn judge(
             counter.fetch_add(1, Ordering::Relaxed);
         }
     }
+    let clock = SimpleClock::new_system();
     let execution = Execution {
         work,
         ordinal,
@@ -99,26 +99,44 @@ pub(super) fn judge(
         timeout_multiplier,
         sweep,
         tally,
+        clock: &clock,
     };
     state.binary_runs.resize_with(reachable.len(), || None);
-    let judged = match phase {
+    match phase {
         Stage::Exact => execution.exact(hint, state),
         Stage::Inferred => execution.cases(candidates, state),
         Stage::Binaries | Stage::Fallback => execution.binaries(phase, candidates, state),
-    };
-    if let Some(judged) = &judged {
-        tally
-            .named_kills
-            .lock()
-            .expect("a kill-count panic can leave counts and credited mutants inconsistent")
-            .record(ordinal, judged);
     }
-    judged
 }
 
 impl Execution<'_> {
+    fn excluded(&self, index: usize) -> bool {
+        let binary = self.reachable[index];
+        self.tally
+            .functions
+            .get(&self.ordinal)
+            .is_some_and(|function| binary.functions.as_ref().is_some_and(|functions| !functions.contains(function)))
+            || negative_excludes(self.negative, binary, self.sweep)
+    }
+
+    fn timeout(&self, binary: &TestBinary, case: Option<&Killer>) -> Option<Duration> {
+        case.map_or_else(
+            || binary.budget_for(self.timeout_multiplier, self.sweep.timeout_floor),
+            |case| {
+                self.tally
+                    .case_timings
+                    .budget(binary, case, self.timeout_multiplier, self.sweep.timeout_floor)
+            },
+        )
+    }
+
     fn execute(&self, index: usize, only: Only<'_>, kind: Option<ProbeKind>, rank: usize) -> core::result::Result<BinaryRun, Judgement> {
         let binary = self.reachable[index];
+        let case = match only {
+            Only::One(name) => Some(killer_for(binary, name)),
+            Only::All => None,
+        };
+        let timeout = self.timeout(binary, case.as_ref());
         if let Some(kind) = kind {
             kind.attempt(self.tally);
             self.tally.probes.fetch_add(1, Ordering::Relaxed);
@@ -129,13 +147,13 @@ impl Execution<'_> {
         record_launch(self.tally);
         let tier = kind.map_or(SelectionTier::Whole, ProbeKind::selection_tier);
         execution_tier(tier, false);
-        let started = Instant::now();
+        let started = Stopwatch::new(self.clock);
         let run = run_binary_observed(
             self.work,
             binary,
             Attempt {
                 active: Some(self.ordinal),
-                timeout: binary.budget_for(self.timeout_multiplier, self.sweep.timeout_floor),
+                timeout,
                 stall: self.sweep.stall,
                 request: MemoryRequest {
                     calibrating: false,
@@ -168,10 +186,7 @@ impl Execution<'_> {
             self.tally,
             self.ordinal,
             binary,
-            match only {
-                Only::One(test) => Some(test.to_owned()),
-                Only::All => None,
-            },
+            case.as_ref().map(|case| case.test.clone()),
             tier,
             rank,
             observation,
@@ -182,6 +197,9 @@ impl Execution<'_> {
                 .fold(Duration::ZERO, |total, binary| total.saturating_add(binary.baseline)),
             false,
         );
+        if let Some(case) = case {
+            self.tally.case_timings.observe(case, &run.verdict, elapsed);
+        }
         if let Some((learning, item)) = self.learning {
             if matches!(only, Only::All) {
                 if run.reach == ReachObservation::Reached {
@@ -194,6 +212,8 @@ impl Execution<'_> {
                     let identity = BinaryIdentity::from_binary(binary);
                     let candidate = inferred_binary_candidate(kind, identity);
                     learning.observe(item, &candidate, hit, elapsed);
+                } else if let Some(hit) = observation {
+                    learning.observe(item, &Candidate::FileBinary(BinaryIdentity::from_binary(binary)), hit, elapsed);
                 }
             } else if let (Only::One(name), Some(hit)) = (only, observation)
                 && (!hit || matches!(&run.verdict, Verdict::Failed(Some(failed)) if failed == name))
@@ -210,7 +230,7 @@ impl Execution<'_> {
     fn exact(&self, hint: Option<&Killer>, state: &mut ProbeState) -> Option<Judgement> {
         let hint = hint?;
         let index = self.reachable.iter().position(|binary| binary.matches_killer(hint))?;
-        if negative_excludes(self.negative, self.reachable[index], self.sweep) {
+        if self.excluded(index) {
             return None;
         }
         if !HarnessFilters::parse(self.work.test_arguments()).admits(&hint.test) {
@@ -235,7 +255,7 @@ impl Execution<'_> {
             let Some(index) = self.reachable.iter().position(|binary| binary.matches_killer(killer)) else {
                 continue;
             };
-            if negative_excludes(self.negative, self.reachable[index], self.sweep) {
+            if self.excluded(index) {
                 continue;
             }
             if !filters.admits(&killer.test) || !seen.insert((index, killer.test.as_str())) {
@@ -251,11 +271,6 @@ impl Execution<'_> {
             }
             selections.push((index, killer.test.as_str()));
         }
-        self.tally
-            .named_kills
-            .lock()
-            .expect("a kill-count panic can leave counts and credited mutants inconsistent")
-            .rank(&mut selections, self.reachable);
         // Six is a conservative policy default, not a measured optimum: bound speculative
         // per-case launch costs before advancing to whole-binary inference.
         for (rank, (index, name)) in selections.into_iter().take(6).enumerate() {
@@ -288,23 +303,31 @@ impl Execution<'_> {
                 order.push((index, Some(candidate.probe_kind())));
             }
         }
-        if phase == Stage::Fallback {
-            order = self
-                .tally
-                .binary_kills
-                .lock()
-                .expect("a kill-count panic can leave counts and credited mutants inconsistent")
-                .order(self.ordinal, self.reachable)
-                .into_iter()
-                .map(|index| (index, None))
-                .collect();
+        if phase == Stage::Binaries && order.is_empty() {
+            return None;
         }
+        let ranked = self
+            .tally
+            .binary_kills
+            .lock()
+            .expect("a kill-count panic can leave counts and credited mutants inconsistent")
+            .order(self.ordinal, self.reachable, self.learning);
+        order = ranked
+            .into_iter()
+            .filter_map(|index| {
+                if phase == Stage::Fallback {
+                    Some((index, None))
+                } else {
+                    order.iter().find(|(candidate, _)| *candidate == index).copied()
+                }
+            })
+            .collect();
         for (rank, (index, kind)) in order.into_iter().enumerate() {
             if state.binary_runs[index].is_some() {
                 record_duplicate_avoided(self.tally);
                 continue;
             }
-            if negative_excludes(self.negative, self.reachable[index], self.sweep) {
+            if self.excluded(index) {
                 if phase == Stage::Fallback {
                     self.tally.saved.fetch_add(1, Ordering::Relaxed);
                     self.tally.reach_saved.fetch_add(1, Ordering::Relaxed);

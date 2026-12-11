@@ -32,7 +32,7 @@ pub mod acceptance {
     }
 
     #[doc(hidden)]
-    pub use super::modules::{Declaration, declarations, excluded_files, identity};
+    pub use super::modules::{Declaration, DeclarationKind, declarations, excluded_files, identity};
     #[doc(hidden)]
     pub use super::survey::{DeclarationOutcome, Declarations, Scan, parse_declarations_of, parse_declarations_with_parser, scan};
     #[doc(hidden)]

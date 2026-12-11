@@ -841,6 +841,7 @@ pub fn helper() -> crate::exec::TestBinary {
 pub fn test_binary(path: &str) -> crate::exec::TestBinary {
     crate::exec::TestBinary {
         path: Utf8PathBuf::from(path),
+        functions: None,
         package: String::new(),
         package_id: String::new(),
         target: String::new(),
@@ -1578,6 +1579,7 @@ pub mod advise_fixture {
     pub fn binary(package: &str, target: &str, baseline: u64, tests: Option<usize>) -> TestBinary {
         TestBinary {
             path: Utf8PathBuf::from(format!("/target/{target}")),
+            functions: None,
             package: package.to_owned(),
             package_id: format!("path+file:///w/{package}#0.0.0"),
             target: target.to_owned(),

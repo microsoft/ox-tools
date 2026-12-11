@@ -12,6 +12,16 @@ use super::{Binding, Primitive, StableCall, scalar_sources};
 use crate::HashMap;
 use crate::parse::Extent as _;
 
+fn local_import(path: &[String]) -> &[String] {
+    if path.first().is_some_and(|part| part == super::super::indexes::ABSOLUTE_ROOT)
+        && path.get(1).is_some_and(|part| matches!(part.as_str(), "crate" | "self" | "super"))
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
 struct Calls {
     sites: Vec<syn::ExprPath>,
     remaining: usize,
@@ -50,6 +60,72 @@ fn vector_length(expression: &Expr, bindings: &HashMap<String, Binding>) -> bool
 }
 
 impl Collector<'_> {
+    pub(in super::super) fn resource_resolved_helpers(&self, expression: &Expr) -> HashMap<String, syn::ItemFn> {
+        let imports = self.current_imports();
+        let inline = imports
+            .get(super::super::types::LOCAL_MODULE)
+            .and_then(Option::as_ref)
+            .map_or(&[][..], Vec::as_slice);
+        let sources = self.defaults.resource_sources();
+        let mut result = HashMap::default();
+        if imports.contains_key("*") {
+            return result;
+        }
+        let mut calls = Calls {
+            sites: Vec::new(),
+            remaining: 256,
+        };
+        calls.visit_expr(expression);
+        if calls.remaining == 0 {
+            return result;
+        }
+        let Some(shadows) = super::enclosing_pattern_shadows(&self.file.ast, &expression.extent().byte_range()) else {
+            return result;
+        };
+        for callee in calls.sites {
+            if callee.path.leading_colon.is_some()
+                || callee.qself.is_some()
+                || callee
+                    .path
+                    .segments
+                    .iter()
+                    .any(|part| !matches!(part.arguments, syn::PathArguments::None))
+            {
+                continue;
+            }
+            let mut path = callee.path.segments.iter().map(|part| part.ident.to_string()).collect::<Vec<_>>();
+            let Some(first) = path.first() else { continue };
+            if self.bindings.contains_key(first)
+                || shadows.contains(first)
+                || self.generics.contains(first)
+                || self.defaulted.contains(first)
+            {
+                continue;
+            }
+            if let Some(import) = imports.get(first) {
+                let Some(import) = import else { continue };
+                path = local_import(import).iter().chain(&path[1..]).cloned().collect();
+            }
+            let Some(function) = sources.function(self.file.path.as_ref(), inline, &path) else {
+                continue;
+            };
+            if function.char_constructor
+                || function.syntax.len() > 1024
+                || !sources.numeric_scope(function.root, &function.module)
+                || !sources.closed_methods(function.root, &function.module)
+            {
+                continue;
+            }
+            let Ok(function) = syn::parse_str::<syn::ItemFn>(function.syntax) else {
+                continue;
+            };
+            if super::fixed::helpers::eligible(&function) {
+                let _old = result.insert(callee.to_token_stream().to_string(), function);
+            }
+        }
+        result
+    }
+
     pub(in super::super) fn resource_stable_calls(&self, expression: &Expr) -> HashMap<String, StableCall> {
         let imports = self.current_imports();
         let inline = imports
@@ -60,6 +136,19 @@ impl Collector<'_> {
         let mut result = HashMap::default();
         if imports.contains_key("*") || !sources.closed_methods_for(self.file.path.as_ref(), inline) {
             return result;
+        }
+        if matches!(expression, Expr::While(node) if matches!(&*node.cond, Expr::Let(_)))
+            && sources.primitive_scope_for(self.file.path.as_ref(), inline)
+            && !self.bindings.contains_key("Some")
+        {
+            let _old = result.insert(
+                super::STANDARD_OPTION.into(),
+                StableCall {
+                    parameters: Vec::new(),
+                    output: Binding::Opaque,
+                    char_option: false,
+                },
+            );
         }
         if sources.width_contract_for(self.file.path.as_ref(), inline) {
             let _old = result.insert(
@@ -118,7 +207,7 @@ impl Collector<'_> {
             }
             if let Some(import) = imports.get(first) {
                 let Some(import) = import else { continue };
-                path = import.iter().chain(&path[1..]).cloned().collect();
+                path = local_import(import).iter().chain(&path[1..]).cloned().collect();
             }
             if let Some(function) = sources.function(self.file.path.as_ref(), inline, &path)
                 && let Some(call) = super::certify(sources, function)
@@ -138,6 +227,19 @@ impl Collector<'_> {
             return;
         };
         for (name, initializer) in sources.locals {
+            if let Expr::MethodCall(bytes) = &initializer
+                && bytes.attrs.is_empty()
+                && bytes.method == "as_bytes"
+                && bytes.args.is_empty()
+                && bytes.turbofish.is_none()
+                && let Some(ty) = self.inferred_expression_type(&bytes.receiver)
+                && (self.types().supports_str_reference(&ty)
+                    || matches!(&ty, Type::Reference(reference) if self.types().supports_string_api(&reference.elem))
+                    || self.types().supports_string_api(&ty))
+            {
+                let _prior = bindings.insert(name, Binding::Bytes);
+                continue;
+            }
             if matches!(&initializer, Expr::Lit(literal) if matches!(literal.lit, Lit::Int(_))) {
                 let _entry = bindings.entry(name).or_insert(Binding::Integer);
                 continue;
@@ -374,7 +476,10 @@ mod tests {
             |collector, expression| {
                 assert_eq!(
                     calls(collector, expression),
-                    HashMap::from_iter([("other".into(), (vec![Binding::Char], Binding::Bool, false))])
+                    HashMap::from_iter([
+                        ("renamed".into(), (vec![Binding::Char], Binding::Bool, false)),
+                        ("other".into(), (vec![Binding::Char], Binding::Bool, false)),
+                    ])
                 );
                 collector.scope_imports.entry(collector.scope_path.clone()).or_default().insert(
                     "renamed".into(),

@@ -498,10 +498,10 @@ pub struct MeasureArgs {
     #[arg(long, help_heading = "Memory")]
     pub no_relaunch: bool,
 
-    /// Which Cargo profile to build with.
+    /// Which Cargo profile to build with. Default: gamma-default (opt-level 2, development checks).
     ///
-    /// Worth more here than in a per-mutant tool: the build is paid once and then thousands of
-    /// mutants run against it, so an optimized profile usually pays for itself many times over.
+    /// Gamma supplies its default without changing Cargo.toml. It inherits dev and preserves
+    /// debug assertions and overflow checks. Use `--profile test` for ordinary test builds.
     ///
     /// `release` also turns `debug_assertions` off, so a mutant that only a `debug_assert!` would
     /// have caught survives instead. Scores from two profiles are not comparable for that reason.

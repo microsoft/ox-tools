@@ -45,10 +45,11 @@ pub const NONE: u32 = 0;
 /// ```
 pub const ACTIVE_VAR: &str = "GAMMA_ACTIVE";
 
-/// The environment variable naming the active-mutant reach observation file.
+/// The environment variable naming the reach observation file.
 ///
 /// Alongside a positive [`ACTIVE_VAR`], this records whether that active guard was reached without
 /// changing mutant selection. With no active mutant, guards record nothing.
+/// Function entry markers instead record baseline function coverage through [`f`].
 ///
 /// The path is fetched and opened through the platform's native encoding — `getenv` and `fopen` on
 /// Unix, the wide Win32 and CRT entry points on Windows — so a scratch tree whose path lies outside
@@ -123,6 +124,22 @@ pub const OVERFLOW: u32 = u32::MAX;
 /// `parse` refuses this value and all larger values, so it cannot collide with an active ordinal.
 /// The reader shares this marker to keep the protocol's definition in one place.
 pub const SEAL: u32 = u32::MAX - 2;
+
+/// Starts a baseline's function-entry records, terminated by [`SEAL`].
+pub const FUNCTIONS: u32 = u32::MAX - 1;
+
+/// Exclusive upper bound of a function group identifier supported by the coverage bitmap.
+pub const FUNCTION_LIMIT: u32 = 1 << 20;
+
+#[cfg(any(unix, windows))]
+static FUNCTION_ENTRIES: [AtomicUsize; FUNCTION_LIMIT as usize / usize::BITS as usize] =
+    [const { AtomicUsize::new(0) }; FUNCTION_LIMIT as usize / usize::BITS as usize];
+
+#[cfg(any(unix, windows))]
+static FUNCTION_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(unix, windows))]
+static FUNCTION_RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// The longest observation path this will retain, in native code units.
 ///
@@ -1232,6 +1249,39 @@ unsafe extern "C" {
     /// what leaves an unsealed file for the reader to reject.
     fn atexit(handler: extern "C" fn()) -> c_int;
 
+    #[cfg(unix)]
+    fn pthread_atfork(prepare: Option<extern "C" fn()>, parent: Option<extern "C" fn()>, child: Option<extern "C" fn()>) -> c_int;
+}
+
+#[cfg(unix)]
+// Native callbacks adapt process-global state; owned recorder transitions are tested separately.
+#[cfg_attr(coverage_nightly, coverage(off))]
+extern "C" fn invalidate_function_coverage_before_fork() {
+    FUNCTION_OVERFLOW.store(true, Ordering::Relaxed);
+}
+
+#[cfg(all(unix, not(all(loom, feature = "loom"))))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+extern "C" fn abandon_recording_after_fork() {
+    REACH_RECORDERS.abandon_after_fork();
+}
+
+#[cfg(any(unix, windows))]
+fn protect_function_coverage() -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(all(loom, feature = "loom"))]
+        let child = None;
+        #[cfg(not(all(loom, feature = "loom")))]
+        let child = Some(abandon_recording_after_fork as extern "C" fn());
+        // SAFETY: callbacks only update native atomics and have the required C signature.
+        // The Loom recorder cannot be accessed from a post-fork child callback.
+        unsafe { pthread_atfork(Some(invalidate_function_coverage_before_fork), None, child) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
 }
 
 /// Records that the active guard was reached, if it has not been recorded already.
@@ -1328,6 +1378,11 @@ impl RecorderState {
     fn end_recording(&self) {
         let previous = self.value.fetch_sub(1, Ordering::Release);
         debug_assert!(previous & RECORDER_MASK != 0, "a recording lease must exist before it is released");
+    }
+
+    #[cfg(all(unix, any(test, not(all(loom, feature = "loom")))))]
+    fn abandon_after_fork(&self) {
+        let _previous = self.value.fetch_or(SEALING, Ordering::Release);
     }
 
     fn begin_seal(&self) -> bool {
@@ -1482,6 +1537,49 @@ fn write_reached(stream: *mut c_void) -> bool {
     !already_noted() || write_record(active(), stream)
 }
 
+#[cfg(any(unix, windows))]
+// This exit-time adapter supplies process-global state and a native stream to the owned writer.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn write_functions(stream: *mut c_void) -> bool {
+    write_function_records(
+        active(),
+        &FUNCTION_ENTRIES,
+        FUNCTION_OVERFLOW.load(Ordering::Relaxed),
+        FUNCTION_RECORDING.load(Ordering::Acquire),
+        |id| write_record(id, stream),
+    )
+}
+
+#[cfg(any(unix, windows))]
+fn write_function_records(
+    selection: u32,
+    entries: &[AtomicUsize],
+    overflow: bool,
+    recording: bool,
+    mut write: impl FnMut(u32) -> bool,
+) -> bool {
+    if selection != NONE {
+        return true;
+    }
+    if overflow {
+        return write(OVERFLOW);
+    }
+    if !recording {
+        return false;
+    }
+    for (index, word) in entries.iter().enumerate() {
+        let mut bits = word.load(Ordering::Relaxed);
+        while bits != 0 {
+            let id = index * usize::BITS as usize + bits.trailing_zeros() as usize;
+            if !write(u32::try_from(id).expect("bitmap indices are bounded by FUNCTION_LIMIT")) {
+                return false;
+            }
+            bits &= bits - 1;
+        }
+    }
+    true
+}
+
 /// Returns the observation stream, opening it once, or null if it could not be opened.
 ///
 /// Opening is serialized rather than left to race the way [`active`]'s read does, because two
@@ -1621,7 +1719,7 @@ extern "C" fn seal() {
         return;
     }
 
-    if !write_reached(stream) {
+    if !write_reached(stream) || !write_functions(stream) {
         return;
     }
 
@@ -1648,12 +1746,19 @@ fn selection_after_registration(selection: u32, recording: bool, mut register: i
     selection
 }
 
+#[cfg(any(unix, windows))]
+fn begin_function_recording(selection: u32, recording: bool, protect: impl FnOnce() -> bool, header: impl FnOnce() -> bool) -> bool {
+    selection == NONE && recording && protect() && header()
+}
+
 /// Registers [`seal`] to run at exit only when an observation path was captured.
 ///
 /// Placed in the platform's constructor table so selection and the observation path are captured before
 /// `main`. It also lets the seal cover a test that touches no instrumented site: there is no first
 /// guard to hang registration off.
 #[cfg(any(unix, windows))]
+// Loader startup and native stream operations cannot use owned test state.
+#[cfg_attr(coverage_nightly, coverage(off))]
 extern "C" fn install() {
     let selection = capture_selection();
     let recording = REACH_PATH_LENGTH.load(Ordering::Acquire) != 0;
@@ -1664,6 +1769,16 @@ extern "C" fn install() {
     });
 
     ACTIVE.store(protected, Ordering::Release);
+    if begin_function_recording(protected, recording, protect_function_coverage, || {
+        let stream = sink();
+        if stream.is_null() || !write_record(FUNCTIONS, stream) {
+            return false;
+        }
+        // SAFETY: sink returned an open stream that remains owned by the runtime.
+        unsafe { fflush(stream) == 0 }
+    }) {
+        FUNCTION_RECORDING.store(true, Ordering::Release);
+    }
 }
 
 /// Puts [`install`] in the ELF constructor array, which the loader walks before `main`.
@@ -1982,6 +2097,47 @@ pub fn a(id: u32) -> bool {
     id != NONE && active == id
 }
 
+/// Records entry into a supported mutation-bearing function during a baseline.
+///
+/// The function does not change mutation selection and performs no per-entry file writes.
+/// An identifier outside [`FUNCTION_LIMIT`] invalidates coverage instead of losing an entry.
+#[inline]
+// The injected entry point bridges process-global startup state to the owned recorder.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn f(id: u32) {
+    #[cfg(any(unix, windows))]
+    record_function(
+        id,
+        selected(),
+        REACH_PATH_LENGTH.load(Ordering::Relaxed) != 0,
+        &FUNCTION_ENTRIES,
+        &FUNCTION_OVERFLOW,
+        &REACH_RECORDERS,
+    );
+    #[cfg(not(any(unix, windows)))]
+    let _ = id;
+}
+
+#[cfg(any(unix, windows))]
+#[inline]
+fn record_function(id: u32, selection: u32, recording: bool, entries: &[AtomicUsize], overflow: &AtomicBool, state: &RecorderState) {
+    if selection == NONE && recording {
+        let word = entries.get(id as usize / usize::BITS as usize);
+        let mask = 1usize << (id % usize::BITS);
+        if word.is_some_and(|word| word.load(Ordering::Relaxed) & mask != 0) {
+            return;
+        }
+        if state.begin_recording() {
+            if let Some(word) = word.filter(|_| id != NONE) {
+                word.fetch_or(mask, Ordering::Relaxed);
+            } else {
+                overflow.store(true, Ordering::Relaxed);
+            }
+            state.end_recording();
+        }
+    }
+}
+
 /// Returns `true` when any mutant is active in this process.
 ///
 /// Nothing in the instrumented source calls this; it is for diagnostics, and for code that wants
@@ -2009,7 +2165,7 @@ mod tests {
     use std::prelude::v1::*;
     #[cfg(not(miri))]
     use std::{format, println};
-    use std::{thread_local, vec};
+    use std::{panic, thread_local, vec};
 
     use super::*;
 
@@ -2880,6 +3036,41 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn function_recording_requires_a_protected_baseline_and_a_flushed_header() {
+        for selection in [NONE, 7] {
+            for recording in [false, true] {
+                for protected in [false, true] {
+                    for written in [false, true] {
+                        let protection_calls = Cell::new(0);
+                        let header_calls = Cell::new(0);
+                        let admitted = selection == NONE && recording;
+                        assert_eq!(
+                            begin_function_recording(
+                                selection,
+                                recording,
+                                || {
+                                    assert!(admitted);
+                                    protection_calls.set(protection_calls.get() + 1);
+                                    protected
+                                },
+                                || {
+                                    assert!(admitted && protected);
+                                    header_calls.set(header_calls.get() + 1);
+                                    written
+                                },
+                            ),
+                            admitted && protected && written,
+                        );
+                        assert_eq!(protection_calls.get(), usize::from(admitted));
+                        assert_eq!(header_calls.get(), usize::from(admitted && protected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn a_failed_exit_registration_preserves_the_baseline() {
         let registrations = Cell::new(0);
         let selected = selection_after_registration(NONE, true, |_handler| {
@@ -2916,6 +3107,89 @@ mod tests {
         state.note(&unseen, || core::panic!("a sealed recorder must not admit another observation"));
         assert!(!unseen.load(Ordering::Relaxed));
         assert_eq!(state.value.load(Ordering::Acquire), SEALING);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_children_abandon_inherited_recorders_without_waiting_for_other_threads() {
+        let state = RecorderState::new();
+        assert!(state.begin_recording());
+        assert!(state.begin_recording());
+        assert_eq!(state.try_begin_seal(), None);
+        state.abandon_after_fork();
+        assert_eq!(state.try_begin_seal(), Some(false));
+        assert!(!state.begin_recording());
+        state.end_recording();
+        assert_eq!(state.try_begin_seal(), Some(false));
+        state.end_recording();
+        assert_eq!(state.try_begin_seal(), Some(false));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn function_entries_are_deduplicated_and_serialized_only_for_baselines() {
+        let state = RecorderState::new();
+        let entries = [const { AtomicUsize::new(0) }; 2];
+        let overflow = AtomicBool::new(false);
+        let last = 2 * usize::BITS - 1;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let _worker = scope.spawn(|| {
+                    for id in [17, 4, last, 17, 4] {
+                        record_function(id, NONE, true, &entries, &overflow, &state);
+                    }
+                });
+            }
+        });
+        record_function(5, 5, true, &entries, &overflow, &state);
+        record_function(6, NONE, false, &entries, &overflow, &state);
+        assert_eq!(state.try_begin_seal(), Some(true));
+        record_function(7, NONE, true, &entries, &overflow, &state);
+        let mut bytes = Vec::new();
+        assert!(write_function_records(
+            NONE,
+            &entries,
+            overflow.load(Ordering::Relaxed),
+            true,
+            |id| {
+                assert!(
+                    bytes.len() < 3 * size_of::<u32>(),
+                    "only the three observed functions can be serialized"
+                );
+                bytes.extend_from_slice(&id.to_le_bytes());
+                true
+            }
+        ));
+        assert_eq!(bytes, [4, 17, last].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+        assert!(write_function_records(4, &entries, true, false, |_| {
+            panic!("mutant observations must not serialize function coverage")
+        }));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn incomplete_function_coverage_cannot_serialize_a_complete_observation() {
+        let state = RecorderState::new();
+        let entries = [AtomicUsize::new(0)];
+        let overflow = AtomicBool::new(false);
+        for id in [NONE, usize::BITS, FUNCTION_LIMIT] {
+            record_function(id, NONE, true, &entries, &overflow, &state);
+            assert!(overflow.load(Ordering::Relaxed));
+            let mut records = Vec::new();
+            assert!(write_function_records(NONE, &entries, true, true, |id| {
+                assert!(records.is_empty(), "incomplete coverage must serialize exactly one overflow record");
+                records.push(id);
+                true
+            }));
+            assert_eq!(records, [OVERFLOW]);
+            assert!(!write_function_records(NONE, &entries, true, true, |_| false));
+            overflow.store(false, Ordering::Relaxed);
+        }
+        assert!(!write_function_records(NONE, &entries, false, false, |_| {
+            panic!("inactive recording must not write records")
+        }));
+        record_function(4, NONE, true, &entries, &overflow, &state);
+        assert!(!write_function_records(NONE, &entries, false, true, |_| false));
     }
 
     #[cfg(any(unix, windows))]
@@ -3400,7 +3674,7 @@ mod tests {
         fn baseline_guards_never_record_sites() {
             assert_eq!(
                 reach_of("runtime::tests::process_tests::the_child_walks_a_few_sites", NONE),
-                Vec::<u32>::new()
+                vec![FUNCTIONS]
             );
         }
 

@@ -142,13 +142,14 @@ observations.
 Every campaign drains exact hints first, then adjudicates each assigned mutant
 end-to-end through inferred named tests, inferred full binaries, and remaining
 full binaries. Fresh named killers prioritize queued siblings, and independent
-functions supply discovery work. A shared `NamedKills` tally ranks the combined
-eligible same-item and promoted reach-cluster named cases by global
-distinct-mutant kills, with stable binary/test identity ties, before the
-six-case cap. Per-mutant exact hints seed it; final named attributions from
-exact, inferred, discovery, and restored judgements update it without double
-counting an ordinal. Generalized seeds, transfer misses, and runtime do not
-rank named cases. Transfer history still ranks inferred whole binaries, and
+functions supply discovery work. `FileLearning::select_candidates` ranks
+same-item named cases by bucketed negative evidence, transfer hits, minimum
+observed case time, and stable discovery order. Mean execution time is the
+fallback when no minimum is known. Staged selection preserves that
+order, followed by promoted reach-cluster candidates in their supplied order,
+before the six-case cap. There is no global named-popularity re-sort or tally.
+Exact killer hints and local learning still retain named attributions from live
+and restored judgements. Transfer history still ranks inferred whole binaries, and
 the separate `BinaryKills` tally still ranks fallback binaries. Neither binary
 ordering changes when named cases are reordered.
 There is no campaign-wide attempt gate or economic admission filter.

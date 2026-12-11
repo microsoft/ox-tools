@@ -1153,12 +1153,16 @@ impl<'ast> Visit<'ast> for Walk<'_> {
             self.structural_trusted &= super::super::default_identity::nominal_attributes(item_attrs(node));
             visit::visit_item(self, node);
             self.structural_trusted = outer;
+        } else if self.cfg.test_gated(item_attrs(node)) {
+            self.calls.open_methods = true;
         }
     }
     fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
         if !self.cfg.skip_gate(impl_item_attrs(node)) {
             self.calls.open_methods |= matches!(node, syn::ImplItem::Macro(_));
             visit::visit_impl_item(self, node);
+        } else if self.cfg.test_gated(impl_item_attrs(node)) {
+            self.calls.open_methods = true;
         }
     }
     fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
@@ -1169,6 +1173,8 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         if !self.cfg.skip_gate(stmt_attrs(node)) {
             visit::visit_stmt(self, node);
+        } else if self.cfg.test_gated(stmt_attrs(node)) {
+            self.calls.open_methods = true;
         }
     }
     fn visit_expr(&mut self, node: &'ast syn::Expr) {

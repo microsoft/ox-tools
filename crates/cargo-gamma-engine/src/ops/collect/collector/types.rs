@@ -344,6 +344,15 @@ impl Types<'_> {
             .is_some_and(|(source, inline, path)| self.defaults.source_is_enum(source, inline, &path))
     }
 
+    pub(super) fn source_method_absent(&self, ty: &Type, name: &str) -> bool {
+        let ty = strip(self.resolve_alias(ty));
+        if let Type::Reference(reference) = ty {
+            return self.source_method_absent(&reference.elem, name);
+        }
+        self.source_path(ty)
+            .is_some_and(|(source, inline, path)| self.defaults.source_method_absent(source, inline, &path, name))
+    }
+
     pub(super) fn source_enum_constructor(&self, ty: &Type) -> bool {
         self.source_path(ty).is_some_and(|(source, inline, path)| {
             path.split_last()
@@ -1328,10 +1337,14 @@ impl Types<'_> {
     }
 
     pub(super) fn supports_peekable_chars(&self, ty: &Type) -> bool {
-        self.supports_peekable_chars_with(ty, &mut HashSet::default())
+        self.supports_peekable_chars_with(ty, &mut HashSet::default(), "Chars")
     }
 
-    fn supports_peekable_chars_with(&self, ty: &Type, visited: &mut HashSet<*const Type>) -> bool {
+    pub(super) fn supports_peekable_char_indices(&self, ty: &Type) -> bool {
+        self.supports_peekable_chars_with(ty, &mut HashSet::default(), "CharIndices")
+    }
+
+    fn supports_peekable_chars_with(&self, ty: &Type, visited: &mut HashSet<*const Type>, iterator: &str) -> bool {
         if !visited.insert(core::ptr::from_ref(ty)) {
             return false;
         }
@@ -1343,7 +1356,7 @@ impl Types<'_> {
         }
         let ty = self.resolve_alias(ty);
         if let Type::Reference(reference) = strip(ty) {
-            return reference.mutability.is_some() && self.supports_peekable_chars_with(&reference.elem, visited);
+            return reference.mutability.is_some() && self.supports_peekable_chars_with(&reference.elem, visited, iterator);
         }
         let Type::Path(path) = strip(ty) else {
             return false;
@@ -1385,7 +1398,7 @@ impl Types<'_> {
         };
         self.standard_root_unshadowed(&resolved)
             && matches!(resolved.as_slice(), [root, module, name]
-                if matches!(root.as_str(), "std" | "core") && module == "str" && name == "Chars")
+                if matches!(root.as_str(), "std" | "core") && module == "str" && name == iterator)
     }
 
     pub(super) fn supports_char_api(&self) -> bool {
@@ -1875,6 +1888,14 @@ impl Types<'_> {
         let concrete = self.resolve_alias(concrete);
 
         match strip(concrete) {
+            Type::Reference(reference)
+                if self.supports_primitive_type(&reference.elem, "char")
+                    || [Kind::Bool, Kind::Signed, Kind::Unsigned, Kind::Float]
+                        .into_iter()
+                        .any(|kind| self.supports_primitive_kind(&reference.elem, kind)) =>
+            {
+                return true;
+            }
             Type::Path(_) if self.supports_result_api(concrete) => return true,
             Type::Never(_) => return true,
             Type::Ptr(pointer)

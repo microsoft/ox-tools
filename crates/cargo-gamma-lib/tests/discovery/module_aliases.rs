@@ -3,7 +3,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_gamma_lib::internals::cfg::CfgSet;
-use cargo_gamma_lib::internals::discover::acceptance::{Declaration, declarations, excluded_files, identity};
+use cargo_gamma_lib::internals::discover::acceptance::{Declaration, DeclarationKind, declarations, excluded_files, identity};
 
 #[test]
 fn parent_aliases_exclude_descendants_but_a_live_alias_preserves_them() {
@@ -27,7 +27,8 @@ fn parent_aliases_exclude_descendants_but_a_live_alias_preserves_them() {
     assert!(excluded.contains(&identity(&helper)));
     assert!(excluded.contains(&identity(&child)));
     graph[0].1.push(Declaration {
-        target: root.join("catalog/../catalog/mod.rs"),
+        kind: DeclarationKind::Module,
+        target: Some(root.join("catalog/../catalog/mod.rs")),
         excluded: false,
     });
     assert!(excluded_files(&[root.join("catalog/../lib.rs")], &graph).is_empty());

@@ -38,7 +38,18 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   build-script, binary-executable, loader-path, Cargo-home, and selected
   rustup-toolchain variables. Nextest receives that Cargo context and adds its
   own `NEXTEST_*` runtime contract. This reconstruction happens once rather
-  than invoking Cargo in the per-mutant execution loop.
+  than invoking Cargo in the per-mutant execution loop. Loader search paths
+  include the selected profile and its `deps` directory for both ordinary
+  `deps` executables and Cargo's nested `build/<package>/<hash>/out` executables.
+  Profile inference stops at the effective Cargo target directory, including
+  absolute or workspace-relative `--target-dir` arguments in either spelling.
+  Gamma removes `.` and `..` path components from target and executable directories
+  before comparing target boundaries, including Cargo's original executable spelling.
+  Ancestor directory names cannot add unrelated loader paths.
+  Nested package directories named `build` or `deps` do not replace the outer
+  Cargo output boundary.
+  A profile named `deps` is not a dependency-directory marker. Only the executable's
+  immediate `deps` directory supplies that marker.
 - Build and verdict supervision surface a failure to terminate a timed-out or
   otherwise abandoned subtree instead of continuing as though cleanup
   succeeded. Verdict cleanup failure abandons the remaining mutation campaign
@@ -46,7 +57,10 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 - The injected guard protocol is provided by dependency-free
   `cargo-gamma-rt`. Its package-local source bundle is exposed only through an
   internal feature used by the coordinator, so published `cargo-gamma-lib`
-  packages never depend on repository-relative source paths.
+  packages never depend on repository-relative source paths. The coordinator
+  imports this dependency as `gamma-runtime`, separate from the injected
+  `gamma_rt` guard dependency. An older Gamma can test this checkout without
+  replacing the coordinator's source bundle or protocol with its older runtime.
 - Ordinary mutant launches record active-guard reach observations through
   `GAMMA_REACH`. Exact-hint and inferred-test probes remain checked guesses;
   missing reach observations mean whole-binary work, never uncovered code.
@@ -61,6 +75,16 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 - A reachable exact killer hint is probed before inferred tests, regardless of
   its binary's canonical position. Ordinary assertion failures settle as kills immediately.
   Resource retries, nextest enumeration controls, and containment requirements apply to every phase.
+- A complete passing baseline records the runtime functions each binary enters.
+  Normal selection can omit that binary for every mutant confined to an
+  unvisited function. Membership comes from the final compiled schema and stays
+  with its baseline observations during same-campaign resume. Missing or invalid
+  coverage retains execution. This exclusion assumes repeatable test paths and
+  applies with resource protections enabled. Limits still protect every executed
+  attempt. `--whole-test-binaries` disables function-based exclusions.
+  Multiple instrumented processes, including nextest test processes, invalidate
+  shared function coverage. Unix forks also invalidate coverage before the fork.
+  These cases retain ordinary testing.
 - A direct-harness filter that excludes a hinted test makes that probe
   inconclusive before any process starts. Inferred and canonical selection
   remain eligible; refusing an empty selection is not a containment failure.
@@ -116,6 +140,48 @@ The test-module exclusion graph uses the same physical identity for roots,
 nodes, edges, and walked-file membership. Aliased references combine their
 edges; a genuinely live alternative reference prevents test-only reachability
 from excluding that source or its live descendants.
+Literal `include!` paths resolve relative to the containing source file, including
+inside inline modules, and inherit configuration and test gating, including
+attributes on macro statements and individual impl or trait members, including
+associated constants and types. A live inclusion
+with a computed, missing, custom, or shadowed path prevents exclusion because it
+may supply an alternative production reference. Unknown qualified macros and
+macros with imported names also retain unresolved inclusion evidence.
+A live inclusion outside the parsed declaration inventory also prevents
+exclusion because its contents can include another production source.
+Local macro definitions and unqualified invocations retain inclusion uncertainty
+when their nested tokens name `include`, `include_str`, `include_bytes`, `mod`, or `use`.
+Nested imported macro calls and qualified paths retain the same uncertainty.
+Imported identifiers passed as macro arguments retain uncertainty without a direct
+macro call because another macro can invoke them.
+Macro-generated module declarations can supply production references too.
+Ordinary local macros do not invalidate known test-module exclusions.
+Imported and path-qualified macros remain unresolved because their expansions
+are unavailable. A live unresolved inclusion prevents exclusion across the
+population rather than risking a missed production reference.
+Only a trusted built-in inclusion supplies a
+resolved edge. A custom or shadowed invocation never excludes its literal argument.
+Inclusion-name uncertainty follows module ancestry, including test-only module
+declarations. Known test modules remain excluded, but an inherited custom macro
+does not prove that its literal argument belongs to those modules.
+Nested macro definitions that can generate a replacement `include!` carry the
+same uncertainty into child modules, including definitions with parameterized names.
+An opaque test-only expansion cannot prove that a child's `include!` is built-in.
+Opaque expansion checks respect module and block boundaries, so unrelated scopes
+retain trusted built-in inclusions.
+Macro imports from modules and external crates carry the same uncertainty,
+including imports enabled through conditional attributes.
+Imports and inclusion-name shadowing cross resolved inclusion edges in both
+directions, transitively. After physical identity normalization, the
+graph carries this uncertainty through inclusion edges and down module and
+inclusion ancestry. Unclassified macro calls become unresolved only in those
+affected scopes. Ordinary macro calls elsewhere remain harmless to exclusion.
+Standalone Rust paths in a diff use the same resolved source graph for
+ownership checks. Passive imports and ordinary macro calls do not prevent
+an ownership proof. Genuinely unresolved inclusions still prevent that proof.
+Unresolved test-only inclusions
+do not invalidate otherwise proven exclusions. Inclusion edges do not supply
+nominal module identities.
 
 Dependency feature propagation requires activation of optional edges before
 their declared features or defaults can become definite evidence. Weak
@@ -205,6 +271,24 @@ their existing interpretation.
 
 ### Compiler exclusion policy
 
+When neither the command line nor `gamma.toml` selects a profile, Gamma supplies
+`gamma-default` through invocation-local Cargo configuration.
+It inherits `dev` and sets `opt-level = 2`, `debug-assertions = true`, and
+`overflow-checks = true`. Other profile settings retain their inherited values.
+Gamma does not edit the user's manifest. A matching profile in the manifest,
+Cargo configuration, or profile environment variables requires an explicit profile choice.
+Explicit profiles, including passthrough Cargo profile arguments, retain their configuration.
+`--profile test` selects ordinary Cargo test builds.
+
+Discovery, Cargo, nextest, and cache identity use the same effective profile and configuration.
+Workspace snapshots retain the supplied configuration, not just its profile name.
+Resume uses those frozen values. Older snapshots retain their original profile behavior.
+Diagnostics retain the effective profile under the selected identifier redaction policy.
+Runs without a session retain the profile resolved from their arguments.
+Resumed sessions keep their frozen profile rather than using current defaults.
+Optimization increases compilation cost and can change verdicts.
+Scores from different profiles are not directly comparable.
+
 A campaign validates its pristine scratch workspace once and freezes the package,
 target, feature, profile, and compiler context for all subsequent exclusion work.
 Runtime dependency links are installed before this validation, not between
@@ -217,6 +301,8 @@ retains only binaries from packages with ordinal-positive pending mutants, so
 survivor filtering and compiler withdrawals do not baseline unrelated packages.
 Explicit package and workspace test-oracle selections are preserved; source
 linkage and test-target filters still apply.
+Explicit test-target filters do not emit a console notice about excluded targets.
+The excluded-target count remains available in diagnostics.
 Isolation reuses the initial pristine validation instead of launching new
 pristine controls. Compilation failures are published as they are established,
 not deferred until a package-selected convergence finishes.
@@ -247,13 +333,17 @@ The existing inventory is authoritative, so removing an entry is not undone by
 reimporting older records. Raw mutant listings still describe source candidates.
 Attribution and schema repairs are an explicit exception to historical proof
 reuse, not a compiler-context cache reset. Version-1 inventories carry evidence
-revision 2 and separate pending attribution/schema revalidation sets. Legacy
+revision 6 and separate pending attribution/schema revalidation sets. Legacy
 positional deletions, legacy isolation-only verdicts, and matching repaired
 schema cohorts require a new proof before exclusion. Unaffected exact evidence,
 the original recorded reasons, and authoritative removals remain intact.
 This includes imported `try.propagate_to_unwrap` entries whose generic historical
 reason lacks the original compiler diagnostic: those cannot establish whether
 the added `ControlFlow` support repairs the failure.
+The borrowed-aggregate guard repair also checks expression mutants again when
+they have isolation-only or imported evidence, or lifetime diagnostics E0515/E0716.
+Those records lack the source context needed to rule out a promotion failure;
+unrelated direct compiler diagnostics retain their exclusions.
 Reconfirmation clears the pending marker and survives serialization; repaired
 mutants that compile remain eligible on later runs. Future evidence revisions
 fail closed rather than being silently interpreted.
@@ -282,18 +372,16 @@ final verdict before claiming another mutant:
 1. Run exact hinted killing tests. Every kill settles immediately,
    regardless of its binary's position in reachable order.
 2. Admit inferred named cases from same-item killing-test learning and
-   historical site-reach candidates, then rank the combined eligible cases
-   strictly by descending global distinct-mutant kills for each binary/test
-   pair. Package, qualified target identity, and test name break ties
-   deterministically; transfer misses and runtime do not affect this order.
-   Historical per-mutant exact-killer hints seed these counts, including
-   completed or resumed kills; generalized candidate seed frequencies and
-   transfer counters do not. Final named kills from every stage,
-   including exact probes and new full-binary discoveries, update the counts
-   immediately. Each mutant contributes once, moving its credit if its named
-   killer changes. Unnamed whole-binary failures, enumeration failures, and
-   resource or inconclusive outcomes do not credit named tests. An observed
-   unnamed single-case failure credits the selected case.
+   historical site-reach candidates, preserving their upstream order.
+   Same-item candidates retain their transfer ranking: bucketed negative
+   evidence, descending transfer hits, minimum passing execution time learned
+   during this sweep, then stable discovery order. Without a passing sample,
+   the existing mean observed execution time supplies the cost.
+   Unknown execution costs sort after known costs when the
+   preceding evidence ties. Promoted site-reach candidates follow the local
+   candidates in their supplied order. Global named-test kill popularity does
+   not overwrite this ordering. New and restored named killers continue to
+   feed local learning and persisted exact hints.
    For both direct libtest and nextest, retain
    the first six eligible distinct cases and run them individually in priority
    order, stopping on a kill. Libtest does not group cases by binary.
@@ -305,17 +393,42 @@ final verdict before claiming another mutant:
    unlinked binaries are excluded, while incomplete linkage remains conservative
    rather than becoming evidence of no coverage.
 
+Exact and inferred named probes learn timing without extra baseline launches.
+The sweep shares the minimum duration of passing named attempts across files,
+keyed by package, kind-qualified test target, and case name.
+Failed or inconclusive attempts never lower that minimum.
+Later named probes use the learned duration with the binary's effective timeout
+multiplier and the configured timeout floor, capped at the whole-binary budget.
+Until a passing sample exists, the ordinary whole-binary budget applies.
+If a binary has no timeout, named attempts also have no timeout.
+Whole-binary execution and resource confirmation retain their existing policy.
+A named timeout remains inconclusive and cannot establish a mutant outcome.
+Minimum timings are local to the current sweep and start cold after resume.
+Persisted transfer counters and mean timing hints retain their existing format.
+
 Resource-bearing direct libtest launches place their single-thread override
 before the user's arguments, so an argument terminator cannot turn the override
 into positional filters. Conflicting user thread counts are removed without
 changing literal filters after the terminator.
 
-Fallback retains own-package precedence, then orders each package tier by
-descending distinct-mutant kill count. Baseline runtime and stable binary
-identity break ties. Historical exact-killer hints seed the counts; observed
-kills from all stages update them before the next fallback snapshot. A known
-mutant is credited only once, moving its credit if a different binary kills it.
-Unnamed kills count too, while passing or inconclusive runs do not.
+Whole-binary inference and fallback share one ordering policy.
+Same-item killing evidence ranks before file-local killing evidence.
+Without local killing evidence, own-package binaries rank before other packages.
+Within each tier, Gamma divides killing evidence by one plus observed whole-binary
+passes, then by measured whole-binary duration. Larger values rank first.
+Item-local whole-binary timings take precedence over file-local timings.
+Without either measurement, Gamma uses the binary's baseline duration.
+Named-test duration never substitutes for whole-binary duration.
+Inferred passes also contribute canonical-pass evidence, so Gamma uses the larger
+pass counter rather than counting those observations twice.
+Shorter duration and stable reachable order break remaining ties.
+
+Historical exact-killer hints seed global distinct-mutant kill counts.
+Observed kills from all stages update them before the next ordering snapshot.
+A known mutant is credited only once, moving its credit if a different binary kills it.
+Unnamed kills count globally, while passing or inconclusive runs do not add kills.
+Local ranking reuses the existing item and file learning.
+Ordinary fallback results also update existing file candidates' outcomes and timings.
 This changes execution order, not the baseline-sorted reachable order used to
 choose the final non-killing outcome.
 
@@ -793,7 +906,9 @@ disabled. An unsupported readable generation is preserved and produces an early,
 actionable refusal rather than becoming a publication surprise after testing.
 Compiler-evidence policy participates in the reuse context independently of the
 package version. A policy change prevents fresh runs from adopting older compiler
-exclusions without making their ledgers unreadable. Publishing a frozen checkpoint
+exclusions without making their ledgers unreadable. Policy epoch 7 requires a new
+compiler proof after the borrowed-aggregate guard repair, even with an unchanged
+explicit profile and package version. Publishing a frozen checkpoint
 preserves its original context; exact killer and ordering hints do not become
 compiler proof. These context checks govern ordinary cache reuse; they do not
 override the independently authoritative historical compiler-exclusion inventory.

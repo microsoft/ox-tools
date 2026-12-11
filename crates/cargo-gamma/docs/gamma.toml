@@ -1,33 +1,40 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-# A fully documented cargo-gamma configuration.
+# Contents:
+# - How configuration combines
+# - Selecting what to mutate
+# - Cargo features
+# - Building
+# - Running tests
+# - Baseline
+# - Memory
+# - Run control
+# - Sharding
+# - Artifact destination
+
+# Example cargo-gamma configuration.
 #
 # Copy this file to `gamma.toml` in your workspace root and uncomment what you need.
-# Every key below is shown with the value cargo-gamma uses when the key is absent, so a file with
-# everything commented out behaves exactly like no file at all — which is what makes this safe to
-# copy wholesale and edit down.
+# Examples remain commented out, so copying this file does not change behavior.
+# Default values are stated in the comments. Some examples use other values.
 #
 #   cp docs/gamma.toml gamma.toml
 #
-# Every key is optional. A file that sets one key is a valid file; the rest keep whatever the
-# command line or the built-in default says.
+# Every key is optional. Unset keys use command-line values or built-in defaults.
 #
-# HOW SETTINGS COMBINE
+# HOW CONFIGURATION COMBINES
 #
-#   Scalar keys (numbers, strings, booleans) are OVERRIDDEN by the command line: pass the flag and
-#   the file's value is ignored.
+#   Command-line flags replace scalar values: numbers, strings, and booleans.
 #
-#   List keys (`files`, `cargo-args`, `packages`, …) are EXTENDED by the command line: the flag adds
-#   to what the file says rather than replacing it. There is deliberately no way to subtract; use
-#   `--no-config` to start from nothing.
+#   Flags add entries to lists such as `files`, `cargo-args`, and `packages`.
+#   Flags cannot subtract configured entries. Use `--no-config` to ignore the file.
 #
-#   `mutators` is the exception among lists: naming `--mutators` on the command line replaces this key
-#   entirely, because a selector list is a single decision rather than an accumulation.
+#   `mutators` is the list exception. `--mutators` replaces the configured list entirely.
 #
 # Unknown keys are a hard error rather than a warning, so a typo cannot silently do nothing.
 #
-# The full reference is docs/CONFIG.md; the options these mirror are in docs/CMDLINE.md.
+# See docs/CONFIG.md for the full reference and docs/CMDLINE.md for command-line options.
 
 # ---------------------------------------------------------------------------------------------
 # Selecting what to mutate
@@ -36,9 +43,9 @@
 # Which mutators to apply, as the selector list you would write after `--mutators`.
 #
 # A selector is a mutator name (`arith.add_to_sub`), a family (`relational`), a preset
-# (`@default`), or `all`. Prefix with `!` to subtract. A list rather than a string so each entry
-# can carry a comment explaining why it is here; the entries are joined with commas and parsed by
-# exactly the same code that parses the flag.
+# (`@default`), or `all`. Prefix with `!` to subtract.
+# List entries can carry comments that explain their purpose.
+# Gamma joins entries with commas and uses the same parser as `--mutators`.
 #
 # Default: the main catalog (equivalently, the `@default` preset). Add `@pedantic` explicitly for
 # valid but commonly low-yield mutations.
@@ -59,10 +66,11 @@
 #     "**/build.rs",
 # ]
 
-# Exclude mutants inside implementations whose final written trait-path segment is a listed
-# unqualified Rust identifier. Qualification is ignored, but this does not perform rustc name
-# resolution and cannot distinguish imported traits written with the same final identifier. Every
-# identifier must match a discovered implementation.
+# Exclude mutants in trait implementations by the final written trait-path segment.
+# Each entry is an unqualified Rust identifier.
+# Gamma ignores qualification but does not perform rustc name resolution.
+# Imported traits with the same final identifier cannot be distinguished.
+# Every identifier must match a discovered implementation.
 #
 # Debug output is diagnostic text without a stable formatting contract.
 # exclude-trait-impls = ["Debug", "Display"]
@@ -73,7 +81,8 @@
 # packages = ["my-core", "my-api"]
 
 # Additional `Err(...)` values for the `fn_value.err_with` mutator, which replaces a function body
-# with an error. The default set covers common standard-library errors; add your own crate's.
+# with an error. The default set covers common standard-library errors.
+# Add values from your crate here.
 #
 # errors = ["MyError::Timeout", "MyError::NotFound"]
 
@@ -81,8 +90,8 @@
 # Cargo features
 # ---------------------------------------------------------------------------------------------
 
-# Features to activate. Discovery and the build always agree on these: finding mutants under one
-# feature set and compiling under another produces mutants that cannot exist.
+# Features to activate during both discovery and compilation.
+# Both phases must use the same features.
 #
 # features = ["postgres", "tracing"]
 
@@ -98,20 +107,23 @@
 # Building
 # ---------------------------------------------------------------------------------------------
 
-# The cargo profile to build with. Default: cargo's own default for `cargo test`.
+# Optional Cargo profile override. Default: Gamma's invocation-local `gamma-default` profile.
 #
-# An optimized profile can pay for a CPU-heavy suite because the build is paid once and the suite
-# is paid once per mutant. Define the opt-in `gamma` example from README.md in the workspace root
-# Cargo.toml, then select it here. Keep one profile across comparable runs: changing it invalidates
-# compiler-unviability reuse and can change the score.
+# The default inherits dev with opt-level 2, debug assertions, and overflow checks.
+# Gamma does not edit your manifest. Other inherited settings remain unchanged.
+# If Cargo already defines gamma-default, select a profile explicitly.
+# Use test for ordinary Cargo test builds.
+# The slower build happens once. The faster suite runs for each mutant.
+# Keep one profile across comparable runs.
+# Changing profiles invalidates compiler-unviability reuse and can change the score.
 #
-# profile = "gamma"
+# profile = "test"
 
 # Extra arguments for every cargo invocation. These reach cargo, not the test binaries.
 #
 # cargo-args = ["--offline", "--locked"]
 
-# Seconds the build may take before the run is abandoned. Default: unlimited.
+# Maximum seconds for one compiler invocation. Default: unlimited.
 #
 # A compiler invocation that never finishes blocks the campaign before mutant execution.
 #
@@ -119,8 +131,8 @@
 
 # Multiple of the first compiler round's duration a later round is allowed.
 #
-# Convergence checks the same warm tree with fewer admitted mutants, so a later round running far
-# longer than the first is a sign something is wrong rather than a slow machine. Default: unset.
+# Later rounds use the same prepared tree with fewer admitted mutants.
+# A much slower later round indicates a problem. Default: unset.
 #
 # build-timeout-multiplier = 3.0
 
@@ -138,35 +150,35 @@
 
 # A lower bound on the test binary timeout, however fast the baseline was. Default: 20 seconds.
 #
-# A test binary finishing in milliseconds would otherwise get a budget of just over that duration, which a loaded
-# machine can exceed for reasons having nothing to do with the mutant.
+# This floor gives fast binaries room for scheduling delays on a loaded host.
 #
 # minimum-test-timeout = 20.0
 
 # Extra arguments for every test binary. These reach the harness, not cargo.
 #
-# This is the configuration-file equivalent of the trailing `-- …` on the command line, which a
-# TOML file has no way to express.
+# This corresponds to trailing `-- …` arguments on the command line.
+# TOML cannot express that command-line separator.
 #
 # cargo-test-args = ["--test-threads=1"]
 
-# Packages whose tests may decide a verdict. Empty means each mutant is judged only by tests from
-# its own package, which is both the default and almost always what you want.
+# Packages whose tests can decide a verdict.
+# Empty means only tests from each mutant's own package.
 #
 # test-packages = ["my-integration-tests"]
 
 # Let every workspace package's tests judge mutants they can reach.
 # Default: false.
 #
-# The widest possible oracle: slower, but it cannot miss a test in another package that would have
-# caught the mutant. The command-line equivalent is `--test-workspace`, and setting either is
-# enough — the file cannot switch the flag back off.
+# The test oracle is the set of tests admitted to judge mutants.
+# This admits tests from other workspace packages, subject to the remaining filters.
+# The command-line equivalent is `--test-workspace`.
+# Either value enables it. The file cannot disable a command-line flag.
 #
 # test-workspace = true
 
 # Compile and run only library unit-test harnesses when deciding verdicts. Default: false.
 #
-# Package widening still preserves this target-kind constraint; integration, binary, example, and
+# Package widening preserves this target-kind constraint. Integration, binary, example, and
 # benchmark harnesses are never added to the oracle.
 #
 # test-lib = false
@@ -175,7 +187,7 @@
 #
 # whole-test-binaries = false
 
-# Test target name globs that may decide a verdict. Empty means all of them.
+# Test target name globs that can decide a verdict. Empty means all of them.
 #
 # include-tests = ["unit_*"]
 
@@ -185,9 +197,10 @@
 
 # Run test binaries with `cargo nextest` for per-test process isolation. Default: false.
 #
-# Enable when the suite depends on per-test process isolation — tests that set environment
-# variables, install process-wide handlers, or share a global singleton. Such a suite is not merely
-# slower under a threaded harness; it is red, and a red baseline stops the run.
+# If tests require a separate process for each case, enable nextest.
+# Examples include tests that change environment variables, install process-wide handlers,
+# or share a global singleton. These tests can fail under a threaded harness.
+# A failing baseline stops the run.
 #
 # nextest = false
 
@@ -204,9 +217,9 @@
 
 # Skip the baseline run. Default: false.
 #
-# Faster and strictly less trustworthy: without a baseline there is no evidence that a failing test
-# was caused by the mutant rather than by the suite already being red, and no measurement to derive
-# a timeout or a memory ceiling from.
+# Skipping the baseline reduces time but weakens failure attribution.
+# Gamma cannot distinguish a mutant-caused failure from an already-failing suite.
+# It also lacks measurements for derived timeouts and memory ceilings.
 #
 # no-baseline = false
 
@@ -221,14 +234,13 @@
 #   measure  report each test subtree's peak, but never stop a mutant for it
 #   enforce  hold every mutant to a ceiling derived from its binary's baseline peak
 #
-# The default matches the wall-clock timeout's reasoning: a mutation can turn bounded allocation
-# into unbounded allocation, and the person who most needs protecting from that is the one who never
-# thought to ask for it. Where the host cannot provide the accounting, a run that merely defaulted
-# into "enforce" drops to "off" and says so rather than refusing to start.
+# A mutation can turn bounded allocation into unbounded allocation.
+# If the host cannot provide accounting, default "enforce" falls back to "off" with a diagnostic.
+# An explicit request for unavailable enforcement fails instead.
 #
 # memory = "enforce"
 
-# The multiple of a test binary's baseline peak memory a mutant of it may reach.
+# Multiple of a test binary's baseline peak memory allowed for mutant execution.
 #
 # memory-multiplier = 2.0
 
@@ -253,17 +265,17 @@
 
 # Caching and incremental execution mode: "no" or "build". Default: "build".
 #
-#   no     cold run: builds and tests every mutant from scratch
+#   no     disables matching build-evidence reuse and killer hints
 #   build  reuses matching compiler unviability and checks previous killer tests first
 #
-# Test verdicts are never reused; every score-bearing outcome is established by this run.
+# Test verdicts are never reused. This run establishes every score-bearing outcome.
+# The compiler-exclusion inventory remains active in both modes.
 #
 # incremental = "build"
 
 # Fail the run if the mutation score is below this percentage. Default: no gate.
 #
-# Start below where you are today and ratchet upwards; a gate set above the current score turns
-# every build red and gets switched off within a week.
+# Start below the current score, then raise the gate as tests improve.
 #
 # min-score = 70.0
 
@@ -281,8 +293,8 @@
 
 # Split the population across parallel CI jobs, then combine the reports with `cargo gamma merge`.
 #
-# Both keys are required together. Usually these come from the command line, since the index differs
-# per job, but the count can reasonably live here.
+# Both keys are required together.
+# The count can stay in this file while each job passes its own index on the command line.
 #
 # [shard]
 # count = 8

@@ -43,12 +43,12 @@ blake3 = { workspace = true, features = ["std"] }
 camino = { workspace = true }
 cargo-gamma-engine = { workspace = true }
 cargo-gamma-process = { workspace = true }
-cargo-gamma-rt = { workspace = true, features = ["embedding"] }
 cargo-gamma-unsafe = { workspace = true }
 cargo_metadata = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "color", "help", "error-context", "usage", "suggestions", "env", "wrap_help"] }
 clap_complete = { workspace = true }
 compact_str = { workspace = true, features = ["serde", "std"] }
+gamma-runtime = { workspace = true, features = ["embedding"] }
 ignore = { workspace = true }
 ohno = { workspace = true }
 owo-colors = { workspace = true }

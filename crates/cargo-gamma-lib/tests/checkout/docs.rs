@@ -148,7 +148,7 @@ fn the_optimized_campaign_profile_is_valid_and_preserves_development_checks() {
         .expect("the optimized-profile TOML fence is never closed")
         .0;
     let manifest: toml::Value = toml::from_str(example).expect("the optimized-profile example is not valid TOML");
-    let profile = &manifest["profile"]["gamma"];
+    let profile = &manifest["profile"]["gamma-default"];
 
     assert_eq!(profile["inherits"].as_str(), Some("dev"));
     assert_eq!(profile["opt-level"].as_integer(), Some(2));
@@ -156,7 +156,7 @@ fn the_optimized_campaign_profile_is_valid_and_preserves_development_checks() {
     assert_eq!(profile["overflow-checks"].as_bool(), Some(true));
     let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    assert!(prose.contains("cargo gamma run --profile gamma"));
+    assert!(prose.contains("cargo gamma run --profile test"));
     assert!(prose.contains("not directly comparable"));
     assert!(prose.contains("invalidates ordinary unviability reuse"));
     assert!(prose.contains("but not the compiler-exclusion inventory"));

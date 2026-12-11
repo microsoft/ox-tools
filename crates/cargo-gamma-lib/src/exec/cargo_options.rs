@@ -5,6 +5,14 @@ use core::time::Duration;
 
 use crate::error::error;
 
+pub(crate) const DEFAULT_PROFILE: &str = "gamma-default";
+const DEFAULT_PROFILE_CONFIG: &str = concat!(
+    "profile.gamma-default.inherits = \"dev\"\n",
+    "profile.gamma-default.opt-level = 2\n",
+    "profile.gamma-default.debug-assertions = true\n",
+    "profile.gamma-default.overflow-checks = true",
+);
+
 /// Replaces lockfile promises Gamma cannot honor with their offline half.
 fn adjust_lock_flags(args: &[String]) -> Vec<String> {
     let mut adjusted = Vec::with_capacity(args.len());
@@ -37,6 +45,13 @@ pub struct CargoOptions {
     /// The cargo profile to build with.
     pub profile: Option<String>,
 
+    /// Invocation-local Cargo configuration supplied by Gamma.
+    ///
+    /// Each line is one Cargo `--config` setting.
+    /// Older snapshots retain Cargo's original profile behavior.
+    #[serde(default)]
+    pub profile_config: Option<String>,
+
     /// Extra arguments appended to every cargo invocation.
     pub extra: Vec<String>,
 
@@ -52,6 +67,49 @@ pub struct CargoOptions {
 }
 
 impl CargoOptions {
+    pub(crate) fn with_default_profile(mut self) -> Self {
+        if self.profile.is_none() && crate::cfg::named_profile(&self.extra).is_none() {
+            self.profile = Some(DEFAULT_PROFILE.to_owned());
+            self.profile_config = Some(DEFAULT_PROFILE_CONFIG.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn effective_profile(&self) -> Option<&str> {
+        crate::cfg::named_profile(&self.extra).or(self.profile.as_deref())
+    }
+
+    pub(crate) fn profile_configuration(&self) -> Option<&str> {
+        self.profile_config.as_deref()
+    }
+
+    pub(crate) fn effective_extra(&self) -> Vec<String> {
+        let mut extra = self.extra.clone();
+        if let Some(configuration) = self.profile_configuration() {
+            for setting in configuration.lines() {
+                extra.extend(["--config".to_owned(), setting.to_owned()]);
+            }
+        }
+        extra
+    }
+
+    pub(crate) fn validate_profile(&self, root: &camino::Utf8Path) -> crate::Result<()> {
+        self.validate_profile_with(|profile| crate::cfg::profile_is_defined(root, profile))
+    }
+
+    fn validate_profile_with(&self, is_defined: impl FnOnce(&str) -> bool) -> crate::Result<()> {
+        if let Some(profile) = self.profile.as_deref().filter(|_| self.profile_config.is_some())
+            && is_defined(profile)
+        {
+            return Err(error!(
+                "Cargo already defines profile `{profile}`, so Gamma cannot supply its default. \
+                 Select that profile explicitly with `--profile {profile}`, or choose another profile."
+            )
+            .usage());
+        }
+        Ok(())
+    }
+
     /// Refuses Cargo configuration that gamma cannot apply while discovering the build.
     ///
     /// Cargo accepts both an inline TOML value and a path after `--config`. Those settings can
@@ -83,7 +141,7 @@ impl CargoOptions {
     /// and the tree that is compiled cannot describe different builds.
     #[must_use]
     pub fn cfg_build(&self, root: &camino::Utf8Path) -> crate::cfg::Build {
-        crate::cfg::Build::resolve(root, self.profile.as_deref(), &self.extra)
+        crate::cfg::Build::resolve_with_config(root, self.profile.as_deref(), &self.extra, self.profile_configuration())
     }
 
     /// Appends the build-shaping arguments to a cargo command line.
@@ -100,7 +158,7 @@ impl CargoOptions {
             args.push(profile.clone());
         }
 
-        args.extend(adjust_lock_flags(&self.extra));
+        args.extend(adjust_lock_flags(&self.effective_extra()));
     }
 
     /// Appends the build-shaping arguments in nextest's spelling.
@@ -112,7 +170,15 @@ impl CargoOptions {
             args.push(profile.clone());
         }
 
-        args.extend(adjust_lock_flags(&self.extra));
+        args.extend(adjust_lock_flags(&self.effective_extra()).into_iter().map(|argument| {
+            if argument == "--profile" {
+                "--cargo-profile".to_owned()
+            } else if let Some(profile) = argument.strip_prefix("--profile=") {
+                format!("--cargo-profile={profile}")
+            } else {
+                argument
+            }
+        }));
     }
 }
 
@@ -178,6 +244,122 @@ const MINIMUM_BUILD_BUDGET: Duration = Duration::from_secs(30);
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_profile_keeps_checks_and_shares_cargo_configuration_with_nextest() {
+        let options = CargoOptions::default().with_default_profile();
+        let mut cargo = Vec::new();
+        let mut nextest = Vec::new();
+        options.extend_build_args(&mut cargo);
+        options.extend_nextest_args(&mut nextest);
+        assert_eq!(
+            cargo,
+            [
+                "--profile",
+                "gamma-default",
+                "--config",
+                "profile.gamma-default.inherits = \"dev\"",
+                "--config",
+                "profile.gamma-default.opt-level = 2",
+                "--config",
+                "profile.gamma-default.debug-assertions = true",
+                "--config",
+                "profile.gamma-default.overflow-checks = true",
+            ]
+        );
+        assert_eq!(nextest[0..2], ["--cargo-profile", DEFAULT_PROFILE]);
+        assert_eq!(cargo[2..], nextest[2..]);
+        options.validate().unwrap();
+    }
+
+    #[test]
+    fn explicit_profiles_disable_the_builtin_configuration() {
+        for profile in ["test", "release", "custom", DEFAULT_PROFILE] {
+            let options = CargoOptions {
+                profile: Some(profile.to_owned()),
+                ..CargoOptions::default()
+            }
+            .with_default_profile();
+            assert_eq!(options.effective_profile(), Some(profile));
+            assert!(options.profile_config.is_none());
+            assert_eq!(options.effective_extra(), Vec::<String>::new());
+        }
+        for (extra, expected) in [
+            (vec!["--release"], "release"),
+            (vec!["-r"], "release"),
+            (vec!["--profile", "test"], "test"),
+            (vec!["--profile=custom"], "custom"),
+        ] {
+            let options = CargoOptions {
+                extra: extra.into_iter().map(str::to_owned).collect(),
+                ..CargoOptions::default()
+            }
+            .with_default_profile();
+            assert_eq!(options.effective_profile(), Some(expected));
+            assert!(options.profile_config.is_none());
+            let mut nextest = Vec::new();
+            options.extend_nextest_args(&mut nextest);
+            assert!(!nextest.iter().any(|arg| arg == "--profile" || arg.starts_with("--profile=")));
+            if expected == "test" {
+                assert_eq!(nextest, ["--cargo-profile", "test"]);
+            } else if expected == "custom" {
+                assert_eq!(nextest, ["--cargo-profile=custom"]);
+            }
+        }
+    }
+
+    #[test]
+    fn default_profile_refuses_collisions_but_explicit_profiles_bypass_the_check() {
+        let options = CargoOptions::default().with_default_profile();
+        assert!(
+            options
+                .validate_profile_with(|profile| {
+                    assert_eq!(profile, "gamma-default");
+                    true
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("--profile gamma-default")
+        );
+        options.validate_profile_with(|_| false).unwrap();
+        let explicit = CargoOptions {
+            profile: Some(DEFAULT_PROFILE.to_owned()),
+            ..CargoOptions::default()
+        }
+        .with_default_profile();
+        explicit
+            .validate_profile_with(|_| panic!("an explicit profile must not consult ambient configuration"))
+            .unwrap();
+    }
+
+    #[test]
+    fn owned_profile_settings_change_cache_identity_and_survive_serialization() {
+        let options = CargoOptions::default().with_default_profile();
+        let context = |cargo: &CargoOptions| {
+            crate::discover::record_context(&crate::discover::RecordContext {
+                profile: cargo.effective_profile(),
+                extra: &cargo.effective_extra(),
+                toolchain: Some("fixture-toolchain"),
+                ..crate::discover::RecordContext::default()
+            })
+            .unwrap()
+        };
+        assert_ne!(context(&options), context(&CargoOptions::default()));
+        let mut changed = options.clone();
+        changed.profile_config = options
+            .profile_config
+            .as_ref()
+            .map(|config| config.replace("opt-level = 2", "opt-level = 1"));
+        assert_ne!(context(&options), context(&changed));
+        let saved = serde_json::to_value(&changed).unwrap();
+        let restored: CargoOptions = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.effective_extra(), changed.effective_extra());
+        let mut legacy = serde_json::to_value(CargoOptions::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("profile_config");
+        let restored: CargoOptions = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.effective_extra(), Vec::<String>::new());
+        assert_eq!(restored.effective_profile(), None);
+    }
 
     #[test]
     fn zero_rollback_rounds_means_the_default() {
@@ -249,6 +431,7 @@ mod tests {
         let options = CargoOptions {
             features: vec!["--all-features".to_owned()],
             profile: Some("release".to_owned()),
+            profile_config: None,
             extra: vec!["--offline".to_owned()],
             test_args: Vec::new(),
             color: false,

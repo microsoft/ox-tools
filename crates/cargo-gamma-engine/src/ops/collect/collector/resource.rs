@@ -15,11 +15,15 @@ use syn::{BinOp, Block, Expr, Lit, Stmt, UnOp};
 use crate::HashMap;
 use crate::parse::Extent as _;
 
+pub(super) mod callers;
 mod cursor;
 mod effects;
 mod fixed;
 mod grouping;
 mod patterns;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod progress_tests;
 mod provenance;
 mod sources;
 
@@ -28,6 +32,7 @@ pub(super) use fixed::{Primitive, projection_sites};
 pub(super) use patterns::{enclosing_pattern_shadows, supported_match};
 pub(super) use sources::scalar_sources;
 const CHAR_WIDTH: &str = "#standard-char-width";
+const STANDARD_OPTION: &str = "#standard-option";
 
 pub(super) fn bool_cache_type(ty: &syn::Type) -> bool {
     ty == &syn::parse_quote!(std::collections::HashMap<u32, bool>)
@@ -46,6 +51,8 @@ pub(super) enum Binding {
     Integer,
     String,
     PeekableChars,
+    PeekableCharIndices,
+    Bytes,
     StrReference,
     Vec,
     VecChar,
@@ -120,6 +127,36 @@ impl LoopProof {
     pub(super) fn stable_calls(mut self, calls: HashMap<String, StableCall>) -> Self {
         self.stable_calls = calls;
         self
+    }
+
+    pub(super) fn resolved_helpers(mut self, helpers: HashMap<String, syn::ItemFn>) -> Self {
+        self.helpers.extend(helpers);
+        self
+    }
+
+    fn omits_helper(&self, name: &str, function: &syn::ItemFn) -> bool {
+        if self.cursor.is_some() || self.retry.is_some() {
+            return false;
+        }
+        let mut helpers = self.helpers.clone();
+        let _old = helpers.insert(name.into(), function.clone());
+        !fixed::proves_with_effects(
+            &self.original,
+            &self.original,
+            &self.bindings,
+            &self.initializers,
+            &self.helpers,
+            self.numeric_names,
+            &self.stable_calls,
+        ) && fixed::proves_with_effects(
+            &self.original,
+            &self.original,
+            &self.bindings,
+            &self.initializers,
+            &helpers,
+            self.numeric_names,
+            &self.stable_calls,
+        )
     }
 
     pub(super) fn grouping(
@@ -703,13 +740,13 @@ mod tests {
             assert_eq!(proof.bindings.get("state.flag"), Some(&Binding::Bool), "{ty}");
             assert_eq!(proof.bindings.get("state.count"), Some(&Binding::Integer), "{ty}");
             assert_eq!(proof.bindings.get("state.items"), vector.then_some(&Binding::Vec), "{ty}");
+            assert_eq!(proof.bindings.get("state.text"), Some(&Binding::String), "{ty}");
             for name in [
                 "missing.count",
                 "untrusted.count",
                 "state.unknown",
                 "state.inner.count",
                 "state.missing",
-                "state.text",
             ] {
                 assert!(!proof.bindings.contains_key(name), "{ty}: {name}");
             }
@@ -1464,7 +1501,18 @@ mod tests {
                 admitted,
                 "generic proof admission for {condition}"
             );
-            assert_eq!(LoopProof::new_retry(expression, &file).is_some(), admitted, "{condition}");
+            let proof = LoopProof::new_retry(expression, &file);
+            assert_eq!(proof.is_some(), admitted, "{condition}");
+            if let Some(proof) = proof {
+                assert!(!proof.omits_helper(
+                    "step",
+                    &parse_quote!(
+                        fn step() -> usize {
+                            1
+                        }
+                    )
+                ));
+            }
         }
     }
 }

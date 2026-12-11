@@ -391,7 +391,7 @@ fn call_argument_evidence_respects_bindings_configuration_and_declaring_imports(
 #[test]
 fn call_results_do_not_borrow_duplicate_async_or_associated_type_evidence() {
     for (source, expected) in [
-        ("fn make() -> u8 { 7 } fn f() { make(); }", true),
+        ("fn make() -> u8 { 7 } fn f() { let _ = make(); }", true),
         ("async fn make() -> u8 { 7 } fn f() { make(); }", false),
         ("fn make() -> u8 { 7 } fn make() -> bool { true } fn f() { make(); }", false),
         ("fn make() -> u8 { 7 } fn f(make: impl Fn() -> String) { make(); }", false),

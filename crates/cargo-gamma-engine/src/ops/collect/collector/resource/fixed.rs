@@ -19,11 +19,13 @@ use crate::parse::Extent as _;
 use crate::{HashMap, HashSet};
 
 mod cache;
+pub(super) mod helpers;
 mod paths;
 mod ranges;
 pub(in super::super) mod retry;
 #[path = "retry.rs"]
 pub(super) mod source_retry;
+mod views;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -95,6 +97,9 @@ enum Value {
     FiniteRange(u64, u64, Primitive, String),
     Char(char),
     Symbol(String, Binding),
+    Tuple(Vec<Self>),
+    Reference(Box<Self>),
+    Optional(Box<Self>),
 }
 
 impl Value {
@@ -127,6 +132,7 @@ impl Value {
             | Self::UnsignedRange(_, _, primitive, _)
             | Self::FiniteRange(_, _, primitive, _) => Binding::Primitive(*primitive),
             Self::Symbol(_, kind) => *kind,
+            Self::Tuple(_) | Self::Reference(_) | Self::Optional(_) => Binding::Opaque,
         }
     }
 }
@@ -509,11 +515,7 @@ pub(super) fn proves_with_retry_effects(
             return false; // #[gamma::skip(literal.bool_flip, reason = "Retry compares original and mutant with identical snapshots; changing this shared installation-failure result makes both proofs true and still rejects the mutation.", tag = "equivalent")]
         }
     }
-    let Some(before) = machine.eval(
-        &mutated.cond,
-        // #[gamma::skip(option.some_to_none, reason = "This nonprimitive expected-kind hint enables no additional evaluator form; successful values determine their own kind.", tag = "equivalent")]
-        Some(Binding::Bool),
-    ) else {
+    let Some(before) = views::condition(&mut machine, &mutated.cond) else {
         return false;
     };
     if before == Value::Bool(false) || before.kind() != Binding::Bool {
@@ -570,15 +572,7 @@ pub(super) fn proves_with_retry_effects(
         }
     }
     machine.facts.clear();
-    if machine
-        .eval(
-            &mutated.cond,
-            // #[gamma::skip(option.some_to_none, reason = "This nonprimitive expected-kind hint enables no additional evaluator form; successful values determine their own kind.", tag = "equivalent")]
-            Some(Binding::Bool),
-        )
-        .as_ref()
-        != Some(&before)
-    {
+    if machine.condition(&mutated.cond).as_ref() != Some(&before) {
         return false;
     }
     // Every outer scalar write must itself be a fixed point, not merely leave the current
@@ -587,7 +581,7 @@ pub(super) fn proves_with_retry_effects(
         machine.values.get(name) == initial.get(name)
             || matches!(
                 initial.get(name).map(Value::kind),
-                Some(Binding::Vec | Binding::VecChar | Binding::VecString)
+                Some(Binding::Vec | Binding::VecChar | Binding::VecString | Binding::String)
             )
     });
     if fixed {
@@ -604,19 +598,12 @@ pub(super) fn proves_with_retry_effects(
                 return false;
             }
             machine.facts.clear();
-            return machine
-                .eval(
-                    &mutated.cond,
-                    // #[gamma::skip(option.some_to_none, reason = "This nonprimitive expected-kind hint enables no additional evaluator form; successful values determine their own kind.", tag = "equivalent")]
-                    Some(Binding::Bool),
-                )
-                .as_ref()
-                == Some(&before)
+            return machine.condition(&mutated.cond).as_ref() == Some(&before)
                 && machine.writes.iter().all(|name| {
                     machine.values.get(name) == before_values.get(name)
                         || matches!(
                             before_values.get(name).map(Value::kind),
-                            Some(Binding::Vec | Binding::VecChar | Binding::VecString)
+                            Some(Binding::Vec | Binding::VecChar | Binding::VecString | Binding::String)
                         )
                 });
         }
@@ -632,14 +619,7 @@ pub(super) fn proves_with_retry_effects(
     if (
         // #[gamma::skip(logical.or_remove_right, reason = "Retry without a selector already returned, and a selected proof cannot reach warm-up; this non-retry machine cannot set breaks.", tag = "equivalent")]
         machine.block(body).is_none() || machine.breaks
-    ) || machine
-        .eval(
-            &mutated.cond,
-            // #[gamma::skip(option.some_to_none, reason = "This nonprimitive expected-kind hint enables no additional evaluator form; successful values determine their own kind.", tag = "equivalent")]
-            Some(Binding::Bool),
-        )
-        .as_ref()
-        != Some(&before)
+    ) || machine.condition(&mutated.cond).as_ref() != Some(&before)
     {
         return false;
     }
@@ -726,6 +706,10 @@ struct Machine<'a> {
 }
 
 impl Machine<'_> {
+    fn condition(&mut self, expression: &Expr) -> Option<Value> {
+        views::condition(self, expression)
+    }
+
     fn spend(&mut self) -> Option<()> {
         self.budget = self.budget.checked_sub(1)?;
         Some(())
@@ -801,18 +785,25 @@ impl Machine<'_> {
     }
 
     /// Updates modeled state; unknown branches must agree on their effects to retain a proof.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the closed effect grammar shares recurrence state and one evaluation budget"
+    )]
     fn effect(&mut self, expression: &Expr) -> Option<()> {
         self.spend()?;
         match expression {
             Expr::Assign(node) if node.attrs.is_empty() => {
                 let name = place_name(&node.left)?;
                 let kind = self.values.get(&name)?.kind();
-                if !(matches!(kind, Binding::Bool | Binding::Integer | Binding::Primitive(_))
+                if !(matches!(kind, Binding::Bool | Binding::Integer | Binding::Primitive(_) | Binding::StrReference)
                     || self.retry.is_some() && matches!(self.values.get(&name), Some(Value::Population(_))))
                 {
                     return None;
                 }
                 let value = self.eval(&node.right, Some(kind))?;
+                if value.kind() != kind {
+                    return None;
+                }
                 let _prior = self.values.insert(name.clone(), value);
                 let _new = self.writes.insert(name);
                 Some(())
@@ -833,6 +824,8 @@ impl Machine<'_> {
                 Some(())
             }
             Expr::Block(node) if inert_attributes(&node.attrs) && node.label.is_none() => self.block(&node.block),
+            Expr::Call(call) if self.helpers.is_some_and(|helpers| helpers.contains_key(&call.func.to_token_stream().to_string()))
+                && helpers::effect(self, call).is_some() => Some(()),
             Expr::ForLoop(node)
                 // #[gamma::skip(match_guard.always_true, reason = "for_loop requires modeled Partitions, which only retry-backed population evaluation can create.", tag = "equivalent")]
                 if self.retry.is_some() => retry::population::for_loop(self, node),
@@ -881,7 +874,7 @@ impl Machine<'_> {
             Expr::MethodCall(node)
                 if node.attrs.is_empty() && node.turbofish.is_none() && node.method == "push" && node.args.len() == 1 =>
             {
-                let name = bare_name(&node.receiver)?;
+                let name = place_name(&node.receiver)?;
                 let kind = self.values.get(&name)?.kind();
                 if !matches!(kind, Binding::Vec | Binding::VecChar | Binding::VecString | Binding::String) {
                     return None;
@@ -893,6 +886,20 @@ impl Machine<'_> {
                 let _new = self.writes.insert(name.clone());
                 let grown = identity(format_args!("{:?}.grown", self.values.get(&name)?))?;
                 let _prior = self.values.insert(name, Value::Symbol(grown, kind));
+                Some(())
+            }
+            Expr::MethodCall(node)
+                if node.attrs.is_empty() && node.turbofish.is_none() && node.method == "push_str" && node.args.len() == 1 =>
+            {
+                let name = place_name(&node.receiver)?;
+                if self.values.get(&name)?.kind() != Binding::String
+                    || self.eval(&node.args[0], Some(Binding::StrReference))?.kind() != Binding::StrReference
+                {
+                    return None;
+                }
+                let grown = identity(format_args!("{:?}.grown", self.values.get(&name)?))?;
+                let _prior = self.values.insert(name.clone(), Value::Symbol(grown, Binding::String));
+                let _new = self.writes.insert(name);
                 Some(())
             }
             _ => self.eval(expression, None).map(|_| ()),
@@ -935,6 +942,9 @@ impl Machine<'_> {
     #[expect(clippy::too_many_lines, reason = "the closed expression grammar shares one evaluation budget")]
     fn eval_inner(&mut self, expression: &Expr, expected: Option<Binding>) -> Option<Value> {
         self.spend()?;
+        if let Some(value) = views::eval(self, expression) {
+            return Some(value);
+        }
         if self.retry.is_some()
             && let Some(value) = retry::population::eval(self, expression)
         {
@@ -1064,7 +1074,7 @@ impl Machine<'_> {
                 let value = self.values.get(&name)?;
                 if !matches!(
                     value.kind(),
-                    Binding::Vec | Binding::VecChar | Binding::VecString | Binding::StrReference | Binding::String
+                    Binding::Vec | Binding::VecChar | Binding::VecString | Binding::StrReference | Binding::String | Binding::Bytes
                 ) {
                     return None;
                 }
@@ -1176,17 +1186,6 @@ impl Machine<'_> {
             }
             Expr::Index(node) if node.attrs.is_empty() => {
                 let receiver = self.eval(&node.expr, None)?;
-                if receiver.kind() == Binding::StrReference {
-                    let Expr::Range(range) = &*node.index else { return None };
-                    if !range.attrs.is_empty() || range.end.is_some() {
-                        return None;
-                    }
-                    let start = self.eval(range.start.as_deref()?, Some(Binding::Integer))?;
-                    return Some(Value::Symbol(
-                        identity(format_args!("{receiver:?}[{start:?}..]"))?,
-                        Binding::StrReference,
-                    ));
-                }
                 if receiver.kind() == Binding::VecString {
                     let index = self.eval(&node.index, Some(Binding::Integer))?;
                     return Some(Value::Symbol(identity(format_args!("{receiver:?}[{index:?}]"))?, Binding::String));
@@ -1200,7 +1199,9 @@ impl Machine<'_> {
             }
             Expr::Reference(reference) if reference.attrs.is_empty() && reference.mutability.is_none() => {
                 let value = self.eval(&reference.expr, None)?;
-                if matches!(value.kind(), Binding::String | Binding::StrReference) {
+                if value.kind() == Binding::StrReference {
+                    Some(value)
+                } else if value.kind() == Binding::String {
                     Some(Value::Symbol(identity(format_args!("&{value:?}"))?, Binding::StrReference))
                 } else if let Value::Char(character) = value {
                     Some(Value::CharReference(character))
@@ -1209,6 +1210,9 @@ impl Machine<'_> {
                 }
             }
             Expr::Call(node) if node.attrs.is_empty() => {
+                if let Some(value) = helpers::eval(self, node) {
+                    return Some(value);
+                }
                 if let Some(call) = self
                     .stable_calls
                     .and_then(|calls| calls.get(&node.func.to_token_stream().to_string()))
@@ -1652,6 +1656,170 @@ mod exact_survivors;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    fn view_machine<'a>() -> Machine<'a> {
+        let byte = Value::Int(4, Primitive::Unsigned(8));
+        Machine {
+            values: HashMap::from_iter([
+                ("index".into(), Value::integer(2).unwrap()),
+                ("other".into(), Value::integer(3).unwrap()),
+                ("wrong".into(), Value::Bool(true)),
+                ("text".into(), Value::Symbol("text".into(), Binding::StrReference)),
+                ("bytes".into(), Value::Symbol("bytes".into(), Binding::Bytes)),
+                ("reference".into(), Value::Reference(Box::new(byte.clone()))),
+                ("optional".into(), Value::Optional(Box::new(Value::Reference(Box::new(byte))))),
+            ]),
+            budget: 256,
+            writes: HashSet::default(),
+            locals: HashSet::default(),
+            facts: HashMap::default(),
+            helpers: None,
+            restarts: false,
+            numeric_names: true,
+            stable_calls: None,
+            paths: HashMap::default(),
+            assumptions: Vec::new(),
+            retry: None,
+            breaks: false,
+        }
+    }
+
+    #[test]
+    fn closed_views_preserve_typed_results_and_reject_unknown_receiver_shapes() {
+        for (expression, expected) in [
+            ("*reference", Some(Binding::Primitive(Primitive::Unsigned(8)))),
+            ("text.as_bytes()", Some(Binding::Bytes)),
+            ("text.is_empty()", Some(Binding::Bool)),
+            ("*index", None),
+            ("text[wrong..]", None),
+            ("text[..wrong]", None),
+            ("bytes[wrong]", None),
+            ("index[0]", None),
+            ("index.peek()", None),
+            ("bytes.get(wrong)", None),
+            ("optional.is_some_and()", None),
+            ("optional.is_some_and(async |byte| true)", None),
+        ] {
+            assert_eq!(
+                views::eval(&mut view_machine(), &syn::parse_str(expression).unwrap()).map(|value| value.kind()),
+                expected,
+                "{expression}"
+            );
+        }
+        let mut machine = view_machine();
+        let values = machine.values.clone();
+        assert_eq!(
+            views::eval(&mut machine, &syn::parse_quote!(optional.is_some_and(|_| false))),
+            Some(Value::Bool(false))
+        );
+        assert_eq!(machine.values, values);
+        assert_eq!(
+            machine.eval(&syn::parse_quote!(text[..]), None),
+            Some(Value::Symbol("text".into(), Binding::StrReference))
+        );
+        assert_eq!(
+            machine.eval(&syn::parse_quote!(text[0..]), None),
+            machine.values.get("text").cloned()
+        );
+        assert!(machine.effect(&syn::parse_quote!(wrong.push_str(text))).is_none());
+        assert_eq!(
+            machine.eval(&syn::parse_quote!(1.5f64), None),
+            Some(Value::Float(1.5_f64.to_bits(), Primitive::Float(64)))
+        );
+        assert_eq!(machine.eval(&syn::parse_quote!(b"unknown"), None), None);
+        assert_eq!(machine.eval(&syn::parse_quote!(text[wrong..]), None), None);
+        assert!(matches!(
+            machine.eval(&syn::parse_quote!(text[index..]), None),
+            Some(Value::Symbol(_, Binding::StrReference))
+        ));
+    }
+
+    #[test]
+    fn optional_view_patterns_require_closed_constructors_and_supported_bindings() {
+        let marker = super::super::StableCall {
+            parameters: Vec::new(),
+            output: Binding::Bool,
+            char_option: false,
+        };
+        let known = HashMap::from_iter([(super::super::STANDARD_OPTION.into(), marker)]);
+        let empty = HashMap::default();
+        for (expression, constructors, expected) in [
+            ("let Some(byte) = optional", &known, true),
+            ("let Some(byte) = optional", &empty, false),
+            ("let None = optional", &known, false),
+            ("let Some(a,b) = optional", &known, false),
+            ("let Some(byte) = index", &known, false),
+            ("let Some(&0) = optional", &known, false),
+        ] {
+            let mut machine = view_machine();
+            machine.stable_calls = Some(constructors);
+            let result = views::condition(&mut machine, &syn::parse_str(expression).unwrap());
+            if expected {
+                assert!(matches!(result, Some(Value::Symbol(_, Binding::Bool))));
+                assert_eq!(
+                    machine.values.get("byte"),
+                    Some(&Value::Reference(Box::new(Value::Int(4, Primitive::Unsigned(8)))))
+                );
+            } else {
+                assert_eq!(result, None, "{expression}");
+            }
+        }
+    }
+
+    #[test]
+    fn mutable_helpers_require_one_matching_integer_place_and_a_supported_effect() {
+        for (definition, expression, expected) in [
+            ("fn step(i:&mut usize,n:usize){*i-=n;}", "step(&mut index,1)", Some(1)),
+            ("fn step(i:&mut usize,n:usize){*i*=n;}", "step(&mut index,3)", Some(6)),
+            ("fn step(i:&mut usize){*i+=1;}", "#[unknown] step(&mut index)", None),
+            ("fn step(i:&mut usize){*i+=1;}", "step()", None),
+            ("fn step(i:&mut usize)->usize{1}", "step(&mut index)", None),
+            ("fn step(i:&mut usize){*i+=1;}", "step(&index)", None),
+            ("fn step(i:&mut usize){*i+=1;}", "step(&mut wrong)", None),
+            ("fn step(i:&mut usize,j:&mut usize){*i+=1;}", "step(&mut index,&mut other)", None),
+            ("fn step(i:&mut usize,b:bool){*i+=1;}", "step(&mut index,1usize)", None),
+            ("fn step(i:&mut usize,n:usize){*i+=n;}", "step(&mut index,wrong)", None),
+            ("fn step(i:&mut usize,pair:(usize,usize)){*i+=1;}", "step(&mut index,(1,2))", None),
+            ("fn step(i:&mut usize){*other+=1;}", "step(&mut index)", None),
+            ("fn step(i:&mut usize){*i/=1;}", "step(&mut index)", None),
+        ] {
+            let helpers = HashMap::from_iter([("step".into(), syn::parse_str(definition).unwrap())]);
+            let mut machine = view_machine();
+            machine.helpers = Some(&helpers);
+            let original = machine.values.clone();
+            let Expr::Call(call) = syn::parse_str(expression).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(
+                helpers::effect(&mut machine, &call),
+                expected.map(|_| ()),
+                "{definition}: {expression}"
+            );
+            if let Some(value) = expected {
+                assert_eq!(machine.values.get("index"), Some(&Value::integer(value).unwrap()));
+                assert_eq!(machine.writes, HashSet::from_iter(["index".into()]));
+            } else {
+                assert_eq!(machine.values, original);
+                assert_eq!(machine.writes, HashSet::default());
+            }
+        }
+        let helpers = HashMap::from_iter([(
+            "step".into(),
+            syn::parse_quote!(
+                fn step(i: &mut usize) {
+                    *i += 1;
+                }
+            ),
+        )]);
+        let mut machine = view_machine();
+        machine.helpers = Some(&helpers);
+        let call = syn::parse_quote!(step(&mut index));
+        machine.numeric_names = false;
+        assert_eq!(helpers::effect(&mut machine, &call), None);
+        machine.numeric_names = true;
+        let _previous = machine.values.insert("step".into(), Value::Bool(true));
+        assert_eq!(helpers::effect(&mut machine, &call), None);
+    }
 
     #[test]
     fn recursive_provenance_escaping_exhausts_its_bound_without_exponential_allocation() {

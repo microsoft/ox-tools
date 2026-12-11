@@ -1518,6 +1518,8 @@ mod tests {
             confidences: frozen_confidences(&plan),
             plan,
             session: Session {
+                functions: crate::HashMap::default(),
+                profile: None,
                 baseline: Duration::ZERO,
                 baseline_wall: Duration::ZERO,
                 tests: None,
@@ -2426,6 +2428,8 @@ mod tests {
             specs: HashMap::default(),
         };
         let session = Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             baseline: Duration::from_secs(2),
             baseline_wall: Duration::from_secs(1),
             tests: Some(1),
@@ -4277,6 +4281,26 @@ mod tests {
         set_phase(base, Phase::Testing).unwrap();
         let (loaded, _) = TestingState::load(base).unwrap();
         assert!(loaded.record.report_info.is_none());
+    }
+
+    #[test]
+    fn function_coverage_round_trips_and_legacy_snapshots_keep_ordinary_testing() {
+        let mut state = recovered_memory_state(fixtures::plan(Vec::new()));
+        state.session.functions = HashMap::from_iter([(1, 1), (2, 1)]);
+        let mut binary = crate::testing::test_binary("target/profile/deps/subject");
+        binary.functions = Some(crate::HashSet::from_iter([1, 7]));
+        state.session.binaries.push(binary);
+
+        let loaded: TestingState = from_slice(&to_vec(&state).unwrap()).unwrap();
+        assert_eq!(loaded.session.functions, state.session.functions);
+        assert_eq!(loaded.session.binaries[0].functions, state.session.binaries[0].functions);
+
+        let mut legacy = to_value(&state).unwrap();
+        legacy["session"].as_object_mut().unwrap().remove("functions");
+        legacy["session"]["binaries"][0].as_object_mut().unwrap().remove("functions");
+        let loaded: TestingState = from_value(legacy).unwrap();
+        assert!(loaded.session.functions.is_empty());
+        assert!(loaded.session.binaries[0].functions.is_none());
     }
 
     #[test]

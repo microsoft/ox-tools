@@ -53,6 +53,8 @@ pub struct Splices {
     /// The live guard index, updated only for files whose splice changed.
     guards: Arc<Guards>,
 
+    pub(super) functions: HashMap<u32, u32>,
+
     /// Maps file paths to positions in the growing plan.
     file_index: HashMap<Utf8PathBuf, usize>,
 
@@ -153,6 +155,7 @@ impl Splices {
             self.root = work.root.clone();
             self.sources.clear();
             self.placed.clear();
+            self.functions.clear();
             Arc::make_mut(&mut self.guards).clear();
             self.file_index.clear();
             self.mutants_by_file.clear();
@@ -180,6 +183,7 @@ impl Splices {
             self.root = work.root.clone();
             self.sources.clear();
             self.placed.clear();
+            self.functions.clear();
             Arc::make_mut(&mut self.guards).clear();
             self.file_index.clear();
             self.mutants_by_file.clear();
@@ -262,23 +266,28 @@ impl Splices {
                 continue 'dirty_files;
             }
 
+            if let Some((_ordinals, previous)) = self.placed.get(&file.path) {
+                for ordinal in previous.keys() {
+                    let _removed = self.functions.remove(ordinal);
+                }
+            }
             let original = self.original(work, file)?;
             let generation_matches = plan.digests.get(&file.path).is_none_or(|expected| original.digest == *expected);
 
             // A file whose every mutant has been withdrawn still has to be rewritten, back to the
             // original, or the previous round's instrumented copy would survive its own withdrawal
             // and the rollback loop could never converge.
-            let (instrumented, found) = if
+            let (instrumented, found, functions) = if
             // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "Instrumenting an empty live set yields the same pristine bytes and empty guards.")]
             live.as_slice().is_empty() || !generation_matches {
                 // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "A matching generation reaches this branch only with an empty live set, so extending unavailable adds nothing.")]
                 if !generation_matches {
                     unavailable.extend(live.iter().map(|mutant| mutant.ordinal));
                 }
-                (Cow::Borrowed(original.serialized.as_str()), HashMap::default())
+                (Cow::Borrowed(original.serialized.as_str()), HashMap::default(), HashMap::default())
             } else {
-                let (parsed, found) = schema::instrument_with_guards(original.parsed(), &live)?;
-                (Cow::Owned(original.instrumented(parsed)), found)
+                let (parsed, found, functions) = schema::instrument_with_function_guards(original.parsed(), &live)?;
+                (Cow::Owned(original.instrumented(parsed)), found, functions)
             };
 
             // A live mutant with no guard would still be run — with nothing in the tree to make it
@@ -296,6 +305,7 @@ impl Splices {
             if work.overwrite_source(&destination, &instrumented)? {
                 written.push(file.path.clone());
             }
+            self.functions.extend(functions);
 
             for (ordinal, guard) in &found {
                 let _ = Arc::make_mut(&mut self.guards).insert(*ordinal, (file.path.clone(), guard.clone()));
@@ -340,6 +350,7 @@ impl Splices {
             if let Some((_ordinals, guards)) = self.placed.remove(&path) {
                 for ordinal in guards.keys() {
                     let _removed = Arc::make_mut(&mut self.guards).remove(ordinal);
+                    let _removed = self.functions.remove(ordinal);
                 }
             }
             let _source = self.sources.remove(&path);
@@ -452,6 +463,7 @@ mod tests {
         let end = crate::schema::Position::new(2, 1).unwrap();
         let mut splices = Splices {
             root: "other-root".into(),
+            functions: HashMap::default(),
             sources: HashMap::from_iter([(
                 path.clone(),
                 Original {
@@ -502,6 +514,7 @@ mod tests {
         let end = crate::schema::Position::new(2, 1).unwrap();
         Splices {
             root: "previous-workspace-root".into(),
+            functions: HashMap::default(),
             sources: HashMap::from_iter([(
                 path.clone(),
                 Original {
@@ -718,6 +731,7 @@ mod tests {
         let work = Workspace::adopt(root.clone(), root.join("target"));
         let mut splices = Splices {
             root: root.join("old"),
+            functions: HashMap::default(),
             sources: HashMap::from_iter([(
                 Utf8PathBuf::from("src/lib.rs"),
                 Original {

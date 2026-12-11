@@ -12,6 +12,691 @@ use cargo_gamma_engine::parse::{SourceFile, exceeds_nesting_limit};
 use cargo_gamma_engine::schema::{AssignedMutant, Ordinal, instrument};
 
 #[test]
+fn infallible_try_integer_ranges_and_adjacent_guards() {
+    let source = r"
+        use core::convert::TryFrom;
+        fn widening(value: u32) -> Option<u64> { u64::try_from(value).ok()?; None }
+        fn signed(value: i32) -> Option<i64> { i64::try_from(value).ok()?; None }
+        fn unsigned_to_signed(value: u32) -> Option<i64> { i64::try_from(value).ok()?; None }
+        type Small = u8;
+        type Large = u64;
+        fn aliases(value: Small) -> Option<Large> { Large::try_from(value).ok()?; None }
+        fn result(value: u8) -> Result<u64, core::convert::Infallible> {
+            let result = u64::try_from(value)?;
+            Ok(result)
+        }
+        fn guarded(value: usize) -> Option<u8> {
+            if value >= 256 { return None; }
+            let result = u8::try_from(value).ok()?;
+            Some(result)
+        }
+        fn inclusive(value: usize) -> Option<u8> {
+            if value > 255 { return None; }
+            let result = u8::try_from(value).ok()?;
+            Some(result)
+        }
+        fn narrowing(value: u64) -> Option<u32> { u32::try_from(value).ok()?; None }
+        fn negative(value: i8) -> Option<u64> { u64::try_from(value).ok()?; None }
+        fn signed_boundary(value: u32) -> Option<i32> { i32::try_from(value).ok()?; None }
+        fn off_by_one(value: usize) -> Option<u8> {
+            if value > 256 { return None; }
+            let result = u8::try_from(value).ok()?;
+            Some(result)
+        }
+        fn changed(mut value: usize) -> Option<u8> {
+            if value >= 256 { return None; }
+            value = 256;
+            let result = u8::try_from(value).ok()?;
+            Some(result)
+        }
+    ";
+    let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+    let cfg = CfgSet::parse("target_pointer_width=\"64\"");
+    let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
+    let definitions = into_definitions(
+        &file,
+        collect_with(&file, &Selection::parse("try.propagate_to_unwrap").unwrap(), &cfg, &defaults),
+    );
+    let remaining: Vec<_> = definitions.iter().map(|definition| definition.site.original.as_str()).collect();
+    assert_eq!(
+        remaining,
+        [
+            "u32::try_from(value).ok()?",
+            "u64::try_from(value).ok()?",
+            "i32::try_from(value).ok()?",
+            "u8::try_from(value).ok()?",
+            "u8::try_from(value).ok()?",
+        ]
+    );
+}
+
+#[test]
+fn infallible_try_array_and_slice_access_requires_real_bounds() {
+    let source = r"
+        fn array(values: &[u8; 3]) -> Option<&u8> {
+            values.get(2)?;
+            values.first()?;
+            values.last()?;
+            values.get(3)?;
+            None
+        }
+        fn empty(values: &[u8; 0]) -> Option<&u8> { values.first()?; values.last() }
+        fn guarded(values: &[u8], index: usize) -> Option<&u8> {
+            if index >= values.len() { return None; }
+            let result = values.get(index)?;
+            Some(result)
+        }
+        fn reverse_guard(values: &mut [u8], index: usize) -> Option<&mut u8> {
+            if values.len() <= index { return None; }
+            let result = values.get_mut(index)?;
+            Some(result)
+        }
+        fn weak(values: &[u8], index: usize) -> Option<&u8> {
+            if index > values.len() { return None; }
+            let result = values.get(index)?;
+            Some(result)
+        }
+        fn changed(values: &[u8], mut index: usize) -> Option<&u8> {
+            if index >= values.len() { return None; }
+            index = values.len();
+            let result = values.get(index)?;
+            Some(result)
+        }
+        fn utf8(text: &str, index: usize) -> Option<&str> {
+            if index >= text.len() { return None; }
+            let result = text.get(index..)?;
+            Some(result)
+        }
+    ";
+    let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+    let definitions = into_definitions(&file, collect(&file, &Selection::parse("try.propagate_to_unwrap").unwrap()));
+    let remaining: Vec<_> = definitions.iter().map(|definition| definition.site.original.as_str()).collect();
+    assert_eq!(
+        remaining,
+        [
+            "values.get(3)?",
+            "values.first()?",
+            "values.get(index)?",
+            "values.get(index)?",
+            "text.get(index..)?"
+        ]
+    );
+}
+
+#[test]
+fn infallible_try_guards_require_a_guaranteed_active_return() {
+    for (attributes, omitted) in [
+        ("", true),
+        ("#[cfg(all())]", true),
+        ("#[cfg(any())]", false),
+        ("#[cfg(version(\"1.80\"))]", false),
+        ("#[cfg_attr(all(), cfg(all()))]", true),
+        ("#[cfg_attr(any(), cfg(any()))]", true),
+        ("#[cfg_attr(all(), cfg(any()))]", false),
+        ("#[cfg_attr(version(\"1.80\"), cfg(any()))]", false),
+    ] {
+        for (parameters, guard, operation, result) in [
+            ("values: &[u8], index: usize", "index >= values.len()", "values.get(index)", "&u8"),
+            ("value: usize", "value >= 256", "u8::try_from(value).ok()", "u8"),
+        ] {
+            for on_return in [false, true] {
+                let (guard_attributes, return_attributes) = if on_return { ("", attributes) } else { (attributes, "") };
+                let source = format!(
+                    "use core::convert::TryFrom;
+                 fn lookup({parameters}) -> Option<{result}> {{
+                     {guard_attributes} if {guard} {{ {return_attributes} return None; }}
+                     let result = {operation}?;
+                     let result = {operation}?;
+                     Some(result)
+                 }}"
+                );
+                let file = SourceFile::parse("subject.rs", source).unwrap();
+                let cfg = CfgSet::parse("target_pointer_width=\"64\"");
+                let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
+                let definitions = into_definitions(
+                    &file,
+                    collect_with(&file, &Selection::parse("try.propagate_to_unwrap").unwrap(), &cfg, &defaults),
+                );
+                let occurrences = definitions.iter().map(|definition| definition.occurrence).collect::<Vec<_>>();
+                assert_eq!(occurrences, if omitted { vec![1] } else { vec![0, 1] }, "{attributes}: {operation}");
+            }
+        }
+    }
+}
+
+#[test]
+fn infallible_try_retains_custom_operations_and_unresolved_traits() {
+    for source in [
+        "trait TryFrom { fn try_from(value: u8) -> Result<u64, ()>; }
+         impl TryFrom for u64 { fn try_from(_: u8) -> Result<u64, ()> { Err(()) } }
+         fn f(value: u8) -> Option<u64> { u64::try_from(value).ok()?; None }",
+        "use unknown::TryFrom;
+         fn f(value: u8) -> Option<u64> { u64::try_from(value).ok()?; None }",
+        "mod core { pub mod convert {
+             pub trait TryFrom { fn try_from(value: u8) -> Result<u64, ()>; }
+             impl TryFrom for u64 { fn try_from(_: u8) -> Result<u64, ()> { Err(()) } }
+         } }
+         use core::convert::TryFrom;
+         fn f(value: u8) -> Option<u64> { u64::try_from(value).ok()?; None }",
+        "use core::convert::TryFrom;
+         struct u64;
+         impl TryFrom<u8> for u64 {
+             type Error = ();
+             fn try_from(_: u8) -> Result<Self, ()> { Err(()) }
+         }
+         fn f(value: u8) -> Option<u64> { u64::try_from(value).ok()?; None }",
+        "use core::convert::TryFrom;
+         type Scalar = u16;
+         fn f(value: Scalar) -> Option<u8> {
+             type Scalar = u8;
+             u8::try_from(value).ok()?;
+             None
+         }",
+        "fn f(value: u8) -> Option<u64> { u64::try_from(value).ok()?; None }",
+        "trait Access { fn get(&self, index: usize) -> Option<&u8>; }
+         impl Access for [u8; 3] { fn get(&self, _: usize) -> Option<&u8> { None } }
+         fn f(values: &[u8; 3]) -> Option<&u8> { values.get(0)?; None }",
+        "use unknown::Access;
+         fn f(values: &[u8; 3]) -> Option<&u8> { values.get(0)?; None }",
+        "#[transform]
+         fn f(values: &[u8; 3]) -> Option<&u8> { values.get(0)?; None }",
+        "struct Custom;
+         impl Custom { fn len(&self) -> usize { 3 } fn get(&self, _: usize) -> Option<&u8> { None } }
+         fn f(values: &Custom, index: usize) -> Option<&u8> {
+             if index >= values.len() { return None; }
+             let value = values.get(index)?;
+             Some(value)
+         }",
+    ] {
+        let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+        assert_eq!(
+            collect(&file, &Selection::parse("try.propagate_to_unwrap").unwrap()).len(),
+            1,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn infallible_try_guard_facts_do_not_cross_skipped_or_deferred_code() {
+    for middle in [
+        "let index = values.len();",
+        "#[gamma::skip] let index = values.len();",
+        "change(&mut index);",
+    ] {
+        let source = format!(
+            "fn f(values: &[u8], mut index: usize) -> Option<&u8> {{
+                if index >= values.len() {{ return None; }}
+                {middle}
+                let result = values.get(index)?;
+                Some(result)
+            }}"
+        );
+        let file = SourceFile::parse("subject.rs", source).unwrap();
+        assert_eq!(
+            collect(&file, &Selection::parse("try.propagate_to_unwrap").unwrap()).len(),
+            1,
+            "{middle}"
+        );
+    }
+    let file = SourceFile::parse(
+        "subject.rs",
+        "fn f(values: &mut Vec<u8>, index: usize) -> Option<u8> {
+            if index >= values.len() { return None; }
+            let deferred = || { let result = values.get(index)?; Some(*result) };
+            deferred()
+        }"
+        .into(),
+    )
+    .unwrap();
+    assert_eq!(collect(&file, &Selection::parse("try.propagate_to_unwrap").unwrap()).len(), 1);
+}
+
+#[test]
+fn infallible_try_omissions_preserve_later_occurrences_for_every_selection() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        "fn f(values: &mut Vec<u8>, index: usize) -> Option<u8> {
+            if index >= values.len() { return None; }
+            let result = values.get(index)?;
+            values.clear();
+            let result = values.get(index)?;
+            Some(*result)
+        }"
+        .into(),
+    )
+    .unwrap();
+    for selection in [Selection::default_preset(), Selection::parse("try.propagate_to_unwrap").unwrap()] {
+        let definitions = into_definitions(&file, collect(&file, &selection));
+        let remaining: Vec<_> = definitions
+            .iter()
+            .filter(|definition| definition.mutator.as_ref() == "try.propagate_to_unwrap")
+            .collect();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].occurrence, 1);
+    }
+}
+
+#[test]
+fn infallible_try_pointer_width_uses_target_and_retains_unknown_width() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        "use core::convert::TryFrom;
+         fn f(bytes: &[u8]) -> Option<u32> { u32::try_from(bytes.len()).ok()?; None }"
+            .into(),
+    )
+    .unwrap();
+    for (cfg, expected) in [
+        (CfgSet::parse("target_pointer_width=\"32\""), 0),
+        (CfgSet::parse("target_pointer_width=\"64\""), 1),
+        (CfgSet::unconditional(), 1),
+    ] {
+        let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
+        assert_eq!(
+            collect_with(&file, &Selection::parse("try.propagate_to_unwrap").unwrap(), &cfg, &defaults).len(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn returned_struct_array_mutations_keep_guards_outside_the_promoted_borrow() {
+    use syn::visit::{self, Visit};
+
+    #[derive(Default)]
+    struct Guards {
+        borrowed: bool,
+        count: usize,
+    }
+    impl<'ast> Visit<'ast> for Guards {
+        fn visit_expr_reference(&mut self, i: &'ast syn::ExprReference) {
+            let previous = self.borrowed;
+            self.borrowed = true;
+            visit::visit_expr_reference(self, i);
+            self.borrowed = previous;
+        }
+        fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = &*i.func
+                && path.path.segments.first().is_some_and(|name| name.ident == "gamma_rt")
+            {
+                assert!(!self.borrowed, "a runtime guard would prevent constant promotion");
+                self.count += 1;
+            }
+            visit::visit_expr_call(self, i);
+        }
+    }
+
+    let file = SourceFile::parse(
+        "subject.rs",
+        "struct Entry { name: &'static str, id: usize }
+         struct Host;
+         impl Host { fn declarations(&self) -> &[Entry] {
+             &[Entry { name: \"first\", id: 1 }, Entry { name: \"second\", id: 2 }]
+         } }"
+        .into(),
+    )
+    .unwrap();
+    let definitions = into_definitions(
+        &file,
+        collect(
+            &file,
+            &Selection::parse("literal.str_to_empty,literal.int_increment,collection.reverse_array").unwrap(),
+        ),
+    );
+    assert!(definitions.iter().any(|m| m.mutator.as_ref() == "collection.reverse_array"));
+    assert!(
+        definitions
+            .iter()
+            .any(|m| m.site.original == "\"first\"" && m.replacement == "\"\"")
+    );
+    assert!(definitions.iter().any(|m| m.site.original == "1" && m.replacement == "2"));
+    let assigned = definitions
+        .iter()
+        .enumerate()
+        .map(|(index, definition)| {
+            AssignedMutant::from_parts(
+                Ordinal::new(u32::try_from(index + 1).unwrap()),
+                definition.span(),
+                &definition.replacement,
+                definition.shape,
+            )
+        })
+        .collect::<Vec<_>>();
+    let rendered = instrument(file.text(), &assigned).unwrap();
+    let mut guards = Guards::default();
+    guards.visit_file(&syn::parse_file(&rendered).unwrap());
+    assert_eq!(guards.count, definitions.len());
+}
+
+#[test]
+fn borrowed_boolean_fields_are_not_negated_as_values() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        "struct State { active: bool }
+         fn f(state: &mut State) { let input = ForeignInput { active: &mut state.active }; }"
+            .into(),
+    )
+    .unwrap();
+    assert!(collect(&file, &Selection::parse("bool_expr.negate").unwrap()).is_empty());
+}
+
+#[test]
+fn borrowed_fields_keep_unknown_custom_negation() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        "struct State { active: bool }
+         struct Custom;
+         static OTHER: Custom = Custom;
+         impl<'a> std::ops::Not for &'a Custom {
+             type Output = &'a Custom;
+             fn not(self) -> Self::Output { &OTHER }
+         }
+         fn f(value: Custom) { let input = ForeignInput { active: &value }; }"
+            .into(),
+    )
+    .unwrap();
+    let found = collect(&file, &Selection::parse("bool_expr.negate").unwrap());
+    assert!(found.iter().any(|candidate| file.slice(&candidate.span) == "&value"));
+}
+
+#[test]
+fn enum_break_defaults_require_a_default_implementation() {
+    for (prefix, expected) in [("", 0), ("#[derive(Default)]", 3)] {
+        let default_variant = if prefix.is_empty() { "" } else { "#[default]" };
+        let source = format!(
+            "{prefix} enum End {{ {default_variant} Done, Failed(u8), Tag {{ empty: bool }} }}
+             fn f(flag: bool) {{ let end = loop {{
+                 if flag {{ break End::Failed(1); }}
+                 if flag {{ break End::Tag {{ empty: true }}; }}
+                 break End::Done;
+             }}; }}"
+        );
+        let file = SourceFile::parse("subject.rs", source).unwrap();
+        let cfg = CfgSet::unconditional();
+        let defaults = Defaults::of_in(file.ast(), &cfg);
+        assert_eq!(
+            collect_with(&file, &Selection::parse("loop.break_value_default").unwrap(), &cfg, &defaults).len(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn method_absence_uses_the_bound_source_identity() {
+    for (extra, expected) in [
+        ("", 0),
+        ("impl crate::reader::Reader { pub fn skip(&self, _: usize) -> bool { true } }", 1),
+        (
+            "pub struct Reader; impl Reader { pub fn skip(&self, _: usize) -> bool { true } }",
+            0,
+        ),
+        ("provide_methods!();", 1),
+        ("impl foreign::Extension for crate::reader::Reader {}", 1),
+        ("mod missing;", 1),
+        (
+            "fn register() { impl crate::reader::Reader { fn skip(&self, _: usize) -> bool { true } } }",
+            1,
+        ),
+        (
+            "use crate::reader::Reader as Alias; impl Alias { fn skip(&self, _: usize) -> bool { true } }",
+            1,
+        ),
+        ("impl crate::reader::Reader { #[custom] fn expand(&self) {} }", 1),
+    ] {
+        let cfg = CfgSet::unconditional();
+        let sources = [
+            ("lib.rs", "", "mod reader; mod consumer; mod extra;"),
+            (
+                "reader.rs",
+                "reader",
+                "pub struct Reader; impl Reader { pub fn take(&self, _: usize) -> bool { true } }",
+            ),
+            (
+                "consumer.rs",
+                "consumer",
+                "use crate::reader::Reader; fn f(reader: Reader) { reader.take(1); }",
+            ),
+            ("extra.rs", "extra", extra),
+        ];
+        let files = sources
+            .iter()
+            .map(|(path, _, source)| SourceFile::parse(*path, (*source).into()).unwrap())
+            .collect::<Vec<_>>();
+        let mut defaults = Defaults::default();
+        for file in &files {
+            defaults.absorb(Defaults::of_source_in(file.ast(), &cfg, file.path().as_str()));
+        }
+
+        defaults.bind_sources(
+            &sources
+                .iter()
+                .map(|(path, module, _)| {
+                    (
+                        (*path).into(),
+                        "lib.rs".into(),
+                        if module.is_empty() { Vec::new() } else { vec![(*module).into()] },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            collect_with(&files[2], &Selection::parse("iter.take_to_skip").unwrap(), &cfg, &defaults).len(),
+            expected,
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn default_breaks_preserve_bounded_generics_and_defaultable_references() {
+    for (source, expected) in [
+        ("fn f<T>(value: T) { let end = loop { break value; }; }", 0),
+        ("fn f<T: Default>(value: T) { let end = loop { break value; }; }", 1),
+        ("fn f<T: foreign::Bound>(value: T) { let end = loop { break value; }; }", 1),
+        ("fn f(value: &mut bool) { let end = loop { break value; }; }", 0),
+        ("fn f(value: &mut [u8]) { let end = loop { break value; }; }", 1),
+        ("fn f(value: &str) { let end = loop { break value; }; }", 1),
+        (
+            "fn f<T>() { #[derive(Default)] struct T; let value = T; let end = loop { break value; }; }",
+            1,
+        ),
+        (
+            "struct End; struct Default; impl Default { fn default() -> End { End } }
+          fn f(value: End) { let end = loop { break value; }; }",
+            1,
+        ),
+    ] {
+        let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+        let cfg = CfgSet::unconditional();
+        let defaults = Defaults::of_in(file.ast(), &cfg);
+        assert_eq!(
+            collect_with(&file, &Selection::parse("loop.break_value_default").unwrap(), &cfg, &defaults).len(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn range_shifts_require_arithmetic_for_unbounded_type_parameters() {
+    for (source, expected) in [
+        ("fn f<T>(start: T, end: T) { let range = start..end; }", 0),
+        (
+            "fn f<T: std::ops::Add<i32, Output = T>>(start: T, end: T) { let range = start..end; }",
+            1,
+        ),
+        ("fn f<T: foreign::Bound>(start: T, end: T) { let range = start..end; }", 1),
+        ("fn f(start: u32, end: u32) { let range = start..end; }", 1),
+    ] {
+        let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+        assert_eq!(
+            collect(&file, &Selection::parse("range.exclusive_to_inclusive").unwrap()).len(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn numeric_method_names_do_not_override_known_operator_contracts() {
+    for (source, expected) in [
+        (
+            "struct Counter; impl Counter { fn len(&self) -> bool { true } }
+          fn f(counter: Counter) { consume(counter.len()); }",
+            Vec::new(),
+        ),
+        (
+            "struct Counter(i32);
+          impl std::ops::Add<i32> for Counter {
+              type Output = Self;
+              fn add(self, value: i32) -> Self { Counter(self.0 + value) }
+          }
+          impl Counter { fn len(&self) -> Counter { Counter(self.0) } }
+          fn f(counter: Counter) { consume(counter.len()); }",
+            vec!["expr.increment"],
+        ),
+    ] {
+        let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+        let cfg = CfgSet::unconditional();
+        let defaults = Defaults::of_in(file.ast(), &cfg);
+        let found = collect_with(&file, &Selection::parse("expr.increment,expr.decrement").unwrap(), &cfg, &defaults);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|candidate| file.slice(&candidate.span) == "counter.len()")
+                .map(|candidate| candidate.mutator)
+                .collect::<Vec<_>>(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn equivalent_defaults_are_omitted_after_scoped_local_macro_uses() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        r"fn parse(valid: bool) -> Option<()> {
+            macro_rules! require {
+                ($value:expr) => { if !$value { return None; } };
+            }
+            require!(valid);
+            if valid { return None; }
+            return Some(());
+        }"
+        .into(),
+    )
+    .unwrap();
+    let candidates = collect(&file, &Selection::parse("return_value.default").unwrap());
+    assert_eq!(
+        candidates.iter().map(|candidate| file.slice(&candidate.span)).collect::<Vec<_>>(),
+        ["Some(())"]
+    );
+}
+
+#[test]
+fn equivalent_unit_results_do_not_depend_on_caller_default_or_glob_imports() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        r"mod support { pub struct Token; }
+        use support::*;
+        struct Default;
+        impl Default { fn default() -> bool { true } }
+        fn advance(cursor: &mut usize) { *cursor += 1; }
+        fn parse(cursor: &mut usize) { advance(cursor); }"
+            .into(),
+    )
+    .unwrap();
+    let candidates = collect(&file, &Selection::parse("call_result.default,stmt.delete_call").unwrap());
+    assert!(
+        candidates.iter().all(|candidate| candidate.mutator != "call_result.default"),
+        "{candidates:?}"
+    );
+    assert!(candidates.iter().any(|candidate| candidate.mutator == "stmt.delete_call"));
+}
+
+#[test]
+fn equivalent_unit_results_are_omitted_after_standard_value_macros() {
+    let file = SourceFile::parse(
+        "subject.rs",
+        "fn advance(cursor: &mut usize) { *cursor += 1; }
+         fn parse(cursor: &mut usize) { debug_assert!(*cursor < 10); advance(cursor); }"
+            .into(),
+    )
+    .unwrap();
+    assert!(collect(&file, &Selection::parse("call_result.default").unwrap()).is_empty());
+}
+
+#[test]
+fn equivalent_default_proofs_do_not_cross_unknown_macro_expansions() {
+    for source in [
+        r"macro_rules! inject {
+            () => { struct Default; impl Default { fn default() -> bool { true } } };
+        }
+        fn parse() -> bool { inject!(); return false; }",
+        r"macro_rules! require {
+            ($value:expr) => { if !$value { return false; } };
+            () => { struct Default; impl Default { fn default() -> bool { true } } };
+        }
+        fn parse() -> bool { require!(); return false; }",
+        r"macro_rules! require {
+            ($value:expr) => { if !$value { return false; } };
+        }
+        fn parse() -> bool {
+            macro_rules! require {
+                () => { struct Default; impl Default { fn default() -> bool { true } } };
+            }
+            require!();
+            return false;
+        }",
+        r"macro_rules! require {
+            ($($value:tt)*) => { $($value)* };
+        }
+        fn parse() -> bool {
+            require!(struct Default; impl Default { fn default() -> bool { true } });
+            return false;
+        }",
+        r"fn parse() -> bool { require!(true); return false; }
+        macro_rules! require {
+            ($value:expr) => { if !$value { return false; } };
+        }",
+        r#"#[cfg(feature = "custom")]
+        macro_rules! require {
+            ($value:expr) => { if !$value { return false; } };
+        }
+        fn parse() -> bool { require!(true); return false; }"#,
+    ] {
+        let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+        let candidates = collect(&file, &Selection::parse("return_value.default").unwrap());
+        assert!(
+            candidates.iter().any(|candidate| file.slice(&candidate.span) == "false"),
+            "{source}: {candidates:?}"
+        );
+    }
+}
+
+#[test]
+fn equivalent_unit_proofs_keep_nonunit_and_shadowed_call_results() {
+    for source in [
+        "fn value() -> bool { true } fn parse() { let result = value(); }",
+        "fn value() {} fn parse() { fn value() -> bool { true } let result = value(); }",
+        "fn value() {} mod support { pub fn value() -> bool { true } }
+         fn parse() { use support::value; let result = value(); }",
+        "fn panicking() {} fn parse() { use std::thread::*; let result = panicking(); }",
+        "#[transform] fn value() {} fn parse() { value(); }",
+    ] {
+        let file = SourceFile::parse("subject.rs", source.into()).unwrap();
+        let candidates = collect(&file, &Selection::parse("call_result.default").unwrap());
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| matches!(file.slice(&candidate.span), "value()" | "panicking()")),
+            "{source}: {candidates:?}"
+        );
+    }
+}
+
+#[test]
 fn owned_string_values_do_not_require_a_trait_import_or_an_unqualified_type() {
     let file = SourceFile::parse(
         "subject.rs",

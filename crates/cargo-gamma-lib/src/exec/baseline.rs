@@ -221,6 +221,9 @@ where
         entry.baseline = took;
         entry.peak = observation.peak;
         entry.tests = observation.tests;
+        entry.functions = matches!(observation.verdict, Verdict::Passed)
+            .then_some(observation.functions)
+            .flatten();
         elapsed = elapsed.saturating_add(took);
         quiet = quiet.max(observation.quiet);
 
@@ -934,6 +937,7 @@ mod tests {
                     release.wait();
                 }
                 Observation {
+                    functions: None,
                     verdict: Verdict::Passed,
                     reach: super::super::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -1027,6 +1031,7 @@ mod tests {
                     crate::notes::note("baseline binary produced a partial stream");
 
                     Observation {
+                        functions: None,
                         verdict: Verdict::Passed,
                         reach: crate::exec::verdict::ReachObservation::Unknown,
                         failure: None,
@@ -1232,6 +1237,7 @@ mod tests {
                 attempts.fetch_add(1, Ordering::Relaxed);
 
                 Observation {
+                    functions: None,
                     verdict: Verdict::Failed(Some("red".to_owned())),
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -1279,6 +1285,7 @@ mod tests {
                 };
                 attempts[index].fetch_add(1, Ordering::Relaxed);
                 Observation {
+                    functions: None,
                     verdict,
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -1923,6 +1930,7 @@ mod tests {
 
                 if binary.target == "first" {
                     Observation {
+                        functions: None,
                         verdict: Verdict::Passed,
                         reach: crate::exec::verdict::ReachObservation::Unknown,
                         failure: None,
@@ -1932,6 +1940,7 @@ mod tests {
                     }
                 } else {
                     Observation {
+                        functions: None,
                         verdict: Verdict::Passed,
                         reach: crate::exec::verdict::ReachObservation::Unknown,
                         failure: None,
@@ -1977,6 +1986,7 @@ mod tests {
                 assert_eq!(attempt.timeout, Some(BASELINE_BUDGET));
                 assert!(attempt.active.is_none());
                 Observation {
+                    functions: Some(crate::HashSet::from_iter([7, 11])),
                     verdict: Verdict::Passed,
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -1994,6 +2004,11 @@ mod tests {
         );
         assert_eq!(completed, 2);
         assert_eq!(baseline.tests, Some(2));
+        assert!(
+            binaries
+                .iter()
+                .all(|binary| binary.functions == Some(crate::HashSet::from_iter([7, 11])))
+        );
     }
 
     #[test]
@@ -2012,6 +2027,7 @@ mod tests {
             |_, _, attempt| {
                 assert_eq!(attempt.timeout, Some(BASELINE_BUDGET));
                 Observation {
+                    functions: None,
                     verdict: Verdict::Failed(Some("subject::broken".into())),
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: Some(FailureEvidence {
@@ -2049,6 +2065,7 @@ mod tests {
             None,
             || {},
             |_, _, _| Observation {
+                functions: None,
                 verdict: Verdict::Passed,
                 reach: crate::exec::verdict::ReachObservation::Unknown,
                 failure: None,
@@ -2092,6 +2109,7 @@ mod tests {
                 }
 
                 Observation {
+                    functions: None,
                     verdict: Verdict::Passed,
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -2166,6 +2184,7 @@ mod tests {
                 assert!(!seen.contains(&binary.target), "one binary cannot consume multiple baseline slots");
                 seen.push(binary.target.clone());
                 Observation {
+                    functions: None,
                     verdict: Verdict::Passed,
                     reach: super::super::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -2429,6 +2448,7 @@ mod tests {
             },
             &mut binaries,
             |_, _, _| Observation {
+                functions: None,
                 verdict: Verdict::Failed(None),
                 reach: crate::exec::verdict::ReachObservation::Unknown,
                 failure: None,
@@ -2468,6 +2488,7 @@ mod tests {
             |_, _, _| {
                 let count = if observations.fetch_add(1, Ordering::Relaxed) == 0 { 2 } else { 65 };
                 Observation {
+                    functions: None,
                     verdict: Verdict::Failed(None),
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: Some(FailureEvidence {

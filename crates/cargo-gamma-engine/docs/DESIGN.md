@@ -32,6 +32,14 @@ Rendering receives the selected mutations with campaign-assigned ordinals.
 It returns instrumented text and guard locations that the coordinator can use
 to relate compiler diagnostics to replacements.
 
+Campaign rendering also groups mutations by their enclosing runtime function.
+Each supported function with live mutations receives an entry marker before
+its mutation guards. Its smallest live ordinal identifies the group within
+that compiled schema. Nested functions have separate groups. Constant functions
+and declarations with unknown transforming attributes receive no coverage group.
+The coordinator retains the exact rendered membership rather than inferring
+function absence from an unvisited expression.
+
 Each instrumentation prepares one syntax index borrowing the original source.
 Recursive rendering uses its source extents, grouping facts, and return scopes
 without reparsing each nested original mutation site. Replacement return-token
@@ -207,6 +215,27 @@ those contracts on custom overloads or similarly named methods. Return-value
 construction preserves the declared container and iterator shape rather than
 defaulting an unrelated outer type.
 
+Bound source identities share an inherent-method inventory across module files.
+A missing replacement is rejected only when the receiver resolves to a local
+declaration and the source graph, expansions, and method-import environment are
+closed. Derived traits, trait implementations, block-local implementations, unresolved owners,
+and missing modules keep absence unknown; unrelated same-named types do not
+supply the receiver's methods.
+Test-only declarations remain possible method providers when the build can
+compile them. Exclusion from the mutation population does not prove that their
+methods are absent. A file-local fallback withholds absence when it skips such
+declarations.
+
+Enum constructor inference preserves the declaring enum for unit, tuple, and
+record variants, so default replacements can use that enum's existing trait
+evidence. Borrowing a boolean is not a boolean-value negation site. Primitive
+references without `Default` and completely unbounded generic bindings cannot
+supply standard default replacements. Unknown trait bounds remain unknown,
+and custom bindings of `Default` are not treated as the standard trait.
+Arithmetic shifts obey known operator evidence even when a numeric method name
+suggests otherwise; a range's unconstrained endpoint type does not imply that
+adding or subtracting an integer is supported.
+
 A replacement that is viable by itself may require a larger schema guard to
 preserve moves or restoration. Guard incompatibility is not proof that the
 individual mutation is invalid.
@@ -222,6 +251,56 @@ Identity checks therefore require the same namespace and type evidence as
 construction. Replacing a unit-valued call's result does not justify deleting
 the call's side effects. An empty collection does not prove equal capacity or
 hasher state. Explicit selection does not restore a proven no-op.
+
+Try-to-panic mutations are also omitted when positive type evidence proves
+that the operation cannot fail. The current rules cover integer conversions
+whose source range fits the destination, constant in-bounds array access,
+and first or last access on a nonempty array. Pointer-sized integers require
+a known target pointer width, not the host width.
+
+A directly preceding bounds guard can also prove success. The guard must
+return on an invalid index or an unsigned value above the conversion limit.
+The return must be active in every represented compilation context; inactive
+or uncertain conditional attributes cannot establish an exit.
+The next statement must apply `?` directly to the checked operation.
+Only unchanged local values and recognized standard length calls supply
+these facts. Intervening statements, deferred execution, custom methods,
+unknown imports, transforming attributes, and uncertain types retain mutants.
+String byte bounds do not prove valid UTF-8 boundaries.
+
+Integer conversion proofs require an explicit, resolved standard `TryFrom`
+import. A familiar method name or an assumed prelude edition is not evidence.
+These rules retain the original operation and its effects. Omitted candidates
+still reserve their identity occurrence, so later sites keep stable identities.
+
+Unit-result identity checks use the runtime helper's standard `Default`
+implementation, not the caller's binding of `Default`. A uniquely known local
+unit-returning function takes precedence over wildcard imports in its own or
+outer scopes. Inner wildcard imports can shadow it and prevent proof; bindings,
+explicit imports, transforming attributes, and unresolved expansion still
+prevent that proof. Call deletion remains a separate, eligible mutation because
+it can remove side effects.
+
+The `skip` attribute from a Cargo-resolved official-registry dependency on
+`mutants` 0.0.4 is non-transforming. Recognition requires a source-bound dependency
+edge and an unshadowed, qualified attribute path; unknown packages, versions,
+replacement sources, imports, and other attributes retain the barrier.
+
+A directly discarded call result also has no result-default mutant when a
+unique, synchronous local signature proves a standard boolean or numeric value.
+The recognizer accepts a semicolon-terminated call, including parentheses, but
+does not infer unused values from bindings or broader control flow. Generic
+signatures, custom types, observable defaults or drops, and unresolved calls
+remain eligible. Only the discarded call is omitted: nested argument mutations
+and call-deletion mutations remain separate questions.
+
+A preceding local `macro_rules!` definition can preserve name-resolution
+evidence when every arm expands to one `if` or block expression.
+The bounded recognizer accepts only empty matchers or one `expr` capture and
+never executes the macro. Unknown arms, repetitions, conditional definitions,
+attributes, and expansions that can introduce surrounding declarations retain
+the conservative barrier. This permits default-value identities after scoped
+early-return helpers without assuming that arbitrary macros are harmless.
 
 ### Resource hazards
 
@@ -241,6 +320,42 @@ traversal, interpretation, or provenance allowance is also unknown, never a
 proof. A problematic original loop cannot justify removing an unrelated edit.
 Certificates are derived from source and validated dependency identities,
 not application function names or historical campaign outcomes.
+
+Byte-cursor proofs accept immutable byte slices from genuine strings, byte
+indexing, and closed optional-byte predicates. Shrinking-string proofs accept
+nonempty literal searches and immutable slices, including appends to positively
+resolved owned string fields. Indexed character proofs recognize genuine
+`Peekable<CharIndices>`, including supported aliases and mutable references.
+Repeated peeks bind only supported standard `Some` patterns. Unknown predicates,
+pattern shadows, extension traits, and changing search or iterator state retain
+mutations. The loop condition itself must remain unchanged.
+
+Small resolved scalar helpers can supply a concrete result or a single update
+through `&mut usize`. The interpreter accepts bounded scalar arithmetic without
+assuming the host's pointer width; unknown arithmetic and effects remain unknown.
+Primitive-looking numeric names must be unshadowed in the helper's declaration
+module, independently of the caller's scope. Aliases or imports that obscure
+those bindings, including a custom `Default`, withhold the helper proof.
+Modeled method calls also require closed method resolution in that module.
+Conflicting trait methods and unknown extension imports retain the mutation.
+Deleting a progress update or replacing its step with zero can therefore be
+omitted without removing the existing `+2` and subtraction alternatives. Resource
+evidence also accepts verified non-transforming `mutants` 0.0.4 skip attributes;
+the spelling alone is insufficient.
+
+Edits inside helpers require stronger caller evidence. This bounded proof applies
+only to private helpers in a complete, single-source crate, with every use inside
+a certified loop body. Calls in that loop's condition retain the mutation because
+the helper can change whether the loop starts.
+A finite caller, function-value escape, import, macro, derive, public
+helper, incomplete source graph, or exhausted caller inventory retains the edit.
+Multi-source helper-body analysis remains unsupported. Reserved mutation identity
+occurrences are assigned before this final filter.
+
+The shared resource namespace inventory accepts up to 64 MiB of source extents.
+This is a source-evidence allowance, not a memory ceiling. Per-loop, helper,
+declaration-count, and traversal limits remain independent. Exhaustion discards
+the affected evidence and retains mutations.
 
 ## Stable identities
 
@@ -292,6 +407,12 @@ expression. Ownership/restoration conflicts can require a containing loop or
 block. Assignment destinations must remain valid places and evaluate their
 right-hand side once. Attributes stay outside generated operators, and
 block-shaped expressions retain the statement/tail grammar of their context.
+Expression guards inside returned immutable aggregate borrows lift outside
+the borrow, including named struct fields and enum constructor arguments.
+Each branch keeps an unguarded aggregate so Rust can promote it to constant
+storage. Source mutation identities remain unchanged. Local borrows retain
+their original guard placement and temporary lifetime extension. Closures,
+macros, and other unsupported aggregate syntax are not duplicated on a guess.
 
 Different iterator implementations can be joined through the runtime's
 `Either` adapter, including supported iterator payloads inside containers.

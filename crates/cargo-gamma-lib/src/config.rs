@@ -184,6 +184,7 @@ impl Config {
             extra: self.cargo_args.clone(),
             ..crate::exec::CargoOptions::default()
         }
+        .with_default_profile()
     }
 
     /// Loads the configuration named by the command line, honoring `--config` and `--no-config`.
@@ -815,6 +816,28 @@ mod tests {
 
         assert_eq!(options.profile.as_deref(), Some("release"));
         assert_eq!(options.extra, ["--locked", "--offline"]);
+    }
+
+    #[test]
+    fn configured_profiles_reach_cargo_and_nextest_without_the_builtin_settings() {
+        for (text, cargo, nextest) in [
+            ("profile = 'test'", vec!["--profile", "test"], vec!["--cargo-profile", "test"]),
+            (
+                "cargo-args = ['--profile=test']",
+                vec!["--profile=test"],
+                vec!["--cargo-profile=test"],
+            ),
+        ] {
+            let config = Config::parse(text).unwrap();
+            let options = config.cargo_options();
+            let mut actual_cargo = Vec::new();
+            let mut actual_nextest = Vec::new();
+            options.extend_build_args(&mut actual_cargo);
+            options.extend_nextest_args(&mut actual_nextest);
+            assert_eq!(actual_cargo, cargo);
+            assert_eq!(actual_nextest, nextest);
+            assert_eq!(options.profile_config, None);
+        }
     }
 
     #[test]
