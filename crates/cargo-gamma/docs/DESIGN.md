@@ -361,6 +361,8 @@ attributes and `no_main` entry-point overrides are rejected, including
 conditional enablement. Injected crate
 attributes, unreadable source, and legacy captures without source proof cannot
 authorize the capability probe.
+Unevaluated conditional attributes remain unknown, not proven custom harnesses,
+so resource marker discovery continues when fail-fast is disabled.
 Existing user-supplied `-Z unstable-options` (including `-Zunstable-options`)
 and `--fail-fast` are reused rather than injected twice.
 Baselines remain complete, nextest is unchanged, and process exit remains

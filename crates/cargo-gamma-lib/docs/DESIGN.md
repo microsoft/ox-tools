@@ -28,8 +28,10 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   A successful `--test` invocation alone is insufficient: the captured crate
   source must parse without custom-test-framework, custom-inner-attribute
   enablement, or a `no_main` entry-point override. Injected crate attributes
-  and legacy captures without that proof remain unproven. Conditional custom-framework attributes are conservatively
-  rejected rather than executing an unknown runner during the capability probe.
+  and legacy captures without that proof remain unproven. Conditional custom-framework
+  attributes are conservatively unproven rather than executing an unknown runner
+  during the capability probe. Unknown provenance still permits ordinary resource
+  marker discovery; only a proven custom harness is excluded from that discovery.
   Baselines and unmutated controls do not receive these options. Nextest is
   unchanged. Existing user-supplied unstable-options and fail-fast flags are
   reused rather than injected twice. The setting is retained in prepared testing

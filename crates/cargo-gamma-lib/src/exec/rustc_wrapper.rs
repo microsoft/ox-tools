@@ -163,19 +163,25 @@ fn native_libtest_source(source: &str, args: &[OsString]) -> Option<bool> {
         } else {
             arg.strip_prefix("-Z").map(std::borrow::Cow::Borrowed)
         };
-        if option.is_some_and(|option| option.starts_with("crate-attr=")) {
+        if option.is_some_and(|option| option.starts_with("crate-attr=") || option.starts_with("crate_attr=")) {
             return None;
         }
     }
     let file = syn::parse_file(source).ok()?;
-    Some(!file.attrs.iter().any(|attr| {
-        attr.path().is_ident("test_runner")
-            || attr.path().is_ident("no_main")
-            || match &attr.meta {
-                syn::Meta::List(list) => custom_harness_tokens(list.tokens.clone()),
-                _ => false,
-            }
+    if file
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("test_runner") || attr.path().is_ident("no_main"))
+    {
+        return Some(false);
+    }
+    // Unevaluated conditional attributes and feature enablement do not prove a custom runner.
+    // Keep them unknown so ordinary resource discovery still enumerates their marker tests.
+    (!file.attrs.iter().any(|attr| match &attr.meta {
+        syn::Meta::List(list) => custom_harness_tokens(list.tokens.clone()),
+        _ => false,
     }))
+    .then_some(true)
 }
 
 fn custom_harness_tokens(tokens: proc_macro2::TokenStream) -> bool {
@@ -484,17 +490,16 @@ mod tests {
             ("#![doc = \"custom_test_frameworks\"]\n#[test] fn ordinary() {}", Some(true)),
             ("#![feature(custom_test_frameworks)]\n#![test_runner(custom)]", Some(false)),
             ("#![test_runner(custom)]", Some(false)),
-            (
-                "#![cfg_attr(test, feature(custom_test_frameworks), test_runner(custom))]",
-                Some(false),
-            ),
-            ("#![feature(custom_inner_attributes)]\n#![custom_macro]", Some(false)),
-            ("#![cfg_attr(test, feature(custom_test_frameworks))]", Some(false)),
+            ("#![cfg_attr(test, feature(custom_test_frameworks), test_runner(custom))]", None),
+            ("#![feature(custom_inner_attributes)]\n#![custom_macro]", None),
+            ("#![cfg_attr(test, feature(custom_test_frameworks))]", None),
             (
                 "#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { 0 }",
                 Some(false),
             ),
-            ("#![cfg_attr(test, no_main)]", Some(false)),
+            ("#![cfg_attr(test, no_main)]", None),
+            ("#![cfg_attr(any(), no_main)]\n#[test] fn ordinary() {}", None),
+            ("#![feature(custom_test_frameworks)]\n#[test] fn ordinary() {}", None),
             ("not valid Rust", None),
         ] {
             let ran = Cell::new(false);
@@ -533,6 +538,8 @@ mod tests {
         for flags in [
             vec!["-Zcrate-attr=feature(custom_test_frameworks)"],
             vec!["-Z", "crate-attr=test_runner(custom)"],
+            vec!["-Zcrate_attr=no_main"],
+            vec!["-Z", "crate_attr=no_main"],
         ] {
             assert_eq!(native_libtest_source("#[test] fn ordinary() {}", &args(&flags)), None);
         }
