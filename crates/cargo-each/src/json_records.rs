@@ -318,4 +318,41 @@ mod tests {
         assert!(utf8_error.contains("invalid.jsonl"));
         assert!(utf8_error.contains("UTF-8"));
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads a filesystem path; Miri isolation forbids filesystem access")]
+    fn array_file_read_failure_names_the_path_and_preserves_the_io_error() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("missing-array.json");
+        let error = load(&[], &[], std::slice::from_ref(&path)).expect_err("the array file is absent from the fixtures");
+        let cause = error
+            .source()
+            .and_then(|source| source.downcast_ref::<JsonArrayFileReadError>())
+            .expect("array file read error");
+        assert_eq!(cause.path, path.display().to_string());
+        let io_error = cause
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("underlying I/O error");
+        assert_eq!(io_error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads a checked-in fixture; Miri isolation forbids filesystem access")]
+    fn array_file_syntax_failure_names_the_path_and_location() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("records.jsonl");
+        let error = load(&[], &[], std::slice::from_ref(&path)).expect_err("two standalone objects are not an array");
+        let cause = error
+            .source()
+            .and_then(|source| source.downcast_ref::<JsonParseError>())
+            .expect("array file syntax error");
+        assert_eq!(cause.source, path.display().to_string());
+        assert_eq!((cause.line, cause.column), (3, 1));
+        assert_eq!(cause.reason, "trailing characters");
+    }
 }
