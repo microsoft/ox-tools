@@ -61,7 +61,8 @@ Repository additions are preserved by the owned-file flow.
 
 ADO stages depend on the preceding stage by default. Give custom stages an
 explicit `dependsOn` when they need to wait for several Anvil stages or run
-independently.
+independently. The first custom PR stage follows `pr_mutants` by default, not
+the advisory `pr_release` stage.
 
 ### Compliance templates and job wrapper
 
@@ -96,8 +97,10 @@ this wrapper for `templateContext`, compliance metadata, checkout, or artifact
 handling while retaining its parameter contract:
 
 - `name`: job name.
-- `stage`: enclosing stage identifier, for compile-time customization; the
-  default wrapper ignores it.
+- `stage`: enclosing stage identifier, for compile-time customization. For
+  `pr_release`, the default wrapper fetches full history before the hooks and
+  sets `continueOnError` on the job. Customized wrappers should retain both
+  behaviors for the release stage.
 - `pool`: pool object.
 - `steps`: supplied step list.
 - `inputArtifacts`: optional `{ name, path }` entries to download before checks.
@@ -136,7 +139,7 @@ repository-owned bodies.
 ## Impact scoping
 
 The `impact` stage computes Linux and Windows impact independently and
-publishes `anvil-impact-linux` and `anvil-impact-windows`. Each PR group
+publishes `anvil-impact-linux` and `anvil-impact-windows`. Each impact-scoped PR group
 depends on successful impact, downloads its OS artifact into
 `target/anvil/impact/`, and consumes the cache without recomputing it.
 Failure of either impact job blocks the dependent stages.
@@ -152,9 +155,12 @@ repository-owned parsers, exclusions, and comparison settings; existing
 top-level `trip_wire_patterns` are preserved rather than duplicated.
 
 Per-group step templates can also be included directly in another pipeline.
-PR templates consume impact; arrange an artifact download to obtain scoping.
-Without that cache, checks fall back to their full-workspace defaults.
-Scheduled templates always disable impact.
+Impact-scoped PR templates require a downloaded impact artifact. Release and
+scheduled templates disable impact.
+
+The independent `pr_release` stage runs on the same Linux and Windows pools
+without impact inputs. It records release check outcomes in each job's logs;
+these outcomes do not fail the pipeline.
 
 Only `pr-fast` resolves the current PR title through the REST API using
 `System.AccessToken`. A known PR whose metadata cannot be retrieved fails
@@ -163,7 +169,7 @@ ADO's predefined pull-request target branch.
 
 ## Toolchains, setup, and caches
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.53.0
 or newer; individual tools can require newer versions. The runner or repository
 bootstrap must provide Rust/rustup, Cargo, PowerShell, and native dependencies.
 Generated command steps use `pwsh`, not Bash.

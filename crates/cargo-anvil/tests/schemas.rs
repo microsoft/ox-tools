@@ -153,6 +153,10 @@ fn just_lists_emitted_recipes() {
         ),
         ("anvil-pr-msrv", "# Run pull-request compatibility tests under the declared MSRV."),
         ("anvil-pr-mutants", "# Run pull-request mutation testing for changed code."),
+        (
+            "anvil-pr-release",
+            "# Observe release checks without failing pull-request validation.",
+        ),
         ("anvil-pr-slow", "# Run all slow pull-request groups sequentially."),
         ("anvil-pr-test", "# Run pull-request tests, coverage, doctests, and examples."),
         ("anvil-scheduled", "# Run every scheduled check group across the full workspace."),
