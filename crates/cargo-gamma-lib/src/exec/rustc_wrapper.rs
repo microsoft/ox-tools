@@ -95,7 +95,8 @@ fn run_if_requested_with_source<I: IntoIterator<Item = OsString>>(
     let forwarded: Vec<OsString> = args.collect();
     let compiler = forwarded.first()?;
 
-    let mut command = if let Some(wrapper) = environment(ORIGINAL_WRAPPER_VAR).filter(|path| !path.is_empty()) {
+    let original_wrapper = environment(ORIGINAL_WRAPPER_VAR).filter(|path| !path.is_empty());
+    let mut command = if let Some(wrapper) = &original_wrapper {
         let mut command = Command::new(wrapper);
         let _ = command.args(&forwarded);
         // Consume chaining without removing the marker that disables replay for user wrappers.
@@ -122,9 +123,13 @@ fn run_if_requested_with_source<I: IntoIterator<Item = OsString>>(
         && let Some(mut invocation) = parse_invocation(&forwarded[1..])
     {
         invocation.libtest = if invocation.test {
-            read_source(&invocation.source)
-                .ok()
-                .and_then(|source| native_libtest_source(&source, &forwarded[1..]))
+            if original_wrapper.is_some() || environment("RUSTC_WORKSPACE_WRAPPER").is_some_and(|path| !path.is_empty()) {
+                None
+            } else {
+                read_source(&invocation.source)
+                    .ok()
+                    .and_then(|source| native_libtest_source(&source, &forwarded[1..]))
+            }
         } else {
             Some(false)
         };
@@ -487,6 +492,57 @@ mod tests {
     use camino::Utf8Path;
 
     use super::*;
+
+    #[test]
+    fn user_compiler_wrappers_cannot_authorize_native_libtest_probes() {
+        for (outer, workspace, expected) in [
+            (None, None, Some(true)),
+            (Some(""), Some(""), Some(true)),
+            (Some("outer-wrapper"), None, None),
+            (None, Some("workspace-wrapper"), None),
+            (Some("outer-wrapper"), Some("workspace-wrapper"), None),
+        ] {
+            let mut invocation = args(&["gamma"]);
+            if let Some(wrapper) = workspace.filter(|path| !path.is_empty()) {
+                invocation.push(wrapper.into());
+            }
+            invocation.extend(args(&["rustc", "--crate-name=subject", "--test", "src/lib.rs", "--out-dir=target"]));
+            let result = run_if_requested_with_source(
+                invocation,
+                |name| match name {
+                    CAPTURE_DIR_VAR => Some("captures".into()),
+                    ORIGINAL_WRAPPER_VAR => outer.map(OsString::from),
+                    "RUSTC_WORKSPACE_WRAPPER" => workspace.map(OsString::from),
+                    _ => panic!("unexpected environment read: {name}"),
+                },
+                Vec::<OsString>::new,
+                |command| {
+                    assert_eq!(
+                        command.get_program(),
+                        outer
+                            .filter(|path| !path.is_empty())
+                            .or_else(|| workspace.filter(|path| !path.is_empty()))
+                            .unwrap_or("rustc")
+                    );
+                    Ok(Some(0))
+                },
+                |_, bytes| {
+                    let capture: RustcInvocation = serde_json::from_slice(bytes).unwrap();
+                    assert_eq!(capture.libtest, expected, "{outer:?} {workspace:?}");
+                    Ok(())
+                },
+                |_| {
+                    assert_eq!(
+                        expected,
+                        Some(true),
+                        "wrapper arguments do not prove the actual compiler configuration"
+                    );
+                    Ok("#[test] fn ordinary() {}".into())
+                },
+            );
+            assert_eq!(result, Some(ExitCode::SUCCESS));
+        }
+    }
 
     #[test]
     fn libtest_provenance_requires_default_harness_source_after_compiler_success() {
