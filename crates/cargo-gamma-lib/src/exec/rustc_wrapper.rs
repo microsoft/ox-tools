@@ -554,6 +554,10 @@ mod tests {
         for (source, expected) in [
             ("#[test] fn ordinary() {}", Some(true)),
             ("#![doc = \"custom_test_frameworks\"]\n#[test] fn ordinary() {}", Some(true)),
+            (
+                "#![allow(unused, reason = \"ordinary compilation\")]\n#[test] fn ordinary() {}",
+                Some(true),
+            ),
             ("#![feature(custom_test_frameworks)]\n#![test_runner(custom)]", Some(false)),
             ("#![test_runner(custom)]", Some(false)),
             ("#![r#test_runner(custom)]", Some(false)),
@@ -577,7 +581,14 @@ mod tests {
             let ran = Cell::new(false);
             let read = Cell::new(false);
             let result = run_if_requested_with_source(
-                args(&["gamma", "rustc", "--crate-name=subject", "--test", "src/lib.rs", "--out-dir=target"]),
+                args(&[
+                    "gamma",
+                    "@toolchain-rustc",
+                    "--crate-name=subject",
+                    "--test",
+                    "src/lib.rs",
+                    "--out-dir=target",
+                ]),
                 |name| (name == CAPTURE_DIR_VAR).then(|| "captures".into()),
                 Vec::<OsString>::new,
                 |_| {
@@ -616,6 +627,23 @@ mod tests {
             vec!["-Z", "@options"],
         ] {
             assert_eq!(native_libtest_source("#[test] fn ordinary() {}", &args(&flags)), None);
+            let mut invocation = args(&["gamma", "rustc"]);
+            invocation.extend(args(&flags));
+            invocation.extend(args(&["--crate-name=subject", "--test", "src/lib.rs", "--out-dir=target"]));
+            assert_eq!(
+                run_if_requested_with_source(
+                    invocation,
+                    |name| (name == CAPTURE_DIR_VAR).then(|| "captures".into()),
+                    Vec::<OsString>::new,
+                    |_| Ok(Some(0)),
+                    |_, bytes| {
+                        assert_eq!(serde_json::from_slice::<RustcInvocation>(bytes).unwrap().libtest, None, "{flags:?}");
+                        Ok(())
+                    },
+                    |_| Ok("#[test] fn ordinary() {}".into()),
+                ),
+                Some(ExitCode::SUCCESS)
+            );
         }
         assert_eq!(
             native_libtest_source("", &args(&["-Zunstable-options", "crate-attr.rs"])),
@@ -916,6 +944,7 @@ mod tests {
         assert_eq!(parsed.extra_filename, "-suffix.rs");
         assert_eq!(parsed.crate_types, ["lib", "rlib"]);
         assert_eq!(parsed.externs, [Utf8PathBuf::from("target/libdep.rlib")]);
+        assert_eq!(parsed.libtest, None, "arguments alone cannot prove a native harness");
     }
 
     #[test]
