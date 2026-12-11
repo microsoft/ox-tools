@@ -94,6 +94,36 @@ the compiler and run all features. They therefore retain the real acceptance
 cases after this target split. No ordinary production/default feature gains
 test helpers or a compiler dependency.
 
+## Opt-in nightly libtest acceptance
+
+The ignored
+`exec::verdict::tests::nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output`
+case additionally requires `system-tests`, rustup, and installed `stable` and
+`nightly` toolchains. Nightly must support libtest
+`-Z unstable-options --fail-fast`; no toolchain is installed by the test.
+Run it explicitly after provisioning:
+
+```powershell
+cargo test --offline --locked -p cargo-gamma-lib --features system-tests --lib nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output -- --ignored --exact exec::verdict::tests::nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output
+```
+
+Its purpose is real harness acceptance, which scripted status and output cannot
+prove: nightly stops after a genuine failure, a passing parent is not convicted
+by its failing child's inherited output, unmutated baselines retain complete
+diagnostics, and stable libtest is rejected before mutation scoring.
+Ordinary command/arming policy coverage uses synthetic workspaces and scripted
+listing results, without invoking compilers or test binaries.
+
+This case owns a temporary workspace, generated source, stable/nightly test
+binaries, cache and diagnostic markers. Only its child commands receive test
+arguments; it does not change global environment or working directory.
+Compilation and process failures fail the test explicitly. Gamma's contained
+listing and execution paths supervise the test processes and descendants.
+The finite scenario uses two compilations and a fixed number of listings and
+executions, targeting seconds after provisioning, with the job timeout as the
+outer safety bound. Marker presence, exit verdicts and diagnostic contents
+determine correctness, never elapsed host time.
+
 ## Immutable inputs and owned outputs
 
 Canonical sample inputs are checked-in Rust source literals, manifests,

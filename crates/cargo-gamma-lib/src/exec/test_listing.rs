@@ -31,6 +31,32 @@ const LIST_POLL: Duration = Duration::from_millis(5);
 // Give readers time to publish pipes closed by termination, without waiting on escaped children.
 const LIST_DRAIN_BUDGET: Duration = Duration::from_millis(100);
 
+/// Checks the built harness, not the compiler that happened to build cargo-gamma.
+pub(super) fn validate_libtest_fail_fast(work: &Workspace, binaries: &[TestBinary], request: MemoryRequest) -> Result<()> {
+    for binary in binaries {
+        if binary.libtest != Some(true) {
+            return Err(error!(
+                "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                 `{}` has a custom or unproven harness",
+                binary.path
+            ));
+        }
+        let mut command = listing_command(work, binary, false, false);
+        let user = HarnessFilters::parse(work.test_arguments());
+        let _ = command.args(user.libtest_fail_fast_args());
+        let _ = command.args(user.selecting());
+        list_in_workspace(work, command, request).map_err(|cause| {
+            error!(
+                "`--unstable-libtest-fail-fast` is not supported by `{}`; \
+                 build the test binaries with a nightly toolchain supporting \
+                 `-Z unstable-options --fail-fast`.\n\n{cause}",
+                binary.path
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Lists user-selected cases without resource markers, accepting an empty successful listing.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn list_selected_allow_empty(work: &Workspace, binary: &TestBinary, request: MemoryRequest) -> Result<Vec<Box<str>>> {
@@ -395,6 +421,82 @@ mod tests {
 
     use super::*;
     use crate::exec::loader::LOADER_VAR;
+
+    #[test]
+    fn unstable_fail_fast_requires_proven_libtest_before_launching_a_probe() {
+        let work = Workspace::adopt("unused-root".into(), "unused-target".into());
+        for provenance in [None, Some(false)] {
+            let mut binary = crate::testing::test_binary("unused-binary");
+            binary.libtest = provenance;
+            with_listing_runner(
+                |_, _, _| panic!("unproven or custom harnesses must not be executed"),
+                || {
+                    let error = validate_libtest_fail_fast(&work, &[binary], MemoryRequest::default()).unwrap_err();
+                    assert!(error.to_string().contains("custom or unproven harness"), "{error}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn unstable_fail_fast_probes_every_binary_with_filters_and_the_requested_memory_policy() {
+        let work = Workspace::adopt("unused-root".into(), "unused-target".into());
+        let binaries = [
+            crate::testing::test_binary("first-binary"),
+            crate::testing::test_binary("second-binary"),
+        ];
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed = std::rc::Rc::clone(&calls);
+        let request = MemoryRequest {
+            meter: true,
+            limit: Some(123_456_789),
+            calibrating: false,
+        };
+        with_listing_runner(
+            move |command, budget, actual| {
+                observed.borrow_mut().push(command.get_program().to_owned());
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["--list", "--format=terse", "-Z", "unstable-options", "--fail-fast"]
+                );
+                assert_eq!(budget, LIST_BUDGET);
+                assert_eq!(actual, request);
+                Some(Vec::new())
+            },
+            || validate_libtest_fail_fast(&work, &binaries, request).unwrap(),
+        );
+        assert_eq!(*calls.borrow(), ["first-binary", "second-binary"]);
+    }
+
+    #[test]
+    fn unstable_fail_fast_preflight_propagates_unsupported_options_and_preserves_user_flags() {
+        let mut work = Workspace::adopt("unsupported-fail-fast".into(), "unsupported-fail-fast/target".into());
+        work.set_test_args(vec!["-Z".into(), "unstable-options".into(), "--".into(), "--literal".into()]);
+        let binary = crate::testing::test_binary("unsupported-binary");
+        with_listing_runner(
+            |command, _, _| {
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [
+                        "--list",
+                        "--format=terse",
+                        "--fail-fast",
+                        "-Z",
+                        "unstable-options",
+                        "--",
+                        "--literal",
+                    ]
+                );
+                None
+            },
+            || {
+                let error = validate_libtest_fail_fast(&work, &[binary], MemoryRequest::default()).unwrap_err();
+                let text = error.to_string();
+                assert!(text.contains("build the test binaries with a nightly toolchain"), "{text}");
+                assert!(text.contains("scripted listing failed"), "{text}");
+            },
+        );
+    }
 
     #[test]
     fn failed_listings_keep_exit_status_stderr_and_partial_stdout() {
