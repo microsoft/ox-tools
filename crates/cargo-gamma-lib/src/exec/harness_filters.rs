@@ -246,6 +246,8 @@ mod tests {
             (vec!["-Z", "unstable-options", "--fail-fast"], vec![]),
             (vec!["-Zunstable-options", "--fail-fast"], vec![]),
             (vec!["--skip", "--fail-fast"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["--skip", "unstable-options"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["-Z", "unsupported-option"], vec!["-Z", "unstable-options", "--fail-fast"]),
             (vec!["--skip", "-Zunstable-options"], vec!["-Z", "unstable-options", "--fail-fast"]),
             (
                 vec!["--skip", "-Z", "unstable-options"],
