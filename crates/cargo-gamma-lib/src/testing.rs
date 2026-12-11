@@ -545,176 +545,31 @@ pub fn shell_workspace(prefix: &str, body: &str) -> (tempfile::TempDir, Workspac
 /// one would be claiming that the semantics the tool has to compose with do not exist. A
 /// `--gamma-step=` argument naming no known directive exits 97, so a typo in a fixture is loud
 /// rather than silently passing.
-const HELPER_SOURCE: &str = r#"
-use std::io::Write as _;
-
-thread_local! {
-    /// Whatever `eat` faulted in, kept alive so the pages stay resident until the process ends.
-    static HELD: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn main() {
-    let mut code = 0;
-
-    for argument in std::env::args().skip(1) {
-        let Some(directive) = argument.strip_prefix("--gamma-step=") else {
-            continue;
-        };
-
-        if let Some(status) = step(directive) {
-            code = status;
-            break;
-        }
-    }
-
-    let _ = std::io::stdout().flush();
-    std::process::exit(code);
-}
-
-fn step(directive: &str) -> Option<i32> {
-    let (name, payload) = directive.split_once(':').unwrap_or((directive, ""));
-
-    match name {
-        "print" => {
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "{payload}");
-            let _ = out.flush();
-            None
-        }
-        "sleep" => {
-            let ms = payload.parse().unwrap_or(0);
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            None
-        }
-        "exit" => Some(payload.parse().unwrap_or(0)),
-        "require-file" => {
-            if std::path::Path::new(payload).is_file() {
-                None
-            } else {
-                Some(1)
-            }
-        }
-        "wait-file" => {
-            let (path, timeout) = payload.split_once('|').unwrap_or((payload, "0"));
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_millis(timeout.parse().unwrap_or(0));
-
-            while !std::path::Path::new(path).is_file() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-
-            if std::path::Path::new(path).is_file() {
-                None
-            } else {
-                Some(1)
-            }
-        }
-        "write-env" => {
-            let mut parts = payload.split('|');
-            let file = parts.next().unwrap_or_default();
-            let values: Vec<String> = parts.map(|name| std::env::var(name).unwrap_or_default()).collect();
-            let _ = std::fs::write(file, values.join(" "));
-            None
-        }
-        "write-le" => {
-            let mut parts = payload.split('|');
-            let file = std::env::var(parts.next().unwrap_or_default()).unwrap_or_default();
-            let bytes: Vec<u8> = parts
-                .flat_map(|word| word.parse::<u32>().unwrap_or(0).to_le_bytes())
-                .collect();
-            let _ = std::fs::write(file, bytes);
-            None
-        }
-        "flood" => {
-            let wanted: usize = payload.parse().unwrap_or(0);
-            let line = [b'y'; 64];
-            let mut out = std::io::stdout();
-            let mut written = 0;
-
-            while written < wanted {
-                let _ = out.write_all(&line[..63]);
-                let _ = out.write_all(b"\n");
-                written += line.len();
-            }
-
-            let _ = out.flush();
-            None
-        }
-        "touch" => {
-            let _ = std::fs::write(payload, b"");
-            None
-        }
-        // The grandchild the containment tests need: it outlives its parent deliberately, which is
-        // the shape that leaves an orphan holding the scratch tree when a kill reaches only the
-        // process it was aimed at.
-        "spawn" => {
-            let mut child = std::process::Command::new(std::env::current_exe().expect("the helper knows its own path"));
-
-            for inner in payload.split('|') {
-                let _ = child.arg(format!("--gamma-step={inner}"));
-            }
-
-            let spawned = child.spawn().expect("the helper can start another copy of itself");
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "spawned {}", spawned.id());
-            let _ = out.flush();
-            None
-        }
-        // Touched a page at a time, because a ceiling is enforced against pages a process has
-        // really faulted in rather than against an allocator's bookkeeping.
-        "eat" => {
-            let mib: usize = payload.parse().unwrap_or(0);
-            let mut held: Vec<Vec<u8>> = Vec::new();
-
-            for _ in 0..mib {
-                let mut block = vec![0_u8; 1024 * 1024];
-
-                for at in (0..block.len()).step_by(4096) {
-                    block[at] = 1;
-                }
-
-                held.push(block);
-            }
-
-            HELD.with(|slot| slot.borrow_mut().extend(held));
-            None
-        }
-        "when-env" => match payload.split_once('|') {
-            Some((name, inner)) if std::env::var_os(name).is_some() => step(inner),
-            Some(_) => None,
-            None => Some(97),
-        },
-        "when-arg" => match payload.split_once('|') {
-            Some((target, inner)) if std::env::args().any(|arg| arg == target) => step(inner),
-            Some(_) => None,
-            None => Some(97),
-        },
-        _ => Some(97),
-    }
-}
-"#;
+const HELPER_SOURCE: &str = include_str!("../tests/support/gamma-helper.rs");
 
 /// Environment variable supplying a prebuilt stand-in test helper executable.
 ///
 /// When set, [`helper_binary_path`] validates that the value is an absolute UTF-8 path to an
 /// existing file and skips on-demand compilation with `rustc`.
 const TEST_HELPER_VAR: &str = "CARGO_GAMMA_TEST_HELPER";
+const BUILT_HELPER: Option<&str> = option_env!("CARGO_GAMMA_BUILT_HELPER");
 
 /// Bumped whenever [`HELPER_SOURCE`] changes, so a binary left behind by an older tree is replaced
 /// rather than reused.
 const HELPER_VERSION: u32 = 7;
 
-/// Resolves a prebuilt helper path from [`TEST_HELPER_VAR`] or delegates to `build`.
+/// Resolves the explicit override, same-host hint, or runtime fallback in that order.
 ///
 /// A configured override must be an absolute UTF-8 path to an existing file; invalid or missing
 /// overrides fail loudly rather than falling back to compilation or `PATH`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn resolve_helper_binary_path(
-    prebuilt: Option<OsString>,
+    explicit: Option<OsString>,
+    build_hint: Option<&str>,
     is_file: impl FnOnce(&Path) -> bool,
     build: impl FnOnce() -> Utf8PathBuf,
 ) -> Utf8PathBuf {
-    if let Some(raw) = prebuilt {
+    if let Some(raw) = explicit {
         let path = Utf8PathBuf::from_path_buf(raw.into()).unwrap_or_else(|non_utf8| {
             panic!("{TEST_HELPER_VAR} must be a valid UTF-8 path: {}", non_utf8.display());
         });
@@ -726,31 +581,51 @@ fn resolve_helper_binary_path(
         return path;
     }
 
+    if let Some(hint) = build_hint.map(Utf8Path::new)
+        && hint.is_absolute()
+        && is_file(hint.as_std_path())
+    {
+        return hint.to_owned();
+    }
+
     build()
 }
 
-/// The compiled stand-in test binary, provided via `CARGO_GAMMA_TEST_HELPER` or built on first use.
+/// The stand-in test binary override, same-host Cargo build output, or runtime fallback.
 ///
-/// Built rather than declared as a second `[[bin]]` target so that the fixture is entirely a
-/// property of the test scaffolding: a binary target would be produced for every `cargo build` any
-/// consumer of this crate ever ran, and would have to be excluded from the tool's own sweeps by
-/// hand.
+/// Same-host Cargo builds copy the build-script executable under the helper's private name.
+/// Only test scaffolding uses that path; if the executable is unavailable in the test
+/// environment, the standalone source is compiled on first use instead.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn helper_binary_path() -> &'static camino::Utf8Path {
     static BUILT: OnceLock<Utf8PathBuf> = OnceLock::new();
 
     BUILT
-        .get_or_init(|| resolve_helper_binary_path(std::env::var_os(TEST_HELPER_VAR), Path::is_file, build_helper_binary))
+        .get_or_init(|| {
+            let explicit = std::env::var_os(TEST_HELPER_VAR);
+            #[cfg(test)]
+            let mut source = if explicit.is_some() { "override" } else { "build-script" };
+            let path = resolve_helper_binary_path(explicit, BUILT_HELPER, Path::is_file, || {
+                #[cfg(test)]
+                {
+                    source = "runtime-fallback";
+                }
+                build_helper_binary(&test_work())
+            });
+            #[cfg(test)]
+            if std::env::var_os("CARGO_GAMMA_TRACE_TEST_HELPER").is_some() {
+                eprintln!("gamma helper: {source} {path}");
+            }
+            path
+        })
         .as_path()
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn build_helper_binary() -> Utf8PathBuf {
-    let work = test_work();
-
+fn build_helper_binary(work: &Utf8Path) -> Utf8PathBuf {
     fs::create_dir_all(work.as_std_path()).expect("the test work directory should be creatable");
 
-    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let suffix = std::env::consts::EXE_SUFFIX;
     let helper = work.join(format!("gamma-helper-{HELPER_VERSION}{suffix}"));
 
     if helper.exists() {
@@ -1170,21 +1045,29 @@ pub fn fails_at_every_line<E: fmt::Display>(lines: usize, run: impl Fn(&mut Flak
     }
 }
 
+#[cfg(all(test, not(miri)))]
+#[path = "../tests/support/helper_target.rs"]
+mod helper_target;
+
 #[cfg(test)]
 mod resolver_tests {
     use super::*;
 
-    #[test]
-    fn prebuilt_helper_skips_compilation() {
-        let helper = if cfg!(windows) {
+    fn absolute_helper() -> &'static str {
+        if cfg!(windows) {
             r"C:\target\gamma-helper.exe"
         } else {
             "/target/gamma-helper"
-        };
+        }
+    }
 
+    #[test]
+    fn prebuilt_helper_skips_compilation() {
+        let helper = absolute_helper();
         let resolved = resolve_helper_binary_path(
             Some(OsString::from(helper)),
-            |_path| true,
+            Some(if cfg!(windows) { r"C:\other\helper.exe" } else { "/other/helper" }),
+            |path| path == Path::new(helper),
             || panic!("a prebuilt helper must skip compilation"),
         );
 
@@ -1196,6 +1079,7 @@ mod resolver_tests {
     fn relative_prebuilt_helper_is_rejected() {
         _ = resolve_helper_binary_path(
             Some(OsString::from("gamma-helper")),
+            Some(absolute_helper()),
             |_path| true,
             || panic!("a configured helper must skip compilation"),
         );
@@ -1212,9 +1096,67 @@ mod resolver_tests {
 
         _ = resolve_helper_binary_path(
             Some(OsString::from(helper)),
-            |_path| false,
+            Some(absolute_helper()),
+            |path| path == Path::new(absolute_helper()),
             || panic!("a configured helper must skip compilation"),
         );
+    }
+
+    #[test]
+    fn same_host_hint_skips_the_runtime_fallback() {
+        let helper = absolute_helper();
+        let resolved = resolve_helper_binary_path(
+            None,
+            Some(helper),
+            |path| path == Path::new(helper),
+            || panic!("a usable build hint must skip the runtime fallback"),
+        );
+        assert_eq!(resolved, Utf8Path::new(helper));
+    }
+
+    #[test]
+    fn unavailable_build_hint_uses_the_runtime_fallback() {
+        let resolved = resolve_helper_binary_path(
+            None,
+            Some(absolute_helper()),
+            |path| {
+                assert_eq!(path, Path::new(absolute_helper()));
+                false
+            },
+            || Utf8PathBuf::from("runtime-helper"),
+        );
+        assert_eq!(resolved, Utf8Path::new("runtime-helper"));
+    }
+
+    #[test]
+    fn absent_build_hint_uses_the_runtime_fallback_without_probing() {
+        let resolved = resolve_helper_binary_path(
+            None,
+            None,
+            |path| panic!("must not probe a host executable: {}", path.display()),
+            || Utf8PathBuf::from("runtime-helper"),
+        );
+        assert_eq!(resolved, Utf8Path::new("runtime-helper"));
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn cross_target_build_excludes_a_potential_host_helper() {
+        use std::ffi::OsStr;
+
+        let out = Path::new("synthetic-out");
+        let host = OsStr::new("aarch64-pc-windows-msvc");
+        let target = OsStr::new("x86_64-pc-windows-msvc");
+
+        let cross = helper_target::bound_helper_path(host, target, out);
+        assert!(cross.is_none(), "must not bind a host executable for a different target");
+        let resolved = resolve_helper_binary_path(
+            None,
+            cross.as_ref().and_then(|path| path.to_str()),
+            |path| panic!("must not probe a host executable: {}", path.display()),
+            || Utf8PathBuf::from("runtime-helper"),
+        );
+        assert_eq!(resolved, Utf8Path::new("runtime-helper"));
     }
 }
 
@@ -1222,6 +1164,73 @@ mod resolver_tests {
 #[cfg(not(miri))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn build_bound_helper_matches_the_runtime_fallback_as_a_direct_executable() {
+        let Some(bound) = BUILT_HELPER.map(Utf8Path::new).filter(|path| path.is_file()) else {
+            eprintln!("no same-host build helper is available for direct invocation parity");
+            return;
+        };
+        if std::env::var_os(TEST_HELPER_VAR).is_none() {
+            assert_eq!(helper_binary_path(), bound);
+        }
+
+        let directory = workdir("gamma-helper-parity-");
+        let work = Utf8Path::from_path(directory.path()).expect("the fixture work directory is UTF-8");
+        let fallback = resolve_helper_binary_path(None, Some(bound.as_str()), |_| false, || build_helper_binary(work));
+        assert_ne!(bound, fallback.as_path());
+
+        let invoke = |binary: &Utf8Path, args: &[&str]| {
+            Command::new(binary)
+                .current_dir(work)
+                .args(args)
+                .output()
+                .expect("run the helper by path")
+        };
+        for (args, code, stdout) in [
+            (&[][..], 0, ""),
+            (&["--nocapture"][..], 0, ""),
+            (&["--gamma-step=unknown"][..], 97, ""),
+            (&["--gamma-step=print:known", "--gamma-step=exit:23"][..], 23, "known\n"),
+            (
+                &["--nocapture", "--gamma-step=when-arg:--nocapture|print:matched"][..],
+                0,
+                "matched\n",
+            ),
+        ] {
+            let actual = invoke(bound, args);
+            let reference = invoke(&fallback, args);
+            assert_eq!(actual.status.code(), Some(code), "{args:?}");
+            assert_eq!(actual.status, reference.status, "{args:?}");
+            assert_eq!(actual.stdout, stdout.as_bytes(), "{args:?}");
+            assert_eq!(actual.stdout, reference.stdout, "{args:?}");
+            assert!(actual.stderr.is_empty(), "{args:?}: {:?}", actual.stderr);
+            assert_eq!(actual.stderr, reference.stderr, "{args:?}");
+        }
+
+        for binary in [bound, fallback.as_path()] {
+            let output = invoke(
+                binary,
+                &["--gamma-step=spawn:print:recursive|touch:done", "--gamma-step=wait-file:done|5000"],
+            );
+            assert_eq!(output.status.code(), Some(0), "{binary}");
+            assert!(output.stderr.is_empty(), "{binary}: {:?}", output.stderr);
+            let stdout = String::from_utf8(output.stdout).expect("helper prints UTF-8");
+            let mut lines: Vec<_> = stdout.lines().collect();
+            lines.sort_unstable();
+            let ["recursive", spawned] = lines.as_slice() else {
+                panic!("{binary} produced unexpected recursive output: {stdout:?}");
+            };
+            assert!(
+                spawned
+                    .strip_prefix("spawned ")
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(|pid| pid > 0)
+            );
+            fs::remove_file(work.join("done")).expect("the recursive helper acknowledged completion");
+        }
+    }
 
     #[test]
     #[cfg(windows)]

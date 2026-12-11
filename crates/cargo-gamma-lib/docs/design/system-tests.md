@@ -4,9 +4,11 @@
 
 These tests observe interfaces that scripted process results cannot prove:
 whether an embedded Rust project actually compiles, whether Cargo builds it
-without a registry cache, whether public proc-macros produce compiler-hosted
-diagnostics and harness markers, and whether those markers reach the real
-campaign scheduler.
+without a registry cache, whether real public proc-macro expansion lists the
+expected harness markers, and whether the real scheduler honors that marker
+protocol. Negative attribute tests instead inspect parser and expansion
+diagnostic payloads, attribute identities, and retained input items in
+`cargo-gamma-attrs-impl`, not rustc-rendered spans or stderr.
 
 They are a provisioned system-test boundary, not ordinary algorithm tests.
 Command construction, configuration resolution, flag precedence, and
@@ -19,10 +21,13 @@ The boundary comprises:
 - `cargo-gamma-lib/tests/offline_builds.rs`: library/binary acceptance, a
   local package graph, and configured plus inherited compiler flags.
 - The existing real-toolchain cases in `cargo-gamma-lib/tests/cli.rs` and
-  `tests/session.rs`: command/campaign acceptance, including the public
-  function/module resource-marker-to-scheduler path.
-- `cargo-gamma-attrs/tests/diagnostics.rs`: a valid consumer and the exact
-  macro identity/reason fragments for rejected consumers.
+  `tests/session.rs`: command/campaign acceptance. The dependency-free,
+  pre-expanded resource fixture checks function/module scope serialization
+  across integration targets and an offline no-run build with its own empty
+  Cargo home and private target.
+- `cargo-gamma-attrs/tests/consumer.rs`: real expansion in an external
+  consumer and function/module marker listing. The checkout agreement case
+  connects that marker protocol to discovery.
 - Existing Cargo metadata/build adapter acceptance cases in the
   coordinator's configuration, discovery, and execution test modules.
   This designation covers only cases whose subject is the real tool
@@ -53,13 +58,14 @@ bytes, configuration, or rejected paths. It is not unrelated input setup.
 The system jobs require a native Cargo/rustc pair for the repository's
 selected toolchain and its standard library. The parent test artifacts and
 normal product dependencies must already be built or available in the
-parent Cargo cache. Public macro checks bootstrap the actual product macro
-offline and locked, select its library from Cargo's JSON artifact stream,
-and copy it into the owned consumer project.
+parent Cargo cache. Cargo builds the real macro dependency for the public
+consumer. The separate pre-expanded scheduler fixture neither expands a
+public macro nor bootstraps or copies a proc-macro library.
 
 No service, developer credential, browser, or network access is a consumer
-prerequisite. An empty registry cache is a guarantee for the generated
-consumer, not for bootstrapping the whole product from an empty cache.
+prerequisite. An empty registry cache is a guarantee for the dependency-free
+scheduler fixture, not for building the public consumer or whole product
+from an empty cache.
 Unavailable compiler infrastructure fails the system check; it is not
 accepted as a diagnostic rejection or silently replaced by a mock.
 
@@ -76,23 +82,43 @@ empty hooks path, and commits disable signing, so caller hooks, indexes and
 developer signing credentials are not part of the test. Unit and integration
 fixtures share this setup through the unsupported `testing` helpers.
 
-The new build-acceptance target requires the non-default `system-tests`
+The build-acceptance target requires the non-default `system-tests`
 feature, which enables the unsupported `internals` test facade:
 
 ```powershell
 cargo test --offline --locked -p cargo-gamma-lib --features system-tests --test offline_builds
 ```
 
-Pure materialization/flag checks can be selected independently:
+The public consumer and scheduler fixture are separate targets. Pure
+materialization/flag and summary/helper selector checks can also be selected
+independently:
 
 ```powershell
+cargo test --locked -p cargo-gamma-attrs --test consumer resource_marker_is_exposed_to_harness_listing
+cargo test --locked -p cargo-gamma-lib --features internals --test agreement proc_macro_emits_the_markers_consumed_by_resource_discovery
+cargo test --locked -p cargo-gamma-lib --features internals --test session resource_
 cargo test --offline --locked -p cargo-gamma-lib --features internals --test project
+cargo test --locked -p cargo-gamma-lib --no-default-features --lib ci::summary::writer_tests
+cargo test --locked -p cargo-gamma-lib --no-default-features --lib testing::resolver_tests
+```
+
+Use the native feature to include summary contention, cleanup and the
+second-handle check, and to exercise both helper executables on a same-host
+build:
+
+```powershell
+cargo test --locked -p cargo-gamma-lib --features system-tests --lib ci::summary::tests
+cargo test --locked -p cargo-gamma-lib --features system-tests --lib testing::tests::build_bound_helper_matches_the_runtime_fallback_as_a_direct_executable -- --exact --nocapture
 ```
 
 The existing Anvil native tests/coverage and runtime-analysis jobs provision
-the compiler and run all features. They therefore retain the real acceptance
-cases after this target split. No ordinary production/default feature gains
-test helpers or a compiler dependency.
+the compiler and run all features. Ordinary builds also compile the helper
+body as part of the package build script. When host and target match, the
+script copies its executable into its own `OUT_DIR` under the helper name
+and publishes a path hint; cross-target builds publish no host helper hint.
+Only testing code uses the hint at runtime: real helper consumers prefer an
+explicit override, then a usable hint, then the runtime compiler fallback.
+Normal library runtime does not resolve or launch the helper.
 
 ## Immutable inputs and owned outputs
 
@@ -102,7 +128,7 @@ bytes unchanged; source-location assertions keep their exact line/column
 inputs. Specialized cases retain explicit local package/feature graphs.
 
 Each system case owns its generated workspace, Cargo home where tested,
-target directory, copied macro library, and campaign outputs. A writable
+target directory, and campaign outputs as applicable. A writable
 workspace is necessary to observe Cargo builds and source mutation. Tests
 never use the developer's repository as the subject workspace or modify
 checked-in inputs. RAII retains the directories through all synchronous
@@ -153,11 +179,11 @@ marker are the observations. Deterministic scheduler invariants continue to
 have separate in-process coverage rather than treating one observed schedule
 as exhaustive proof.
 
-Spawn/build/artifact/copy failures remain explicit. Negative macro cases
-require their expected public diagnostic fragments, and a positive consumer
-prevents an unrelated compiler failure from being counted as correct
-validation. Re-executed checks require exactly one passing child test; a
-successful zero-test selection is a harness failure. Cold build and resource
+Spawn/build/artifact failures remain explicit. Negative macro cases
+assert the expected expansion payloads and preserved items rather than
+treating compiler failure as successful validation. Re-executed checks
+require an exercised child test; a successful zero-test selection is a
+harness failure. Cold build and resource
 exit/overlap assertions are not weakened by retries, skips, relaxed thresholds,
 or success-shaped fallback behavior.
 
@@ -285,9 +311,16 @@ The additional boundary comprises:
 - Feature-selected verdict-log cases: native reopening, metadata errors,
   tail repair/truncation and read-only-handle failures. Retention byte
   accounting instead uses the production helper with an in-memory writer.
-- The summary append-error case: a second native handle must reacquire the
-  operating-system lock after writer failure. Exact writer-error and
-  unlock-error precedence are covered separately without storage.
+- The summary fixtures use native locks and two processes to observe a
+  partial write, an independent conflicting lock probe, and exact final
+  panel bytes. Forced timeout and unwind exercise termination and reaping.
+  A second native handle must reacquire the lock after a writer failure.
+  Clone/lock/write/unlock sequencing and error precedence on the shared
+  append body are covered separately without storage.
+- Direct helper parity executes the build-bound image and a separately
+  compiled fallback. The ordinary resolver cases exercise selection
+  without compiling or executing a helper; existing real helper consumers
+  are not all gated by `system-tests`.
 - The bounded report reader's native-handle case: real opening, directory
   rejection and write-only-handle errors. Byte limits and UTF-8 decoding
   have separate byte-slice tests.
