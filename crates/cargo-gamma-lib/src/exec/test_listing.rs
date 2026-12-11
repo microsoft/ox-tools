@@ -31,8 +31,6 @@ const LIST_POLL: Duration = Duration::from_millis(5);
 // Give readers time to publish pipes closed by termination, without waiting on escaped children.
 const LIST_DRAIN_BUDGET: Duration = Duration::from_millis(100);
 
-pub(super) const LIBTEST_FAIL_FAST_ARGS: [&str; 3] = ["-Z", "unstable-options", "--fail-fast"];
-
 /// Checks the built harness, not the compiler that happened to build cargo-gamma.
 pub(super) fn validate_libtest_fail_fast(work: &Workspace, binaries: &[TestBinary], request: MemoryRequest) -> Result<()> {
     for binary in binaries {
@@ -44,8 +42,9 @@ pub(super) fn validate_libtest_fail_fast(work: &Workspace, binaries: &[TestBinar
             ));
         }
         let mut command = listing_command(work, binary, false, false);
-        let _ = command.args(LIBTEST_FAIL_FAST_ARGS);
-        let _ = command.args(HarnessFilters::parse(work.test_arguments()).selecting());
+        let user = HarnessFilters::parse(work.test_arguments());
+        let _ = command.args(user.libtest_fail_fast_args());
+        let _ = command.args(user.selecting());
         list_in_workspace(work, command, request).map_err(|cause| {
             error!(
                 "`--unstable-libtest-fail-fast` is not supported by `{}`; \
@@ -471,7 +470,7 @@ mod tests {
 
     #[test]
     fn unstable_fail_fast_preflight_propagates_unsupported_options_and_preserves_user_flags() {
-        let (_scratch, mut work) = crate::testing::helper_workspace("unsupported-fail-fast", &[]);
+        let mut work = Workspace::adopt("unsupported-fail-fast".into(), "unsupported-fail-fast/target".into());
         work.set_test_args(vec!["-Z".into(), "unstable-options".into(), "--".into(), "--literal".into()]);
         let binary = crate::testing::test_binary("unsupported-binary");
         with_listing_runner(
@@ -481,8 +480,6 @@ mod tests {
                     [
                         "--list",
                         "--format=terse",
-                        "-Z",
-                        "unstable-options",
                         "--fail-fast",
                         "-Z",
                         "unstable-options",

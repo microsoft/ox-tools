@@ -126,6 +126,30 @@ impl<'args> HarnessFilters<'args> {
         &self.flags
     }
 
+    /// Adds only fail-fast options not already supplied as harness flags.
+    pub(super) fn libtest_fail_fast_args(&self) -> Vec<&'static str> {
+        let mut unstable = false;
+        let mut fail_fast = false;
+        let mut flags = self.flags.iter().copied();
+        while let Some(flag) = flags.next() {
+            if VALUED.contains(&flag) {
+                let value = flags.next();
+                unstable |= flag == "-Z" && value == Some("unstable-options");
+            } else {
+                unstable |= flag == "-Zunstable-options";
+                fail_fast |= flag == "--fail-fast";
+            }
+        }
+        let mut added = Vec::new();
+        if !unstable {
+            added.extend(["-Z", "unstable-options"]);
+        }
+        if !fail_fast {
+            added.push("--fail-fast");
+        }
+        added
+    }
+
     /// The user's flags without a harness thread-count override.
     pub(super) fn flags_without_test_threads(&self) -> Vec<&'args str> {
         without_test_threads(&self.flags)
@@ -210,6 +234,30 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn fail_fast_injection_reuses_only_actual_harness_options() {
+        for (raw, expected) in [
+            (vec![], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["-Z", "unstable-options"], vec!["--fail-fast"]),
+            (vec!["-Zunstable-options"], vec!["--fail-fast"]),
+            (vec!["--fail-fast"], vec!["-Z", "unstable-options"]),
+            (vec!["-Z", "unstable-options", "--fail-fast"], vec![]),
+            (vec!["-Zunstable-options", "--fail-fast"], vec![]),
+            (vec!["--skip", "--fail-fast"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["--skip", "-Zunstable-options"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (
+                vec!["--skip", "-Z", "unstable-options"],
+                vec!["-Z", "unstable-options", "--fail-fast"],
+            ),
+            (
+                vec!["--", "-Z", "unstable-options", "--fail-fast"],
+                vec!["-Z", "unstable-options", "--fail-fast"],
+            ),
+        ] {
+            assert_eq!(HarnessFilters::parse(&args(&raw)).libtest_fail_fast_args(), expected, "{raw:?}");
+        }
     }
 
     #[test]

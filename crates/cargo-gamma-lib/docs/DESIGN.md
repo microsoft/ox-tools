@@ -26,7 +26,9 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   The caller builds test binaries with a supporting nightly toolchain; Gamma
   itself may be stable-built. Custom or unproven harnesses are rejected.
   Baselines and unmutated controls do not receive these options. Nextest is
-  unchanged. The setting is retained in prepared testing state for resume.
+  unchanged. Existing user-supplied unstable-options and fail-fast flags are
+  reused rather than injected twice. The setting is retained in prepared testing
+  state for resume.
   Verdicts still depend on process exit, never failure-shaped output, and native
   process-tree cleanup and memory enforcement remain in force on every platform.
 - Rust parsing and instrumentation are delegated to `cargo-gamma-engine`.

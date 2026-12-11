@@ -356,6 +356,8 @@ process-contained capability listing before any mutant is scored, even without
 a baseline. Listing memory is capped only when `--baseline-memory-limit` is set.
 The caller must build them with a supporting nightly toolchain;
 Gamma itself may be stable-built. Custom or unproven harnesses are rejected.
+Existing user-supplied `-Z unstable-options` (including `-Zunstable-options`)
+and `--fail-fast` are reused rather than injected twice.
 Baselines remain complete, nextest is unchanged, and process exit remains
 authoritative regardless of failure-shaped stdout from tests or subprocesses.
 Process-tree cleanup and memory enforcement are unchanged on all platforms.
