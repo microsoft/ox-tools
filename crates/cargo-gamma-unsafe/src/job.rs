@@ -239,6 +239,9 @@ thread_local! {
 #[cfg(test)]
 impl NativeCalls for FaultInjectingCalls {
     fn thread_snapshot(&self) -> HANDLE {
+        if let Some(result) = release_script::snapshot() {
+            return result;
+        }
         if native_faults::fired(NativeCall::Snapshot) {
             INVALID_HANDLE_VALUE
         } else {
@@ -247,14 +250,23 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn first_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool {
+        if let Some(result) = release_script::first(entry) {
+            return result;
+        }
         !native_faults::fired(NativeCall::ThreadEnumeration) && SystemCalls.first_thread(snapshot, entry)
     }
 
     fn next_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool {
+        if let Some(result) = release_script::next() {
+            return result;
+        }
         SystemCalls.next_thread(snapshot, entry)
     }
 
     fn open_thread(&self, thread: u32) -> HANDLE {
+        if let Some(result) = release_script::open(thread) {
+            return result;
+        }
         LAST_OPEN_THREAD_REQUEST.set(Some(thread));
         if native_faults::fired(NativeCall::OpenThread) {
             core::ptr::null_mut()
@@ -264,6 +276,9 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn resume_thread(&self, thread: HANDLE) -> u32 {
+        if let Some(result) = release_script::resume() {
+            return result;
+        }
         if native_faults::fired(NativeCall::ResumeThread) {
             u32::MAX
         } else {
@@ -349,6 +364,111 @@ impl NativeCalls for FaultInjectingCalls {
         if !job_creation_script::call(job_creation_script::Call::CloseCompletionPort(completion)) {
             SystemCalls.close_completion_port(completion);
         }
+    }
+}
+
+#[cfg(test)]
+mod release_script {
+    use std::os::windows::io::IntoRawHandle as _;
+
+    use super::*;
+
+    const PROCESS: u32 = 234;
+    const THREAD: u32 = 456;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Call {
+        Snapshot,
+        First,
+        Next,
+        Open(u32),
+        Resume,
+    }
+
+    struct Script {
+        snapshot: Option<OwnedHandle>,
+        thread: Option<OwnedHandle>,
+        fail_enumeration: bool,
+        calls: Vec<Call>,
+    }
+
+    thread_local! {
+        static SCRIPT: RefCell<Option<Script>> = const { RefCell::new(None) };
+    }
+
+    struct ClearScript;
+
+    impl Drop for ClearScript {
+        fn drop(&mut self) {
+            let _ = SCRIPT.take();
+        }
+    }
+
+    fn call<T>(operation: Call, run: impl FnOnce(&mut Script) -> T) -> Option<T> {
+        SCRIPT.with_borrow_mut(|slot| {
+            let script = slot.as_mut()?;
+            script.calls.push(operation);
+            Some(run(script))
+        })
+    }
+
+    pub(super) fn snapshot() -> Option<HANDLE> {
+        call(Call::Snapshot, |script| {
+            script
+                .snapshot
+                .take()
+                .expect("the release algorithm acquires one snapshot")
+                .into_raw_handle()
+        })
+    }
+
+    pub(super) fn first(entry: &mut THREADENTRY32) -> Option<bool> {
+        call(Call::First, |script| {
+            if script.fail_enumeration {
+                return false;
+            }
+            entry.th32OwnerProcessID = PROCESS;
+            entry.th32ThreadID = THREAD;
+            true
+        })
+    }
+
+    pub(super) fn next() -> Option<bool> {
+        call(Call::Next, |_| false)
+    }
+
+    pub(super) fn open(thread: u32) -> Option<HANDLE> {
+        call(Call::Open(thread), |script| {
+            script.thread.take().map_or_else(core::ptr::null_mut, OwnedHandle::into_raw_handle)
+        })
+    }
+
+    pub(super) fn resume() -> Option<u32> {
+        call(Call::Resume, |_| u32::MAX)
+    }
+
+    pub(super) fn run(snapshot: OwnedHandle, thread: Option<OwnedHandle>, fault: NativeCall, check_peers: impl FnOnce()) {
+        assert!(SCRIPT.with_borrow(Option::is_none), "release scripts cannot nest");
+        let _clear = ClearScript;
+        let _previous = SCRIPT.replace(Some(Script {
+            snapshot: Some(snapshot),
+            thread,
+            fail_enumeration: matches!(fault, NativeCall::ThreadEnumeration),
+            calls: Vec::new(),
+        }));
+
+        let released = release(PROCESS);
+        // Check before dropping the script: a resource never acquired by release must not appear
+        // closed merely because the test subsequently drops the unused writer.
+        check_peers();
+        assert!(!released, "{fault:?} must fail release");
+        let expected: &[Call] = match fault {
+            NativeCall::ThreadEnumeration => &[Call::Snapshot, Call::First],
+            NativeCall::OpenThread => &[Call::Snapshot, Call::First, Call::Open(THREAD)],
+            NativeCall::ResumeThread => &[Call::Snapshot, Call::First, Call::Open(THREAD), Call::Resume],
+            _ => panic!("unexpected scripted release fault: {fault:?}"),
+        };
+        SCRIPT.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().calls, expected, "{fault:?}"));
     }
 }
 
@@ -1783,38 +1903,88 @@ mod tests {
     /// A failed resume closes the snapshot and thread handles it opened on the way to failing.
     #[test]
     fn a_failed_resume_closes_what_it_opened() {
-        if delegate_handle_count_test("job::tests::a_failed_resume_closes_what_it_opened") {
-            return;
+        for fault in [NativeCall::ThreadEnumeration, NativeCall::OpenThread, NativeCall::ResumeThread] {
+            let (snapshot_peer, snapshot) = non_inheritable_pipe();
+            let (thread_peer, thread) = if matches!(fault, NativeCall::ResumeThread) {
+                let (peer, writer) = non_inheritable_pipe();
+                (Some(peer), Some(writer))
+            } else {
+                (None, None)
+            };
+
+            release_script::run(snapshot, thread, fault, || {
+                use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+
+                let broken = Some(i32::try_from(ERROR_BROKEN_PIPE).expect("the Win32 broken-pipe code fits in i32"));
+                assert_eq!(
+                    peek_pipe(&snapshot_peer)
+                        .expect_err("release must close the snapshot owner")
+                        .raw_os_error(),
+                    broken,
+                    "{fault:?}: snapshot writer"
+                );
+                if let Some(peer) = &thread_peer {
+                    assert_eq!(
+                        peek_pipe(peer).expect_err("release must close the thread owner").raw_os_error(),
+                        broken,
+                        "{fault:?}: thread writer"
+                    );
+                }
+            });
         }
+    }
 
-        let mut command = sleeper();
-        let mut child = TestChild::spawn(&mut command);
-        let process = child.id();
+    fn non_inheritable_pipe() -> (OwnedHandle, OwnedHandle) {
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::Pipes::CreatePipe;
 
-        for _warmup in 0..HANDLE_LEAK_WARMUPS {
-            let _armed = native_faults::arm(NativeCall::ResumeThread);
-            let _refused = release(process);
+        let mut read = core::ptr::null_mut();
+        let mut write = core::ptr::null_mut();
+        // SAFETY: both outputs refer to initialized handle slots. Null security attributes
+        // create both handles non-inheritable, even with concurrent child-process spawns.
+        let created = unsafe { CreatePipe(&raw mut read, &raw mut write, core::ptr::null(), 0) };
+        assert_ne!(created, 0, "CreatePipe failed: {}", io::Error::last_os_error());
+        // SAFETY: successful CreatePipe transfers ownership of the valid read handle.
+        let reader = unsafe { OwnedHandle::from_raw_handle(read) };
+        // SAFETY: successful CreatePipe also transfers the distinct valid write handle.
+        let writer = unsafe { OwnedHandle::from_raw_handle(write) };
+        for end in [&reader, &writer] {
+            let mut flags = 0;
+            // SAFETY: the owner keeps the pipe end live and flags points to initialized storage.
+            let inspected = unsafe { GetHandleInformation(end.as_raw_handle(), &raw mut flags) };
+            assert_ne!(inspected, 0, "GetHandleInformation failed: {}", io::Error::last_os_error());
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "a surrogate pipe end must not be inheritable");
         }
-
-        let before = handle_count();
-
-        for _repeat in 0..HANDLE_LEAK_REPEATS {
-            for call in [NativeCall::ThreadEnumeration, NativeCall::OpenThread, NativeCall::ResumeThread] {
-                let _armed = native_faults::arm(call);
-
-                assert!(!release(process), "a failed {call:?} was reported as a successful resume");
-            }
-        }
-
-        let after = handle_count();
-
-        assert!(
-            after <= before + ALLOWED_HANDLE_DRIFT,
-            "{HANDLE_LEAK_REPEATS} failed resumes grew the handle count from {before} to {after}"
+        assert_eq!(
+            peek_pipe(&reader).expect("the sole writer is still live"),
+            0,
+            "a surrogate must be empty"
         );
 
-        let _killed = child.kill();
-        let _reaped = child.wait().expect("the suspended child is reaped");
+        (reader, writer)
+    }
+
+    fn peek_pipe(reader: &OwnedHandle) -> io::Result<u32> {
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let mut available = 0;
+        // SAFETY: reader is the live, privately held read end. The only output is the initialized
+        // byte count; requesting no bytes and using a pipe with no other readers avoids a read wait.
+        let peeked = unsafe {
+            PeekNamedPipe(
+                reader.as_raw_handle(),
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                &raw mut available,
+                core::ptr::null_mut(),
+            )
+        };
+        if peeked == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(available)
+        }
     }
 
     /// Accounting failures are supplied by the backend used by the production usage algorithm.

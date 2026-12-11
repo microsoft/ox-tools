@@ -644,9 +644,6 @@ name = "cargo-gamma-attrs"
 version = "0.9.1"
 dependencies = [
  "cargo-gamma-attrs-impl",
- "cargo_metadata",
- "tempfile",
- "toml_edit 0.25.17+spec-1.1.0",
 ]
 
 [[package]]
