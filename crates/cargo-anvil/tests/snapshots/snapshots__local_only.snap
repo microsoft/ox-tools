@@ -1537,7 +1537,7 @@ anvil-scheduled-advisories: (_anvil-unscoped "scheduled-advisories")
 
 # Run full-workspace Miri, Careful, and Loom checks on the schedule.
 [group("anvil")]
-anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")
+anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis
 
 # Run full mutation, feature-combination, and benchmark checks.
 [group("anvil")]
@@ -1819,15 +1819,71 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
     anvil-aprz \
     anvil-clippy
 
-# Used by anvil-scheduled-runtime-analysis to run all scheduled runtime analysis checks.
+# Run scheduled runtime analysis with exhaustive inputs only for Miri.
+anvil_miri_exhaustive_rustflags := trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))
+anvil_miri_encoded_rustflags := env("CARGO_ENCODED_RUSTFLAGS", "\u{0}")
+anvil_miri_encoded_rustflags_set := if anvil_miri_encoded_rustflags == "\u{0}" { "false" } else { "true" }
+anvil_miri_exhaustive_encoded_rustflags := "--cfg\u{1f}anvil_miri_exhaustive" + if anvil_miri_encoded_rustflags_set == "false" { "" } else if anvil_miri_encoded_rustflags == "" { "" } else { "\u{1f}" + anvil_miri_encoded_rustflags }
+anvil_miri_tree_borrows_encoded_rustflags := "--cfg\u{1f}miri_tree_borrows\u{1f}" + anvil_miri_exhaustive_encoded_rustflags
+anvil_miri_strict_provenance_encoded_rustflags := "--cfg\u{1f}miri_strict_provenance\u{1f}" + anvil_miri_exhaustive_encoded_rustflags
+anvil_miri_race_coverage_encoded_rustflags := "--cfg\u{1f}miri_race_coverage\u{1f}" + anvil_miri_exhaustive_encoded_rustflags
 [private]
-_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
+[no-exit-message]
+_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-miri
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-careful
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-loom
+
+# Run all scheduled Miri profiles with exhaustive adopter inputs.
+[private]
+[no-exit-message]
+_anvil-scheduled-miri:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-scheduled-miri-encoded-rustflags" } else { "_anvil-scheduled-miri-rustflags" } }}
+
+[private]
+[no-exit-message]
+[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
+_anvil-scheduled-miri-rustflags:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off _anvil-scheduled-miri-checks
+
+[private]
+[no-exit-message]
+_anvil-scheduled-miri-encoded-rustflags:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri-standard-encoded
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri-tree-borrows-encoded
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri-strict-provenance-encoded
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri-race-coverage-encoded
+
+[private]
+[no-exit-message]
+[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]
+_anvil-scheduled-miri-standard-encoded:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-miri
+
+[private]
+[no-exit-message]
+[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_tree_borrows_encoded_rustflags)]
+_anvil-scheduled-miri-tree-borrows-encoded:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-miri-tree-borrows
+
+[private]
+[no-exit-message]
+[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_strict_provenance_encoded_rustflags)]
+_anvil-scheduled-miri-strict-provenance-encoded:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-miri-strict-provenance
+
+[private]
+[no-exit-message]
+[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_race_coverage_encoded_rustflags)]
+_anvil-scheduled-miri-race-coverage-encoded:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off anvil-miri-race-coverage
+
+[private]
+_anvil-scheduled-miri-checks: \
     anvil-miri \
     anvil-miri-tree-borrows \
     anvil-miri-strict-provenance \
-    anvil-miri-race-coverage \
-    anvil-careful \
-    anvil-loom
+    anvil-miri-race-coverage
 
 # Used by anvil-scheduled-exhaustive to run exhaustive workspace checks.
 [private]
@@ -3019,14 +3075,14 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
 # `unexpected_cfgs` is on-by-default at warn since Rust 1.80; combined
 # with the catalog's `-D warnings` cloud-workflow policy, any custom cfg name
-# becomes a hard build failure. Pre-declare the cfgs that
-# `cargo llvm-cov` sets so the recommended coverage-exclusion pattern
-# `#[cfg_attr(coverage_nightly, coverage(off))]` works out of the box.
+# becomes a hard build failure. Pre-declare the cfgs that generated checks set
+# so their recommended source patterns work out of the box.
 # Adopters who need additional cfg names take ownership of this one
 # assignment (edit the check-cfg array); anvil's drift detector will
 # emit a `.anvil-proposed` sibling on future catalog bumps so the
 # customization is preserved.
 unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(anvil_miri_exhaustive)',
     'cfg(coverage,coverage_nightly)',
     'cfg(loom)',
     'cfg(miri_race_coverage)',

@@ -443,6 +443,76 @@ fn miri_profiles_set_their_distinct_environment() {
 }
 
 #[test]
+fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
+    use cargo_anvil::artifacts::justfile::{checks, groups, helpers};
+
+    let group_artifact = groups::scheduled_runtime_analysis();
+    let helper_artifact = helpers::groups::scheduled_runtime_analysis();
+    let group = group_artifact.body();
+    let helper = helper_artifact.body();
+    assert!(group.contains("anvil-scheduled-runtime-analysis: _anvil-scheduled-runtime-analysis"));
+    assert!(helper.contains(r#"trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))"#));
+    assert!(helper.contains(r#"env("CARGO_ENCODED_RUSTFLAGS", "\u{0}")"#));
+    assert!(helper.contains(r#"if anvil_miri_encoded_rustflags == "\u{0}" { "false" } else { "true" }"#));
+    assert!(helper.contains(
+        r#""--cfg\u{1f}anvil_miri_exhaustive" + if anvil_miri_encoded_rustflags_set == "false" { "" } else if anvil_miri_encoded_rustflags == "" { "" } else { "\u{1f}" + anvil_miri_encoded_rustflags }"#
+    ));
+    for (profile, encoded_flags) in [
+        ("miri_tree_borrows", "anvil_miri_tree_borrows_encoded_rustflags"),
+        ("miri_strict_provenance", "anvil_miri_strict_provenance_encoded_rustflags"),
+        ("miri_race_coverage", "anvil_miri_race_coverage_encoded_rustflags"),
+    ] {
+        assert!(helper.contains(&format!(
+            r#"{encoded_flags} := "--cfg\u{{1f}}{profile}\u{{1f}}" + anvil_miri_exhaustive_encoded_rustflags"#
+        )));
+    }
+    assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
+    assert!(helper.contains(r#"[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]"#));
+    assert!(helper.contains(
+        "_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs\n    \
+         {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
+         _anvil-scheduled-miri\n    \
+         {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
+         anvil-careful\n    \
+         {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off \
+         anvil-loom"
+    ));
+    assert!(helper.contains(
+        r#"_anvil-scheduled-miri:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-scheduled-miri-encoded-rustflags" } else { "_anvil-scheduled-miri-rustflags" } }}"#
+    ));
+    for recipe in ["_anvil-scheduled-miri-rustflags:", "_anvil-scheduled-miri-encoded-rustflags:"] {
+        assert!(helper.contains(recipe));
+    }
+    for (profile, recipe) in [
+        ("standard-", "anvil-miri"),
+        ("tree-borrows-", "anvil-miri-tree-borrows"),
+        ("strict-provenance-", "anvil-miri-strict-provenance"),
+        ("race-coverage-", "anvil-miri-race-coverage"),
+    ] {
+        assert!(helper.contains(&format!(
+            "_anvil-scheduled-miri-{profile}encoded:\n    \
+             {{{{ just_executable() }}}} --justfile {{{{ quote(justfile()) }}}} \
+             --set anvil_impact_override off {recipe}"
+        )));
+    }
+    assert!(helper.contains(
+        "_anvil-scheduled-miri-checks: \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    \
+         anvil-miri-strict-provenance \\\n    anvil-miri-race-coverage"
+    ));
+    assert!(!helpers::checks::miri().body().contains("anvil_miri_exhaustive"));
+    assert!(!groups::pr_miri().body().contains("anvil_miri_exhaustive"));
+    assert!(!checks::careful().body().contains("anvil_miri_exhaustive"));
+    let loom_artifact = checks::loom();
+    let loom = loom_artifact.body();
+    assert!(!loom.contains("anvil_miri_exhaustive"));
+    assert!(loom.contains(r#"target."cfg(all())".rustflags=["--cfg","loom"]"#));
+
+    let lint_template = include_str!("../templates/regions/cargo-rust-lints.toml");
+    assert!(lint_template.contains("'cfg(anvil_miri_exhaustive)'"));
+}
+
+#[test]
 fn container_context_and_setup_use_all_generated_recipe_files() {
     let generated = generated();
     let root = generated.temp.path();

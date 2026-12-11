@@ -164,7 +164,8 @@ See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-
 forward from scheduled builds into pull-request validation when a change appears
 relevant to `unsafe` Rust code. It makes no guarantee of catching every
 unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
-backstop.
+backstop. Pull-request runs do not set `cfg(anvil_miri_exhaustive)`, so tests
+can select reduced inputs.
 
 During `anvil-impact`, Anvil inspects `git diff --find-renames=100% -U99999` against
 the merge base for `*.rs` files, strips diff headers and `//...` line comments,
@@ -218,6 +219,13 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 All runtime analysis checks cover the full workspace. Checks run sequentially
 within each platform job; executables within a Miri profile run concurrently.
+The group sets `cfg(anvil_miri_exhaustive)` through Cargo's active Rust flags
+only for the Miri child execution. Standard Miri and every specialized Miri
+profile inherit exhaustive adopter inputs. Cargo includes the mode in its
+fingerprint. Anvil preserves `CARGO_ENCODED_RUSTFLAGS` when it is present,
+including an empty value. It also adds each specialized Miri profile cfg to
+those encoded flags. Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and
+Loom keep their normal compiler environments.
 
 | Check | Contract | Per-test exclusion cfg |
 |-------|----------|------------------------|
@@ -232,6 +240,16 @@ For example:
 
 ```rust
 #[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
+```
+
+Adopter tests can keep pull-request Miri inputs representative while restoring
+the full input set for every scheduled Miri profile:
+
+```rust
+#[cfg(anvil_miri_exhaustive)]
+let inputs = exhaustive_inputs();
+#[cfg(not(anvil_miri_exhaustive))]
+let inputs = representative_inputs();
 ```
 
 See [Miri configuration](./local.md#5-miri-execution-customization) for supported
