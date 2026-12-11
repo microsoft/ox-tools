@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-11
+
+- ⚠️ Breaking
+
+  - cargo-anvil: upgrade Just 1.51/1.52 to 1.53.0 or newer
+
+- ✨ Features
+
+  - cargo-anvil: add non-blocking PR release validation
+
 ## [0.33.6] - 2026-12-10
 
 - 🐛 Bug Fixes
