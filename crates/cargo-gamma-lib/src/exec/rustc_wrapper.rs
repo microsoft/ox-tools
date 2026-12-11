@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
+use syn::ext::IdentExt as _;
 
 pub(crate) const CAPTURE_DIR_VAR: &str = "CARGO_GAMMA_RUSTC_CAPTURE_DIR";
 pub(crate) const ORIGINAL_WRAPPER_VAR: &str = "CARGO_GAMMA_ORIGINAL_RUSTC_WRAPPER";
@@ -154,6 +155,9 @@ fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
 }
 
 fn native_libtest_source(source: &str, args: &[OsString]) -> Option<bool> {
+    if args.iter().any(|arg| arg.as_encoded_bytes().starts_with(b"@")) {
+        return None;
+    }
     // Injected crate attributes can replace the source's harness configuration.
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -168,11 +172,12 @@ fn native_libtest_source(source: &str, args: &[OsString]) -> Option<bool> {
         }
     }
     let file = syn::parse_file(source).ok()?;
-    if file
-        .attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("test_runner") || attr.path().is_ident("no_main"))
-    {
+    if file.attrs.iter().any(|attr| {
+        attr.path().get_ident().is_some_and(|ident| {
+            let ident = ident.unraw();
+            ident == "test_runner" || ident == "no_main"
+        })
+    }) {
         return Some(false);
     }
     // Unevaluated conditional attributes and feature enablement do not prove a custom runner.
@@ -188,7 +193,7 @@ fn custom_harness_tokens(tokens: proc_macro2::TokenStream) -> bool {
     tokens.into_iter().any(|token| match token {
         proc_macro2::TokenTree::Ident(ident) => {
             matches!(
-                ident.to_string().as_str(),
+                ident.unraw().to_string().as_str(),
                 "test_runner" | "custom_test_frameworks" | "custom_inner_attributes" | "no_main"
             )
         }
@@ -490,6 +495,12 @@ mod tests {
             ("#![doc = \"custom_test_frameworks\"]\n#[test] fn ordinary() {}", Some(true)),
             ("#![feature(custom_test_frameworks)]\n#![test_runner(custom)]", Some(false)),
             ("#![test_runner(custom)]", Some(false)),
+            ("#![r#test_runner(custom)]", Some(false)),
+            ("#![r#no_main]", Some(false)),
+            ("#![cfg_attr(test, r#no_main)]", None),
+            ("#![cfg_attr(test, r#test_runner(custom))]", None),
+            ("#![feature(r#custom_test_frameworks)]", None),
+            ("#![feature(r#custom_inner_attributes)]", None),
             ("#![cfg_attr(test, feature(custom_test_frameworks), test_runner(custom))]", None),
             ("#![feature(custom_inner_attributes)]\n#![custom_macro]", None),
             ("#![cfg_attr(test, feature(custom_test_frameworks))]", None),
@@ -540,6 +551,8 @@ mod tests {
             vec!["-Z", "crate-attr=test_runner(custom)"],
             vec!["-Zcrate_attr=no_main"],
             vec!["-Z", "crate_attr=no_main"],
+            vec!["@options"],
+            vec!["-Z", "@options"],
         ] {
             assert_eq!(native_libtest_source("#[test] fn ordinary() {}", &args(&flags)), None);
         }

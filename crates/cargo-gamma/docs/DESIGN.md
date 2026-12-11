@@ -358,7 +358,7 @@ The caller must build them with a supporting nightly toolchain;
 Gamma itself may be stable-built. Custom or unproven harnesses are rejected.
 Compiler `--test` alone is not proof: custom-framework enablement in crate
 attributes and `no_main` entry-point overrides are rejected, including
-conditional enablement. Injected crate
+conditional enablement and raw identifiers. Response files, injected crate
 attributes, unreadable source, and legacy captures without source proof cannot
 authorize the capability probe.
 Unevaluated conditional attributes remain unknown, not proven custom harnesses,
