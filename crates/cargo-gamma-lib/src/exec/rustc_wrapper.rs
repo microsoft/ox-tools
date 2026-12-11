@@ -123,7 +123,11 @@ fn run_if_requested_with_source<I: IntoIterator<Item = OsString>>(
         && let Some(mut invocation) = parse_invocation(&forwarded[1..])
     {
         invocation.libtest = if invocation.test {
-            if original_wrapper.is_some() || environment("RUSTC_WORKSPACE_WRAPPER").is_some_and(|path| !path.is_empty()) {
+            // Cargo puts the compiler before its options when a workspace wrapper is nested.
+            let direct_arguments = forwarded
+                .get(1)
+                .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"-") || arg == invocation.source.as_str());
+            if original_wrapper.is_some() || !direct_arguments {
                 None
             } else {
                 read_source(&invocation.source)
@@ -495,24 +499,25 @@ mod tests {
 
     #[test]
     fn user_compiler_wrappers_cannot_authorize_native_libtest_probes() {
-        for (outer, workspace, expected) in [
-            (None, None, Some(true)),
-            (Some(""), Some(""), Some(true)),
-            (Some("outer-wrapper"), None, None),
-            (None, Some("workspace-wrapper"), None),
-            (Some("outer-wrapper"), Some("workspace-wrapper"), None),
+        for (outer, workspace, export_workspace, expected) in [
+            (None, None, false, Some(true)),
+            (Some(""), Some(""), true, Some(true)),
+            (Some("outer-wrapper"), None, false, None),
+            (None, Some("workspace-wrapper"), true, None),
+            (None, Some("config-only-workspace-wrapper"), false, None),
+            (Some("outer-wrapper"), Some("workspace-wrapper"), true, None),
         ] {
             let mut invocation = args(&["gamma"]);
             if let Some(wrapper) = workspace.filter(|path| !path.is_empty()) {
                 invocation.push(wrapper.into());
             }
-            invocation.extend(args(&["rustc", "--crate-name=subject", "--test", "src/lib.rs", "--out-dir=target"]));
+            invocation.extend(args(&["rustc", "src/lib.rs", "--crate-name=subject", "--test", "--out-dir=target"]));
             let result = run_if_requested_with_source(
                 invocation,
                 |name| match name {
                     CAPTURE_DIR_VAR => Some("captures".into()),
                     ORIGINAL_WRAPPER_VAR => outer.map(OsString::from),
-                    "RUSTC_WORKSPACE_WRAPPER" => workspace.map(OsString::from),
+                    "RUSTC_WORKSPACE_WRAPPER" => workspace.filter(|_| export_workspace).map(OsString::from),
                     _ => panic!("unexpected environment read: {name}"),
                 },
                 Vec::<OsString>::new,
