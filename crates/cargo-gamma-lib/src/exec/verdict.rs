@@ -661,6 +661,9 @@ fn launcher(work: &Workspace, binary: &TestBinary, only: Only<'_>, fail_fast: bo
     }
     let Some(harness) = work.runner() else {
         let mut command = Command::new(binary.path.as_std_path());
+        if fail_fast && work.unstable_libtest_fail_fast {
+            let _ = command.args(super::test_listing::LIBTEST_FAIL_FAST_ARGS);
+        }
         let resource_bearing = !work.required_resources(binary, only).is_empty();
         if resource_bearing {
             let _ = command.args(["--test-threads", "1"]);
@@ -6575,6 +6578,129 @@ mod tests {
         assert_eq!(&args[args.len() - 3..], ["module::selected", "--skip", "module::slow"]);
         assert!(!args.iter().any(|arg| arg == "--fail-fast"), "{args:?}");
         assert!(!args.iter().any(|arg| arg.starts_with("--test-threads")), "{args:?}");
+    }
+
+    #[test]
+    fn unstable_fail_fast_only_changes_direct_mutant_commands_and_preserves_selection() {
+        let (_scratch, mut work) = crate::testing::helper_workspace("launch-opt-in-fail-fast", &[]);
+        let binary = crate::testing::helper();
+        work.unstable_libtest_fail_fast = true;
+        work.set_test_args(vec!["module::".into(), "--skip".into(), "slow".into()]);
+        for only in [Only::All, Only::One("module::chosen")] {
+            let baseline = launcher(&work, &binary, only, false).unwrap();
+            let mutant = launcher(&work, &binary, only, true).unwrap();
+            let baseline_args = baseline.get_args().collect::<Vec<_>>();
+            let mutant_args = mutant.get_args().collect::<Vec<_>>();
+            assert_eq!(&mutant_args[..3], ["-Z", "unstable-options", "--fail-fast"]);
+            assert_eq!(&mutant_args[3..], baseline_args);
+            assert!(!baseline_args.contains(&std::ffi::OsStr::new("--fail-fast")));
+            if only == Only::One("module::chosen") {
+                assert_eq!(&mutant_args[3..], ["--skip", "slow", "module::chosen", "--exact"]);
+            }
+        }
+        work.set_runner(nextest::Harness::fake(&[(binary.path.as_str(), "subject")]));
+        let opted_in = launcher(&work, &binary, Only::All, true).unwrap();
+        work.unstable_libtest_fail_fast = false;
+        let ordinary = launcher(&work, &binary, Only::All, true).unwrap();
+        assert_eq!(opted_in.get_args().collect::<Vec<_>>(), ordinary.get_args().collect::<Vec<_>>());
+    }
+
+    #[test]
+    #[ignore = "requires an installed nightly toolchain supporting libtest --fail-fast"]
+    fn nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output() {
+        let (_scratch, mut work) = crate::testing::helper_workspace("native-nightly-fail-fast", &[]);
+        let source = work.root.join("native.rs");
+        let executable = work.root.join(format!("native{}", std::env::consts::EXE_SUFFIX));
+        fs::write(
+            &source,
+            r#"
+#[test]
+fn a_fails_when_mutated() {
+    assert!(std::env::var_os("GAMMA_ACTIVE").is_none(), "genuine mutation failure");
+    assert!(!std::path::Path::new("fail-baseline").exists(), "baseline diagnostic");
+}
+#[test]
+fn b_slow_tail() {
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    println!("tail completed");
+    std::fs::write("tail-completed", "").unwrap();
+    assert!(!std::path::Path::new("fail-baseline").exists(), "tail diagnostic");
+}
+#[test]
+fn parent_spawns_failing_child() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "failing_child", "--nocapture"])
+        .status().unwrap();
+    assert!(!status.success());
+    println!("test custom_interleaved_output ... FAILED");
+}
+#[test]
+#[ignore]
+fn failing_child() { panic!("nested failure is not a parent failure"); }
+"#,
+        )
+        .unwrap();
+        let built = Command::new("rustup")
+            .args(["run", "nightly", "rustc", "--test"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let binary = crate::testing::test_binary(executable.as_str());
+        super::super::test_listing::validate_libtest_fail_fast(&work, std::slice::from_ref(&binary), MemoryRequest::default()).unwrap();
+        work.unstable_libtest_fail_fast = true;
+        work.set_test_args(vec!["--test-threads=1".into(), "--nocapture".into()]);
+        let baseline = observe_baseline(&work, &binary, plain_attempt());
+        assert_eq!(baseline.verdict, Verdict::Passed);
+        let tail = work.root.join("tail-completed");
+        assert!(tail.exists(), "a passing baseline must finish the tail");
+        fs::remove_file(&tail).unwrap();
+        let mutant = Attempt {
+            active: Some(1),
+            ..plain_attempt()
+        };
+        let started = Instant::now();
+        let failed = observe(&work, &binary, mutant);
+        assert!(matches!(failed.verdict, Verdict::Failed(_)), "{failed:?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "native fail-fast waited for the tail");
+        assert!(!tail.exists(), "the mutant must not run the remaining tail");
+        work.set_test_args(vec!["--nocapture".into()]);
+        let parent = observe(
+            &work,
+            &binary,
+            Attempt {
+                only: Only::One("parent_spawns_failing_child"),
+                ..mutant
+            },
+        );
+        assert_eq!(parent.verdict, Verdict::Passed);
+        work.set_test_args(vec!["--test-threads=1".into(), "--nocapture".into()]);
+        fs::write(work.root.join("fail-baseline"), "").unwrap();
+        let baseline = observe_baseline(&work, &binary, plain_attempt());
+        assert!(matches!(baseline.verdict, Verdict::Failed(_)), "{baseline:?}");
+        let evidence = baseline.failure.unwrap();
+        assert!(evidence.stdout_tail.contains("a_fails_when_mutated"), "{evidence:?}");
+        assert!(evidence.stdout_tail.contains("b_slow_tail"), "{evidence:?}");
+        assert!(evidence.stderr_tail.contains("baseline diagnostic"), "{evidence:?}");
+        assert!(evidence.stderr_tail.contains("tail diagnostic"), "{evidence:?}");
+
+        let stable = work.root.join(format!("stable{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new("rustup")
+            .args(["run", "stable", "rustc", "--test"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&stable)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let binary = crate::testing::test_binary(stable.as_str());
+        let rejected = super::super::test_listing::validate_libtest_fail_fast(&work, &[binary], MemoryRequest::default())
+            .unwrap_err()
+            .to_string();
+        assert!(rejected.contains("nightly toolchain"), "{rejected}");
+        assert!(rejected.contains("101"), "{rejected}");
     }
 
     #[test]

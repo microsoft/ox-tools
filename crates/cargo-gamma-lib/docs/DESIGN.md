@@ -19,6 +19,16 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 
 ## Boundaries
 
+- `run --unstable-libtest-fail-fast` opts direct mutant attempts into native
+  libtest `-Z unstable-options --fail-fast`. Every selected binary must have
+  compiler-proven libtest provenance and accept a bounded, contained listing
+  with those options before any mutant is scored, including with `--no-baseline`.
+  The caller builds test binaries with a supporting nightly toolchain; Gamma
+  itself may be stable-built. Custom or unproven harnesses are rejected.
+  Baselines and unmutated controls do not receive these options. Nextest is
+  unchanged. The setting is retained in prepared testing state for resume.
+  Verdicts still depend on process exit, never failure-shaped output, and native
+  process-tree cleanup and memory enforcement remain in force on every platform.
 - Rust parsing and instrumentation are delegated to `cargo-gamma-engine`.
 - Process-tree mechanics are delegated to `cargo-gamma-process` and
   `cargo-gamma-unsafe`.

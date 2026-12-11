@@ -689,6 +689,7 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         test_workspace: args.measure.test_workspace,
         whole_test_binaries: args.measure.whole_test_binaries,
         nextest: args.measure.nextest,
+        unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         cargo_test_args: &args.measure.cargo_test_args,
         test_args: &args.measure.test_args,
         baseline: !args.no_baseline,
@@ -887,6 +888,7 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         test_workspace: args.measure.test_workspace,
         whole_test_binaries: args.measure.whole_test_binaries,
         nextest: args.measure.nextest,
+        unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         resources: args.measure.resource_concurrency.clone(),
         incremental: args.incremental.unwrap_or(exec::IncrementalMode::Build),
         timeout_floor: args

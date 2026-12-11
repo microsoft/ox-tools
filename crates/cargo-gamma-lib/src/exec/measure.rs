@@ -794,6 +794,13 @@ fn measure_with_locks(
 
         return Err(error);
     }
+    if config.unstable_libtest_fail_fast && !config.nextest {
+        if let Err(error) = super::test_listing::validate_libtest_fail_fast(&work, &build.binaries, listing_memory_request(&memory)) {
+            failed.plan = Some(plan);
+            return Err(error);
+        }
+        work.unstable_libtest_fail_fast = true;
+    }
     // Marker enumeration requires that finalized launch environment. Install the resulting policy
     // before baseline measurement so baseline, mutant, and confirmation launches all use
     // the same admission rules.
@@ -2904,6 +2911,32 @@ mod tests {
         .unwrap();
         let built = measured.built.unwrap();
         assert_ne!(built.work.required_resources(&built.session.binaries[0], Only::All).len(), 0);
+    }
+
+    #[test]
+    fn unstable_fail_fast_refuses_unproven_harnesses_before_scoring_even_without_a_baseline() {
+        for baseline in [false, true] {
+            let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            config.unstable_libtest_fail_fast = true;
+            config.baseline = baseline;
+            let executable = crate::testing::helper().path;
+            let mut failed = FailedMeasurement::default();
+            let result = super::super::verdict::with_binary_runner(
+                |_, _| panic!("unsupported harnesses must be refused before the sweep"),
+                || {
+                    super::super::build::with_compiler(
+                        move |work, _, _, _| Ok(Some(successful_compiler_output(work, &executable, true))),
+                        || run_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed, None),
+                    )
+                },
+            );
+            let failure = result.unwrap_err().to_string();
+            assert!(failure.contains("custom or unproven harness"), "{failure}");
+            assert!(failed.session.is_none());
+            let plan = failed.plan.unwrap();
+            assert_eq!(plan.mutants.len(), 1);
+            assert_eq!(plan.mutants[0].outcome, Outcome::Pending);
+        }
     }
 
     #[test]

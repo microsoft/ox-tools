@@ -142,6 +142,8 @@ pub struct Workspace {
     ///
     /// `None` is the default runner, which launches each binary directly.
     nextest: Option<Harness>,
+    /// Enabled only after every selected direct harness passes the capability preflight.
+    pub(super) unstable_libtest_fail_fast: bool,
     test_environment: Option<TestEnvironment>,
     cargo_metadata: Option<String>,
 
@@ -199,6 +201,8 @@ struct TestingSnapshot {
     libraries: Vec<Utf8PathBuf>,
     cargo: CargoOptions,
     nextest: Option<Harness>,
+    #[serde(default)]
+    unstable_libtest_fail_fast: bool,
     test_environment: Option<TestEnvironment>,
     launch: Launch,
     harness_threads: Option<String>,
@@ -445,6 +449,7 @@ impl Workspace {
             leak: config.leak_dirs,
             settled: AtomicBool::new(false),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata:
             // #[gamma::skip(option.none_to_some, reason = "Producer-domain equivalence of only prepare_with_locks's initial private cargo_metadata field: its type is Option<String>. The sole production read is arm_nextest. The sole production caller of arm_nextest is measure::arm_selected_runner, which first calls work.arm_test_environment(...)?, and that method unconditionally assigns Some(fresh metadata) before returning Ok. If preparation fails, arm_nextest is not called and the workspace is dropped. Other paths do not read or serialize this field; testing snapshots deliberately omit it. Thus None versus Some(empty String) is always overwritten before the only reachable read for this constructor. The distinct adopt/resume constructor fields, including tests that deliberately call arm_nextest before environment preparation, are not mutated and are not included in the proof.", tag = "equivalent")]
@@ -601,6 +606,7 @@ impl Workspace {
             libraries: Vec::new(),
             cargo: CargoOptions::default(),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata: None,
             settled: AtomicBool::new(true),
@@ -646,6 +652,7 @@ impl Workspace {
             libraries: &'a [Utf8PathBuf],
             cargo: &'a CargoOptions,
             nextest: &'a Option<Harness>,
+            unstable_libtest_fail_fast: bool,
             test_environment: &'a Option<TestEnvironment>,
             launch: &'a Launch,
             harness_threads: Option<&'a str>,
@@ -661,6 +668,7 @@ impl Workspace {
             libraries: &self.libraries,
             cargo: &self.cargo,
             nextest: &self.nextest,
+            unstable_libtest_fail_fast: self.unstable_libtest_fail_fast,
             test_environment: &self.test_environment,
             launch: self.launch(),
             harness_threads: self.harness_threads(),
@@ -717,6 +725,7 @@ impl Workspace {
             libraries: saved.libraries,
             cargo: saved.cargo,
             nextest: saved.nextest,
+            unstable_libtest_fail_fast: saved.unstable_libtest_fail_fast,
             test_environment: saved.test_environment,
             resources: saved.resources,
             testing_journal: journal.into(),
@@ -3398,8 +3407,13 @@ mod testing_resume_tests {
             ..crate::testing::test_binary("a-test")
         };
         original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
+        original.unstable_libtest_fail_fast = true;
         let _held = original.acquire_resources(&binary, Only::One("one"));
         let encoded = original.testing_snapshot();
+        let mut legacy = encoded.clone();
+        let _ = legacy.as_object_mut().unwrap().remove("unstable_libtest_fail_fast");
+        let legacy: TestingSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.unstable_libtest_fail_fast);
         assert!(encoded["resources"].get("active").is_none());
         let calls = RefCell::new(Vec::new());
         let restored = with_cache_home(|| {
@@ -3433,6 +3447,7 @@ mod testing_resume_tests {
         .unwrap();
         assert_eq!(calls.into_inner(), ["scratch", "cache", "journal"]);
         assert!(restored.testing_journal.is_none());
+        assert!(restored.unstable_libtest_fail_fast);
         assert_eq!(restored.testing_snapshot(), encoded);
         assert_eq!(restored.reporting_profile(), Some("gamma"));
         assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
@@ -7357,6 +7372,7 @@ pub(super) mod tests {
             libraries: Vec::new(),
             cargo: CargoOptions::default(),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata: None,
             settled: AtomicBool::new(false),
@@ -7885,6 +7901,7 @@ pub(super) mod tests {
             libraries: Vec::new(),
             cargo: CargoOptions::default(),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata: None,
             settled: AtomicBool::new(true),

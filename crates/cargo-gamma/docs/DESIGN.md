@@ -349,6 +349,16 @@ toolchain, working-directory, and loader environment. Nextest reuses the built
 binaries rather than invoking Cargo for each mutant. Its runner-specific
 environment remains nextest's responsibility.
 
+`run --unstable-libtest-fail-fast` optionally adds nightly libtest's native
+`-Z unstable-options --fail-fast` to direct mutant attempts only. Selected
+binaries must have compiler-proven libtest provenance and pass a contained,
+memory-bounded capability listing before any mutant is scored, even without a
+baseline. The caller must build them with a supporting nightly toolchain;
+Gamma itself may be stable-built. Custom or unproven harnesses are rejected.
+Baselines remain complete, nextest is unchanged, and process exit remains
+authoritative regardless of failure-shaped stdout from tests or subprocesses.
+Process-tree cleanup and memory enforcement are unchanged on all platforms.
+
 `--no-baseline` deliberately weakens attribution: an already-red test can be
 credited as a kill, and there is no baseline-derived timeout, stall threshold,
 or memory ceiling. Explicit memory enforcement then requires an explicit limit.

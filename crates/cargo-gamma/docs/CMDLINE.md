@@ -230,6 +230,17 @@ persist, such as `--dry-run`.
 
 ## Passing arguments through
 
+`run --unstable-libtest-fail-fast` enables nightly libtest's native
+`-Z unstable-options --fail-fast` only for direct mutant attempts. Build the
+test binaries with a nightly toolchain that supports these options (for example,
+invoke `cargo +nightly gamma run --unstable-libtest-fail-fast`); Gamma itself may
+be stable-built. Selected binaries are checked before any mutant is scored,
+even with `--no-baseline`. Custom and compiler-unproven harnesses are rejected.
+Baselines remain complete, nextest behavior is unchanged, and passing subprocess
+tests cannot become kills merely by printing failure-shaped output. Process-tree
+cleanup and configured memory enforcement still apply, including on macOS.
+The option is off by default and is retained by `--resume-testing`.
+
 Three options forward arguments to something else, and they are not interchangeable:
 
 | Option | Reaches | Use it for |
@@ -461,6 +472,7 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 | `--nextest` |  | Run test binaries through `cargo nextest` for per-test process isolation. |
 | `--test-workspace` |  | Let every workspace package's tests decide a verdict. |
 | `--whole-test-binaries` |  | Run every selected test in each reachable test binary. |
+| `--unstable-libtest-fail-fast` |  | Stop direct-libtest mutant runs at the first test failure using nightly libtest. |
 
 **Memory**
 
