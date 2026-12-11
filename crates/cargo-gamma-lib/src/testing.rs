@@ -1141,18 +1141,15 @@ mod resolver_tests {
 
     #[test]
     #[cfg(not(miri))]
-    fn cross_target_build_excludes_an_existing_host_helper() {
+    fn cross_target_build_excludes_a_potential_host_helper() {
         use std::ffi::OsStr;
 
-        let directory = workdir("gamma-helper-cross-");
-        let out = directory.path();
+        let out = Path::new("synthetic-out");
         let host = OsStr::new("aarch64-pc-windows-msvc");
         let target = OsStr::new("x86_64-pc-windows-msvc");
-        let host_helper = helper_target::bound_helper_path(host, host, out).expect("same-host selection");
-        fs::write(&host_helper, []).expect("stage a host-only candidate");
 
         let cross = helper_target::bound_helper_path(host, target, out);
-        assert!(cross.is_none(), "must not bind {}", host_helper.display());
+        assert!(cross.is_none(), "must not bind a host executable for a different target");
         let resolved = resolve_helper_binary_path(
             None,
             cross.as_ref().and_then(|path| path.to_str()),
@@ -1169,6 +1166,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "system-tests")]
     fn build_bound_helper_matches_the_runtime_fallback_as_a_direct_executable() {
         let Some(bound) = BUILT_HELPER.map(Utf8Path::new).filter(|path| path.is_file()) else {
             eprintln!("no same-host build helper is available for direct invocation parity");

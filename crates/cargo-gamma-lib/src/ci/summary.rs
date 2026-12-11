@@ -24,31 +24,20 @@ const SUMMARY_FILES: usize = 10;
 pub(crate) fn append(path: &Utf8Path, panel: &str) -> io::Result<()> {
     // #[gamma::skip(literal.bool_flip, reason = "These OpenOptions affect a real owning lock/file; checking append access without filesystem fixtures requires the deferred native-open adapter.", tag = "native-boundary")]
     let lock = OpenOptions::new().append(true).create(true).read(true).open(path)?;
-    append_with_lock(&lock, panel, File::try_clone, |lock, writer, panel| {
-        append_locked(lock, writer, panel, File::lock, File::unlock)
-    })
+    append_with_lock(&lock, panel, File::try_clone, File::lock, File::unlock)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn append_with_lock<L, W: io::Write>(
     lock: &L,
     panel: &str,
     clone: impl FnOnce(&L) -> io::Result<W>,
-    append: impl FnOnce(&L, &mut W, &str) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut writer = clone(lock)?;
-    append(lock, &mut writer, panel)
-}
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn append_locked<L>(
-    lock: &L,
-    writer: &mut impl io::Write,
-    panel: &str,
     acquire: impl FnOnce(&L) -> io::Result<()>,
     unlock: impl FnOnce(&L) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut writer = clone(lock)?;
     acquire(lock)?;
-    append_unlocking(writer, panel, || unlock(lock))
+    append_unlocking(&mut writer, panel, || unlock(lock))
 }
 
 fn append_unlocking(writer: &mut impl io::Write, panel: &str, unlock: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -71,6 +60,7 @@ mod writer_tests {
 
     #[derive(Debug, PartialEq)]
     enum Operation {
+        Clone,
         Lock,
         Write(Vec<u8>),
         WriteFailed,
@@ -101,28 +91,36 @@ mod writer_tests {
 
     #[test]
     fn append_locks_before_short_writes_and_unlocks_after_the_last_byte_or_error() {
+        let lock = "original summary handle";
         for fail_after_first in [false, true] {
             let operations = RefCell::new(Vec::new());
-            let mut writer = ShortWriter {
-                operations: &operations,
-                fail_after_first,
-            };
-            let result = append_locked(
-                &(),
-                &mut writer,
+            let result = append_with_lock(
+                &lock,
                 "panel",
-                |()| {
+                |original| {
+                    assert!(std::ptr::eq(original, &raw const lock));
+                    operations.borrow_mut().push(Operation::Clone);
+                    Ok(ShortWriter {
+                        operations: &operations,
+                        fail_after_first,
+                    })
+                },
+                |original| {
+                    assert!(std::ptr::eq(original, &raw const lock));
                     operations.borrow_mut().push(Operation::Lock);
                     Ok(())
                 },
-                |()| {
+                |original| {
+                    assert!(std::ptr::eq(original, &raw const lock));
                     operations.borrow_mut().push(Operation::Unlock);
                     Ok(())
                 },
             );
-            let mut expected = vec![Operation::Lock, Operation::Write(b"pa".to_vec())];
+            let mut expected = vec![Operation::Clone, Operation::Lock, Operation::Write(b"pa".to_vec())];
             if fail_after_first {
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                let cause = result.unwrap_err();
+                assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(cause.to_string(), "short writer closed");
                 expected.push(Operation::WriteFailed);
             } else {
                 result.unwrap();
@@ -135,17 +133,18 @@ mod writer_tests {
 
     #[test]
     fn recovered_summary_clone_refusal_returns_its_exact_error_before_locking_or_appending() {
-        let lock = ();
+        let lock = "original summary handle";
         let mut calls = 0;
         let failure = append_with_lock(
             &lock,
             "must not append",
             |original| {
                 calls += 1;
-                assert!(std::ptr::eq(std::ptr::from_ref(original), std::ptr::from_ref(&lock)));
+                assert!(std::ptr::eq(original, &raw const lock));
                 Err::<Vec<u8>, _>(io::Error::new(io::ErrorKind::PermissionDenied, "named handle-duplication refusal"))
             },
-            |(), _, _| panic!("clone failure must precede locking or appending"),
+            |_| panic!("clone failure must precede locking"),
+            |_| panic!("a failed clone must not unlock"),
         )
         .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
@@ -155,27 +154,30 @@ mod writer_tests {
 
     #[test]
     fn recovered_native_summary_lock_errors_return_before_the_panel_writer_is_touched() {
-        let lock = ();
+        let lock = "original summary handle";
         let operations = RefCell::new(Vec::new());
-        let mut writer = ShortWriter {
-            operations: &operations,
-            fail_after_first: false,
-        };
-        let failure = append_locked(
+        let failure = append_with_lock(
             &lock,
-            &mut writer,
             "must not be written",
             |original| {
-                assert!(std::ptr::eq(std::ptr::from_ref(original), std::ptr::from_ref(&lock)));
+                assert!(std::ptr::eq(original, &raw const lock));
+                operations.borrow_mut().push(Operation::Clone);
+                Ok(ShortWriter {
+                    operations: &operations,
+                    fail_after_first: false,
+                })
+            },
+            |original| {
+                assert!(std::ptr::eq(original, &raw const lock));
                 operations.borrow_mut().push(Operation::Lock);
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "summary lock refused"))
             },
-            |()| panic!("failed lock acquisition must not unlock"),
+            |_| panic!("failed lock acquisition must not unlock"),
         )
         .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(failure.to_string(), "summary lock refused");
-        assert_eq!(operations.into_inner(), [Operation::Lock]);
+        assert_eq!(operations.into_inner(), [Operation::Clone, Operation::Lock]);
     }
 
     pub(super) struct Broken;
@@ -192,10 +194,16 @@ mod writer_tests {
     #[test]
     fn append_preserves_the_writer_error_even_when_unlocking_also_fails() {
         let mut unlocked = false;
-        let cause = append_unlocking(&mut Broken, "panel", || {
-            unlocked = true;
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "unlock denied"))
-        })
+        let cause = append_with_lock(
+            &(),
+            "panel",
+            |()| Ok(Broken),
+            |()| Ok(()),
+            |()| {
+                unlocked = true;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "unlock denied"))
+            },
+        )
         .unwrap_err();
         assert!(unlocked);
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
@@ -384,23 +392,36 @@ fn under_tested(mutants: &[Mutant], root: &Utf8Path) -> Vec<(String, usize)> {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[cfg(feature = "system-tests")]
     use core::time::Duration;
+    #[cfg(feature = "system-tests")]
     use std::io::Write as _;
+    #[cfg(feature = "system-tests")]
     use std::process::{Child, Command, ExitStatus};
+    #[cfg(feature = "system-tests")]
     use std::time::Instant;
+    #[cfg(feature = "system-tests")]
     use std::{env, fs, thread};
 
+    #[cfg(feature = "system-tests")]
     use camino::Utf8PathBuf;
 
     use super::*;
     use crate::testing::ci_fixture::{mutant, root};
 
+    #[cfg(feature = "system-tests")]
     const WRITER_ROOT: &str = "CARGO_GAMMA_SUMMARY_WRITER_ROOT";
+    #[cfg(feature = "system-tests")]
     const WRITER_ROLE: &str = "CARGO_GAMMA_SUMMARY_WRITER_ROLE";
+    #[cfg(feature = "system-tests")]
     const WRITER_TEST: &str = "ci::summary::tests::concurrent_short_writes_keep_each_summary_panel_contiguous";
+    #[cfg(feature = "system-tests")]
     const PANEL_A: &str = "<!-- A -->\nfirst complete panel\n<!-- /A -->\n";
+    #[cfg(feature = "system-tests")]
     const PANEL_B: &str = "<!-- B -->\nsecond complete panel\n<!-- /B -->\n";
+    #[cfg(feature = "system-tests")]
     const PHASE_TIMEOUT: Duration = Duration::from_secs(30);
+    #[cfg(feature = "system-tests")]
     const POLL: Duration = Duration::from_millis(5);
 
     #[test]
@@ -443,7 +464,7 @@ mod tests {
         let directory = crate::testing::workdir("summary-writer-error-");
         let path = directory.path().join("summary");
         let lock = OpenOptions::new().create(true).append(true).read(true).open(&path).unwrap();
-        let cause = append_locked(&lock, &mut Broken, "panel", File::lock, File::unlock).unwrap_err();
+        let cause = append_with_lock(&lock, "panel", |_| Ok(Broken), File::lock, File::unlock).unwrap_err();
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(cause.to_string(), "summary sink closed");
         let other = OpenOptions::new().append(true).read(true).open(&path).unwrap();
@@ -451,11 +472,13 @@ mod tests {
         other.unlock().unwrap();
     }
 
+    #[cfg(feature = "system-tests")]
     struct PausingWriter<'a> {
-        file: &'a mut File,
+        file: File,
         gate: Option<&'a Utf8Path>,
     }
 
+    #[cfg(feature = "system-tests")]
     impl io::Write for PausingWriter<'_> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if let Some(root) = self.gate.take() {
@@ -475,6 +498,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "system-tests")]
     fn wait_for_release(root: &Utf8Path) -> io::Result<()> {
         let deadline = Instant::now() + PHASE_TIMEOUT * 3;
         while !root.join("release").try_exists()? {
@@ -489,14 +513,23 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "system-tests")]
     fn child_writer(root: &Utf8Path, role: &str) -> io::Result<()> {
         let path = root.join("summary.md");
         if role == "a" {
             let lock = OpenOptions::new().append(true).create(true).read(true).open(&path)?;
-            append_with_lock(&lock, PANEL_A, File::try_clone, |lock, file, panel| {
-                let mut writer = PausingWriter { file, gate: Some(root) };
-                append_locked(lock, &mut writer, panel, File::lock, File::unlock)
-            })
+            append_with_lock(
+                &lock,
+                PANEL_A,
+                |lock| {
+                    Ok(PausingWriter {
+                        file: lock.try_clone()?,
+                        gate: Some(root),
+                    })
+                },
+                File::lock,
+                File::unlock,
+            )
         } else if role == "b" {
             let probe = OpenOptions::new().append(true).read(true).open(&path)?;
             let result = probe.try_lock();
@@ -514,11 +547,13 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "system-tests")]
     struct Writers<'a> {
         children: [Option<Child>; 2],
         reaped: &'a mut [Option<ExitStatus>; 2],
     }
 
+    #[cfg(feature = "system-tests")]
     impl<'a> Writers<'a> {
         const fn new(reaped: &'a mut [Option<ExitStatus>; 2]) -> Self {
             Self {
@@ -583,6 +618,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "system-tests")]
     impl Drop for Writers<'_> {
         fn drop(&mut self) {
             for (child, reaped) in self.children.iter_mut().zip(self.reaped.iter()) {
@@ -609,6 +645,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "system-tests")]
     fn concurrent_short_writes_keep_each_summary_panel_contiguous() {
         if let Some(root) = env::var_os(WRITER_ROOT) {
             let root = Utf8PathBuf::from_path_buf(root.into()).expect("the test directory is UTF-8");
@@ -635,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "system-tests")]
     fn summary_writer_cleanup_reaps_all_started_children_after_timeout_or_unwind() {
         for unwind in [false, true] {
             let directory = crate::testing::workdir("ci-summary-cleanup-");
