@@ -40,6 +40,78 @@ mod project;
 #[doc(inline)]
 pub use project::{write_fixture, write_project};
 
+/// Removes repository-local Git variables from an owned fixture subprocess.
+#[cfg(not(miri))]
+pub fn clear_git_environment(command: &mut Command) {
+    // Match `git rev-parse --local-env-vars` without starting another process.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+}
+
+/// Runs Git in the fixture, independent of repository-local environment inherited from a hook.
+#[cfg(not(miri))]
+pub fn git_fixture_command(root: &Utf8Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    clear_git_environment(&mut command);
+    command
+}
+
+/// Commits `pathspec` in a new fixture repository without inherited hooks or signing.
+///
+/// Returns its HEAD and panics if native Git cannot complete fixture setup.
+#[cfg(not(miri))]
+pub fn commit_git_fixture(root: &Utf8Path, pathspec: &str) -> String {
+    let git = |args: &[&str]| {
+        let output = git_fixture_command(root)
+            .args(args)
+            .output()
+            .expect("the native Git fixture requires git on PATH");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    git(&["init", "--quiet", "--template="]);
+    // Override user hooks in this throwaway repository, including for linked worktrees.
+    git(&["config", "--local", "core.hooksPath", ".git/fixture-hooks"]);
+    // Fixture files are written with LF. Linked worktrees must also check them out unchanged.
+    git(&["config", "--local", "core.autocrlf", "input"]);
+    git(&["add", "--", pathspec]);
+    git(&[
+        "-c",
+        "user.name=cargo-gamma test",
+        "-c",
+        "user.email=cargo-gamma@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "--quiet",
+        "-m",
+        "fixture",
+        "-m",
+        "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+    ]);
+    String::from_utf8(git(&["rev-parse", "HEAD"]))
+        .expect("Git object names are ASCII")
+        .trim()
+        .to_owned()
+}
+
 type PauseChannels = (mpsc::SyncSender<usize>, mpsc::Receiver<()>);
 
 /// One lazily initialized registry for a command boundary.

@@ -93,6 +93,9 @@ pub struct Declared {
     /// Target-table predicate, or none for an unconditional declaration.
     pub target: Option<String>,
 
+    /// Whether the declaration sets `optional = true`.
+    pub optional: bool,
+
     /// Whether a feature definition requires this dependency declaration.
     pub feature_referenced: bool,
 }
@@ -139,12 +142,14 @@ fn collect_declared(
     into: &mut Vec<Declared>,
 ) {
     for (key, spec) in table.iter() {
+        let optional = is_optional(spec);
         into.push(Declared {
             name: key.to_owned(),
             section,
             target: target.map(str::to_owned),
+            optional,
             feature_referenced: feature_references.explicit.contains(key)
-                || (is_optional(spec) && feature_references.implicit_optional.contains(key)),
+                || (optional && feature_references.implicit_optional.contains(key)),
         });
     }
 }

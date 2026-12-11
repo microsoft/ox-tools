@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.34.0"
+version = "0.33.6"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -629,18 +629,19 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cargo-gamma-attrs",
  "cargo-gamma-lib",
  "clap",
  "rallocator",
+ "serde_json",
  "terminal_size",
 ]
 
 [[package]]
 name = "cargo-gamma-attrs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cargo-gamma-attrs-impl",
  "cargo_metadata",
@@ -650,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-attrs-impl"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -659,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-engine"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "bolero",
@@ -679,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-lib"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -721,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-process"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bolero",
  "camino",
@@ -733,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-rt"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "loom",
  "tempfile",
@@ -741,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-gamma-unsafe"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cargo-gamma-rt",
  "libc",
@@ -904,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-unused-deps"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cargo_metadata",
  "clap",

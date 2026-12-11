@@ -318,7 +318,7 @@ cargo_gamma_version := "0.9.0"
 cargo_llvm_cov_version := "0.9.1"
 cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
-cargo_spellotron_version := "0.1.1"
+cargo_spellotron_version := "0.1.2"
 cargo_udeps_version := "0.1.61"
 cargo_unused_deps_version := "0.3.3"
 

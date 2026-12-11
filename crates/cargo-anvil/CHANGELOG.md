@@ -2,55 +2,15 @@
 
 ## [Unreleased]
 
-## [0.34.0] - 2026-12-10
-
-- ✨ Features
-
-  - cargo-anvil: isolate authenticated dependency preparation
+## [0.33.6] - 2026-12-10
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: normalize remote hostnames in backend detection and bump to 0.33.5 ([#468](https://github.com/microsoft/ox-tools/pull/468))
-  - cargo-anvil: inspect every credential and cache path
-  - cargo-anvil: reconcile upstream container setup and layout
-  - cargo-anvil: recognize prebundled binary installer
-  - cargo-anvil: enable list settings in image bootstrap
-  - cargo-anvil: use documented list-to-string conversion
-  - cargo-anvil: join list-valued container arguments
-  - cargo-anvil: reject preparation engine selector overrides
-  - cargo-anvil: inspect regular hard-linked cache files
-  - cargo-anvil: select preparation tools outside workspace overrides
-  - cargo-anvil: inspect preparation output incrementally
-  - cargo-anvil: bound preparation cache inspection memory
+  - cargo-anvil: consume Spellotron repository-boundary fix
 
 - ✔️ Tasks
 
-  - cargo-anvil: merge current main for backend fix
-  - cargo-anvil: regenerate credential inspection artifacts
-  - cargo-anvil: regenerate 0.34.0 metadata after main merge
-  - cargo-anvil: merge current main for conflict repair
-  - cargo-anvil: release v0.34.0
-  - cargo-anvil: reconcile current main Loom catalog
-  - cargo-anvil: reconcile current main formatting release
-  - cargo-anvil: reconcile current main catalog
-  - cargo-anvil: regenerate installer detection artifacts
-  - cargo-anvil: regenerate bootstrap setting artifacts
-  - cargo-anvil: regenerate list conversion artifacts
-  - cargo-anvil: regenerate list argument artifacts
-  - cargo-anvil: reconcile consolidated main catalog
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate reserved engine-control artifacts
-  - cargo-anvil: regenerate regular hard-link inspection artifacts
-  - cargo-anvil: regenerate image tool provenance artifacts
-  - cargo-anvil: regenerate incremental capture artifacts
-  - cargo-anvil: regenerate bounded preparation artifacts
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate the optional preparation catalog
-
-- 🧩 Miscellaneous
-
-  - Merge origin/main into ox-loop/8158314
-  - Merge current main and repair cargo-anvil lockfile
+  - cargo-anvil: prepare 0.33.5 and regenerate catalog outputs
 
 ## [0.33.5] - 2026-12-09
 
