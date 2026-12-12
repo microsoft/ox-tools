@@ -172,9 +172,9 @@ The generated Markdown is:
 These are illustrative commit messages and a PR number, not an actual release.
 `git-conventional` parses full messages. Both a header `!`, such as
 `fix(sample)!: reject invalid configuration`, and a `BREAKING CHANGE` footer select
-the Breaking category. The description becomes the bullet text, and an explicit
-`BREAKING CHANGE:` or `BREAKING-CHANGE:` footer is quoted beneath it. Scopes and
-other commit-body text are not copied into the notes.
+the Breaking category. The description becomes the bullet text, and explicit
+`BREAKING CHANGE:` and `BREAKING-CHANGE:` footers are quoted beneath it as
+separate paragraphs. Scopes and other commit-body text are not copied into the notes.
 
 #### Categories and Filtering
 

@@ -176,39 +176,40 @@ fn categorize_commits(commits: &[String]) -> BTreeMap<Category, Vec<String>> {
     let mut categories: BTreeMap<Category, Vec<String>> = BTreeMap::new();
 
     for message in commits {
-        let (category, subject, explanation) = match Commit::parse(message) {
+        let (category, entry) = match Commit::parse(message) {
             Ok(commit) => {
                 if commit.type_() == Type::TEST {
                     continue;
                 }
 
-                (
-                    if commit.breaking() {
-                        Category::Breaking
-                    } else {
-                        Category::from(commit.type_())
-                    },
-                    commit.description(),
-                    commit.footers().iter().find(|footer| footer.breaking()).map(Footer::value),
-                )
+                let category = if commit.breaking() {
+                    Category::Breaking
+                } else {
+                    Category::from(commit.type_())
+                };
+                let mut entry = commit.description().to_owned();
+                let explanations = commit.footers().iter().filter(|footer| footer.breaking()).map(Footer::value);
+                for (index, explanation) in explanations.enumerate() {
+                    entry.push_str(if index == 0 { "\n" } else { "\n    >" });
+                    for line in explanation.lines() {
+                        entry.push_str("\n    >");
+                        if !line.is_empty() {
+                            entry.push(' ');
+                            entry.push_str(line);
+                        }
+                    }
+                }
+                (category, entry)
             }
             Err(_) => (
                 Category::Miscellaneous,
-                message.lines().next().expect("read_git_log filters out empty commit messages"),
-                None,
+                message
+                    .lines()
+                    .next()
+                    .expect("read_git_log filters out empty commit messages")
+                    .to_owned(),
             ),
         };
-        let mut entry = subject.to_owned();
-        if let Some(explanation) = explanation {
-            entry.push('\n');
-            for line in explanation.lines() {
-                entry.push_str("\n    >");
-                if !line.is_empty() {
-                    entry.push(' ');
-                    entry.push_str(line);
-                }
-            }
-        }
         categories.entry(category).or_default().push(entry);
     }
 
@@ -593,7 +594,7 @@ mod tests {
     #[test]
     fn quotes_breaking_explanations_beneath_their_own_commits() -> Result<(), AppError> {
         let commits = [
-            "feat(tool)!: require a new tool\n\nContext that should not appear.\n\nBREAKING CHANGE: Install v2 before regenerating.\n\nThen run `just check`.",
+            "feat(tool)!: require a new tool\n\nContext that should not appear.\n\nBREAKING CHANGE: Install v2 before regenerating.\n\nThen run `just check`.\nRefs: #41\nBREAKING-CHANGE: Remove the old tool.",
             "fix!: drop legacy configuration",
             "fix: change the cache layout\n\nBREAKING-CHANGE: Clear the old cache.",
             "feat: add preview\n\nRefs: #42",
@@ -607,6 +608,8 @@ mod tests {
                 "    > Install v2 before regenerating.\n",
                 "    >\n",
                 "    > Then run `just check`.\n",
+                "    >\n",
+                "    > Remove the old tool.\n",
                 "  - drop legacy configuration\n",
                 "  - change the cache layout\n\n",
                 "    > Clear the old cache.\n\n",
