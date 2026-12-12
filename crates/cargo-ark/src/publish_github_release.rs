@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use git_conventional::{Commit, Type};
+use git_conventional::{Commit, Footer, Type};
 use ohno::{AppError, app_err, bail};
 use semver::Version;
 
@@ -171,32 +171,46 @@ fn read_git_log(
         .collect())
 }
 
-/// Groups raw commit messages by category, excluding conventional test commits.
+/// Groups Markdown entries by category, excluding conventional test commits.
 fn categorize_commits(commits: &[String]) -> BTreeMap<Category, Vec<String>> {
     let mut categories: BTreeMap<Category, Vec<String>> = BTreeMap::new();
 
     for message in commits {
-        let (category, description) = match Commit::parse(message) {
+        let (category, entry) = match Commit::parse(message) {
             Ok(commit) => {
                 if commit.type_() == Type::TEST {
                     continue;
                 }
 
-                (
-                    if commit.breaking() {
-                        Category::Breaking
-                    } else {
-                        Category::from(commit.type_())
-                    },
-                    commit.description(),
-                )
+                let category = if commit.breaking() {
+                    Category::Breaking
+                } else {
+                    Category::from(commit.type_())
+                };
+                let mut entry = commit.description().to_owned();
+                let explanations = commit.footers().iter().filter(|footer| footer.breaking()).map(Footer::value);
+                for (index, explanation) in explanations.enumerate() {
+                    entry.push_str(if index == 0 { "\n" } else { "\n    >" });
+                    for line in explanation.lines() {
+                        entry.push_str("\n    >");
+                        if !line.is_empty() {
+                            entry.push(' ');
+                            entry.push_str(line);
+                        }
+                    }
+                }
+                (category, entry)
             }
             Err(_) => (
                 Category::Miscellaneous,
-                message.lines().next().expect("read_git_log filters out empty commit messages"),
+                message
+                    .lines()
+                    .next()
+                    .expect("read_git_log filters out empty commit messages")
+                    .to_owned(),
             ),
         };
-        categories.entry(category).or_default().push(description.to_owned());
+        categories.entry(category).or_default().push(entry);
     }
 
     categories
@@ -214,7 +228,7 @@ fn format_release_notes(categories: BTreeMap<Category, Vec<String>>) -> Result<S
 
     Ok(categories
         .into_iter()
-        .map(|(category, descriptions)| format!("- {category}\n\n  - {}", descriptions.join("\n  - ")))
+        .map(|(category, entries)| format!("- {category}\n\n  - {}", entries.join("\n  - ")))
         .collect::<Vec<_>>()
         .join("\n\n"))
 }
@@ -513,7 +527,10 @@ mod tests {
             BTreeMap::from([
                 (
                     Category::Breaking,
-                    vec!["reject invalid input".to_owned(), "change the contract".to_owned()]
+                    vec![
+                        "reject invalid input".to_owned(),
+                        "change the contract\n\n    > new contract".to_owned()
+                    ]
                 ),
                 (Category::Features, vec!["accept new syntax (#12)".to_owned()]),
                 (
@@ -570,6 +587,35 @@ mod tests {
              - \u{1f9e9} Miscellaneous\n\n  - plain subject (#13)\n\n\
              - Alpha\n\n  - first custom change\n  - second custom change\n\n\
              - Zeta\n\n  - last category"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quotes_breaking_explanations_beneath_their_own_commits() -> Result<(), AppError> {
+        let commits = [
+            "feat(tool)!: require a new tool\n\nContext that should not appear.\n\nBREAKING CHANGE: Install v2 before regenerating.\n\nThen run `just check`.\nRefs: #41\nBREAKING-CHANGE: Remove the old tool.",
+            "fix!: drop legacy configuration",
+            "fix: change the cache layout\n\nBREAKING-CHANGE: Clear the old cache.",
+            "feat: add preview\n\nRefs: #42",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            format_release_notes(categorize_commits(&commits))?,
+            concat!(
+                "- \u{26a0}\u{fe0f} Breaking\n\n",
+                "  - require a new tool\n\n",
+                "    > Install v2 before regenerating.\n",
+                "    >\n",
+                "    > Then run `just check`.\n",
+                "    >\n",
+                "    > Remove the old tool.\n",
+                "  - drop legacy configuration\n",
+                "  - change the cache layout\n\n",
+                "    > Clear the old cache.\n\n",
+                "- \u{2728} Features\n\n",
+                "  - add preview",
+            )
         );
         Ok(())
     }
