@@ -4,7 +4,7 @@
 //! Build facts and checked hints from the last run.
 
 use core::error::Error as StdError;
-use core::fmt::{self, Display, Formatter};
+use core::fmt::{self, Display, Formatter, Write};
 use std::fs::File;
 use std::process::Command;
 use std::slice::Iter;
@@ -2369,6 +2369,12 @@ pub struct Context<'a> {
     /// The lower bound for baseline-derived test timeouts.
     pub minimum_test_timeout: Option<f64>,
 
+    /// The upper bound for baseline-derived test timeouts.
+    pub maximum_test_timeout: Option<f64>,
+
+    /// Optional per-binary budget for rechecking `Timeout` mutants after the main sweep.
+    pub recheck_timeouts: Option<f64>,
+
     /// Requested memory-control mode.
     pub memory: Option<crate::exec::MemoryControl>,
 
@@ -2488,7 +2494,7 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         .map(|limit| (limit.name(), limit.max_concurrency()))
         .collect();
     resource_concurrency.sort_unstable();
-    let policy = format!(
+    let mut policy = format!(
         "baseline={};kill_confirmation=false;stall={};timeout_multiplier={:?};timeout_floor={:?};memory={:?};\
          memory_multiplier={:?};memory_headroom={:?};memory_limit={:?};baseline_memory_limit={:?};\
          no_relaunch={};copy_ignored={};jobs={:?};build_timeout={:?};build_timeout_multiplier={:?};\
@@ -2510,6 +2516,12 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         of.rollback_rounds,
         resource_concurrency
     );
+    if let Some(ceiling) = of.maximum_test_timeout {
+        let _ = write!(policy, ";timeout_ceiling={ceiling:?}");
+    }
+    if let Some(recheck) = of.recheck_timeouts {
+        let _ = write!(policy, ";recheck_timeouts={recheck:?}");
+    }
     policy_parts.push(policy.as_bytes());
 
     let identity_version = MUTANT_ID_VERSION.to_le_bytes();
@@ -5073,6 +5085,8 @@ mod tests {
             stall: _s,
             test_timeout_multiplier: _ttm,
             minimum_test_timeout: _mtt,
+            maximum_test_timeout: _xtt,
+            recheck_timeouts: _rt,
             memory: _m,
             memory_multiplier: _mm,
             memory_headroom: _mh,
@@ -5205,6 +5219,20 @@ mod tests {
                 "minimum test timeout",
                 Context {
                     minimum_test_timeout: Some(30.0),
+                    ..plain()
+                },
+            ),
+            (
+                "maximum test timeout",
+                Context {
+                    maximum_test_timeout: Some(5.0),
+                    ..plain()
+                },
+            ),
+            (
+                "recheck timeouts",
+                Context {
+                    recheck_timeouts: Some(30.0),
                     ..plain()
                 },
             ),

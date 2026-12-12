@@ -113,6 +113,7 @@ fn survivor(file: &str, line: usize) -> Mutant {
         killed_by: None,
         killer: None,
         note: None,
+        timeout_recheck: None,
     }
 }
 

@@ -83,7 +83,16 @@ fn outcome_blocks(plan: &Plan, styler: Styler, listings: Listings) -> Vec<(Strin
     if !survivors.is_empty() && !listings.announced {
         blocks.push((
             styler.outcome(Outcome::Survived),
-            survivors.iter().map(|mutant| mutant.describe()).collect(),
+            survivors
+                .iter()
+                .map(|mutant| {
+                    if mutant.timeout_recheck == Some(crate::model::TimeoutRecheck::Slow) {
+                        format!("{} (slow)", mutant.describe())
+                    } else {
+                        mutant.describe()
+                    }
+                })
+                .collect(),
         ));
     }
 
@@ -97,10 +106,13 @@ fn outcome_blocks(plan: &Plan, styler: Styler, listings: Listings) -> Vec<(Strin
             .iter()
             .filter(|mutant| mutant.outcome == outcome)
             .map(|mutant| {
-                mutant
-                    .note
-                    .as_deref()
-                    .map_or_else(|| mutant.describe(), |note| format!("{}: {note}", mutant.describe()))
+                let hang = mutant.timeout_recheck == Some(crate::model::TimeoutRecheck::Hang);
+                match (mutant.note.as_deref(), hang) {
+                    (Some(note), true) => format!("{}: {note} (hang)", mutant.describe()),
+                    (Some(note), false) => format!("{}: {note}", mutant.describe()),
+                    (None, true) => format!("{}: hang", mutant.describe()),
+                    (None, false) => mutant.describe(),
+                }
             })
             .collect();
 
@@ -118,7 +130,13 @@ fn outcome_blocks(plan: &Plan, styler: Styler, listings: Listings) -> Vec<(Strin
             .mutants
             .iter()
             .filter(|mutant| mutant.outcome == outcome)
-            .map(Mutant::describe)
+            .map(|mutant| {
+                if mutant.timeout_recheck == Some(crate::model::TimeoutRecheck::Killed) {
+                    format!("{} (recheck)", mutant.describe())
+                } else {
+                    mutant.describe()
+                }
+            })
             .collect();
 
         if !lines.is_empty() {

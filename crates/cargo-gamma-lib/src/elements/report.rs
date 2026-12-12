@@ -342,6 +342,10 @@ pub struct MutantResult {
     /// The test that killed it, when one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_by: Option<Vec<String>>,
+
+    /// Outcome of rechecking a timed-out mutant under `--recheck-timeouts`, if run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_recheck: Option<crate::model::TimeoutRecheck>,
 }
 
 /// A half-open source range, in the schema's one-based line and column terms.
@@ -1014,6 +1018,7 @@ fn render_with_first_line_offset(mutant: &Mutant, source: &SourceFile, first_lin
         status_reason: reason_for(mutant),
         duration: (mutant.elapsed_ms > 0).then_some(mutant.elapsed_ms as f64),
         killed_by: mutant.killed_by.clone().map(|test| vec![test]),
+        timeout_recheck: mutant.timeout_recheck,
     }
 }
 

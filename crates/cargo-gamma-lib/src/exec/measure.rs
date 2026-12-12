@@ -104,10 +104,6 @@ pub(crate) fn run_with_locks(
         });
     };
 
-    let stall = Stall {
-        budget: built.session.stall,
-    };
-
     // Taken from the measured run rather than re-derived, so the sweep judges with exactly the
     // oracle the preflight cleared and the baseline timed.
     let oracle = built.oracle.clone();
@@ -140,6 +136,10 @@ pub(crate) fn run_with_locks(
                 jobs: config.jobs,
                 mutators: Some(selection.sorted().join(",")),
                 timeout_floor: config.timeout_floor,
+                timeout_ceiling: config.timeout_ceiling,
+                max_confirmations: config.max_confirmations,
+                stop_on_timeout: config.stop_on_timeout,
+                recheck_timeouts: config.recheck_timeouts,
                 narrowed,
                 incremental,
             },
@@ -153,32 +153,19 @@ pub(crate) fn run_with_locks(
 
     announce_measurement(events, &plan, &built.session);
 
-    let sweep = Sweep {
-        timeout_floor: config.timeout_floor,
-        stall,
-        jobs: config.jobs,
-        meter: built.session.metered,
-    };
-
-    let sweep_started = Instant::now();
-    let swept = test_all(&built.work, &mut plan, &reach, sweep, narrowed, &mut killers, events);
-    let sweep_elapsed = sweep_started.elapsed();
-
-    let spent = match swept {
-        Ok(spent) => spent,
+    let combined_cost = match sweep_phase(&built, &mut plan, config, &reach, &mut killers, events) {
+        Ok(cost) => cost,
         Err(failure) => {
             // An incomplete campaign has no completed record to carry its partial learning.
-
             store_incomplete_learning(incremental, &killers, &base, &plan.mutants);
             failed.plan = Some(plan);
-
             return Err(failure);
         }
     };
 
     // `None` when nothing was swept: the phase is recorded as absent rather than as a real phase
     // that happened to cost nothing, which is what [`Phases::sweep`] documents its `Option` to mean.
-    built.session.phases.sweep = built.work.with_sweep_diagnostics(sweep_cost(spent, sweep_elapsed));
+    built.session.phases.sweep = built.work.with_sweep_diagnostics(combined_cost);
     built.work.complete_testing()?;
 
     Ok(Measured {
@@ -188,6 +175,50 @@ pub(crate) fn run_with_locks(
         dropped,
         learning: Some(killers),
     })
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn sweep_phase(
+    built: &Built,
+    plan: &mut Plan,
+    config: &Config,
+    reach: &Reachability,
+    killers: &mut Killers,
+    events: &mut impl Events,
+) -> Result<Option<SweepCost>> {
+    let scope = built.oracle.scope();
+    let narrowed = !config.whole_test_binaries;
+    let sweep = Sweep {
+        timeout_floor: config.timeout_floor,
+        timeout_ceiling: config.timeout_ceiling,
+        max_confirmations: config.max_confirmations,
+        stop_on_timeout: config.stop_on_timeout,
+        stall: Stall {
+            budget: built.session.stall,
+        },
+        jobs: config.jobs,
+        meter: built.session.metered,
+    };
+
+    let sweep_started = Instant::now();
+    let spent = test_all(&built.work, plan, reach, sweep, narrowed, killers, events)?;
+    let mut combined_cost = sweep_cost(spent, sweep_started.elapsed());
+    if let Some(recheck_budget) = config.recheck_timeouts {
+        let recheck_started = Instant::now();
+        let recheck_spent = super::sweep::recheck_timeouts(
+            &built.work,
+            plan,
+            &built.session.binaries,
+            &scope,
+            sweep,
+            recheck_budget,
+            narrowed,
+            killers,
+            events,
+        )?;
+        combined_cost = SweepCost::combine(combined_cost, sweep_cost(recheck_spent, recheck_started.elapsed()));
+    }
+    Ok(combined_cost)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -206,6 +237,9 @@ pub(crate) fn resume_testing(
     let started = Instant::now();
     let sweep = Sweep {
         timeout_floor: state.settings.timeout_floor,
+        timeout_ceiling: state.settings.timeout_ceiling,
+        max_confirmations: state.settings.max_confirmations,
+        stop_on_timeout: state.settings.stop_on_timeout,
         stall: Stall {
             budget: state.session.stall,
         },
@@ -228,8 +262,29 @@ pub(crate) fn resume_testing(
             return Err(failure);
         }
     };
-    state.session.phases.sweep =
-        workspace.with_sweep_diagnostics(SweepCost::combine(state.session.phases.sweep, sweep_cost(spent, started.elapsed())));
+    let mut combined_cost = SweepCost::combine(state.session.phases.sweep, sweep_cost(spent, started.elapsed()));
+    if let Some(recheck_budget) = state.settings.recheck_timeouts {
+        let recheck_started = Instant::now();
+        let recheck_spent = match super::sweep::recheck_timeouts(
+            &workspace,
+            &mut state.plan,
+            &state.session.binaries,
+            &scope,
+            sweep,
+            recheck_budget,
+            state.settings.narrowed,
+            &mut state.killers,
+            events,
+        ) {
+            Ok(recheck_spent) => recheck_spent,
+            Err(failure) => {
+                store_incomplete_learning(state.settings.incremental, &state.killers, &state.record.base, &state.plan.mutants);
+                return Err(failure);
+            }
+        };
+        combined_cost = SweepCost::combine(combined_cost, sweep_cost(recheck_spent, recheck_started.elapsed()));
+    }
+    state.session.phases.sweep = workspace.with_sweep_diagnostics(combined_cost);
     workspace.complete_testing()?;
     Ok(Measured {
         plan: state.plan,
@@ -2385,6 +2440,10 @@ mod tests {
                 jobs: config.jobs,
                 mutators: Some(selection.sorted().join(",")),
                 timeout_floor: config.timeout_floor,
+                timeout_ceiling: config.timeout_ceiling,
+                max_confirmations: config.max_confirmations,
+                stop_on_timeout: config.stop_on_timeout,
+                recheck_timeouts: config.recheck_timeouts,
                 narrowed: true,
                 incremental: config.incremental.is_enabled(),
             },

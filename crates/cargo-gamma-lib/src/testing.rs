@@ -1518,6 +1518,7 @@ pub mod ci_fixture {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 
@@ -1563,6 +1564,7 @@ pub mod advise_fixture {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 
@@ -1633,6 +1635,7 @@ pub mod discover_fixture {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 }

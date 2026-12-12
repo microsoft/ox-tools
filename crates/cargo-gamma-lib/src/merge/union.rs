@@ -759,54 +759,7 @@ fn rebuild(
 
             let mut mutants: Vec<MutantResult> = mutants
                 .into_iter()
-                .filter_map(|verdict| {
-                    let presentation =
-                    // #[gamma::skip(try.propagate_to_unwrap, reason = "Private rebuild receives files assembled in merge only after if verdict.presentation.is_none(){continue}. No mutation of presentation occurs between that check and rebuild, so the propagated Option is always Some and wrapping panic_on_failure is inert.", tag = "equivalent")]
-                    verdict.presentation?;
-                    newest = newest.max(verdict.tested_at);
-
-                    // The winning verdict supplies the identity and outcome fields; the selected
-                    // presentation supplies the rendering ones. Cloning `verdict.mutant` wholesale
-                    // and then overwriting four of its fields from `presentation` cloned each of
-                    // those fields twice — once into the throwaway copy, once for real — so the
-                    // fields are picked from their real source directly instead.
-                    let mutant = MutantResult {
-                        id: verdict.mutant.id.clone(),
-                        mutator_name: presentation.mutator_name.clone(),
-                        location: presentation.location,
-                        status: verdict.mutant.status.clone(),
-                        replacement: presentation.replacement.clone(),
-                        description: presentation.description.clone(),
-                        status_reason: verdict.mutant.status_reason.clone(),
-                        duration: verdict.mutant.duration,
-                        killed_by: verdict.mutant.killed_by.clone(),
-                    };
-
-                    let _ = provenance.verdicts.insert(
-                        mutant.id.to_string(),
-                        VerdictProvenance {
-                            started_at: verdict.tested_at,
-                            origin: verdict.origin.to_owned(),
-                            lineage: verdict.lineage.to_string(),
-                            name_filtered: verdict.name_filtered,
-                        },
-                    );
-                    let sighting = sightings
-                        .get(mutant.id.as_str())
-                        .expect("every retained verdict was inserted alongside a source sighting");
-                    newest = newest.max(sighting.started_at);
-                    let _ = provenance.sightings.insert(
-                        mutant.id.to_string(),
-                        SourceProvenance {
-                            started_at: sighting.started_at,
-                            origin: sighting.origin.to_owned(),
-                            lineage: sighting.lineage.to_string(),
-                            name_filtered: sighting.name_filtered,
-                        },
-                    );
-
-                    Some(mutant)
-                })
+                .filter_map(|verdict| rebuild_mutant(verdict, sightings, &mut provenance, &mut newest))
                 .collect();
 
             mutants.sort_by(|left, right| (left.location.start.line, &left.id).cmp(&(right.location.start.line, &right.id)));
@@ -842,6 +795,61 @@ fn rebuild(
             merge_provenance: Some(provenance),
         }),
     })
+}
+
+fn rebuild_mutant(
+    verdict: &Verdict<'_>,
+    sightings: &HashMap<&str, Sighting<'_>>,
+    provenance: &mut MergeProvenance,
+    newest: &mut u64,
+) -> Option<MutantResult> {
+    let presentation =
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "Private rebuild receives files assembled in merge only after if verdict.presentation.is_none(){continue}. No mutation of presentation occurs between that check and rebuild, so the propagated Option is always Some and wrapping panic_on_failure is inert.", tag = "equivalent")]
+    verdict.presentation?;
+    *newest = (*newest).max(verdict.tested_at);
+
+    // The winning verdict supplies the identity and outcome fields; the selected presentation
+    // supplies the rendering ones. Cloning `verdict.mutant` wholesale and then overwriting four
+    // of its fields from `presentation` cloned each of those fields twice — once into the
+    // throwaway copy, once for real — so the fields are picked from their real source directly
+    // instead.
+    let mutant = MutantResult {
+        id: verdict.mutant.id.clone(),
+        mutator_name: presentation.mutator_name.clone(),
+        location: presentation.location,
+        status: verdict.mutant.status.clone(),
+        replacement: presentation.replacement.clone(),
+        description: presentation.description.clone(),
+        status_reason: verdict.mutant.status_reason.clone(),
+        duration: verdict.mutant.duration,
+        killed_by: verdict.mutant.killed_by.clone(),
+        timeout_recheck: verdict.mutant.timeout_recheck,
+    };
+
+    let _ = provenance.verdicts.insert(
+        mutant.id.to_string(),
+        VerdictProvenance {
+            started_at: verdict.tested_at,
+            origin: verdict.origin.to_owned(),
+            lineage: verdict.lineage.to_string(),
+            name_filtered: verdict.name_filtered,
+        },
+    );
+    let sighting = sightings
+        .get(mutant.id.as_str())
+        .expect("every retained verdict was inserted alongside a source sighting");
+    *newest = (*newest).max(sighting.started_at);
+    let _ = provenance.sightings.insert(
+        mutant.id.to_string(),
+        SourceProvenance {
+            started_at: sighting.started_at,
+            origin: sighting.origin.to_owned(),
+            lineage: sighting.lineage.to_string(),
+            name_filtered: sighting.name_filtered,
+        },
+    );
+
+    Some(mutant)
 }
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2874,6 +2882,7 @@ mod tests {
             status_reason: None,
             duration: None,
             killed_by: None,
+            timeout_recheck: None,
         };
         let edited_mutant = MutantResult {
             id: "aaa".into(),
@@ -2888,6 +2897,7 @@ mod tests {
             status_reason: Some("failed `edited_test`".to_owned()),
             duration: Some(1.0),
             killed_by: Some(vec!["edited_test".to_owned()]),
+            timeout_recheck: None,
         };
 
         // "baseline" is the newest report, so its source is the one the merged document renders;

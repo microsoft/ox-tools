@@ -695,6 +695,8 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         stall: !args.no_stall_detection,
         test_timeout_multiplier: args.measure.test_timeout_multiplier,
         minimum_test_timeout: args.measure.minimum_test_timeout,
+        maximum_test_timeout: args.measure.maximum_test_timeout,
+        recheck_timeouts: args.measure.recheck_timeouts,
         memory: args.measure.memory,
         memory_multiplier: args.measure.memory_multiplier,
         memory_headroom: args.measure.memory_headroom,
@@ -893,6 +895,10 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
             .measure
             .minimum_test_timeout
             .map_or_else(|| exec::Config::default().timeout_floor, Duration::from_secs_f64),
+        timeout_ceiling: args.measure.maximum_test_timeout.map(Duration::from_secs_f64),
+        max_confirmations: args.measure.max_confirmations,
+        stop_on_timeout: args.measure.stop_on_timeout,
+        recheck_timeouts: args.measure.recheck_timeouts.map(Duration::from_secs_f64),
         ..exec::Config::default()
     }
 }
@@ -1011,6 +1017,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     let started = Instant::now();
     let selection = args.select.selection()?;
     let shard = args.select.shard()?;
+    args.measure.validate_timeouts()?;
     let visible = progress_when.resolve(host.is_terminal());
     let mut progress = Progress::new(visible, styler, host.terminal_width());
 
@@ -5506,6 +5513,10 @@ mod tests {
         args.measure.jobs = Some(3);
         args.measure.test_timeout_multiplier = Some(2.25);
         args.measure.minimum_test_timeout = Some(13.5);
+        args.measure.maximum_test_timeout = Some(45.5);
+        args.measure.max_confirmations = Some(0);
+        args.measure.stop_on_timeout = true;
+        args.measure.recheck_timeouts = Some(60.0);
         args.measure.memory = Some(exec::MemoryControl::Measure);
         args.measure.memory_multiplier = Some(1.75);
         args.measure.memory_headroom = Some(123_456);
@@ -5537,6 +5548,10 @@ mod tests {
         assert_eq!(config.jobs, 3);
         assert_eq!(config.test_timeout_multiplier.to_bits(), 2.25_f64.to_bits());
         assert_eq!(config.timeout_floor, Duration::from_secs_f64(13.5));
+        assert_eq!(config.timeout_ceiling, Some(Duration::from_secs_f64(45.5)));
+        assert_eq!(config.max_confirmations, Some(0));
+        assert!(config.stop_on_timeout);
+        assert_eq!(config.recheck_timeouts, Some(Duration::from_secs_f64(60.0)));
         assert!(!config.baseline);
         assert!(!config.stall);
         assert_eq!(config.stall_factor.to_bits(), defaults.stall_factor.to_bits());
@@ -5579,6 +5594,10 @@ mod tests {
         // `float_cmp` lint quiet on a deliberate exact comparison.
         assert_eq!(config.test_timeout_multiplier.to_bits(), DEFAULT_TEST_TIMEOUT_MULTIPLIER.to_bits());
         assert_eq!(config.test_timeout_multiplier.to_bits(), 1.5_f64.to_bits());
+        assert_eq!(config.timeout_ceiling, None);
+        assert_eq!(config.max_confirmations, None);
+        assert!(!config.stop_on_timeout);
+        assert_eq!(config.recheck_timeouts, None);
     }
 
     /// An explicit multiplier wins outright over the default, whichever way the default moves.

@@ -143,6 +143,17 @@
 #
 # minimum-test-timeout = 20.0
 
+# An upper bound on each test binary's first-attempt budget after `minimum-test-timeout`. Default: uncapped.
+#
+# A timeout confirmation still gets 3x this budget.
+#
+# maximum-test-timeout = 60.0
+
+# Recheck every `Timeout` mutant after the main sweep under default probing with each binary's budget
+# set to this many seconds. Default: disabled.
+#
+# recheck-timeouts = 120.0
+
 # Extra arguments for every test binary. These reach the harness, not cargo.
 #
 # This is the configuration-file equivalent of the trailing `-- …` on the command line, which a

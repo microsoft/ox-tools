@@ -6,7 +6,7 @@ use camino::Utf8PathBuf;
 use super::*;
 use crate::exec::nextest::Harness;
 use crate::exec::sweep::tests::{NARROW, one_mutant_plan, ranked_binaries, ranked_sweep};
-use crate::exec::verdict::{with_binary_runner, with_shared_runner};
+use crate::exec::verdict::{Observation, with_binary_runner, with_observation_runner, with_shared_runner};
 
 #[test]
 fn oct25_inferred_cases_continue_after_a_negative_reach_exclusion() {
@@ -260,7 +260,7 @@ fn learning_probe(
                 sweep: ranked_sweep(),
                 tally: &tally,
             };
-            let Ok(result) = execution.execute(0, only, kind, 1) else {
+            let Ok(result) = execution.execute(0, only, kind, 1, &mut 0) else {
                 panic!("the scripted result must not abandon containment")
             };
             assert_eq!(result.reach, reach);
@@ -1655,4 +1655,447 @@ fn staged_no_coverage_requires_no_binary() {
         &Tally::default(),
     );
     assert!(matches!(judged, Some(Judgement::Reached(Outcome::NoCoverage, None, None))));
+}
+
+#[test]
+fn stop_on_timeout_ends_probing_after_first_confirmed_timeout() {
+    let binaries = binaries(2);
+    let reachable = [&binaries[0], &binaries[1]];
+    let hint = killer_for(&binaries[0], "exact_test");
+    let candidates = [
+        Candidate::Exact(killer_for(&binaries[0], "first_inferred")),
+        Candidate::Exact(killer_for(&binaries[1], "second_inferred")),
+    ];
+
+    for stop_on_timeout in [true, false] {
+        let sweep = Sweep {
+            stop_on_timeout,
+            ..ranked_sweep()
+        };
+        for (phase, exact_hint, when_on, when_off) in [
+            (Stage::Exact, Some(&hint), 1, 1),
+            (Stage::Inferred, None, 1, 2),
+            (Stage::Binaries, None, 1, 2),
+            (Stage::Fallback, None, 1, 2),
+        ] {
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+            let judged = with_binary_runner(
+                {
+                    let calls = std::rc::Rc::clone(&calls);
+                    move |_, _| {
+                        calls.set(calls.get() + 1);
+                        BinaryRun {
+                            verdict: Verdict::TimedOut,
+                            reach: ReachObservation::Reached,
+                        }
+                    }
+                },
+                || {
+                    judge(
+                        &workspace(),
+                        1,
+                        &reachable,
+                        exact_hint,
+                        &candidates,
+                        None,
+                        None,
+                        None,
+                        sweep,
+                        &Tally::default(),
+                        phase,
+                        &mut ProbeState::default(),
+                    )
+                },
+            );
+            assert_eq!(calls.get(), if stop_on_timeout { when_on } else { when_off });
+            let expected_timeout = stop_on_timeout || phase == Stage::Fallback;
+            assert_eq!(
+                matches!(judged, Some(Judgement::Reached(Outcome::Timeout, None, None))),
+                expected_timeout
+            );
+        }
+    }
+}
+
+#[test]
+fn stop_on_timeout_ends_probing_on_stalled_verdict() {
+    let binaries = binaries(2);
+    let reachable = [&binaries[0], &binaries[1]];
+    let hint = killer_for(&binaries[0], "exact_test");
+    let candidates = [
+        Candidate::Exact(killer_for(&binaries[0], "first_inferred")),
+        Candidate::Exact(killer_for(&binaries[1], "second_inferred")),
+    ];
+    let sweep = Sweep {
+        stop_on_timeout: true,
+        ..ranked_sweep()
+    };
+
+    for (phase, exact_hint) in [(Stage::Exact, Some(&hint)), (Stage::Binaries, None)] {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+        let judged = with_binary_runner(
+            {
+                let calls = std::rc::Rc::clone(&calls);
+                move |_, _| {
+                    calls.set(calls.get() + 1);
+                    BinaryRun {
+                        verdict: Verdict::Stalled(Some("hung_test".to_owned())),
+                        reach: ReachObservation::Reached,
+                    }
+                }
+            },
+            || {
+                judge(
+                    &workspace(),
+                    1,
+                    &reachable,
+                    exact_hint,
+                    &candidates,
+                    None,
+                    None,
+                    None,
+                    sweep,
+                    &Tally::default(),
+                    phase,
+                    &mut ProbeState::default(),
+                )
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(judged, Some(Judgement::Reached(Outcome::Timeout, None, Some(_)))));
+    }
+}
+
+#[test]
+fn max_confirmations_budget_accumulates_across_execute_calls() {
+    let mut binaries = binaries(2);
+    for binary in &mut binaries {
+        binary.budget = Some(std::time::Duration::from_secs(5));
+    }
+    let reachable = [&binaries[0], &binaries[1]];
+    let candidates = [
+        Candidate::Exact(killer_for(&binaries[0], "first_inferred")),
+        Candidate::Exact(killer_for(&binaries[1], "second_inferred")),
+    ];
+    let sweep = Sweep {
+        max_confirmations: Some(1),
+        ..ranked_sweep()
+    };
+
+    let launches = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let judged = with_observation_runner(
+        {
+            let launches = std::rc::Rc::clone(&launches);
+            move |binary, attempt| {
+                launches.borrow_mut().push((binary.target.clone(), attempt.timeout));
+                Observation {
+                    verdict: Verdict::TimedOut,
+                    reach: ReachObservation::Reached,
+                    failure: None,
+                    quiet: std::time::Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            }
+        },
+        || {
+            judge(
+                &workspace(),
+                1,
+                &reachable,
+                None,
+                &candidates,
+                None,
+                None,
+                None,
+                sweep,
+                &Tally::default(),
+                Stage::Inferred,
+                &mut ProbeState::default(),
+            )
+        },
+    );
+
+    assert!(judged.is_none());
+    // First probe uses 1 confirmation (initial 5s + lengthened 15s); second probe has 0
+    // confirmation budget left and runs only its initial 5s launch.
+    assert_eq!(
+        *launches.borrow(),
+        vec![
+            ("binary-0".to_owned(), Some(std::time::Duration::from_secs(5))),
+            ("binary-0".to_owned(), Some(std::time::Duration::from_secs(15))),
+            ("binary-1".to_owned(), Some(std::time::Duration::from_secs(5))),
+        ]
+    );
+}
+
+fn run_recheck_case(
+    make_verdict: impl Fn() -> Verdict + Send + Sync + 'static,
+) -> (crate::model::Mutant, Vec<Option<std::time::Duration>>) {
+    let mut binaries = binaries(1);
+    binaries[0].budget = Some(std::time::Duration::from_secs(5));
+    let (work, mut plan, binaries) = scripted_harness(binaries);
+    plan.mutants[0].outcome = Outcome::Timeout;
+
+    let sweep = Sweep {
+        timeout_ceiling: Some(std::time::Duration::from_secs(5)),
+        max_confirmations: Some(0),
+        stop_on_timeout: true,
+        ..ranked_sweep()
+    };
+    let recheck_budget = std::time::Duration::from_secs(30);
+    let budgets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let budgets = std::sync::Arc::clone(&budgets);
+        move |_, attempt| {
+            budgets.lock().expect("test lock").push(attempt.timeout);
+            BinaryRun {
+                verdict: make_verdict(),
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            sweep,
+            recheck_budget,
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    let recorded_budgets = budgets.lock().expect("test lock").clone();
+    (plan.mutants.remove(0), recorded_budgets)
+}
+
+#[test]
+fn recheck_timeouts_kills_mutant_when_recheck_fails() {
+    let (mutant, budgets) = run_recheck_case(|| Verdict::Failed(Some("tests::caught".to_owned())));
+    assert_eq!(mutant.outcome, Outcome::Killed);
+    assert_eq!(mutant.timeout_recheck, Some(crate::model::TimeoutRecheck::Killed));
+    assert_eq!(mutant.killed_by.as_deref(), Some("tests::caught"));
+    assert_eq!(budgets, vec![Some(std::time::Duration::from_secs(30))]);
+}
+
+#[test]
+fn recheck_timeouts_tags_hang_when_recheck_times_out() {
+    let (mutant, budgets) = run_recheck_case(|| Verdict::TimedOut);
+    assert_eq!(mutant.outcome, Outcome::Timeout);
+    assert_eq!(mutant.timeout_recheck, Some(crate::model::TimeoutRecheck::Hang));
+    assert_eq!(budgets, vec![Some(std::time::Duration::from_secs(30))]);
+}
+
+#[test]
+fn recheck_timeouts_tags_slow_when_recheck_passes() {
+    let (mutant, budgets) = run_recheck_case(|| Verdict::Passed);
+    assert_eq!(mutant.outcome, Outcome::Survived);
+    assert_eq!(mutant.timeout_recheck, Some(crate::model::TimeoutRecheck::Slow));
+    assert_eq!(budgets, vec![Some(std::time::Duration::from_secs(30))]);
+}
+
+#[test]
+fn recheck_timeouts_preserves_larger_binary_budget() {
+    let mut binaries = binaries(1);
+    binaries[0].budget = Some(std::time::Duration::from_secs(120));
+    let (work, mut plan, binaries) = scripted_harness(binaries);
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let budgets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let budgets = std::sync::Arc::clone(&budgets);
+        move |_, attempt| {
+            budgets.lock().expect("test lock").push(attempt.timeout);
+            BinaryRun {
+                verdict: Verdict::Passed,
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(*budgets.lock().expect("test lock"), vec![Some(std::time::Duration::from_secs(120))]);
+    assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Slow));
+}
+
+#[test]
+fn recheck_timeouts_leaves_existing_pending_mutants_untouched() {
+    let mut binaries = binaries(1);
+    binaries[0].budget = Some(std::time::Duration::from_secs(5));
+    let (work, mut plan, binaries) = scripted_harness(binaries);
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let mut untouched = plan.mutants[0].clone();
+    untouched.ordinal = 2;
+    untouched.outcome = Outcome::Pending;
+    plan.mutants.push(untouched);
+
+    let launches = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let launches = std::sync::Arc::clone(&launches);
+        move |_, _| {
+            let mut count = launches.lock().expect("test lock");
+            *count = count.saturating_add(1);
+            BinaryRun {
+                verdict: Verdict::Passed,
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(*launches.lock().expect("test lock"), 1);
+    assert_eq!(plan.mutants[0].outcome, Outcome::Survived);
+    assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Slow));
+    assert_eq!(plan.mutants[1].outcome, Outcome::Pending);
+    assert_eq!(plan.mutants[1].timeout_recheck, None);
+}
+
+#[test]
+fn recheck_timeouts_checkpoints_timeout_recheck_tag() {
+    let mut binaries = binaries(1);
+    binaries[0].budget = Some(std::time::Duration::from_secs(5));
+    let (mut work, mut plan, binaries) = scripted_harness(binaries);
+    work.set_live_sweep_publisher_for_test(|_, _| Ok(()));
+    let (journal, entries) = crate::exec::testing_state::TestingJournal::memory_for_test(false);
+    work.set_journal_for_test(journal);
+    plan.mutants[0].outcome = Outcome::Timeout;
+
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new(|_, _| BinaryRun {
+        verdict: Verdict::Failed(Some("tests::caught".to_owned())),
+        reach: ReachObservation::Reached,
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert!(
+        entries
+            .lock()
+            .expect("test lock")
+            .iter()
+            .any(|entry| String::from_utf8_lossy(entry).contains(r#""timeout_recheck":"killed""#))
+    );
+}
+
+#[test]
+fn recheck_timeouts_disables_stall_detection() {
+    let mut binaries = binaries(1);
+    binaries[0].budget = Some(std::time::Duration::from_secs(5));
+    let (work, mut plan, binaries) = scripted_harness(binaries);
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let sweep = Sweep {
+        stall: Stall {
+            budget: Some(std::time::Duration::from_secs(2)),
+        },
+        ..ranked_sweep()
+    };
+    let stalls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let stalls = std::sync::Arc::clone(&stalls);
+        move |_, attempt| {
+            stalls.lock().expect("test lock").push(attempt.stall);
+            BinaryRun {
+                verdict: Verdict::Passed,
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            sweep,
+            std::time::Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(*stalls.lock().expect("test lock"), vec![Stall::NONE]);
 }

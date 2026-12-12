@@ -122,6 +122,12 @@ pub struct Config {
     /// A lower bound on the per-mutant timeout, in seconds.
     pub minimum_test_timeout: Option<f64>,
 
+    /// An upper bound on the per-mutant timeout, in seconds.
+    pub maximum_test_timeout: Option<f64>,
+
+    /// Recheck every `Timeout` mutant after the main sweep with this per-binary budget, in seconds.
+    pub recheck_timeouts: Option<f64>,
+
     /// Run test binaries through `cargo nextest` for per-test process isolation.
     pub nextest: Option<bool>,
 
@@ -258,6 +264,8 @@ impl Config {
             cargo_test_args: Option<IgnoredAny>,
             errors: Option<IgnoredAny>,
             minimum_test_timeout: Option<IgnoredAny>,
+            maximum_test_timeout: Option<IgnoredAny>,
+            recheck_timeouts: Option<IgnoredAny>,
             nextest: Option<IgnoredAny>,
             memory: Option<IgnoredAny>,
             memory_multiplier: Option<IgnoredAny>,
@@ -303,9 +311,11 @@ impl Config {
         /// A key, its value if set, and the range check that applies to it.
         type Check = (&'static str, Option<f64>, fn(&str, f64) -> Result<f64, String>);
 
-        let checks: [Check; 6] = [
+        let checks: [Check; 8] = [
             ("test-timeout-multiplier", self.test_timeout_multiplier, bounds::factor),
             ("minimum-test-timeout", self.minimum_test_timeout, bounds::seconds),
+            ("maximum-test-timeout", self.maximum_test_timeout, bounds::seconds),
+            ("recheck-timeouts", self.recheck_timeouts, bounds::seconds),
             ("build-timeout", self.build_timeout, bounds::seconds),
             ("build-timeout-multiplier", self.build_timeout_multiplier, bounds::factor),
             ("min-score", self.min_score, bounds::percentage),
@@ -316,6 +326,12 @@ impl Config {
             if let Some(value) = value {
                 let _checked = check(&value.to_string(), value).map_err(|cause| format!("{key}: {cause}"))?;
             }
+        }
+
+        if let (Some(floor), Some(ceiling)) = (self.minimum_test_timeout, self.maximum_test_timeout)
+            && floor > ceiling
+        {
+            return Err(format!("minimum-test-timeout ({floor}s) exceeds maximum-test-timeout ({ceiling}s)"));
         }
 
         let sizes = [
@@ -386,6 +402,8 @@ impl Config {
         }
         args.measure.test_timeout_multiplier = args.measure.test_timeout_multiplier.or(self.test_timeout_multiplier);
         args.measure.minimum_test_timeout = args.measure.minimum_test_timeout.or(self.minimum_test_timeout);
+        args.measure.maximum_test_timeout = args.measure.maximum_test_timeout.or(self.maximum_test_timeout);
+        args.measure.recheck_timeouts = args.measure.recheck_timeouts.or(self.recheck_timeouts);
         args.measure.nextest = args.measure.nextest || self.nextest.unwrap_or(false);
         args.measure.memory = args.measure.memory.or(implied_by_cli).or(self.memory);
         args.measure.memory_multiplier = args.measure.memory_multiplier.or(self.memory_multiplier);
@@ -536,6 +554,8 @@ mod miri_tests {
         for key in [
             "test-timeout-multiplier",
             "minimum-test-timeout",
+            "maximum-test-timeout",
+            "recheck-timeouts",
             "build-timeout",
             "build-timeout-multiplier",
             "memory-multiplier",
@@ -1106,6 +1126,7 @@ mod tests {
                 "`incremental`, `no-baseline`, `packages`, `test-packages`, `test-lib`, `test-workspace`, ",
                 "`whole-test-binaries`, `include-tests`, `exclude-tests`, `features`, `all-features`, ",
                 "`no-default-features`, `profile`, `cargo-args`, `cargo-test-args`, `errors`, `minimum-test-timeout`, ",
+                "`maximum-test-timeout`, `recheck-timeouts`, ",
                 "`nextest`, `memory`, `memory-multiplier`, `memory-headroom`, `memory-limit`, `baseline-memory-limit`, ",
                 "`build-timeout`, `build-timeout-multiplier`, `artifact-dir`, `shard`",
             )
@@ -1559,6 +1580,8 @@ mod tests {
             cargo_test_args: vec!["--cargo-test-argument-from-the-file".to_owned()],
             errors: vec!["ErrorFromTheFile".to_owned()],
             minimum_test_timeout: Some(64.5),
+            maximum_test_timeout: None,
+            recheck_timeouts: None,
             nextest: Some(true),
             memory: Some(MemoryControl::Measure),
             memory_multiplier: Some(65.5),

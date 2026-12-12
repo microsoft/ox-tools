@@ -71,6 +71,14 @@ pub(crate) struct TestingSettings {
     #[serde(default)]
     pub(crate) mutators: Option<String>,
     pub(super) timeout_floor: core::time::Duration,
+    #[serde(default)]
+    pub(super) timeout_ceiling: Option<core::time::Duration>,
+    #[serde(default)]
+    pub(super) max_confirmations: Option<usize>,
+    #[serde(default)]
+    pub(super) stop_on_timeout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recheck_timeouts: Option<core::time::Duration>,
     pub(super) narrowed: bool,
     pub(super) incremental: bool,
 }
@@ -1548,6 +1556,10 @@ mod tests {
                 jobs: 1,
                 mutators: None,
                 timeout_floor: Duration::ZERO,
+                timeout_ceiling: None,
+                max_confirmations: None,
+                stop_on_timeout: false,
+                recheck_timeouts: None,
                 narrowed: false,
                 incremental: false,
             },
@@ -2169,6 +2181,10 @@ mod tests {
             jobs: 7,
             mutators: Some("arith.add_to_sub,relational.lt_to_le".to_owned()),
             timeout_floor: Duration::from_secs(20),
+            timeout_ceiling: None,
+            max_confirmations: None,
+            stop_on_timeout: false,
+            recheck_timeouts: None,
             narrowed: true,
             incremental: false,
         };
@@ -2463,6 +2479,10 @@ mod tests {
                 jobs: 1,
                 mutators: None,
                 timeout_floor: Duration::from_secs(20),
+                timeout_ceiling: None,
+                max_confirmations: None,
+                stop_on_timeout: false,
+                recheck_timeouts: None,
                 narrowed: true,
                 incremental: false,
             },
@@ -2671,6 +2691,9 @@ mod tests {
         let reach = Reachability::build(&state.plan, &binaries, &scope);
         let options = Sweep {
             timeout_floor: Duration::ZERO,
+            timeout_ceiling: None,
+            max_confirmations: None,
+            stop_on_timeout: false,
             stall: Stall::NONE,
             jobs: 4,
             meter: false,
@@ -4167,6 +4190,9 @@ mod tests {
             &reach,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                timeout_ceiling: None,
+                max_confirmations: None,
+                stop_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,

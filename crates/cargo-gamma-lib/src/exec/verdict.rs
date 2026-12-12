@@ -266,7 +266,7 @@ pub(super) struct FailureEvidence {
 ///   the same second look as a budget running out.
 #[cfg(test)]
 pub(super) fn run_binary(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>) -> Verdict {
-    run_binary_observed(work, binary, attempt).verdict
+    run_binary_observed(work, binary, attempt, CONFIRM_ROUNDS).0.verdict
 }
 
 #[derive(Debug)]
@@ -286,18 +286,30 @@ pub(super) fn reach_hint_is_final(attempt: Attempt<'_>) -> bool {
     attempt.timeout.is_none() && attempt.stall.budget.is_none() && !attempt.request.meter
 }
 
-pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>) -> BinaryRun {
+pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, max_rounds: usize) -> (BinaryRun, usize) {
     #[cfg(test)]
     if let Some(run) = SCRIPTED_RUNNER
         .with_borrow_mut(|runner| runner.as_mut().map(|runner| runner(binary, attempt)))
         .or_else(|| SHARED_RUNNER.with_borrow(|runner| runner.as_ref().map(|runner| runner(binary, attempt))))
     {
-        return finish_binary_run(binary, attempt.only, run);
+        return (finish_binary_run(binary, attempt.only, run), 0);
+    }
+
+    #[cfg(test)]
+    if OBSERVATION_RUNNER.with_borrow(Option::is_some) {
+        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, max_rounds, |attempt| {
+            OBSERVATION_RUNNER.with_borrow_mut(|runner| {
+                runner.as_mut().expect("OBSERVATION_RUNNER is checked is_some() on the line above")(binary, attempt)
+            })
+        });
+        return (finish_binary_run(binary, attempt.only, run), confirmations);
     }
 
     let _resources = work.acquire_resources(binary, attempt.only);
-    let run = run_binary_with_observer(&SimpleClock::new_system(), attempt, |attempt| observe(work, binary, attempt));
-    finish_binary_run(binary, attempt.only, run)
+    let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, max_rounds, |attempt| {
+        observe(work, binary, attempt)
+    });
+    (finish_binary_run(binary, attempt.only, run), confirmations)
 }
 
 fn finish_binary_run(binary: &TestBinary, only: Only<'_>, run: BinaryRun) -> BinaryRun {
@@ -305,9 +317,23 @@ fn finish_binary_run(binary: &TestBinary, only: Only<'_>, run: BinaryRun) -> Bin
     run
 }
 
-fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, mut observe: impl FnMut(Attempt<'_>) -> Observation) -> BinaryRun {
+#[cfg(test)]
+fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, observe: impl FnMut(Attempt<'_>) -> Observation) -> BinaryRun {
+    run_binary_with_confirm_budget(clock, attempt, CONFIRM_ROUNDS, observe).0
+}
+
+fn run_binary_with_confirm_budget(
+    clock: &SimpleClock,
+    attempt: Attempt<'_>,
+    max_rounds: usize,
+    mut observe: impl FnMut(Attempt<'_>) -> Observation,
+) -> (BinaryRun, usize) {
     let mut first = true;
+    let mut confirmations = 0_usize;
     let mut observe = |attempt: Attempt<'_>| {
+        if !first {
+            confirmations += 1;
+        }
         super::sweep::record_binary_launch_attempt(!first);
         let started = Stopwatch::new(clock);
         let observed = observe(attempt);
@@ -318,7 +344,7 @@ fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, mut obser
         observed
     };
     let mut reach = ReachObservation::Unknown;
-    let confirmed = settle_suspicions(attempt, |attempt| {
+    let confirmed = settle_suspicions(attempt, max_rounds, |attempt| {
         let observed = observe(attempt);
         if observed.reach == ReachObservation::Reached {
             reach = ReachObservation::Reached;
@@ -333,7 +359,7 @@ fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, mut obser
         other => other,
     };
 
-    BinaryRun { verdict, reach }
+    (BinaryRun { verdict, reach }, confirmations)
 }
 
 #[cfg(test)]
@@ -343,9 +369,13 @@ type ScriptedRunner = Box<dyn FnMut(&TestBinary, Attempt<'_>) -> BinaryRun>;
 pub(super) type SharedRunner = Arc<dyn Fn(&TestBinary, Attempt<'_>) -> BinaryRun + Send + Sync>;
 
 #[cfg(test)]
+type ObservationRunner = Box<dyn FnMut(&TestBinary, Attempt<'_>) -> Observation>;
+
+#[cfg(test)]
 std::thread_local! {
     static SCRIPTED_RUNNER: std::cell::RefCell<Option<ScriptedRunner>> = const { std::cell::RefCell::new(None) };
     static SHARED_RUNNER: std::cell::RefCell<Option<SharedRunner>> = const { std::cell::RefCell::new(None) };
+    static OBSERVATION_RUNNER: std::cell::RefCell<Option<ObservationRunner>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -386,6 +416,29 @@ pub(super) fn with_binary_runner<T>(runner: impl FnMut(&TestBinary, Attempt<'_>)
     }
     SCRIPTED_RUNNER.with_borrow_mut(|slot| {
         assert!(slot.is_none(), "a thread cannot install two binary runners simultaneously");
+        *slot = Some(Box::new(runner));
+    });
+    let _reset = Reset;
+    body()
+}
+
+/// Supplies raw per-attempt observations so tests exercise `run_binary_with_confirm_budget` and
+/// `settle_suspicions` through `run_binary_observed` without spawning child processes.
+#[cfg(test)]
+pub(super) fn with_observation_runner<T>(
+    runner: impl FnMut(&TestBinary, Attempt<'_>) -> Observation + 'static,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OBSERVATION_RUNNER.with_borrow_mut(|runner| {
+                let _ = runner.take();
+            });
+        }
+    }
+    OBSERVATION_RUNNER.with_borrow_mut(|slot| {
+        assert!(slot.is_none(), "a thread cannot install two observation runners simultaneously");
         *slot = Some(Box::new(runner));
     });
     let _reset = Reset;
@@ -572,7 +625,7 @@ impl Suspicion {
 /// — and that class has then been observed exactly once, which is what the first confirmation
 /// exists to refuse. Beyond two the classes are alternating rather than settling, and the run stops
 /// paying for a second look it is not getting.
-const CONFIRM_ROUNDS: usize = 2;
+pub(super) const CONFIRM_ROUNDS: usize = 2;
 
 /// Runs the class-specific confirmations until the verdict is evidence, agreed with, or out of rounds.
 ///
@@ -580,13 +633,13 @@ const CONFIRM_ROUNDS: usize = 2;
 /// the ladder — a third run would re-confirm something already seen twice.
 ///
 /// `run` performs one attempt; production hands it [`observe`].
-fn settle_suspicions(attempt: Attempt<'_>, mut run: impl FnMut(Attempt<'_>) -> Verdict) -> Verdict {
+fn settle_suspicions(attempt: Attempt<'_>, max_rounds: usize, mut run: impl FnMut(Attempt<'_>) -> Verdict) -> Verdict {
     let mut verdict = run(attempt);
     let mut checked = None;
 
-    for _round in 0..CONFIRM_ROUNDS {
+    for _round in 0..max_rounds {
         let Some(suspicion) = Suspicion::of(&verdict) else {
-            // #[gamma::skip(loop.break_to_continue, reason = "settle_suspicions uses a finite 0..CONFIRM_ROUNDS for-loop. When Suspicion::of(verdict) is None, continue only rechecks the same unchanged verdict on remaining rounds; the run callback and checked assignment below are never reached, so returned verdict and callback trace are unchanged.", tag = "equivalent")]
+            // #[gamma::skip(loop.break_to_continue, reason = "settle_suspicions uses a finite 0..max_rounds for-loop. When Suspicion::of(verdict) is None, continue only rechecks the same unchanged verdict on remaining rounds; the run callback and checked assignment below are never reached, so returned verdict and callback trace are unchanged.", tag = "equivalent")]
             break;
         };
 
@@ -4230,7 +4283,7 @@ mod tests {
         let (_directory, work) = crate::testing::helper_workspace("reach-observation", &[&directive]);
         let binary = crate::testing::helper();
 
-        let run = run_binary_observed(
+        let (run, _) = run_binary_observed(
             &work,
             &binary,
             Attempt {
@@ -4240,6 +4293,7 @@ mod tests {
                 request: MemoryRequest::default(),
                 only: Only::All,
             },
+            CONFIRM_ROUNDS,
         );
 
         assert_eq!(run.verdict, Verdict::Passed);
@@ -4663,7 +4717,7 @@ mod tests {
     fn a_confirmation_that_crosses_into_another_detection_class_is_confirmed_in_turn() {
         let mut issued = 0_usize;
 
-        let verdict = settle_suspicions(attempt_for_confirmation(), |_attempt| {
+        let verdict = settle_suspicions(attempt_for_confirmation(), CONFIRM_ROUNDS, |_attempt| {
             issued += 1;
 
             match issued {
@@ -4685,7 +4739,7 @@ mod tests {
     fn a_confirmation_that_agrees_ends_the_ladder() {
         let mut issued = 0_usize;
 
-        let verdict = settle_suspicions(attempt_for_confirmation(), |_attempt| {
+        let verdict = settle_suspicions(attempt_for_confirmation(), CONFIRM_ROUNDS, |_attempt| {
             issued += 1;
 
             Verdict::TimedOut
@@ -4698,13 +4752,39 @@ mod tests {
     #[test]
     fn timeout_confirmation_receives_three_times_the_original_budget() {
         let mut issued = 0;
-        let verdict = settle_suspicions(attempt_for_confirmation(), |attempt| {
+        let verdict = settle_suspicions(attempt_for_confirmation(), CONFIRM_ROUNDS, |attempt| {
             issued += 1;
             assert_eq!(attempt.timeout, Some(Duration::from_secs(if issued == 1 { 30 } else { 90 })));
             if issued == 1 { Verdict::TimedOut } else { Verdict::Passed }
         });
         assert_eq!(issued, 2);
         assert_eq!(verdict, Verdict::Passed);
+    }
+
+    #[test]
+    fn max_confirmations_zero_reports_timeout_without_confirmation() {
+        let mut issued = 0;
+        let verdict = settle_suspicions(attempt_for_confirmation(), 0, |_attempt| {
+            issued += 1;
+            Verdict::TimedOut
+        });
+        assert_eq!(issued, 1);
+        assert_eq!(verdict, Verdict::TimedOut);
+    }
+
+    #[test]
+    fn max_confirmations_caps_alternating_suspicions() {
+        let mut issued = 0;
+        let verdict = settle_suspicions(attempt_for_confirmation(), 1, |_attempt| {
+            issued += 1;
+            if issued == 1 {
+                Verdict::TimedOut
+            } else {
+                Verdict::MemoryLimit { peak: Some(9), limit: 8 }
+            }
+        });
+        assert_eq!(issued, 2);
+        assert_eq!(verdict, Verdict::MemoryLimit { peak: Some(9), limit: 8 });
     }
 
     #[test]
@@ -4716,7 +4796,7 @@ mod tests {
             ..attempt_for_confirmation()
         };
         let mut issued = 0;
-        let verdict = settle_suspicions(attempt, |attempt| {
+        let verdict = settle_suspicions(attempt, CONFIRM_ROUNDS, |attempt| {
             issued += 1;
             assert_eq!(attempt.timeout, Some(Duration::from_secs(30)));
             assert_eq!(attempt.stall.budget, Some(Duration::from_secs(if issued == 1 { 2 } else { 6 })));
@@ -4731,7 +4811,7 @@ mod tests {
     fn a_verdict_that_never_settles_stops_at_the_bound() {
         let mut issued = 0_usize;
 
-        let _verdict = settle_suspicions(attempt_for_confirmation(), |_attempt| {
+        let _verdict = settle_suspicions(attempt_for_confirmation(), CONFIRM_ROUNDS, |_attempt| {
             issued += 1;
 
             if issued.is_multiple_of(2) {
@@ -4749,7 +4829,7 @@ mod tests {
     fn a_settled_verdict_is_not_re_run() {
         let mut issued = 0_usize;
 
-        let verdict = settle_suspicions(attempt_for_confirmation(), |_attempt| {
+        let verdict = settle_suspicions(attempt_for_confirmation(), CONFIRM_ROUNDS, |_attempt| {
             issued += 1;
 
             Verdict::Failed(Some("a::b".to_owned()))

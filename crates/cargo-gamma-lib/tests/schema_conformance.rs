@@ -67,6 +67,7 @@ fn sample() -> Report {
         status_reason: Some("suppressed by comment".to_owned()),
         duration: Some(12.0),
         killed_by: Some(vec!["tests::boundary".to_owned()]),
+        timeout_recheck: None,
     };
 
     let bare = MutantResult {
@@ -82,6 +83,7 @@ fn sample() -> Report {
         status_reason: None,
         duration: None,
         killed_by: None,
+        timeout_recheck: None,
     };
 
     let mut files = HashMap::new();
