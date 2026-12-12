@@ -1452,7 +1452,11 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "reads a checked-in fixture; Miri isolation forbids filesystem access")]
     fn json_array_file_uses_existing_filters_and_command_planning() {
-        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/release-candidates.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("release-candidates.json");
+        let fixture = fixture.to_str().expect("the fixture path is built from UTF-8 strings");
         let CargoCli::Each(args) = CargoCli::try_parse_from([
             "cargo",
             "each",
