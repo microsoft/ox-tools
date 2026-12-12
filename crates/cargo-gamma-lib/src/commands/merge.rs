@@ -108,43 +108,30 @@ fn merge_reports_at<H: Host>(
     }
 
     if let Some(minimum) = args.min_score {
-        let Some(score) = merged.scored() else {
-            // Every mutant was withdrawn, never tested, or otherwise ungradeable, so the merged
-            // score is a ratio with nothing in its denominator. That prints as 100%, which is the
-            // right answer to "how much of what ran was caught" and the wrong one to hand a
-            // threshold, so the gate refuses rather than passing a merge that scored nothing.
-            writeln!(
-                host.error(),
-                "{} no mutant counted toward the merged score, so the `--min-score` gate was never evaluated; \
-                 check that the inputs cover a population that was actually run",
-                styler.error("error:")
-            )?;
+        match merged.scored() {
+            Some(score) if score < minimum => {
+                let (shown_score, shown_minimum) = super::run::distinguish(score, minimum);
 
-            return Ok(EXIT_GATE_FAILED);
-        };
+                writeln!(
+                    host.error(),
+                    "{} merged mutation score {shown_score}% is below the required {shown_minimum}%",
+                    styler.error("error:")
+                )?;
 
-        if score < minimum {
-            let (shown_score, shown_minimum) = super::run::distinguish(score, minimum);
+                return Ok(EXIT_GATE_FAILED);
+            }
+            None if !merged.gates_vacuously_satisfied() => {
+                writeln!(
+                    host.error(),
+                    "{} no mutant counted toward the merged score, so the `--min-score` gate was never evaluated; \
+                     check that the inputs cover a population that was actually run",
+                    styler.error("error:")
+                )?;
 
-            writeln!(
-                host.error(),
-                "{} merged mutation score {shown_score}% is below the required {shown_minimum}%",
-                styler.error("error:")
-            )?;
-
-            return Ok(EXIT_GATE_FAILED);
+                return Ok(EXIT_GATE_FAILED);
+            }
+            Some(_) | None => {}
         }
-    }
-
-    if args.max_flaky.is_some() && merged.scored().is_none() && merged.flaky.is_empty() {
-        writeln!(
-            host.error(),
-            "{} no mutant counted toward the `--max-flaky` gate, so it was never evaluated; \
-             check that the inputs cover a population that was actually run",
-            styler.error("error:")
-        )?;
-
-        return Ok(EXIT_GATE_FAILED);
     }
 
     if let Some(maximum) = args.max_flaky
@@ -164,6 +151,17 @@ fn merge_reports_at<H: Host>(
             styler.error("error:"),
             merged.flaky.len(),
             if merged.flaky.len() == 1 { "outcome" } else { "outcomes" }
+        )?;
+
+        return Ok(EXIT_GATE_FAILED);
+    }
+
+    if args.max_flaky.is_some() && merged.scored().is_none() && merged.ungradeable > 0 {
+        writeln!(
+            host.error(),
+            "{} no mutant counted toward the `--max-flaky` gate, so it was never evaluated; \
+             check that the inputs cover a population that was actually run",
+            styler.error("error:")
         )?;
 
         return Ok(EXIT_GATE_FAILED);
@@ -521,7 +519,7 @@ mod tests {
     use std::os::windows::ffi::OsStringExt as _;
 
     use super::*;
-    use crate::elements::{FileResult, RunInfo, ShardInfo};
+    use crate::elements::{FileResult, MutantResult, RunInfo, ShardInfo};
     use crate::fixtures;
     use crate::fixtures::mutant_result_at as mutant;
     use crate::testing::{Sink, fails_at_every_line, workdir};
@@ -941,20 +939,23 @@ mod tests {
                 Some("the `--max-flaky` gate cannot evaluate"),
             ),
             ("CompileError", None, None, EXIT_OK, None),
+            ("CompileError", Some(50.0), None, EXIT_OK, None),
+            ("CompileError", None, Some(0), EXIT_OK, None),
             (
-                "CompileError",
+                "RuntimeError",
                 Some(50.0),
                 None,
                 EXIT_GATE_FAILED,
                 Some("no mutant counted toward the merged score"),
             ),
             (
-                "CompileError",
+                "RuntimeError",
                 None,
                 Some(0),
                 EXIT_GATE_FAILED,
                 Some("no mutant counted toward the `--max-flaky` gate"),
             ),
+            ("Ignored", Some(50.0), Some(0), EXIT_OK, None),
             ("Killed", None, Some(0), EXIT_OK, None),
             (
                 "Survived",
@@ -1470,6 +1471,10 @@ mod tests {
             .map(|(index, status)| mutant(&format!("m{index}"), index + 1, status))
             .collect();
 
+        population_result(mutants)
+    }
+
+    fn population_result(mutants: Vec<MutantResult>) -> Report {
         let mut files = BTreeMap::new();
         let _ = files.insert(
             "src/lib.rs".to_owned(),
@@ -1498,15 +1503,9 @@ mod tests {
         }
     }
 
-    /// A merge whose population never scored must fail `--min-score`, not pass it.
-    ///
-    /// Every mutant here was ignored, so the denominator is empty and the printed score is 100% —
-    /// the right thing to display for "how much of what ran was caught" and a catastrophe to hand a
-    /// threshold, because `--min-score 100` against a merge that scored nothing is a gate that never
-    /// ran, not one that passed. The gate routes through `scored`, so it refuses structurally rather
-    /// than relying on the placeholder being unflattering, and says why it could not grade.
+    /// An all-ignored merge satisfies the requested minimum vacuously.
     #[test]
-    fn a_merge_that_scored_nothing_fails_the_min_score_gate() {
+    fn an_all_ignored_merge_satisfies_the_min_score_gate() {
         let dir = workdir("merge-ungraded-");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
         let input = root.join("a.json");
@@ -1524,12 +1523,11 @@ mod tests {
 
         let code = merge(&mut host, &args, Styler::new(false)).expect("merge");
 
-        assert_eq!(code, EXIT_GATE_FAILED, "{}", host.err());
-        assert!(host.err().contains("no mutant counted toward the merged score"), "{}", host.err());
+        assert_eq!(code, EXIT_OK, "{}", host.err());
     }
 
     #[test]
-    fn a_merge_that_judged_nothing_fails_the_flaky_gate() {
+    fn an_all_ignored_merge_satisfies_the_flaky_gate() {
         let dir = workdir("merge-ungraded-flaky-");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
         let input = root.join("a.json");
@@ -1547,12 +1545,86 @@ mod tests {
 
         let code = merge(&mut host, &args, Styler::new(false)).expect("merge");
 
-        assert_eq!(code, EXIT_GATE_FAILED, "{}", host.err());
-        assert!(
-            host.err().contains("no mutant counted toward the `--max-flaky` gate"),
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+    }
+
+    #[test]
+    fn compile_errors_and_ignored_verdicts_pass_both_merge_gates_vacuously() {
+        let dir = workdir("merge-vacuous-mixed-");
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
+        let input = root.join("a.json");
+        write_report(&input, &population(&["CompileError", "Ignored"]));
+        let mut args = survivor_args(input);
+        args.min_score = Some(100.0);
+        args.max_flaky = Some(0);
+        let mut host = Sink::default();
+
+        assert_eq!(
+            merge(&mut host, &args, Styler::new(false)).expect("merge"),
+            EXIT_OK,
             "{}",
             host.err()
         );
+    }
+
+    #[test]
+    fn not_built_and_runtime_errors_keep_merge_gates_ungraded() {
+        for (status, reason) in [("Ignored", Some("not built: script")), ("RuntimeError", None)] {
+            let dir = workdir("merge-ungradeable-");
+            let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
+            let input = root.join("a.json");
+            let mut entry = mutant("ungradeable", 1, status);
+            entry.status_reason = reason.map(str::to_owned);
+            write_report(&input, &population_result(vec![entry]));
+            for (minimum, flaky) in [(Some(100.0), None), (None, Some(0))] {
+                let mut args = survivor_args(input.clone());
+                args.min_score = minimum;
+                args.max_flaky = flaky;
+                let mut host = Sink::default();
+                assert_eq!(
+                    merge(&mut host, &args, Styler::new(false)).expect("merge"),
+                    EXIT_GATE_FAILED,
+                    "{status}"
+                );
+                assert!(host.err().contains("no mutant counted toward"), "{}", host.err());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_flaky_and_ungradeable_merge_evidence_respects_the_flaky_budget() {
+        for (status, reason) in [("Ignored", Some("not built: script")), ("RuntimeError", None)] {
+            let dir = workdir("merge-flaky-ungradeable-");
+            let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
+            let input = root.join("a.json");
+            let mut flaky = mutant("flaky", 1, "Ignored");
+            flaky.status_reason = Some("flaky: failed without a mutant".into());
+            let mut ungradeable = mutant("ungradeable", 2, status);
+            ungradeable.status_reason = reason.map(str::to_owned);
+            write_report(&input, &population_result(vec![flaky, ungradeable]));
+            for maximum in [0, 1] {
+                let mut args = survivor_args(input.clone());
+                args.max_flaky = Some(maximum);
+                let mut host = Sink::default();
+                assert_eq!(
+                    merge(&mut host, &args, Styler::new(false)).expect("merge"),
+                    EXIT_GATE_FAILED,
+                    "{status} {maximum} {}",
+                    host.err()
+                );
+                if maximum == 0 {
+                    assert!(host.err().contains("flaky in src/lib.rs"), "{}", host.err());
+                    assert!(host.err().contains("failed without a mutant"), "{}", host.err());
+                    assert!(host.err().contains("configured maximum of 0"), "{}", host.err());
+                } else {
+                    assert!(
+                        host.err().contains("no mutant counted toward the `--max-flaky` gate"),
+                        "{}",
+                        host.err()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -385,12 +385,10 @@ fn broken_expectations(mutants: &[Mutant]) -> Vec<(&Mutant, &'static str)> {
 
 /// Fails a nonempty run whose gate never got a population to judge.
 ///
-/// Empty selections succeed before reaching this check. Entirely ungradeable nonempty
-/// populations cannot establish a requested score or flaky gate.
+/// Empty selections succeed before reaching this check. This check receives which configured
+/// gates actually lacked the evidence required to evaluate them.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn ungraded<H: Host>(host: &mut H, args: &RunArgs, styler: Styler, flaky_outcomes: bool, expectations: bool) -> i32 {
-    let score_unevaluated = args.min_score.is_some();
-    let flaky_unevaluated = args.max_flaky.is_some() && !flaky_outcomes;
+fn ungraded<H: Host>(host: &mut H, styler: Styler, score_unevaluated: bool, flaky_unevaluated: bool, expectations: bool) -> i32 {
     let gate = if score_unevaluated && flaky_unevaluated {
         "the `--min-score` and `--max-flaky` gates"
     } else if score_unevaluated {
@@ -529,15 +527,16 @@ fn finish_run<H: Host>(host: &mut H, args: &RunArgs, styler: Styler, executed: E
         return EXIT_GATE_FAILED;
     }
 
-    // Every mutant was suppressed, unviable, or never built, so the score is a ratio with nothing
-    // in its denominator. That prints as 100%, which is the right answer to "how much of what ran
-    // was caught" and the wrong one to hand a threshold.
+    // Excluded outcomes can make the score denominator zero. Gates pass vacuously only when the
+    // excluded population contains no unresolved work or explicit expectations.
     let Some(score) = summary.scored() else {
+        let score_unevaluated = args.min_score.is_some() && !summary.has_only_unviable_or_ignored();
+        let flaky_unevaluated = args.max_flaky.is_some() && summary.not_built > 0;
         return ungraded(
             host,
-            args,
             styler,
-            summary.flaky > 0,
+            score_unevaluated,
+            flaky_unevaluated,
             plan.mutants.iter().any(|mutant| mutant.expectation.is_some()),
         );
     };
@@ -2387,6 +2386,31 @@ mod tests {
     }
 
     #[test]
+    fn an_in_budget_flake_with_a_score_gate_only_reports_the_score_gate_as_ungraded() {
+        let args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(1),
+            ..RunArgs::default()
+        };
+        let mut host = Sink::default();
+
+        let code = finish_run(
+            &mut host,
+            &args,
+            Styler::new(false),
+            Executed {
+                plan: Some(fixtures::plan(vec![mutant(0, Outcome::Flaky, 1)])),
+                stuck: Vec::new(),
+            },
+        );
+
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert!(host.err().contains("the `--min-score` gate"), "{}", host.err());
+        assert!(!host.err().contains("`--max-flaky`"), "{}", host.err());
+        assert_eq!(host.out(), "");
+    }
+
+    #[test]
     fn oct25_resume_forwards_exact_committed_bytes_to_workspace_recovery() {
         let root = Utf8Path::new("memory-resume-root");
         let state = exec::TestingState::from_test_plan(fixtures::plan(Vec::new()));
@@ -2892,23 +2916,16 @@ mod tests {
 
     #[test]
     fn survivor_ungraded_gate_matrix_names_only_the_gates_that_were_not_evaluated() {
-        for (score, flaky, observed_flaky, expectations, expected) in [
-            (false, false, false, false, None),
-            (true, false, false, false, Some("the `--min-score` gate")),
-            (false, true, false, false, Some("the `--max-flaky` gate")),
-            (true, true, false, false, Some("the `--min-score` and `--max-flaky` gates")),
-            (true, true, true, false, Some("the `--min-score` gate")),
-            (false, true, true, false, None),
-            (false, false, false, true, Some("the expectations this run carried")),
+        for (score, flaky, expectations, expected) in [
+            (false, false, false, None),
+            (true, false, false, Some("the `--min-score` gate")),
+            (false, true, false, Some("the `--max-flaky` gate")),
+            (true, true, false, Some("the `--min-score` and `--max-flaky` gates")),
+            (false, false, true, Some("the expectations this run carried")),
         ] {
-            let args = RunArgs {
-                min_score: score.then_some(80.0),
-                max_flaky: flaky.then_some(0),
-                ..RunArgs::default()
-            };
             let mut host = Sink::default();
             assert_eq!(
-                ungraded(&mut host, &args, Styler::new(false), observed_flaky, expectations),
+                ungraded(&mut host, Styler::new(false), score, flaky, expectations),
                 if expected.is_some() { EXIT_GATE_FAILED } else { EXIT_OK }
             );
             assert_eq!(host.out(), "");
@@ -2995,8 +3012,8 @@ mod tests {
                     "error: 1 unresolved flaky outcome exceed the configured maximum of 0\n",
                 ),
             ),
-            (mutant(0, Outcome::Ignored, 1), EXIT_GATE_FAILED, UNGRADED),
-            (mutant(0, Outcome::CompileError, 1), EXIT_GATE_FAILED, UNGRADED),
+            (mutant(0, Outcome::Ignored, 1), EXIT_OK, ""),
+            (mutant(0, Outcome::CompileError, 1), EXIT_OK, ""),
             (mutant(0, Outcome::NotBuilt, 1), EXIT_GATE_FAILED, UNGRADED),
             (
                 expecting(Outcome::Killed, false),
@@ -3020,6 +3037,117 @@ mod tests {
             assert_eq!(code, expected, "{}", host.err());
             assert_eq!(host.err(), diagnostic);
             assert_eq!(host.out(), "");
+        }
+    }
+
+    #[test]
+    fn vacuous_run_gates_accept_unviable_and_ignored_populations() {
+        for in_diff in [false, true] {
+            let mut args = RunArgs {
+                min_score: Some(100.0),
+                max_flaky: Some(0),
+                ..RunArgs::default()
+            };
+            args.select.in_diff = in_diff.then(|| "changes.patch".into());
+            let mut host = Sink::default();
+            let code = finish_run(
+                &mut host,
+                &args,
+                Styler::new(false),
+                Executed {
+                    plan: Some(fixtures::plan(vec![
+                        mutant(0, Outcome::CompileError, 1),
+                        mutant(1, Outcome::Ignored, 2),
+                    ])),
+                    stuck: Vec::new(),
+                },
+            );
+            assert_eq!(code, EXIT_OK, "{}", host.err());
+            assert_eq!(host.err(), "");
+            assert_eq!(host.out(), "");
+        }
+    }
+
+    #[test]
+    fn not_built_keeps_run_gates_ungraded_even_beside_vacuous_outcomes() {
+        let args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            ..RunArgs::default()
+        };
+        let mut host = Sink::default();
+        let code = finish_run(
+            &mut host,
+            &args,
+            Styler::new(false),
+            Executed {
+                plan: Some(fixtures::plan(vec![
+                    mutant(0, Outcome::CompileError, 1),
+                    mutant(1, Outcome::NotBuilt, 2),
+                ])),
+                stuck: Vec::new(),
+            },
+        );
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert!(host.err().contains("the `--min-score` and `--max-flaky` gates"), "{}", host.err());
+    }
+
+    #[test]
+    fn an_in_budget_flake_does_not_mask_not_built_for_the_run_flaky_gate() {
+        let args = RunArgs {
+            max_flaky: Some(1),
+            ..RunArgs::default()
+        };
+        for (outcomes, expected) in [
+            (vec![Outcome::Flaky], EXIT_OK),
+            (vec![Outcome::Flaky, Outcome::NotBuilt], EXIT_GATE_FAILED),
+        ] {
+            let mutants = outcomes
+                .into_iter()
+                .enumerate()
+                .map(|(index, outcome)| mutant(index, outcome, index as u64 + 1))
+                .collect();
+            let mut host = Sink::default();
+            let code = finish_run(
+                &mut host,
+                &args,
+                Styler::new(false),
+                Executed {
+                    plan: Some(fixtures::plan(mutants)),
+                    stuck: Vec::new(),
+                },
+            );
+            assert_eq!(code, expected, "{}", host.err());
+            if expected == EXIT_GATE_FAILED {
+                assert!(host.err().contains("the `--max-flaky` gate"), "{}", host.err());
+            } else {
+                assert_eq!(host.err(), "");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_expectations_keep_vacuous_run_populations_from_passing() {
+        for outcome in [Outcome::CompileError, Outcome::Ignored] {
+            for killed in [false, true] {
+                let args = RunArgs {
+                    min_score: Some(100.0),
+                    ..RunArgs::default()
+                };
+                let mut host = Sink::default();
+                let code = finish_run(
+                    &mut host,
+                    &args,
+                    Styler::new(false),
+                    Executed {
+                        plan: Some(fixtures::plan(vec![expecting(outcome, killed)])),
+                        stuck: Vec::new(),
+                    },
+                );
+                assert_eq!(code, EXIT_GATE_FAILED);
+                assert!(host.err().contains("the expectations this run carried"), "{}", host.err());
+                assert!(!host.err().contains("`--min-score`"), "{}", host.err());
+            }
         }
     }
 
@@ -3844,7 +3972,7 @@ mod tests {
                 5 => emit_advice(&mut host, &args, &plan, &session, Duration::from_secs(1), styler).unwrap(),
                 6 => {
                     args.min_score = Some(80.0);
-                    assert_eq!(ungraded(&mut host, &args, styler, false, false), EXIT_GATE_FAILED);
+                    assert_eq!(ungraded(&mut host, styler, true, false, false), EXIT_GATE_FAILED);
                 }
                 _ => {
                     args.diag = true;
@@ -4169,13 +4297,9 @@ mod tests {
 
     #[test]
     fn a_flaky_only_gate_is_evaluated_by_an_in_budget_flaky_outcome() {
-        let args = RunArgs {
-            max_flaky: Some(1),
-            ..RunArgs::default()
-        };
         let mut host = Sink::default();
 
-        let code = ungraded(&mut host, &args, Styler::new(false), true, false);
+        let code = ungraded(&mut host, Styler::new(false), false, false, false);
 
         assert_eq!(code, EXIT_OK, "{}", host.err());
         assert!(host.err().is_empty(), "{}", host.err());
@@ -4183,14 +4307,9 @@ mod tests {
 
     #[test]
     fn ungraded_gate_diagnostics_identify_name_filters() {
-        let args = RunArgs {
-            // Any valid threshold enables the gate; its value is illustrative.
-            min_score: Some(80.0),
-            ..RunArgs::default()
-        };
         let mut host = Sink::default();
 
-        let code = ungraded(&mut host, &args, Styler::new(false), false, false);
+        let code = ungraded(&mut host, Styler::new(false), true, false, false);
 
         assert_eq!(code, EXIT_GATE_FAILED);
         assert!(host.err().contains("`--re`"), "{}", host.err());
@@ -5654,6 +5773,8 @@ mod tests {
                 mutators: Some("relational.lt_to_le".to_owned()),
                 ..crate::commands::SelectArgs::default()
             },
+            min_score: Some(100.0),
+            max_flaky: Some(0),
             ..Default::default()
         };
         let mut host = Sink::default();
@@ -5932,9 +6053,9 @@ mod tests {
         });
     }
 
-    /// A nonempty population of excluded mutants cannot establish a mutation score.
+    /// An entirely suppressed population satisfies both gates vacuously.
     #[test]
-    fn a_gated_run_whose_population_is_entirely_suppressed_fails() {
+    fn a_gated_run_whose_population_is_entirely_suppressed_passes() {
         let dir = workdir("run-suppressed-gated-");
         let root = subject_root(&dir);
         fs::write(
@@ -5951,14 +6072,15 @@ mod tests {
                 ..crate::commands::SelectArgs::default()
             },
             min_score: Some(100.0),
+            max_flaky: Some(0),
             ..Default::default()
         };
         let mut host = Sink::default();
 
         let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
 
-        assert_eq!(code, EXIT_GATE_FAILED);
-        assert!(host.err().contains("never evaluated"), "{}", host.err());
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(!host.err().contains("never evaluated"), "{}", host.err());
     }
 
     /// A run whose build cannot be made to compile still reports, and still fails.

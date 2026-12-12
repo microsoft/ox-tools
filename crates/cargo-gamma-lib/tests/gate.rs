@@ -23,16 +23,25 @@ const EXIT_GATE_FAILED: i32 = 2;
 
 /// Writes a report whose single file holds one mutant per status given, and returns its path.
 fn report(dir: &Utf8PathBuf, name: &str, statuses: &[&str]) -> Utf8PathBuf {
-    let mutants: Vec<_> = statuses
+    let outcomes = statuses.iter().map(|status| (*status, None)).collect::<Vec<_>>();
+    report_outcomes(dir, name, &outcomes)
+}
+
+fn report_outcomes(dir: &Utf8PathBuf, name: &str, outcomes: &[(&str, Option<&str>)]) -> Utf8PathBuf {
+    let mutants: Vec<_> = outcomes
         .iter()
         .enumerate()
-        .map(|(index, status)| {
-            serde_json::json!({
+        .map(|(index, (status, reason))| {
+            let mut mutant = serde_json::json!({
                 "id": format!("m{index}"),
                 "mutatorName": "fn_value.one",
                 "location": { "start": { "line": index + 1, "column": 1 }, "end": { "line": index + 1, "column": 2 } },
                 "status": status,
-            })
+            });
+            if let Some(reason) = reason {
+                mutant["statusReason"] = serde_json::Value::String((*reason).to_owned());
+            }
+            mutant
         })
         .collect();
 
@@ -53,11 +62,19 @@ fn report(dir: &Utf8PathBuf, name: &str, statuses: &[&str]) -> Utf8PathBuf {
 
 /// Dispatches `merge` over one report and returns the exit code and everything it printed.
 fn merge(report: &Utf8PathBuf, min_score: &str) -> (i32, String) {
+    merge_gates(report, Some(min_score), None)
+}
+
+fn merge_gates(report: &Utf8PathBuf, min_score: Option<&str>, max_flaky: Option<&str>) -> (i32, String) {
     let mut host = Sink::default();
-    let code = run(
-        &mut host,
-        ["cargo-gamma", "gamma", "merge", report.as_str(), "--min-score", min_score],
-    );
+    let mut args = vec!["cargo-gamma", "gamma", "merge", report.as_str()];
+    if let Some(min_score) = min_score {
+        args.extend(["--min-score", min_score]);
+    }
+    if let Some(max_flaky) = max_flaky {
+        args.extend(["--max-flaky", max_flaky]);
+    }
+    let code = run(&mut host, args);
 
     (code, format!("{}{}", host.out(), host.err()))
 }
@@ -91,17 +108,73 @@ fn a_merged_score_below_the_bar_exits_gate_failed() {
     assert!(output.contains("below the required"), "{output}");
 }
 
-/// A merge whose population never scored exits gate-failed rather than passing a perfect placeholder.
-///
-/// This is the regression for the two score halves disagreeing on an empty population: the printed
-/// score is 100%, so gating on it would pass `--min-score 100` over a merge that graded nothing.
+/// A merge with only vacuous outcomes satisfies the minimum score.
 #[test]
-fn a_merge_that_scored_nothing_exits_gate_failed() {
+fn vacuous_merge_populations_exit_ok() {
+    for (name, statuses) in [
+        ("compile", &["CompileError"][..]),
+        ("ignored", &["Ignored"][..]),
+        ("mixed", &["CompileError", "Ignored"][..]),
+        ("empty", &[][..]),
+    ] {
+        let (_dir, root) = tempdir();
+        let path = report(&root, &format!("{name}.json"), statuses);
+
+        let (code, output) = merge_gates(&path, Some("100"), Some("0"));
+
+        assert_eq!(code, EXIT_OK, "{name}: {output}");
+    }
+}
+
+#[test]
+fn ungradeable_merge_populations_exit_gate_failed() {
+    for (name, outcomes) in [
+        ("not-built", &[("Ignored", Some("not built: script"))][..]),
+        ("runtime", &[("RuntimeError", None)][..]),
+        ("flaky", &[("Ignored", Some("flaky: script"))][..]),
+    ] {
+        let (_dir, root) = tempdir();
+        let path = report_outcomes(&root, &format!("{name}.json"), outcomes);
+
+        let (code, output) = merge_gates(&path, Some("100"), None);
+        assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
+        assert!(output.contains("merged score"), "{output}");
+
+        if name != "flaky" {
+            let (code, output) = merge_gates(&path, None, Some("0"));
+            assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
+            assert!(output.contains("`--max-flaky` gate"), "{output}");
+        }
+    }
+}
+
+#[test]
+fn in_budget_flakes_do_not_mask_ungradeable_merge_populations() {
+    let flaky = ("Ignored", Some("flaky: failed without a mutant"));
+    for (name, ungradeable) in [
+        ("not-built", ("Ignored", Some("not built: script"))),
+        ("runtime", ("RuntimeError", None)),
+    ] {
+        let (_dir, root) = tempdir();
+        let path = report_outcomes(&root, &format!("{name}.json"), &[flaky, ungradeable]);
+
+        for (maximum, expected) in [
+            ("0", "configured maximum of 0"),
+            ("1", "no mutant counted toward the `--max-flaky` gate"),
+        ] {
+            let (code, output) = merge_gates(&path, None, Some(maximum));
+
+            assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
+            assert!(output.contains(expected), "{name}: {output}");
+            if maximum == "0" {
+                assert!(output.contains("m0 in src/lib.rs"), "{name}: {output}");
+                assert!(output.contains("flaky: failed without a mutant"), "{name}: {output}");
+            }
+        }
+    }
+
     let (_dir, root) = tempdir();
-    let path = report(&root, "a.json", &["Ignored", "Ignored"]);
-
-    let (code, output) = merge(&path, "100");
-
-    assert_eq!(code, EXIT_GATE_FAILED, "{output}");
-    assert!(output.contains("no mutant counted toward the merged score"), "{output}");
+    let path = report_outcomes(&root, "flaky.json", &[flaky]);
+    let (code, output) = merge_gates(&path, None, Some("1"));
+    assert_eq!(code, EXIT_OK, "{output}");
 }

@@ -315,11 +315,30 @@ gate failed, and a campaign that could not obtain a complete answer:
 A run that selects no mutants succeeds, even with `--min-score` or `--max-flaky`
 configured, whether it is a full run or uses `--in-diff`. This applies to the final selection
 after combining all filters, such as `--exclude-file`, `--re` and sharding.
-A nonempty population consisting entirely of excluded or
-otherwise ungradeable mutants still fails the applicable gate, including with `--in-diff`. A partially
-completed population fails when either `--min-score` or `--max-flaky` is configured; with no strict
-gate it remains a reportable result. Build convergence that leaves stuck mutants is still status
-`3`, because the selected population was not built completely enough to answer.
+A nonempty population containing only `unviable` and explicitly `ignored`
+mutants satisfies both gates vacuously, including with `--in-diff`.
+When the population has no score-bearing outcomes, `notbuilt` and `RuntimeError`
+leave `--min-score` or `--max-flaky` ungraded and fail the applicable gate.
+`pending` fails gate completeness even when other mutants scored. A flaky
+population also fails `--min-score` when nothing was scored. An in-budget flaky
+verdict does not hide `notbuilt` or `RuntimeError` from `--max-flaky`. A
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive also fails
+when no verdict verifies it, even if every selected mutant is `unviable` or
+`ignored`.
+
+An empty merge and a merge containing only `CompileError` or plain `Ignored`
+verdicts satisfy both gates vacuously. `Pending` fails completeness checks even
+when another mutant scored. When no outcome contributes to a score, `NotBuilt`,
+`RuntimeError`, and unrecognized in-memory statuses leave a gate ungraded; a
+flaky verdict also leaves `--min-score` ungraded. An in-budget flaky verdict
+cannot hide `NotBuilt` or `RuntimeError` from `--max-flaky`.
+Report files that contain unknown statuses are rejected as invalid input before
+gate evaluation.
+
+A partially completed population fails when either `--min-score` or
+`--max-flaky` is configured; with no strict gate it remains a reportable result.
+Build convergence that leaves stuck mutants is still status `3`, because the
+selected population was not built completely enough to answer.
 
 A run that selects no mutants still writes its reports and diagnostics bundle, describing an empty
 population, so a previous run's reports are not left behind to be read as this run's.

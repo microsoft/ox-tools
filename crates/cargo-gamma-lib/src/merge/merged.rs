@@ -64,6 +64,9 @@ pub struct Merged {
     /// Valid mutants, the denominator of the score.
     pub valid: usize,
 
+    /// Presentable verdicts that neither contribute a score nor establish a vacuous pass.
+    pub ungradeable: usize,
+
     /// Verdicts dropped because the code they were formed against no longer exists.
     ///
     /// A mutant's identity is content-addressed, so editing the code it was generated from gives
@@ -102,6 +105,7 @@ impl fmt::Debug for Merged {
             .field("identity_incompatible", &self.identity_incompatible.len())
             .field("detected", &self.detected)
             .field("valid", &self.valid)
+            .field("ungradeable", &self.ungradeable)
             .field("withdrawn", &self.withdrawn)
             .field("unchecked", &self.unchecked)
             .field("incompatible", &self.incompatible())
@@ -138,15 +142,18 @@ impl Merged {
 
     /// The merged mutation score, or `None` when nothing was scored.
     ///
-    /// [`Self::score`] answers 100% for an empty population, which is the right thing to print and a
-    /// catastrophic thing to hand a threshold: `--min-score 100` against a merge that scored nothing
-    /// is not a gate that passed but a gate that never ran, and the two have to be distinguishable at
-    /// the one place the difference decides an exit code. This mirrors
-    /// [`Summary::scored`](crate::model::Summary::scored) so the merge gate refuses an empty
-    /// population structurally rather than by relying on the printed score being unflattering.
+    /// [`Self::score`] answers 100% for an empty population, which is the right thing to print but
+    /// not sufficient to determine whether a threshold ran. This mirrors
+    /// [`Summary::scored`](crate::model::Summary::scored).
     #[must_use]
     pub fn scored(&self) -> Option<f64> {
         (self.valid > 0 && self.unpresentable_filtered == 0).then(|| self.score())
+    }
+
+    /// Whether score and flaky gates have no applicable failure evidence.
+    #[must_use]
+    pub fn gates_vacuously_satisfied(&self) -> bool {
+        self.valid == 0 && self.unpresentable_filtered == 0 && self.never_tested == 0 && self.flaky.is_empty() && self.ungradeable == 0
     }
 
     /// How much of the rotation the inputs covered, as a percentage.

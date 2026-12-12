@@ -637,11 +637,16 @@ make.
 
 Only a failing assertion increases the numerator. Timeout, out-of-memory, survivor, and
 uncovered verdicts increase only the denominator. An excluded verdict changes neither. If
-there are no scored mutants at all, the displayed ratio is 100%, but `--min-score` treats a
-nonempty population of only excluded outcomes as ungraded. A run that selects no mutants is a
-successful no-op, even with score and flaky gates, whether it is full or uses `--in-diff`.
-`--max-flaky` separately gates recorded flaky outcomes. Ordinary test failures are not rerun
-without the mutant, so this gate does not detect intermittent assertion failures after baseline.
+there are no scored mutants at all, the displayed ratio is 100%. Populations containing only
+unviable and ignored verdicts satisfy `--min-score` and `--max-flaky` vacuously. When the
+population has no score-bearing outcomes, never-built and `RuntimeError` verdicts leave a
+requested score or flaky gate ungraded and fail it. Pending verdicts fail gate completeness
+even when other mutants scored. Flaky verdicts fail `--min-score` when nothing was scored and
+remain subject to the `--max-flaky` budget. Unverified `#[gamma::expect_killed]` or
+`#[gamma::expect_survived]` evidence can also fail. A run or merge that selects no mutants is a
+successful no-op with these gates, including a run that uses `--in-diff`. Ordinary test failures
+are not rerun without the mutant, so the flaky gate does not detect intermittent assertion
+failures after baseline.
 
 Uncovered mutants are in the denominator and never in the numerator, so they cost you exactly what
 a survivor costs you. That is deliberate. *Which* mutants went undetected is a diagnosis, and “no

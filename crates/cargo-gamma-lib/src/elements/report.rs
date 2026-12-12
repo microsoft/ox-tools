@@ -389,6 +389,11 @@ pub(super) const TIMEOUT_PREFIX: &str = "timed out: ";
 /// ever judged into every later run as though it had been suppressed.
 pub(crate) const NOT_BUILT_PREFIX: &str = "not built: ";
 
+/// Identifies the schema representation of a mutant whose build never produced a verdict.
+pub(crate) fn is_not_built_status(status: &str, reason: Option<&str>) -> bool {
+    status == "Ignored" && reason.is_some_and(|reason| reason.starts_with(NOT_BUILT_PREFIX))
+}
+
 /// Marks a flake in `statusReason`, for the same reason [`OUT_OF_MEMORY_PREFIX`] exists.
 ///
 /// A flake exports as `Ignored`, which it shares with suppressions and with mutants the build never
