@@ -3,8 +3,7 @@
 
 # Creates a GitHub release for a crate when a version tag (e.g. "bytesbuf-v1.2.3")
 # is pushed. Generates release notes from the crate's commits and publishes via
-# `scripts/publish-gh-release.rs`. This workflow is triggered automatically by tag
-# pushes and is not intended to be run manually.
+# the workspace's cargo-ark. It can also be run manually with an existing tag.
 
 name: Publish GitHub Release
 
@@ -34,11 +33,12 @@ jobs:
         lfs: true
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly
+      # With no explicit toolchain, rustup uses the pin in rust-toolchain.toml.
+      run: rustup toolchain install --profile minimal --no-self-update
 
     - name: Create GitHub Release
       env:
         GH_TOKEN: ${{ github.token }}
         RELEASE_REPO: ${{ github.repository }}
         RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      run: cargo +nightly -Zscript scripts/publish-gh-release.rs --repo "$RELEASE_REPO" "$RELEASE_TAG"
+      run: cargo run --locked --package cargo-ark -- publish-github-release "$RELEASE_TAG" --repo "$RELEASE_REPO"
