@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-12
+
+- ✨ Features
+
+  - cargo-anvil: use cargo-spellotron 0.1.1 and cargo-gamma 0.9.0 ([#448](https://github.com/microsoft/ox-tools/pull/448))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: continue after stale nextest test hints ([#450](https://github.com/microsoft/ox-tools/pull/450))
+
+- ✔️ Tasks
+
+  - cargo-gamma: release v0.9.1 and backfill changelogs ([#473](https://github.com/microsoft/ox-tools/pull/473))
+  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
+
+- 🧩 Miscellaneous
+
+  - cargo-gamma: vacuously pass gates for all-unviable and all-ignored populations
+
 ## [0.9.1] - 2026-12-10
 
 - ✨ Features
