@@ -1754,8 +1754,13 @@ pub(super) fn recheck_timeouts(
         events,
         (
             |mutant, killers, cost| {
+                let unjudged = mutant.outcome == Outcome::Pending;
                 restore_or_tag_recheck(mutant);
-                work.checkpoint_mutant(mutant, killers, cost)
+                if unjudged {
+                    work.checkpoint_sweep(cost)
+                } else {
+                    work.checkpoint_mutant(mutant, killers, cost)
+                }
             },
             |_| None,
             #[cfg_attr(coverage_nightly, coverage(off))]

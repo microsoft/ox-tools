@@ -1375,7 +1375,7 @@ fn resumed_testing_with_support<H: Host, E: std::error::Error + Send + Sync + 's
             "cannot resume testing: the saved campaign belongs to a different workspace; start a new campaign"
         ));
     }
-    validate_resumed_environment(&state.plan.mutants, || state.record.context.validate_inherited_environment())?;
+    validate_resumed_environment(&state, || state.record.context.validate_inherited_environment())?;
     crate::discover::RunRecord::validate_update(&base)?;
     if !publication_only {
         state.validate_artifacts()?;
@@ -1631,8 +1631,8 @@ fn finish_resumed_events<H: Host, T>(
     Ok((outcome, log_failure))
 }
 
-fn validate_resumed_environment(mutants: &[Mutant], validate: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
-    if mutants.iter().any(|mutant| mutant.outcome == Outcome::Pending) {
+fn validate_resumed_environment(state: &exec::TestingState, validate: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
+    if !state.is_settled() {
         validate()?;
     }
     Ok(())
@@ -5458,20 +5458,44 @@ mod tests {
     fn resumed_environment_is_checked_only_when_mutants_remain_pending() {
         for outcomes in [vec![], vec![Outcome::Killed, Outcome::Survived], vec![Outcome::NoCoverage]] {
             let mutants: Vec<_> = outcomes.into_iter().map(|outcome| mutant(0, outcome, 0)).collect();
-            validate_resumed_environment(&mutants, || panic!("completed verdicts inherit no new environment")).unwrap();
+            let state = exec::TestingState::from_test_plan(fixtures::plan(mutants));
+            validate_resumed_environment(&state, || panic!("completed verdicts inherit no new environment")).unwrap();
         }
         for outcomes in [vec![Outcome::Pending], vec![Outcome::Killed, Outcome::Pending]] {
             let mutants: Vec<_> = outcomes.into_iter().map(|outcome| mutant(0, outcome, 0)).collect();
+            let state = exec::TestingState::from_test_plan(fixtures::plan(mutants));
             let mut checked = false;
-            validate_resumed_environment(&mutants, || {
+            validate_resumed_environment(&state, || {
                 checked = true;
                 Ok(())
             })
             .unwrap();
             assert!(checked);
-            let failure = validate_resumed_environment(&mutants, || Err(error!("scripted environment mismatch"))).unwrap_err();
+            let failure = validate_resumed_environment(&state, || Err(error!("scripted environment mismatch"))).unwrap_err();
             assert_eq!(failure.to_string(), "scripted environment mismatch");
         }
+    }
+
+    #[test]
+    fn resumed_environment_is_checked_for_untagged_timeouts_awaiting_recheck() {
+        let mut timeout = mutant(0, Outcome::Timeout, 0);
+        let mut state = exec::TestingState::from_test_plan(fixtures::plan(vec![timeout.clone()]));
+        validate_resumed_environment(&state, || panic!("unconfigured timeout needs no recheck")).unwrap();
+
+        state.settings.recheck_timeouts = Some(Duration::from_secs(30));
+        let mut checked = false;
+        validate_resumed_environment(&state, || {
+            checked = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(checked);
+        let failure = validate_resumed_environment(&state, || Err(error!("scripted environment mismatch"))).unwrap_err();
+        assert_eq!(failure.to_string(), "scripted environment mismatch");
+
+        timeout.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        state.plan.mutants = vec![timeout];
+        validate_resumed_environment(&state, || panic!("rechecked timeout inherits no new environment")).unwrap();
     }
 
     #[test]

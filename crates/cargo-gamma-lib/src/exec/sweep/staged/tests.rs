@@ -2195,6 +2195,133 @@ fn recheck_timeouts_restores_timeout_without_tag_when_unjudged() {
     assert_eq!(budgets, vec![Some(std::time::Duration::from_secs(30))]);
 }
 
+fn prepared_recheck_workspace() -> (tempfile::TempDir, Utf8PathBuf, Workspace, Plan) {
+    use crate::exec::{
+        measure::{Built, Oracle},
+        session::{Phases, Session},
+        testing_state::{TestingSettings, TestingState},
+    };
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(directory.path()).expect("canonicalize")).expect("utf8");
+    let base = root.join("state");
+    let target = base.join("target");
+    for dir in [root.join("src"), root.join("gamma-rt"), base.clone(), target.clone()] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    std::fs::write(root.join("src/a.rs"), "a").expect("source file");
+    std::fs::write(base.join(".cargo-gamma-owner"), root.as_str()).expect("owner marker");
+
+    let mut plan = one_mutant_plan(root.clone());
+    plan.files.push(crate::discover::TargetFile {
+        path: "src/a.rs".into(),
+        absolute: root.join("src/a.rs"),
+        package: "subject".into(),
+        source: Some("a".into()),
+    });
+    plan.digests.insert("src/a.rs".into(), crate::discover::digest(b"a"));
+
+    let mut work = Workspace::adopt(root.clone(), target);
+    work.set_live_sweep_publisher_for_test(|_, _| Ok(()));
+    let built = Built {
+        work,
+        session: Session {
+            baseline: Duration::from_secs(1),
+            baseline_wall: Duration::from_secs(1),
+            tests: Some(1),
+            quiet: Duration::ZERO,
+            stall: None,
+            build: Duration::ZERO,
+            peak: None,
+            metered: false,
+            unbounded: None,
+            withdrawn: 0,
+            census: Vec::new(),
+            rounds: 1,
+            rounds_taken: Vec::new(),
+            binaries: Vec::new(),
+            scratch: base.clone(),
+            filtered: 0,
+            widened: false,
+            ordering: crate::exec::OrderingHints::default(),
+            phases: Phases::default(),
+        },
+        oracle: Oracle {
+            packages: Vec::new(),
+            package_local: true,
+            whole_workspace: false,
+        },
+    };
+    let settings = TestingSettings {
+        jobs: 1,
+        mutators: None,
+        timeout_floor: Duration::from_secs(5),
+        timeout_ceiling: None,
+        max_confirmations: None,
+        stop_on_timeout: false,
+        recheck_timeouts: Some(Duration::from_secs(30)),
+        narrowed: false,
+        incremental: false,
+    };
+    let record = crate::exec::RecordPreparation {
+        report_info: None,
+        base: base.clone(),
+        context: crate::discover::ContextDigest::default(),
+        inputs: crate::discover::RunRecord::snapshot_with_external(&root, &base, &[], false),
+        killers: crate::discover::Killers::default(),
+        name_filtered: false,
+    };
+    let _state = TestingState::start(&plan, &built, Killers::default(), settings, &record, (&[], &[])).expect("start");
+    let mut work = built.work;
+    work.arm_testing_journal().expect("arm journal");
+    (directory, base, work, plan)
+}
+
+#[test]
+fn recheck_timeouts_unjudged_recheck_checkpoints_accounting_and_replays_timeout() {
+    use crate::exec::{session::SweepCost, testing_state::TestingState};
+    use std::time::Duration;
+
+    let (_directory, base, work, mut plan) = prepared_recheck_workspace();
+    plan.mutants[0].outcome = Outcome::Timeout;
+    work.checkpoint_mutant(&plan.mutants[0], &Killers::default(), &SweepCost::default())
+        .expect("checkpoint timeout");
+
+    let mut binaries = binaries(1);
+    binaries[0].budget = Some(Duration::from_secs(5));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new(|_, _| BinaryRun {
+        verdict: Verdict::Unjudged("spawn refused".to_owned()),
+        reach: ReachObservation::Reached,
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let (mut killers, mut events) = (Killers::default(), crate::testing::Recorder::default());
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(plan.mutants[0].outcome, Outcome::Timeout);
+    assert_eq!(plan.mutants[0].timeout_recheck, None);
+    let (replayed, _) = TestingState::load(&base).expect("journal replay succeeds");
+    assert_eq!(replayed.plan.mutants[0].outcome, Outcome::Timeout);
+    assert_eq!(replayed.plan.mutants[0].timeout_recheck, None);
+    assert!(replayed.session.phases.sweep.is_some());
+}
+
 #[test]
 fn recheck_enumeration_control_runs_with_zero_resource_retries() {
     let binaries = binaries(1);

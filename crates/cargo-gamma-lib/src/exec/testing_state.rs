@@ -78,7 +78,7 @@ pub(crate) struct TestingSettings {
     #[serde(default)]
     pub(super) stop_on_timeout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) recheck_timeouts: Option<core::time::Duration>,
+    pub(crate) recheck_timeouts: Option<core::time::Duration>,
     pub(super) narrowed: bool,
     pub(super) incremental: bool,
 }
