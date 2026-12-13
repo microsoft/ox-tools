@@ -2,25 +2,15 @@
 
 ## [Unreleased]
 
-## [0.9.2] - 2026-12-12
-
-- ✨ Features
-
-  - cargo-anvil: use cargo-spellotron 0.1.1 and cargo-gamma 0.9.0 ([#448](https://github.com/microsoft/ox-tools/pull/448))
+## [0.9.2] - 2026-12-13
 
 - 🐛 Bug Fixes
 
-  - cargo-gamma: continue after stale nextest test hints ([#450](https://github.com/microsoft/ox-tools/pull/450))
-  - cargo-anvil: normalize remote hostnames in backend detection and bump to 0.33.5 ([#468](https://github.com/microsoft/ox-tools/pull/468))
+  - cargo-gamma: report over-budget flaky merge gates before ungraded score
 
 - ✔️ Tasks
 
-  - cargo-gamma: release v0.9.1 and backfill changelogs ([#473](https://github.com/microsoft/ox-tools/pull/473))
-  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
-
-- ♻️ Code Refactoring
-
-  - cargo-gamma: replace self-copied test executables with in-process coverage ([#433](https://github.com/microsoft/ox-tools/pull/433))
+  - cargo-gamma: release v0.9.2
 
 - 🧩 Miscellaneous
 
