@@ -206,7 +206,7 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
             Some(Scoring::Excluded) | None => {
                 let is_not_built = crate::elements::is_not_built_status(&verdict.mutant.status, verdict.mutant.status_reason.as_deref());
                 if verdict.mutant.status != NEVER_RUN
-                    && (is_not_built || (!is_flaky && verdict.mutant.status != "CompileError" && verdict.mutant.status != "Ignored"))
+                    && (is_not_built || (verdict.mutant.status != "CompileError" && verdict.mutant.status != "Ignored"))
                 {
                     out.ungradeable += 1;
                 }
@@ -2423,7 +2423,7 @@ mod tests {
 
     #[test]
     fn a_new_filtered_mutant_requires_a_complete_presentation_before_staging() {
-        let previous = report_with_source(None, 100, "old source\n", vec![mutant("bbb", 2, "Survived")]);
+        let previous = report_with_source(None, 100, "old source\n", vec![mutant("bbb", 2, "Ignored")]);
         let mut filtered = report_with_source(None, 200, "new source\n", vec![mutant("aaa", 1, "Killed")]);
         filtered.config.as_mut().expect("the fixture includes run metadata").name_filtered = true;
 
@@ -2432,10 +2432,12 @@ mod tests {
             300,
             None,
         );
+        assert_eq!(incomplete.valid, 0);
         assert_eq!(incomplete.unpresentable_filtered, 1);
         assert_eq!(incomplete.incompatible(), 1);
         assert!(incomplete.report.is_none());
         assert_eq!(incomplete.scored(), None);
+        assert!(!incomplete.gates_vacuously_satisfied());
 
         let complete = report_with_source(None, 300, "new source\n", vec![mutant("aaa", 1, "Pending")]);
         let merged = merge(
@@ -2449,8 +2451,10 @@ mod tests {
         );
         let file = &merged.report.as_ref().expect("the complete source makes a report stageable").files["src/lib.rs"];
 
+        assert_eq!(merged.valid, 1);
         assert_eq!(merged.unpresentable_filtered, 0);
         assert_eq!(merged.incompatible(), 0);
+        assert!(!merged.gates_vacuously_satisfied());
         assert_eq!(file.source, "new source\n");
         assert_eq!(file.mutants.len(), 1);
         assert_eq!(file.mutants[0].id, "aaa");

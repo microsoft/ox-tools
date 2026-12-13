@@ -1005,6 +1005,61 @@ mod tests {
     }
 
     #[test]
+    fn ungradeable_merges_without_a_requested_gate_succeed() {
+        let input = Utf8PathBuf::from("synthetic/input.json");
+        let mut not_built = mutant("not-built", 1, "Ignored");
+        not_built.status_reason = Some("not built: unavailable".to_owned());
+
+        for (description, outcome) in [
+            ("not built", not_built),
+            ("runtime error", mutant("runtime-error", 1, "RuntimeError")),
+        ] {
+            let inputs = [(
+                input.to_string(),
+                unsharded_report(10, outcome.id.as_str(), outcome.location.start.line, outcome.status.as_str()),
+            )];
+            let mut inputs = inputs;
+            inputs[0].1.files.get_mut("src/lib.rs").unwrap().mutants[0] = outcome;
+            let args = survivor_args(input.clone());
+            let mut host = Sink::default();
+
+            assert_eq!(
+                merge_reports_at(&mut host, &args, Styler::new(false), Some(20), &inputs).unwrap(),
+                EXIT_OK,
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_flaky_succeeds_when_scored_and_ungradeable_mutants_are_merged() {
+        let input = Utf8PathBuf::from("synthetic/input.json");
+        let mut not_built = mutant("not-built", 2, "Ignored");
+        not_built.status_reason = Some("not built: unavailable".to_owned());
+
+        for (description, ungradeable) in [
+            ("not built", not_built),
+            ("runtime error", mutant("runtime-error", 2, "RuntimeError")),
+        ] {
+            let report = {
+                let mut report = unsharded_report(10, "killed", 1, "Killed");
+                report.files.get_mut("src/lib.rs").unwrap().mutants.push(ungradeable);
+                report
+            };
+            let inputs = [(input.to_string(), report)];
+            let mut args = survivor_args(input.clone());
+            args.max_flaky = Some(0);
+            let mut host = Sink::default();
+
+            assert_eq!(
+                merge_reports_at(&mut host, &args, Styler::new(false), Some(20), &inputs).unwrap(),
+                EXIT_OK,
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
     fn incompatible_source_verdicts_cannot_pass_gates_or_publish_staged_json() {
         let mut inputs = Vec::new();
         for (index, at, id, status, source) in [
