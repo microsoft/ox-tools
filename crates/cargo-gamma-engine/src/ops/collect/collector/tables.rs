@@ -74,16 +74,32 @@ pub(super) fn in_place_reorder(expression: &Expr) -> Option<&'static str> {
 pub(super) const fn binary_replacements(op: &BinOp) -> &'static [(&'static str, &'static str)] {
     let mut replacements: &'static [(&'static str, &'static str)] = &[];
     if matches!(op, BinOp::Lt(_)) {
-        replacements = &[("relational.lt_to_le", "<="), ("relational.lt_to_gt", ">")];
+        replacements = &[
+            ("relational.lt_to_le", "<="),
+            ("relational.lt_to_gt", ">"),
+            ("relational.lt_to_eq", "=="),
+        ];
     }
     if matches!(op, BinOp::Le(_)) {
-        replacements = &[("relational.le_to_lt", "<"), ("relational.le_to_ge", ">=")];
+        replacements = &[
+            ("relational.le_to_lt", "<"),
+            ("relational.le_to_ge", ">="),
+            ("relational.le_to_gt", ">"),
+        ];
     }
     if matches!(op, BinOp::Gt(_)) {
-        replacements = &[("relational.gt_to_ge", ">="), ("relational.gt_to_lt", "<")];
+        replacements = &[
+            ("relational.gt_to_ge", ">="),
+            ("relational.gt_to_lt", "<"),
+            ("relational.gt_to_eq", "=="),
+        ];
     }
     if matches!(op, BinOp::Ge(_)) {
-        replacements = &[("relational.ge_to_gt", ">"), ("relational.ge_to_le", "<=")];
+        replacements = &[
+            ("relational.ge_to_gt", ">"),
+            ("relational.ge_to_le", "<="),
+            ("relational.ge_to_lt", "<"),
+        ];
     }
     if matches!(op, BinOp::Eq(_)) {
         replacements = &[("relational.eq_to_ne", "!=")];
@@ -202,7 +218,11 @@ mod tests {
 
         assert_eq!(
             binary_replacements(&relational.op),
-            &[("relational.lt_to_le", "<="), ("relational.lt_to_gt", ">")]
+            &[
+                ("relational.lt_to_le", "<="),
+                ("relational.lt_to_gt", ">"),
+                ("relational.lt_to_eq", "==")
+            ]
         );
         assert_eq!(
             binary_replacements(&arithmetic.op),

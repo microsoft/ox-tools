@@ -65,8 +65,8 @@ fn spine_extents_preserve_mutant_ids_and_ranges_over_nested_corpus() {
     let expected = [
         "5249e30ab4d0704aa6818c688707002d83ff950af6e254623e91032d7bf4718b",
         "ff550bae87dd06c52a33dad9e01f900e48bd7e15e76123fe92b0379549c415aa",
-        "b71b419f740a6bbd7b7c830fd16c9a7c97b32fd99fc05083b1f78b6286c9a00d",
-        "d7b7d328e4620651293f5bc55e60930770eb9a1e42cd005c70b50eefa28758cf",
+        "eb8f9e8d44a3976fd89696cc988ee32086473abfbd378a70afb9e638bc22bb58",
+        "a11e9a9470bf37f13b5f1f66ddc1e802658fc24d9cfd440b261f18321baf34c3",
     ];
     for (source, expected) in [binary.as_str(), nested.as_str(), loops.as_str(), EVERY_FAMILY_FIXTURE]
         .into_iter()
@@ -548,22 +548,38 @@ const OPERATOR_ORACLE: &[OperatorCase] = &[
     (
         "fn f(a: i32, b: i32) -> bool { a < b }",
         "relational",
-        &[("relational.lt_to_le", "(a) <= (b)"), ("relational.lt_to_gt", "(a) > (b)")],
+        &[
+            ("relational.lt_to_le", "(a) <= (b)"),
+            ("relational.lt_to_gt", "(a) > (b)"),
+            ("relational.lt_to_eq", "(a) == (b)"),
+        ],
     ),
     (
         "fn f(a: i32, b: i32) -> bool { a <= b }",
         "relational",
-        &[("relational.le_to_lt", "(a) < (b)"), ("relational.le_to_ge", "(a) >= (b)")],
+        &[
+            ("relational.le_to_lt", "(a) < (b)"),
+            ("relational.le_to_ge", "(a) >= (b)"),
+            ("relational.le_to_gt", "(a) > (b)"),
+        ],
     ),
     (
         "fn f(a: i32, b: i32) -> bool { a > b }",
         "relational",
-        &[("relational.gt_to_ge", "(a) >= (b)"), ("relational.gt_to_lt", "(a) < (b)")],
+        &[
+            ("relational.gt_to_ge", "(a) >= (b)"),
+            ("relational.gt_to_lt", "(a) < (b)"),
+            ("relational.gt_to_eq", "(a) == (b)"),
+        ],
     ),
     (
         "fn f(a: i32, b: i32) -> bool { a >= b }",
         "relational",
-        &[("relational.ge_to_gt", "(a) > (b)"), ("relational.ge_to_le", "(a) <= (b)")],
+        &[
+            ("relational.ge_to_gt", "(a) > (b)"),
+            ("relational.ge_to_le", "(a) <= (b)"),
+            ("relational.ge_to_lt", "(a) < (b)"),
+        ],
     ),
     (
         "fn f(a: i32, b: i32) -> bool { a == b }",
@@ -734,7 +750,7 @@ fn the_operator_oracle_covers_every_replacement_the_tables_offer() {
     let pairs: usize = OPERATOR_ORACLE.iter().map(|(_, _, expected)| expected.len()).sum();
 
     assert_eq!(OPERATOR_ORACLE.len(), 28, "one row per binary and compound-assignment operator");
-    assert_eq!(pairs, 44, "one assertion per operator substitution");
+    assert_eq!(pairs, 48, "one assertion per operator substitution");
 }
 
 #[test]
@@ -3286,8 +3302,9 @@ fn different_replacements_at_one_site_get_distinct_ids() {
     let selection = Selection::parse("relational").unwrap();
     let mutants = into_definitions(&file, collect(&file, &selection));
 
-    assert_eq!(mutants.len(), 2);
+    assert_eq!(mutants.len(), 3);
     assert_ne!(mutants[0].id, mutants[1].id);
+    assert_ne!(mutants[1].id, mutants[2].id);
 }
 
 #[test]
@@ -3359,7 +3376,11 @@ fn a_comparison_inside_a_match_guard_receives_relational_mutants() {
             .iter()
             .map(|candidate| (candidate.mutator, candidate.replacement.as_str()))
             .collect::<Vec<_>>(),
-        [("relational.gt_to_ge", "(n) >= (0)"), ("relational.gt_to_lt", "(n) < (0)"),]
+        [
+            ("relational.gt_to_eq", "(n) == (0)"),
+            ("relational.gt_to_ge", "(n) >= (0)"),
+            ("relational.gt_to_lt", "(n) < (0)"),
+        ]
     );
 }
 
