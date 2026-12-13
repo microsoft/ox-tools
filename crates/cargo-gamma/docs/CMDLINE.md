@@ -326,12 +326,12 @@ verdict does not hide `notbuilt` or `RuntimeError` from `--max-flaky`. A
 when no verdict verifies it, even if every selected mutant is `unviable` or
 `ignored`.
 
-An empty merge and a merge containing only `CompileError` or plain `Ignored`
-verdicts satisfy both gates vacuously. `Pending` fails completeness checks even
-when another mutant scored. When no outcome contributes to a score, `NotBuilt`,
-`RuntimeError`, and unrecognized in-memory statuses leave a gate ungraded; a
-flaky verdict also leaves `--min-score` ungraded. An in-budget flaky verdict
-cannot hide `NotBuilt` or `RuntimeError` from `--max-flaky`.
+An empty merge succeeds silently, and a merge containing only `CompileError` or
+plain `Ignored` verdicts satisfies both gates vacuously. `Pending` fails
+completeness checks even when another mutant scored. When no outcome contributes
+to a score, `NotBuilt`, `RuntimeError`, and unrecognized in-memory statuses leave
+a gate ungraded; a flaky verdict also leaves `--min-score` ungraded. An in-budget
+flaky verdict cannot hide `NotBuilt` or `RuntimeError` from `--max-flaky`.
 Report files that contain unknown statuses are rejected as invalid input before
 gate evaluation.
 

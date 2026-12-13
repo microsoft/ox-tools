@@ -2405,8 +2405,10 @@ mod tests {
         );
 
         assert_eq!(code, EXIT_GATE_FAILED);
-        assert!(host.err().contains("the `--min-score` gate"), "{}", host.err());
-        assert!(!host.err().contains("`--max-flaky`"), "{}", host.err());
+        assert_eq!(
+            host.err(),
+            "error: no mutant counted toward the `--min-score` gate, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
+        );
         assert_eq!(host.out(), "");
     }
 
@@ -3089,7 +3091,11 @@ mod tests {
             },
         );
         assert_eq!(code, EXIT_GATE_FAILED);
-        assert!(host.err().contains("the `--min-score` and `--max-flaky` gates"), "{}", host.err());
+        assert_eq!(
+            host.err(),
+            "error: no mutant counted toward the `--min-score` and `--max-flaky` gates, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
+        );
+        assert_eq!(host.out(), "");
     }
 
     #[test]
@@ -3119,10 +3125,14 @@ mod tests {
             );
             assert_eq!(code, expected, "{}", host.err());
             if expected == EXIT_GATE_FAILED {
-                assert!(host.err().contains("the `--max-flaky` gate"), "{}", host.err());
+                assert_eq!(
+                    host.err(),
+                    "error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
+                );
             } else {
                 assert_eq!(host.err(), "");
             }
+            assert_eq!(host.out(), "");
         }
     }
 
@@ -3145,8 +3155,11 @@ mod tests {
                     },
                 );
                 assert_eq!(code, EXIT_GATE_FAILED);
-                assert!(host.err().contains("the expectations this run carried"), "{}", host.err());
-                assert!(!host.err().contains("`--min-score`"), "{}", host.err());
+                assert_eq!(
+                    host.err(),
+                    "error: no mutant counted toward the expectations this run carried, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
+                );
+                assert_eq!(host.out(), "");
             }
         }
     }

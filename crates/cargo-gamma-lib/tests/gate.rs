@@ -138,12 +138,26 @@ fn ungradeable_merge_populations_exit_gate_failed() {
 
         let (code, output) = merge_gates(&path, Some("100"), None);
         assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
-        assert!(output.contains("merged score"), "{output}");
+        assert_eq!(
+            output,
+            "      Merged 0 detected, 0 not detected, score 100.0%\n\
+             \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
+             \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
+             error: no mutant counted toward the merged score, so the `--min-score` gate was never evaluated; check that the inputs cover a population that was actually run\n",
+            "{name}"
+        );
 
         if name != "flaky" {
             let (code, output) = merge_gates(&path, None, Some("0"));
             assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
-            assert!(output.contains("`--max-flaky` gate"), "{output}");
+            assert_eq!(
+                output,
+                "      Merged 0 detected, 0 not detected, score 100.0%\n\
+                 \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
+                 \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
+                 error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the inputs cover a population that was actually run\n",
+                "{name}"
+            );
         }
     }
 }
@@ -158,18 +172,30 @@ fn in_budget_flakes_do_not_mask_ungradeable_merge_populations() {
         let (_dir, root) = tempdir();
         let path = report_outcomes(&root, &format!("{name}.json"), &[flaky, ungradeable]);
 
-        for (maximum, expected) in [
-            ("0", "configured maximum of 0"),
-            ("1", "no mutant counted toward the `--max-flaky` gate"),
+        for (maximum, diagnostic) in [
+            (
+                "0",
+                "error: m0 in src/lib.rs: flaky: failed without a mutant\n\
+                 error: 1 unresolved flaky outcome exceed the configured maximum of 0\n",
+            ),
+            (
+                "1",
+                "error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the inputs cover a population that was actually run\n",
+            ),
         ] {
             let (code, output) = merge_gates(&path, None, Some(maximum));
 
             assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
-            assert!(output.contains(expected), "{name}: {output}");
-            if maximum == "0" {
-                assert!(output.contains("m0 in src/lib.rs"), "{name}: {output}");
-                assert!(output.contains("flaky: failed without a mutant"), "{name}: {output}");
-            }
+            assert_eq!(
+                output,
+                format!(
+                    "      Merged 0 detected, 0 not detected, score 100.0%\n\
+                     \x20  Freshness 0 fresh, 2 older than 30 days, 0 never tested\n\
+                     \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
+                     {diagnostic}"
+                ),
+                "{name}"
+            );
         }
     }
 
@@ -177,4 +203,22 @@ fn in_budget_flakes_do_not_mask_ungradeable_merge_populations() {
     let path = report_outcomes(&root, "flaky.json", &[flaky]);
     let (code, output) = merge_gates(&path, None, Some("1"));
     assert_eq!(code, EXIT_OK, "{output}");
+}
+
+#[test]
+fn combined_merge_gates_report_an_over_budget_flaky_verdict() {
+    let (_dir, root) = tempdir();
+    let path = report_outcomes(&root, "flaky.json", &[("Ignored", Some("flaky: recorded reason"))]);
+
+    let (code, output) = merge_gates(&path, Some("100"), Some("0"));
+
+    assert_eq!(code, EXIT_GATE_FAILED, "{output}");
+    assert_eq!(
+        output,
+        "      Merged 0 detected, 0 not detected, score 100.0%\n\
+         \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
+         \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
+         error: m0 in src/lib.rs: flaky: recorded reason\n\
+         error: 1 unresolved flaky outcome exceed the configured maximum of 0\n"
+    );
 }

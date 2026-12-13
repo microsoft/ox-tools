@@ -426,10 +426,11 @@ verdict does not let `notbuilt` or `RuntimeError` pass an in-budget `--max-flaky
 gate.
 
 An empty final selection succeeds even with gates, including `--in-diff`.
-An empty merge after completeness checks succeeds in the same way. A merge
-also fails both gates on schema-valid `RuntimeError` and on unrecognized
-in-memory statuses; report files containing unknown statuses remain invalid
-usage. A run with no score-bearing verdict still fails when it carries an
+An empty merge after completeness checks succeeds silently in the same way. A
+merge with no score-bearing outcomes also fails both gates on schema-valid
+`RuntimeError` and on unrecognized in-memory statuses; report files containing
+unknown statuses remain invalid usage. A run with no score-bearing verdict still
+fails when it carries an
 unverified `#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive.
 `--max-flaky` independently limits inconclusive flaky outcomes; it is not
 general intermittent-test detection.
