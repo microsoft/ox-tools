@@ -59,6 +59,7 @@ struct Execution<'a> {
     timeout_multiplier: Option<f64>,
     sweep: Sweep,
     tally: &'a Tally,
+    permit_enumeration_control: bool,
 }
 
 /// Runs one stage, retaining probe evidence and returning a judgement only when that stage settles it.
@@ -76,6 +77,40 @@ pub(super) fn judge(
     tally: &Tally,
     phase: Stage,
     state: &mut ProbeState,
+) -> Option<Judgement> {
+    judge_with_enumeration_control(
+        work,
+        ordinal,
+        reachable,
+        hint,
+        candidates,
+        learning,
+        negative,
+        timeout_multiplier,
+        sweep,
+        tally,
+        phase,
+        state,
+        false,
+    )
+}
+
+/// Runs one stage, optionally permitting unmutated enumeration controls when resource retries are zero.
+#[expect(clippy::too_many_arguments, reason = "execution stages share borrowed campaign and probe state")]
+pub(super) fn judge_with_enumeration_control(
+    work: &Workspace,
+    ordinal: u32,
+    reachable: &[&TestBinary],
+    hint: Option<&Killer>,
+    candidates: &[Candidate],
+    learning: Option<(&FileLearning, &str)>,
+    negative: Option<(&NegativeLearning, &SiteIdentity, bool)>,
+    timeout_multiplier: Option<f64>,
+    sweep: Sweep,
+    tally: &Tally,
+    phase: Stage,
+    state: &mut ProbeState,
+    permit_enumeration_control: bool,
 ) -> Option<Judgement> {
     if phase == Stage::Exact && hint.is_some() {
         tally.exact_candidates.fetch_add(1, Ordering::Relaxed);
@@ -100,6 +135,7 @@ pub(super) fn judge(
         timeout_multiplier,
         sweep,
         tally,
+        permit_enumeration_control,
     };
     state.binary_runs.resize_with(reachable.len(), || None);
     let judged = match phase {
@@ -137,9 +173,10 @@ impl Execution<'_> {
         record_launch(self.tally);
         let tier = kind.map_or(SelectionTier::Whole, ProbeKind::selection_tier);
         execution_tier(tier, false);
-        let max_rounds = match self.sweep.max_confirmations {
-            Some(limit) => CONFIRM_ROUNDS.min(limit.saturating_sub(*confirmations)),
-            None => CONFIRM_ROUNDS,
+        let budget = match self.sweep.max_confirmations {
+            Some(0) if self.permit_enumeration_control => ConfirmBudget::EnumerationOnly,
+            Some(limit) => ConfirmBudget::Capped(limit.saturating_sub(*confirmations)),
+            None => ConfirmBudget::Default,
         };
         let started = Instant::now();
         let (run, used) = run_binary_observed(
@@ -156,7 +193,7 @@ impl Execution<'_> {
                 },
                 only,
             },
-            max_rounds,
+            budget,
         );
         *confirmations = confirmations.saturating_add(used);
         let elapsed = started.elapsed();

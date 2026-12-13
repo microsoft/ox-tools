@@ -697,6 +697,8 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         minimum_test_timeout: args.measure.minimum_test_timeout,
         maximum_test_timeout: args.measure.maximum_test_timeout,
         recheck_timeouts: args.measure.recheck_timeouts,
+        max_confirmations: args.measure.max_confirmations,
+        stop_on_timeout: args.measure.stop_on_timeout,
         memory: args.measure.memory,
         memory_multiplier: args.measure.memory_multiplier,
         memory_headroom: args.measure.memory_headroom,
@@ -4219,6 +4221,40 @@ mod tests {
         assert!(
             incremental_context(&RunArgs::default()).is_some(),
             "an ordinary run has the toolchain identity needed for incremental reuse"
+        );
+    }
+
+    #[test]
+    fn cache_context_distinguishes_stop_on_timeout_and_max_confirmations() {
+        let default = cache_context(&RunArgs::default()).expect("default run has cache context");
+        let stop_on_timeout = cache_context(&RunArgs {
+            measure: MeasureArgs {
+                stop_on_timeout: true,
+                ..MeasureArgs::default()
+            },
+            ..RunArgs::default()
+        })
+        .expect("stop_on_timeout run has cache context");
+        let max_confirmations = cache_context(&RunArgs {
+            measure: MeasureArgs {
+                max_confirmations: Some(0),
+                ..MeasureArgs::default()
+            },
+            ..RunArgs::default()
+        })
+        .expect("max_confirmations run has cache context");
+
+        assert_ne!(
+            default.term(crate::discover::Term::Policy),
+            stop_on_timeout.term(crate::discover::Term::Policy)
+        );
+        assert_ne!(
+            default.term(crate::discover::Term::Policy),
+            max_confirmations.term(crate::discover::Term::Policy)
+        );
+        assert_ne!(
+            stop_on_timeout.term(crate::discover::Term::Policy),
+            max_confirmations.term(crate::discover::Term::Policy)
         );
     }
 

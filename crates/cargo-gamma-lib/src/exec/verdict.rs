@@ -266,7 +266,38 @@ pub(super) struct FailureEvidence {
 ///   the same second look as a budget running out.
 #[cfg(test)]
 pub(super) fn run_binary(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>) -> Verdict {
-    run_binary_observed(work, binary, attempt, CONFIRM_ROUNDS).0.verdict
+    run_binary_observed(work, binary, attempt, ConfirmBudget::Default).0.verdict
+}
+
+/// Confirmation and attribution-control allowance for one binary run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmBudget {
+    /// Default probing: up to `CONFIRM_ROUNDS` resource retries, plus one independent
+    /// unmutated enumeration-attribution control when needed.
+    Default,
+    /// Explicit total confirmation cap (`--max-confirmations N`): shared across resource
+    /// retries and any unmutated enumeration-attribution control.
+    Capped(usize),
+    /// Recheck probing: no resource retries, while still permitting one unmutated
+    /// enumeration-attribution control.
+    EnumerationOnly,
+}
+
+impl ConfirmBudget {
+    const fn resource_rounds(self) -> usize {
+        match self {
+            Self::Capped(limit) if limit < CONFIRM_ROUNDS => limit,
+            Self::Capped(_) | Self::Default => CONFIRM_ROUNDS,
+            Self::EnumerationOnly => 0,
+        }
+    }
+
+    const fn permits_enumeration_control(self, confirmations_used: usize) -> bool {
+        match self {
+            Self::Default | Self::EnumerationOnly => true,
+            Self::Capped(limit) => confirmations_used < limit,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -286,7 +317,12 @@ pub(super) fn reach_hint_is_final(attempt: Attempt<'_>) -> bool {
     attempt.timeout.is_none() && attempt.stall.budget.is_none() && !attempt.request.meter
 }
 
-pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, max_rounds: usize) -> (BinaryRun, usize) {
+pub(super) fn run_binary_observed(
+    work: &Workspace,
+    binary: &TestBinary,
+    attempt: Attempt<'_>,
+    budget: ConfirmBudget,
+) -> (BinaryRun, usize) {
     #[cfg(test)]
     if let Some(run) = SCRIPTED_RUNNER
         .with_borrow_mut(|runner| runner.as_mut().map(|runner| runner(binary, attempt)))
@@ -297,7 +333,7 @@ pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt
 
     #[cfg(test)]
     if OBSERVATION_RUNNER.with_borrow(Option::is_some) {
-        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, max_rounds, |attempt| {
+        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, budget, |attempt| {
             OBSERVATION_RUNNER.with_borrow_mut(|runner| {
                 runner.as_mut().expect("OBSERVATION_RUNNER is checked is_some() on the line above")(binary, attempt)
             })
@@ -306,7 +342,7 @@ pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt
     }
 
     let _resources = work.acquire_resources(binary, attempt.only);
-    let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, max_rounds, |attempt| {
+    let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, budget, |attempt| {
         observe(work, binary, attempt)
     });
     (finish_binary_run(binary, attempt.only, run), confirmations)
@@ -319,13 +355,13 @@ fn finish_binary_run(binary: &TestBinary, only: Only<'_>, run: BinaryRun) -> Bin
 
 #[cfg(test)]
 fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, observe: impl FnMut(Attempt<'_>) -> Observation) -> BinaryRun {
-    run_binary_with_confirm_budget(clock, attempt, CONFIRM_ROUNDS, observe).0
+    run_binary_with_confirm_budget(clock, attempt, ConfirmBudget::Default, observe).0
 }
 
 fn run_binary_with_confirm_budget(
     clock: &SimpleClock,
     attempt: Attempt<'_>,
-    max_rounds: usize,
+    budget: ConfirmBudget,
     mut observe: impl FnMut(Attempt<'_>) -> Observation,
 ) -> (BinaryRun, usize) {
     let mut first = true;
@@ -344,7 +380,7 @@ fn run_binary_with_confirm_budget(
         observed
     };
     let mut reach = ReachObservation::Unknown;
-    let confirmed = settle_suspicions(attempt, max_rounds, |attempt| {
+    let confirmed = settle_suspicions(attempt, budget.resource_rounds(), |attempt| {
         let observed = observe(attempt);
         if observed.reach == ReachObservation::Reached {
             reach = ReachObservation::Reached;
@@ -355,7 +391,7 @@ fn run_binary_with_confirm_budget(
     });
 
     let verdict = match confirmed {
-        Verdict::TestEnumerationFailed(output) if confirmations.get() < max_rounds => {
+        Verdict::TestEnumerationFailed(output) if budget.permits_enumeration_control(confirmations.get()) => {
             confirm_enumeration_with(attempt, output, |attempt| observe(attempt).verdict)
         }
         Verdict::TestEnumerationFailed(_) => {
@@ -4298,7 +4334,7 @@ mod tests {
                 request: MemoryRequest::default(),
                 only: Only::All,
             },
-            CONFIRM_ROUNDS,
+            ConfirmBudget::Default,
         );
 
         assert_eq!(run.verdict, Verdict::Passed);
@@ -4795,41 +4831,85 @@ mod tests {
     #[test]
     fn max_confirmations_caps_enumeration_control() {
         let mut issued = 0;
-        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt_for_confirmation(), 0, |_attempt| {
-            issued += 1;
-            Observation {
-                verdict: Verdict::TestEnumerationFailed("diagnostic".into()),
-                reach: ReachObservation::Unknown,
-                failure: None,
-                quiet: Duration::ZERO,
-                tests: None,
-                peak: None,
-            }
-        });
+        let (run, confirmations) = run_binary_with_confirm_budget(
+            &SimpleClock::new_system(),
+            attempt_for_confirmation(),
+            ConfirmBudget::Capped(0),
+            |_attempt| {
+                issued += 1;
+                Observation {
+                    verdict: Verdict::TestEnumerationFailed("diagnostic".into()),
+                    reach: ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            },
+        );
         assert_eq!(issued, 1);
         assert_eq!(confirmations, 0);
         assert!(matches!(run.verdict, Verdict::Unjudged(_)), "{:?}", run.verdict);
 
         let mut issued = 0;
-        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt_for_confirmation(), 1, |_attempt| {
-            issued += 1;
-            let verdict = if issued == 1 {
-                Verdict::TimedOut
-            } else {
-                Verdict::TestEnumerationFailed("diagnostic".into())
-            };
-            Observation {
-                verdict,
-                reach: ReachObservation::Unknown,
-                failure: None,
-                quiet: Duration::ZERO,
-                tests: None,
-                peak: None,
-            }
-        });
+        let (run, confirmations) = run_binary_with_confirm_budget(
+            &SimpleClock::new_system(),
+            attempt_for_confirmation(),
+            ConfirmBudget::Capped(1),
+            |_attempt| {
+                issued += 1;
+                let verdict = if issued == 1 {
+                    Verdict::TimedOut
+                } else {
+                    Verdict::TestEnumerationFailed("diagnostic".into())
+                };
+                Observation {
+                    verdict,
+                    reach: ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            },
+        );
         assert_eq!(issued, 2);
         assert_eq!(confirmations, 1);
         assert!(matches!(run.verdict, Verdict::Unjudged(_)), "{:?}", run.verdict);
+    }
+
+    #[test]
+    fn default_budget_attributes_enumeration_after_two_resource_retries() {
+        let mut issued = 0;
+        let (run, confirmations) = run_binary_with_confirm_budget(
+            &SimpleClock::new_system(),
+            attempt_for_confirmation(),
+            ConfirmBudget::Default,
+            |attempt| {
+                issued += 1;
+                let verdict = match issued {
+                    1 => Verdict::TimedOut,
+                    2 => Verdict::MemoryLimit { peak: Some(9), limit: 8 },
+                    3 => Verdict::TestEnumerationFailed("diagnostic".into()),
+                    4 => {
+                        assert!(attempt.active.is_none());
+                        Verdict::Passed
+                    }
+                    other => panic!("unexpected observation #{other}"),
+                };
+                Observation {
+                    verdict,
+                    reach: ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            },
+        );
+        assert_eq!(issued, 4);
+        assert_eq!(confirmations, 3);
+        assert_eq!(run.verdict, Verdict::TestEnumerationFailed("diagnostic".into()));
     }
 
     #[test]

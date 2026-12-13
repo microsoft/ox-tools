@@ -2375,6 +2375,12 @@ pub struct Context<'a> {
     /// Optional per-binary budget for rechecking `Timeout` mutants after the main sweep.
     pub recheck_timeouts: Option<f64>,
 
+    /// Optional cap on the number of kill-confirmation rounds per mutant.
+    pub max_confirmations: Option<usize>,
+
+    /// Whether probing stops on the first stalled or timed-out test verdict.
+    pub stop_on_timeout: bool,
+
     /// Requested memory-control mode.
     pub memory: Option<crate::exec::MemoryControl>,
 
@@ -2521,6 +2527,12 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
     }
     if let Some(recheck) = of.recheck_timeouts {
         let _ = write!(policy, ";recheck_timeouts={recheck:?}");
+    }
+    if let Some(max_confirmations) = of.max_confirmations {
+        let _ = write!(policy, ";max_confirmations={max_confirmations}");
+    }
+    if of.stop_on_timeout {
+        let _ = write!(policy, ";stop_on_timeout=true");
     }
     policy_parts.push(policy.as_bytes());
 
@@ -5087,6 +5099,8 @@ mod tests {
             minimum_test_timeout: _mtt,
             maximum_test_timeout: _xtt,
             recheck_timeouts: _rt,
+            max_confirmations: _mc,
+            stop_on_timeout: _sot,
             memory: _m,
             memory_multiplier: _mm,
             memory_headroom: _mh,
@@ -5233,6 +5247,20 @@ mod tests {
                 "recheck timeouts",
                 Context {
                     recheck_timeouts: Some(30.0),
+                    ..plain()
+                },
+            ),
+            (
+                "max confirmations",
+                Context {
+                    max_confirmations: Some(0),
+                    ..plain()
+                },
+            ),
+            (
+                "stop on timeout",
+                Context {
+                    stop_on_timeout: true,
                     ..plain()
                 },
             ),

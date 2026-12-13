@@ -259,6 +259,7 @@ fn learning_probe(
                 timeout_multiplier: None,
                 sweep: ranked_sweep(),
                 tally: &tally,
+                permit_enumeration_control: false,
             };
             let Ok(result) = execution.execute(0, only, kind, 1, &mut 0) else {
                 panic!("the scripted result must not abandon containment")
@@ -983,6 +984,7 @@ fn inferred_cases_merge_promoted_candidates_and_rank_global_kills_before_the_six
                     &tally,
                     Stage::Inferred,
                     &mut ProbeState::default(),
+                    false,
                 )
                 .is_none()
             );
@@ -2183,4 +2185,64 @@ fn recheck_timeouts_publishes_timeout_recheck_tag_to_events() {
     });
 
     assert_eq!(events.tags, vec![Some(crate::model::TimeoutRecheck::Slow)]);
+}
+
+#[test]
+fn recheck_timeouts_restores_timeout_without_tag_when_unjudged() {
+    let (mutant, budgets) = run_recheck_case(|| Verdict::Unjudged("enumeration failed".to_owned()));
+    assert_eq!(mutant.outcome, Outcome::Timeout);
+    assert_eq!(mutant.timeout_recheck, None);
+    assert_eq!(budgets, vec![Some(std::time::Duration::from_secs(30))]);
+}
+
+#[test]
+fn recheck_enumeration_control_runs_with_zero_resource_retries() {
+    let binaries = binaries(1);
+    let reachable = [&binaries[0]];
+    let candidates = [Candidate::Exact(killer_for(&binaries[0], "exact"))];
+    let sweep = Sweep {
+        max_confirmations: Some(0),
+        ..ranked_sweep()
+    };
+    let launches = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let judged = with_observation_runner(
+        {
+            let launches = std::rc::Rc::clone(&launches);
+            move |_, attempt| {
+                launches.borrow_mut().push(attempt.active);
+                Observation {
+                    verdict: if attempt.active.is_some() {
+                        Verdict::TestEnumerationFailed("mutant broke enumeration".to_owned())
+                    } else {
+                        Verdict::Passed
+                    },
+                    reach: ReachObservation::Reached,
+                    failure: None,
+                    quiet: std::time::Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            }
+        },
+        || {
+            judge_with_enumeration_control(
+                &workspace(),
+                1,
+                &reachable,
+                None,
+                &candidates,
+                None,
+                None,
+                None,
+                sweep,
+                &Tally::default(),
+                Stage::Inferred,
+                &mut ProbeState::default(),
+                true,
+            )
+        },
+    );
+
+    assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, None, _))));
+    assert_eq!(*launches.borrow(), vec![Some(1), None]);
 }

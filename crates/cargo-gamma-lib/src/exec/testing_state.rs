@@ -521,7 +521,13 @@ impl TestingState {
     }
 
     pub(crate) fn is_settled(&self) -> bool {
-        self.plan.mutants.iter().all(|mutant| mutant.outcome != Outcome::Pending)
+        let recheck_pending = self.settings.recheck_timeouts.is_some()
+            && self
+                .plan
+                .mutants
+                .iter()
+                .any(|mutant| mutant.ordinal != 0 && mutant.outcome == Outcome::Timeout && mutant.timeout_recheck.is_none());
+        !recheck_pending && self.plan.mutants.iter().all(|mutant| mutant.outcome != Outcome::Pending)
     }
 
     pub(crate) fn complete_testing(&self) -> Result<()> {
@@ -742,7 +748,9 @@ fn replay_verdicts(
             .ok_or_else(|| error!("testing verdicts `{path}` name an unknown mutant"))?;
         let mutant = &mut mutants[*index];
         let valid_transition = mutant.outcome == Outcome::Pending
-            || (mutant.outcome == Outcome::Timeout && mutant.timeout_recheck.is_none() && settled_mutant.timeout_recheck.is_some());
+            || (mutant.outcome == Outcome::Timeout
+                && mutant.timeout_recheck.is_none()
+                && (settled_mutant.timeout_recheck.is_some() || settled_mutant.outcome != Outcome::Timeout));
         if mutant.id != settled_mutant.id || !valid_transition || settled_mutant.outcome == Outcome::Pending {
             return Err(error!("testing verdicts `{path}` contain conflicting or unfinished outcomes"));
         }
@@ -2950,6 +2958,75 @@ mod tests {
                 state.record.base.join(JOURNAL)
             )
         );
+    }
+
+    #[test]
+    fn journal_replay_allows_timeout_to_untagged_terminal_recheck_outcomes() {
+        let (_directory, state) = fixture();
+        let mut timed_out = state.plan.mutants[0].clone();
+        timed_out.outcome = Outcome::Timeout;
+        let mut oom = timed_out.clone();
+        oom.outcome = Outcome::OutOfMemory;
+        oom.timeout_recheck = None;
+
+        let journal = TestingJournal::open(&state.record.base, None).unwrap();
+        journal.publish(&timed_out, &state.killers).unwrap();
+        journal.publish(&oom, &state.killers).unwrap();
+
+        let (loaded, _) = TestingState::load(&state.record.base).unwrap();
+        let restored = &loaded.plan.mutants[0];
+        assert_eq!(restored.outcome, Outcome::OutOfMemory);
+        assert_eq!(restored.timeout_recheck, None);
+
+        // A duplicate verdict after a terminal non-Timeout recheck outcome must still be rejected.
+        journal.publish(&oom, &state.killers).unwrap();
+        assert_eq!(
+            failure(&state.record.base),
+            format!(
+                "testing verdicts `{}` contain conflicting or unfinished outcomes",
+                state.record.base.join(JOURNAL)
+            )
+        );
+    }
+
+    #[test]
+    fn is_settled_requires_recheck_completion_when_recheck_timeouts_configured() {
+        let (_directory, mut state) = fixture();
+        let mut m0_timeout = state.plan.mutants[0].clone();
+        m0_timeout.outcome = Outcome::Timeout;
+        let mut m1_timeout = state.plan.mutants[1].clone();
+        m1_timeout.outcome = Outcome::Timeout;
+
+        let journal = TestingJournal::open(&state.record.base, None).unwrap();
+        journal.publish(&m0_timeout, &state.killers).unwrap();
+        journal.publish(&m1_timeout, &state.killers).unwrap();
+
+        // Without recheck_timeouts configured, untagged Timeout mutants are settled.
+        let (unconfigured, _) = TestingState::load(&state.record.base).unwrap();
+        assert!(unconfigured.is_settled());
+
+        // With recheck_timeouts configured, interrupting between sweeps is not settled.
+        state.settings.recheck_timeouts = Some(Duration::from_secs(30));
+        fs::write(state.record.base.join(SNAPSHOT), to_vec(&state).unwrap()).unwrap();
+        set_phase(&state.record.base, Phase::Testing).unwrap();
+        let (between_sweeps, _) = TestingState::load(&state.record.base).unwrap();
+        assert!(!between_sweeps.is_settled());
+
+        // Interrupting mid-recheck (one rechecked, one still untagged Timeout) is not settled.
+        let mut m0_rechecked = m0_timeout;
+        m0_rechecked.outcome = Outcome::Killed;
+        m0_rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        journal.publish(&m0_rechecked, &state.killers).unwrap();
+        let (during_recheck, _) = TestingState::load(&state.record.base).unwrap();
+        assert!(!during_recheck.is_settled());
+
+        // Once the remaining Timeout mutant is rechecked, the state is settled.
+        let mut m1_rechecked = m1_timeout;
+        m1_rechecked.outcome = Outcome::Timeout;
+        m1_rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        journal.publish(&m1_rechecked, &state.killers).unwrap();
+        let (finished, _) = TestingState::load(&state.record.base).unwrap();
+        assert!(finished.is_settled());
     }
 
     #[test]

@@ -4904,6 +4904,7 @@ mod tests {
         let mut work = Workspace::adopt(state.plan.root.clone(), state.plan.root.join("target"));
         let (journal, entries) = super::super::testing_state::TestingJournal::memory_failing_after_for_test(None);
         work.set_journal_for_test(journal);
+        work.set_live_sweep_publisher_for_test(|_, _| Ok(()));
         let mut built = Built {
             work,
             session: state.session,

@@ -29,7 +29,7 @@ use super::test_binary::{Reachability, TestBinary, TestScope};
 #[cfg(test)]
 use super::test_binary::{order_reachable, reaches};
 use super::verdict::{
-    Attempt, BinaryRun, CONFIRM_ROUNDS, DIAGNOSTIC_TAIL_LINES, Only, ReachObservation, Verdict, reach_hint_is_final, run_binary_observed,
+    Attempt, BinaryRun, ConfirmBudget, DIAGNOSTIC_TAIL_LINES, Only, ReachObservation, Verdict, reach_hint_is_final, run_binary_observed,
     tail,
 };
 use super::workspace::Workspace;
@@ -1680,6 +1680,15 @@ const fn timeout_recheck_for(outcome: Outcome) -> Option<TimeoutRecheck> {
     }
 }
 
+fn restore_or_tag_recheck(mutant: &mut Mutant) {
+    if mutant.outcome == Outcome::Pending {
+        mutant.outcome = Outcome::Timeout;
+        mutant.timeout_recheck = None;
+    } else {
+        mutant.timeout_recheck = timeout_recheck_for(mutant.outcome);
+    }
+}
+
 /// Rechecks every `Timeout` mutant under default probing (no `--stop-on-timeout`, default
 /// confirmations, no `--maximum-test-timeout` ceiling, stall detection disabled) with each
 /// test-binary budget set to at least `recheck_budget`.
@@ -1735,7 +1744,7 @@ pub(super) fn recheck_timeouts(
     };
     events.sweep_planning(plan, recheck_binaries.len(), recheck_sweep.jobs);
 
-    let result = test_all_with_accounting_hooks(
+    let result = test_all_with_clock_and_control(
         work,
         plan,
         &reach,
@@ -1745,13 +1754,15 @@ pub(super) fn recheck_timeouts(
         events,
         (
             |mutant, killers, cost| {
-                mutant.timeout_recheck = timeout_recheck_for(mutant.outcome);
+                restore_or_tag_recheck(mutant);
                 work.checkpoint_mutant(mutant, killers, cost)
             },
             |_| None,
             #[cfg_attr(coverage_nightly, coverage(off))]
             || {},
         ),
+        &SimpleClock::new_system(),
+        true,
     );
     for &position in &other_pending {
         plan.mutants[position].outcome = Outcome::Pending;
@@ -1769,8 +1780,9 @@ pub(super) fn recheck_timeouts(
     };
 
     for &position in &recheck_positions {
-        let mutant = &mut plan.mutants[position];
-        mutant.timeout_recheck = timeout_recheck_for(mutant.outcome);
+        if plan.mutants[position].outcome == Outcome::Pending {
+            restore_or_tag_recheck(&mut plan.mutants[position]);
+        }
     }
 
     Ok(spent)
@@ -1872,7 +1884,6 @@ pub(super) fn test_all_with_accounting_hooks(
     )
 }
 
-#[expect(clippy::too_many_lines, reason = "sweep setup and its scoped worker loop share borrowed state")]
 #[expect(
     clippy::too_many_arguments,
     reason = "the clock and execution adapters keep the same borrowed sweep state"
@@ -1891,6 +1902,30 @@ fn test_all_with_clock(
         impl Fn() + Sync,
     ),
     clock: &SimpleClock,
+) -> Result<Option<Spent>> {
+    test_all_with_clock_and_control(work, plan, reach, sweep, deterministic_reach, killers, events, hooks, clock, false)
+}
+
+#[expect(clippy::too_many_lines, reason = "sweep setup and its scoped worker loop share borrowed state")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the clock and execution adapters keep the same borrowed sweep state"
+)]
+fn test_all_with_clock_and_control(
+    work: &Workspace,
+    plan: &mut Plan,
+    reach: &Reachability<'_>,
+    sweep: Sweep,
+    deterministic_reach: bool,
+    killers: &mut Killers,
+    events: &mut impl Events,
+    hooks: (
+        impl FnMut(&mut Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
+        impl Fn(u32) -> Option<Judgement> + Sync,
+        impl Fn() + Sync,
+    ),
+    clock: &SimpleClock,
+    permit_enumeration_control: bool,
 ) -> Result<Option<Spent>> {
     let (mut checkpoint, judgement, before_wait) = hooks;
     let jobs = sweep.jobs;
@@ -2152,6 +2187,7 @@ fn test_all_with_clock(
                                             tally,
                                             stage,
                                             &mut state.probes,
+                                            permit_enumeration_control,
                                         )
                                     })
                                 },
@@ -2838,6 +2874,7 @@ fn judge_learning(
             tally,
             stage,
             &mut state,
+            false,
         ) {
             return judged;
         }
@@ -2862,6 +2899,7 @@ fn judge_learning_step(
     tally: &Tally,
     stage: Stage,
     cached: &mut ProbeState,
+    permit_enumeration_control: bool,
 ) -> Option<Judgement> {
     let active = ordinal;
     let exact = if deterministic_reach { hint } else { None };
@@ -2872,7 +2910,7 @@ fn judge_learning_step(
         candidates.extend(observed.select_candidates(item_path));
         candidates.extend_from_slice(promoted);
     }
-    let judged = staged::judge(
+    let judged = staged::judge_with_enumeration_control(
         work,
         active,
         reachable,
@@ -2885,6 +2923,7 @@ fn judge_learning_step(
         tally,
         stage,
         cached,
+        permit_enumeration_control,
     );
 
     if let Some(judged) = &judged {
@@ -4256,8 +4295,8 @@ mod tests {
                                 request: MemoryRequest::default(),
                                 only: Only::One("known"),
                             };
-                            let (first, _) = run_binary_observed(&work, &binary, attempt, CONFIRM_ROUNDS);
-                            let (second, _) = run_binary_observed(&work, &binary, attempt, CONFIRM_ROUNDS);
+                            let (first, _) = run_binary_observed(&work, &binary, attempt, ConfirmBudget::Default);
+                            let (second, _) = run_binary_observed(&work, &binary, attempt, ConfirmBudget::Default);
                             assert_eq!(first.reach, super::super::verdict::ReachObservation::Reached);
                             assert_eq!(second.reach, super::super::verdict::ReachObservation::Reached);
                             first.verdict
@@ -4634,6 +4673,7 @@ mod tests {
                 &Tally::default(),
                 Stage::Fallback,
                 &mut ProbeState::default(),
+                false,
             )
         })
         .unwrap();
