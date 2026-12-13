@@ -6,10 +6,12 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-gamma: simplify union ungradeable guard and cover merge gate mutants
   - cargo-gamma: report over-budget flaky merge gates before ungraded score
 
 - ✔️ Tasks
 
+  - cargo-gamma: regenerate v0.9.2 changelogs from v0.9.1 boundary
   - cargo-gamma: release v0.9.2
 
 - 🧩 Miscellaneous

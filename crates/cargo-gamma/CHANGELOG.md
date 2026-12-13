@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - ✔️ Tasks
 
+  - cargo-gamma: regenerate v0.9.2 changelogs from v0.9.1 boundary
   - cargo-gamma: release v0.9.2
 
 - 🧩 Miscellaneous
