@@ -741,7 +741,9 @@ fn replay_verdicts(
             .get(&settled_mutant.ordinal)
             .ok_or_else(|| error!("testing verdicts `{path}` name an unknown mutant"))?;
         let mutant = &mut mutants[*index];
-        if mutant.id != settled_mutant.id || mutant.outcome != Outcome::Pending || settled_mutant.outcome == Outcome::Pending {
+        let valid_transition = mutant.outcome == Outcome::Pending
+            || (mutant.outcome == Outcome::Timeout && mutant.timeout_recheck.is_none() && settled_mutant.timeout_recheck.is_some());
+        if mutant.id != settled_mutant.id || !valid_transition || settled_mutant.outcome == Outcome::Pending {
             return Err(error!("testing verdicts `{path}` contain conflicting or unfinished outcomes"));
         }
         mutant.outcome = settled_mutant.outcome;
@@ -749,6 +751,7 @@ fn replay_verdicts(
         mutant.killed_by = settled_mutant.killed_by;
         mutant.killer = settled_mutant.killer;
         mutant.note = settled_mutant.note;
+        mutant.timeout_recheck = settled_mutant.timeout_recheck;
         match probe {
             Some(probe) => killers.record(mutant.id.clone(), probe),
             None => killers.forget(&mutant.id),
@@ -2922,6 +2925,34 @@ mod tests {
     }
 
     #[test]
+    fn journal_replay_allows_timeout_to_recheck_transition_and_restores_tag() {
+        let (_directory, state) = fixture();
+        let mut timed_out = state.plan.mutants[0].clone();
+        timed_out.outcome = Outcome::Timeout;
+        let mut rechecked = timed_out.clone();
+        rechecked.outcome = Outcome::Killed;
+        rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        let journal = TestingJournal::open(&state.record.base, None).unwrap();
+        journal.publish(&timed_out, &state.killers).unwrap();
+        journal.publish(&rechecked, &state.killers).unwrap();
+
+        let (loaded, _) = TestingState::load(&state.record.base).unwrap();
+        let restored = &loaded.plan.mutants[0];
+        assert_eq!(restored.outcome, Outcome::Killed);
+        assert_eq!(restored.timeout_recheck, Some(crate::model::TimeoutRecheck::Killed));
+
+        // A third verdict for an already-rechecked mutant must still be rejected.
+        journal.publish(&rechecked, &state.killers).unwrap();
+        assert_eq!(
+            failure(&state.record.base),
+            format!(
+                "testing verdicts `{}` contain conflicting or unfinished outcomes",
+                state.record.base.join(JOURNAL)
+            )
+        );
+    }
+
+    #[test]
     fn partial_records_refuse_input_snapshots_that_do_not_contain_the_retained_sources() {
         let (_directory, mut state) = fixture();
         let mut inputs = to_value(&state.record.inputs).unwrap();
@@ -4168,7 +4199,7 @@ mod tests {
 
     fn scripted_sweep_with_cost(
         state: &mut TestingState,
-        checkpoint: impl FnMut(&Mutant, &Killers, &super::super::session::SweepCost) -> Result<()>,
+        checkpoint: impl FnMut(&mut Mutant, &Killers, &super::super::session::SweepCost) -> Result<()>,
         first: Outcome,
     ) -> Result<usize> {
         use super::super::stall::Stall;

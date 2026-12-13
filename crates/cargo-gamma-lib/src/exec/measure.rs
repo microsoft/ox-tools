@@ -153,7 +153,16 @@ pub(crate) fn run_with_locks(
 
     announce_measurement(events, &plan, &built.session);
 
-    let combined_cost = match sweep_phase(&built, &mut plan, config, &reach, &mut killers, events) {
+    let combined_cost = match sweep_phase(
+        &mut built.work,
+        &built.session,
+        &scope,
+        &mut plan,
+        config,
+        &reach,
+        &mut killers,
+        events,
+    ) {
         Ok(cost) => cost,
         Err(failure) => {
             // An incomplete campaign has no completed record to carry its partial learning.
@@ -178,38 +187,42 @@ pub(crate) fn run_with_locks(
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "disjoint Built fields avoid borrowing session across retain_sweep_cost"
+)]
 fn sweep_phase(
-    built: &Built,
+    work: &mut Workspace,
+    session: &Session,
+    scope: &TestScope<'_>,
     plan: &mut Plan,
     config: &Config,
     reach: &Reachability,
     killers: &mut Killers,
     events: &mut impl Events,
 ) -> Result<Option<SweepCost>> {
-    let scope = built.oracle.scope();
     let narrowed = !config.whole_test_binaries;
     let sweep = Sweep {
         timeout_floor: config.timeout_floor,
         timeout_ceiling: config.timeout_ceiling,
         max_confirmations: config.max_confirmations,
         stop_on_timeout: config.stop_on_timeout,
-        stall: Stall {
-            budget: built.session.stall,
-        },
+        stall: Stall { budget: session.stall },
         jobs: config.jobs,
-        meter: built.session.metered,
+        meter: session.metered,
     };
 
     let sweep_started = Instant::now();
-    let spent = test_all(&built.work, plan, reach, sweep, narrowed, killers, events)?;
+    let spent = test_all(work, plan, reach, sweep, narrowed, killers, events)?;
     let mut combined_cost = sweep_cost(spent, sweep_started.elapsed());
     if let Some(recheck_budget) = config.recheck_timeouts {
+        work.retain_sweep_cost(combined_cost.clone());
         let recheck_started = Instant::now();
         let recheck_spent = super::sweep::recheck_timeouts(
-            &built.work,
+            work,
             plan,
-            &built.session.binaries,
-            &scope,
+            &session.binaries,
+            scope,
             sweep,
             recheck_budget,
             narrowed,
@@ -264,6 +277,7 @@ pub(crate) fn resume_testing(
     };
     let mut combined_cost = SweepCost::combine(state.session.phases.sweep, sweep_cost(spent, started.elapsed()));
     if let Some(recheck_budget) = state.settings.recheck_timeouts {
+        workspace.retain_sweep_cost(combined_cost.clone());
         let recheck_started = Instant::now();
         let recheck_spent = match super::sweep::recheck_timeouts(
             &workspace,
@@ -4881,5 +4895,58 @@ mod tests {
         warn_about_an_empty_oracle(&plan, &[oracle_binary("harness", Some(0))], &scope, true, &[], &mut events);
 
         assert!(events.warnings.is_empty(), "{:?}", events.warnings);
+    }
+
+    #[test]
+    fn recheck_checkpoints_retain_main_sweep_cost() {
+        let (mut state, _, _) = recovered_measured_plan();
+        state.session.binaries = vec![crate::testing::test_binary("scripted-test-binary")];
+        let mut work = Workspace::adopt(state.plan.root.clone(), state.plan.root.join("target"));
+        let (journal, entries) = super::super::testing_state::TestingJournal::memory_failing_after_for_test(None);
+        work.set_journal_for_test(journal);
+        let mut built = Built {
+            work,
+            session: state.session,
+            oracle: state.oracle,
+        };
+        let scope = built.oracle.scope();
+        let reach = Reachability::build(&state.plan, &built.session.binaries, &scope);
+        let config = Config {
+            recheck_timeouts: Some(Duration::from_secs(1)),
+            ..Config::default()
+        };
+        let calls = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let runner: super::super::verdict::SharedRunner = std::sync::Arc::new({
+            let calls = std::sync::Arc::clone(&calls);
+            move |_, _| {
+                let verdict = if calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
+                    super::super::verdict::Verdict::TimedOut
+                } else {
+                    super::super::verdict::Verdict::Passed
+                };
+                super::super::verdict::BinaryRun {
+                    verdict,
+                    reach: super::super::verdict::ReachObservation::Reached,
+                }
+            }
+        });
+
+        super::super::verdict::with_shared_runner(runner, || {
+            sweep_phase(
+                &mut built.work,
+                &built.session,
+                &scope,
+                &mut state.plan,
+                &config,
+                &reach,
+                &mut state.killers,
+                &mut Recorder::default(),
+            )
+            .expect("sweep and recheck succeed");
+        });
+
+        let entries = entries.lock().expect("journal lock");
+        let last: Value = from_slice(entries.last().expect("recheck checkpoint")).unwrap();
+        assert_eq!(last["sweep"]["launches"], 2);
     }
 }

@@ -329,10 +329,10 @@ fn run_binary_with_confirm_budget(
     mut observe: impl FnMut(Attempt<'_>) -> Observation,
 ) -> (BinaryRun, usize) {
     let mut first = true;
-    let mut confirmations = 0_usize;
+    let confirmations = std::cell::Cell::new(0_usize);
     let mut observe = |attempt: Attempt<'_>| {
         if !first {
-            confirmations += 1;
+            confirmations.set(confirmations.get() + 1);
         }
         super::sweep::record_binary_launch_attempt(!first);
         let started = Stopwatch::new(clock);
@@ -355,11 +355,16 @@ fn run_binary_with_confirm_budget(
     });
 
     let verdict = match confirmed {
-        Verdict::TestEnumerationFailed(output) => confirm_enumeration_with(attempt, output, |attempt| observe(attempt).verdict),
+        Verdict::TestEnumerationFailed(output) if confirmations.get() < max_rounds => {
+            confirm_enumeration_with(attempt, output, |attempt| observe(attempt).verdict)
+        }
+        Verdict::TestEnumerationFailed(_) => {
+            Verdict::Unjudged("confirmation budget exhausted before unmutated enumeration control could run".to_owned())
+        }
         other => other,
     };
 
-    (BinaryRun { verdict, reach }, confirmations)
+    (BinaryRun { verdict, reach }, confirmations.get())
 }
 
 #[cfg(test)]
@@ -4785,6 +4790,46 @@ mod tests {
         });
         assert_eq!(issued, 2);
         assert_eq!(verdict, Verdict::MemoryLimit { peak: Some(9), limit: 8 });
+    }
+
+    #[test]
+    fn max_confirmations_caps_enumeration_control() {
+        let mut issued = 0;
+        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt_for_confirmation(), 0, |_attempt| {
+            issued += 1;
+            Observation {
+                verdict: Verdict::TestEnumerationFailed("diagnostic".into()),
+                reach: ReachObservation::Unknown,
+                failure: None,
+                quiet: Duration::ZERO,
+                tests: None,
+                peak: None,
+            }
+        });
+        assert_eq!(issued, 1);
+        assert_eq!(confirmations, 0);
+        assert!(matches!(run.verdict, Verdict::Unjudged(_)), "{:?}", run.verdict);
+
+        let mut issued = 0;
+        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt_for_confirmation(), 1, |_attempt| {
+            issued += 1;
+            let verdict = if issued == 1 {
+                Verdict::TimedOut
+            } else {
+                Verdict::TestEnumerationFailed("diagnostic".into())
+            };
+            Observation {
+                verdict,
+                reach: ReachObservation::Unknown,
+                failure: None,
+                quiet: Duration::ZERO,
+                tests: None,
+                peak: None,
+            }
+        });
+        assert_eq!(issued, 2);
+        assert_eq!(confirmations, 1);
+        assert!(matches!(run.verdict, Verdict::Unjudged(_)), "{:?}", run.verdict);
     }
 
     #[test]

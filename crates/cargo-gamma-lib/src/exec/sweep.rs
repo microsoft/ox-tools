@@ -206,7 +206,7 @@ impl SweepDrain<'_> {
     fn drain<E: Events>(
         self,
         events: &mut E,
-        mut checkpoint: impl FnMut(&Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
+        mut checkpoint: impl FnMut(&mut Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
         mut receive: impl FnMut(&mut E) -> Option<SweepEvent>,
         elapsed: impl Fn() -> Duration,
     ) {
@@ -261,7 +261,7 @@ impl SweepDrain<'_> {
 
                     // #[gamma::skip(call_result.default, reason = "This call returns (); default_after performs the original side effects and substitutes only the identical unit value.", tag = "equivalent")]
                     record_package_span(package_spans, plan, &completed);
-                    let publish = |mutant: &Mutant, killers: &Killers| {
+                    let publish = |mutant: &mut Mutant, killers: &Killers| {
                         if *checkpoint_failed {
                             return;
                         }
@@ -1721,18 +1721,19 @@ pub(super) fn recheck_timeouts(
 
     let mut recheck_binaries = binaries.to_vec();
     for binary in &mut recheck_binaries {
-        binary.budget = Some(binary.budget.map_or(recheck_budget, |budget| budget.max(recheck_budget)));
+        binary.budget = Some(recheck_budget);
     }
     let reach = Reachability::build(plan, &recheck_binaries, scope);
     let recheck_sweep = Sweep {
         timeout_floor: recheck_budget,
         timeout_ceiling: Some(recheck_budget),
         max_confirmations: Some(0),
-        stop_on_timeout: true,
+        stop_on_timeout: false,
         stall: Stall::NONE,
         jobs: sweep.jobs,
         meter: sweep.meter,
     };
+    events.sweep_planning(plan, recheck_binaries.len(), recheck_sweep.jobs);
 
     let result = test_all_with_accounting_hooks(
         work,
@@ -1744,9 +1745,8 @@ pub(super) fn recheck_timeouts(
         events,
         (
             |mutant, killers, cost| {
-                let mut tagged = mutant.clone();
-                tagged.timeout_recheck = timeout_recheck_for(tagged.outcome);
-                work.checkpoint_mutant(&tagged, killers, cost)
+                mutant.timeout_recheck = timeout_recheck_for(mutant.outcome);
+                work.checkpoint_mutant(mutant, killers, cost)
             },
             |_| None,
             #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1854,7 +1854,7 @@ pub(super) fn test_all_with_accounting_hooks(
     killers: &mut Killers,
     events: &mut impl Events,
     hooks: (
-        impl FnMut(&Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
+        impl FnMut(&mut Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
         impl Fn(u32) -> Option<Judgement> + Sync,
         impl Fn() + Sync,
     ),
@@ -1886,7 +1886,7 @@ fn test_all_with_clock(
     killers: &mut Killers,
     events: &mut impl Events,
     hooks: (
-        impl FnMut(&Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
+        impl FnMut(&mut Mutant, &Killers, &super::session::SweepCost) -> Result<()>,
         impl Fn(u32) -> Option<Judgement> + Sync,
         impl Fn() + Sync,
     ),
@@ -2435,13 +2435,13 @@ fn elapsed_millis(elapsed: Duration) -> u64 {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn with_completed_mutant(plan: &mut Plan, killers: &mut Killers, completed: Completed, publish: impl FnOnce(&Mutant, &Killers)) {
+fn with_completed_mutant(plan: &mut Plan, killers: &mut Killers, completed: Completed, publish: impl FnOnce(&mut Mutant, &Killers)) {
     if let Some(mutant) = apply_completed(plan, killers, completed) {
         publish(mutant, killers);
     }
 }
 
-fn apply_completed<'plan>(plan: &'plan mut Plan, killers: &mut Killers, completed: Completed) -> Option<&'plan Mutant> {
+fn apply_completed<'plan>(plan: &'plan mut Plan, killers: &mut Killers, completed: Completed) -> Option<&'plan mut Mutant> {
     let mutant = plan.mutants.get_mut(completed.position)?;
     mutant.outcome = completed.outcome;
     mutant.elapsed_ms = completed.elapsed_ms;

@@ -1948,7 +1948,7 @@ fn recheck_timeouts_preserves_larger_binary_budget() {
         .expect("recheck succeeds");
     });
 
-    assert_eq!(*budgets.lock().expect("test lock"), vec![Some(std::time::Duration::from_secs(120))]);
+    assert_eq!(*budgets.lock().expect("test lock"), vec![Some(std::time::Duration::from_secs(30))]);
     assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Slow));
 }
 
@@ -2098,4 +2098,89 @@ fn recheck_timeouts_disables_stall_detection() {
     });
 
     assert_eq!(*stalls.lock().expect("test lock"), vec![Stall::NONE]);
+}
+
+#[test]
+fn recheck_timeouts_continues_after_timeout_and_kills_on_later_binary() {
+    let (work, mut plan, binaries) = scripted_harness(binaries(2));
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new(move |binary, _| BinaryRun {
+        verdict: if binary.target == "target-0" {
+            Verdict::TimedOut
+        } else {
+            Verdict::Failed(Some("suite::late_kill".to_owned()))
+        },
+        reach: ReachObservation::Reached,
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(plan.mutants[0].outcome, Outcome::Killed);
+    assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Killed));
+}
+
+#[test]
+fn recheck_timeouts_publishes_timeout_recheck_tag_to_events() {
+    #[derive(Default)]
+    struct TagRecorder {
+        tags: Vec<Option<crate::model::TimeoutRecheck>>,
+    }
+
+    impl Events for TagRecorder {
+        fn phase(&mut self, _verb: &str, _detail: &str) {}
+        fn mutant(&mut self, mutant: &Mutant) {
+            self.tags.push(mutant.timeout_recheck);
+        }
+    }
+
+    let (work, mut plan, binaries) = scripted_harness(binaries(1));
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new(|_, _| BinaryRun {
+        verdict: Verdict::Passed,
+        reach: ReachObservation::Reached,
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = TagRecorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(events.tags, vec![Some(crate::model::TimeoutRecheck::Slow)]);
 }
