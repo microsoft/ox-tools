@@ -20,7 +20,7 @@ This guide describes each dormant artifact and the exact steps to activate and p
   * [1. Configure the repository](#1-configure-the-repository)
   * [2. Move the workflows back](#2-move-the-workflows-back)
   * [3. Restore the host release jobs](#3-restore-the-host-release-jobs)
-  * [4. Restore draft releases in the release script](#4-restore-draft-releases-in-the-release-script)
+  * [4. Add draft releases to the Ark release publisher](#4-add-draft-releases-to-the-ark-release-publisher)
   * [5. Restore the `cargo binstall` metadata](#5-restore-the-cargo-binstall-metadata)
   * [6. Restore the Dependabot entries](#6-restore-the-dependabot-entries)
   * [7. Refresh pins and versions, then validate](#7-refresh-pins-and-versions-then-validate)
