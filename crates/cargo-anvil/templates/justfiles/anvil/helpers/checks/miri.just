@@ -31,8 +31,9 @@ anvil_miri_encoded_rustflags_set := if anvil_miri_encoded_rustflags == "\u{0}" {
 [env(anvil_miri_library_path_name, anvil_miri_library_path)]
 [env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", anvil_miri_build_dir_layout_opt_out)]
 [private]
-_anvil-miri-test profile package="" test_filter="" example="":
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-miri-test-encoded" } else { "_anvil-miri-test-rustflags" } }} {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}
+[env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
+_anvil-miri-test profile package="" test_filter="" example="" child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }): anvil-impact
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override {{ child_mode }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-miri-test-encoded" } else { "_anvil-miri-test-rustflags" } }} {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}
 
 [private]
 [no-exit-message]

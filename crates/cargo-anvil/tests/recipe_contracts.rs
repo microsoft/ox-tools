@@ -494,6 +494,11 @@ _anvil-scheduled-miri-encoded-rustflags:
     assert!(miri_body.contains(r#"env("CARGO_ENCODED_RUSTFLAGS", "\u{0}")"#));
     assert!(miri_body.contains("Environment values cannot contain NUL"));
     assert!(miri_body.contains(
+        r#"[env("ANVIL_IMPACT_INPUT_DIR", anvil_impact_input_dir)]
+_anvil-miri-test profile package="" test_filter="" example="" child_mode=(if anvil_impact_mode == "off" { "off" } else { "consume" }): anvil-impact
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override {{ child_mode }}"#
+    ));
+    assert!(miri_body.contains(
         r#"[private]
 [no-exit-message]
 _anvil-miri-test-encoded profile package="" test_filter="" example="" profile_cfg=(if profile == "tree-borrows" { "miri_tree_borrows" } else if profile == "strict-provenance" { "miri_strict_provenance" } else if profile == "race-coverage" { "miri_race_coverage" } else { "" }) $CARGO_ENCODED_RUSTFLAGS=(if profile_cfg == "" { anvil_miri_encoded_rustflags } else if anvil_miri_encoded_rustflags == "" { "--cfg\u{1f}" + profile_cfg } else { "--cfg\u{1f}" + profile_cfg + "\u{1f}" + anvil_miri_encoded_rustflags }):

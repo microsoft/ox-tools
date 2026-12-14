@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
 tool_version = "0.35.0"
-catalog_checksum = "sha256:0f9b05437f54d07a7207fbbef833d950962dfb5fa1fd0267135ea5c59df8eb51"
+catalog_checksum = "sha256:3a303791b1ec9f363caf929b8a5626c5393d7c986f8f060fc7da385cdc2a69a2"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -45,7 +45,7 @@ checksum = "sha256:bc83679e818053a9787b3022a45f8c36cc06bcb3cbbb6a0be5e6f0ea55f1b
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:7ebcf08e8e60a99daa49be841ac192d25696eb81556865d106239aade2611cef"
+checksum = "sha256:be25e57f72ae3b86c2644d967086d68d60d802b591e099de15aa8de5a161479a"
 
 [[file]]
 path = ".anvil/setup.just"
