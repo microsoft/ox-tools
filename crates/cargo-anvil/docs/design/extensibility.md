@@ -102,6 +102,12 @@ published only after artifact operations succeed.
 
 ## Provenance
 
+Artifact bodies may use `@ANVIL_WORKSPACE_DIR_JSON@` (a quoted JSON string,
+also suitable for Just and YAML) or `@ANVIL_WORKSPACE_DIR_XML@` (escaped XML
+text). The engine substitutes the discovered repository-relative workspace
+directory, or `.` for a root workspace, before planning. Artifact paths and
+ownership identities stay repository-relative.
+
 The fully composed catalog determines the catalog checksum, including
 artifact identities and bodies. CLI identity determines `tool` and
 `tool_version`. `--version` reports both the version and checksum so builds

@@ -43,6 +43,25 @@ pub struct WorkspaceMember {
     pub manifest_relpath: String,
 }
 
+impl Workspace {
+    pub(crate) fn render(&self, body: &str) -> String {
+        let directory = self.manifest_relpath.strip_suffix("/Cargo.toml").unwrap_or(".");
+        body.replace(
+            "@ANVIL_WORKSPACE_DIR_JSON@",
+            &serde_json::Value::String(directory.to_owned()).to_string(),
+        )
+        .replace(
+            "@ANVIL_WORKSPACE_DIR_XML@",
+            &directory
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;"),
+        )
+    }
+}
+
 /// Find the Git root without walking the repository contents.
 ///
 /// Unversioned fixtures retain the existing Cargo-root behavior.

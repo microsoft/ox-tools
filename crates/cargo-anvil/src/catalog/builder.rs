@@ -33,6 +33,17 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub(crate) fn for_workspace(&self, workspace: &crate::workspace::Workspace) -> Self {
+        let mut catalog = self.clone();
+        for artifact in &mut catalog.artifacts {
+            if artifact.body().contains("@ANVIL_WORKSPACE_DIR_") {
+                let body = workspace.render(artifact.body());
+                *artifact = artifact.clone().with_body(body);
+            }
+        }
+        catalog
+    }
+
     /// Assemble a catalog from its parts. The base-catalog constructor
     /// ([`Catalog::anvil`], defined in the `anvil` module) and the builder go
     /// through this so the fields stay private to the reusable engine.

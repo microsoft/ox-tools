@@ -184,6 +184,26 @@ fn nested_workspace_keeps_generation_at_git_root_from_either_directory() {
     for directory in [root.to_path_buf(), root.join("sources/Rust")] {
         anvil(&directory, &["--no-backends", "--dry-run"]).assert().success();
     }
+    let justfile = root.join("Justfile");
+    let contents = std::fs::read_to_string(&justfile).unwrap();
+    write(
+        &justfile,
+        &format!("{contents}\nworkspace-probe:\n    cargo metadata --no-deps --offline --format-version 1\n"),
+    );
+    let output = StdCommand::new("just").arg("workspace-probe").current_dir(root).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        Path::new(metadata["workspace_root"].as_str().unwrap()).canonicalize().unwrap(),
+        root.join("sources/Rust").canonicalize().unwrap()
+    );
+    let output = StdCommand::new("just")
+        .args(["--evaluate", "anvil_target_directory"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(Path::new(String::from_utf8(output.stdout).unwrap().trim()), root.join("target"));
 }
 
 #[test]

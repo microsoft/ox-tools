@@ -7,4 +7,4 @@
 # Validate dependency licenses, bans, sources, and advisories.
 [arg("advisories", long, pattern='(?:true|false)')]
 anvil-deny advisories="true": anvil-deny-validate-prereqs
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} deny check {{ if advisories == "true" { "all" } else { "bans licenses sources" } }}
+    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} deny --config {{ quote(justfile_directory() / "deny.toml") }} check {{ if advisories == "true" { "all" } else { "bans licenses sources" } }}

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-14
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: discover nested workspaces from the repository root
+
 ## [0.34.0] - 2026-12-11
 
 - ⚠️ Breaking

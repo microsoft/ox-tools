@@ -4,7 +4,7 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-anvil_release_candidates_file := "target/anvil/release-candidates-" + just_pid() + ".json"
+anvil_release_candidates_file := anvil_target_directory / ("anvil/release-candidates-" + just_pid() + ".json")
 
 # Print the publishable new or version-changed workspace packages as JSON.
 [group("anvil")]

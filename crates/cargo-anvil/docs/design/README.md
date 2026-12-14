@@ -26,8 +26,12 @@ credentials, runner pools, and additional checks.
   A root `Cargo.toml` takes precedence. Otherwise discovery uses Git's tracked
   and non-ignored untracked manifest inventory and requires one workspace.
   Multiple independent workspaces are rejected rather than selected arbitrarily.
-  This discovery does not change recipe working directories: the default check
-  and CI templates still require a root Cargo workspace.
+  The root Justfile runs recipes from the selected workspace. Explicit check
+  reports stay under the repository's `target/` directory for CI publication;
+  Cargo's build target directory remains controlled by Cargo configuration.
+  Repository-owned recipes needing the repository root can set their own
+  working-directory attribute.
+  Container image bootstrap still requires a root workspace manifest.
 - Supported CI backends are GitHub Actions and Azure DevOps Pipelines.
   macOS is not part of the default CI matrix. See the backend documents for
   runner and group restrictions.
@@ -81,8 +85,8 @@ Local and cloud runs use the same check recipes. CI adds matrices, artifacts,
 permissions, and reporting; it does not reproduce the checks in workflow code.
 The [check catalog](checks.md) defines each group's scope and verdict.
 
-Ordinary checks select the caller's `RUSTUP_TOOLCHAIN`, then either root
-toolchain-file spelling, then the root manifest's `rust-version`. Without any
+Ordinary checks select the caller's `RUSTUP_TOOLCHAIN`, then a workspace or root
+toolchain file, then the workspace manifest's `rust-version`. Without any
 selection they use Cargo's default toolchain. Nightly checks use catalog pins;
 the MSRV group separately tests the declared minimum.
 

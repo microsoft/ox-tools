@@ -306,6 +306,8 @@ fn build_plan_with_hosts(
     catalog: &Catalog,
     hosts: &mut HostTextCache,
 ) -> Result<Plan, AppError> {
+    let rendered_catalog = catalog.for_workspace(workspace);
+    let catalog = &rendered_catalog;
     validate_expanded_section_ownership(workspace, backends, catalog)?;
     let mut plan = Plan::default();
     // Hosts already reported as unsafe to compose. Every region targeting one

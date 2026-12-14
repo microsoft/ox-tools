@@ -19,20 +19,20 @@ anvil_impact_mode := if anvil_impact_override != "" {
 export ANVIL_IMPACT_INVOCATION_ID := env("ANVIL_IMPACT_INVOCATION_ID", just_pid())
 anvil_impact_cloud := if env("GITHUB_ACTIONS", "") == "true" { "true" } else if env("TF_BUILD", "") == "True" { "true" } else { "false" }
 anvil_impact_input_dir := if anvil_impact_mode == "consume" {
-    env("ANVIL_IMPACT_INPUT_DIR", "target/anvil/impact")
+    env("ANVIL_IMPACT_INPUT_DIR", anvil_target_directory / "anvil/impact")
 } else if anvil_impact_mode == "off" {
-    "target/anvil/impact"
+    anvil_target_directory / "anvil/impact"
 } else if anvil_impact_cloud == "true" {
-    "target/anvil/impact"
+    anvil_target_directory / "anvil/impact"
 } else if ANVIL_IMPACT_INVOCATION_ID =~ '^\d+$' {
-    "target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID
+    anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID
 } else {
     error("ANVIL_IMPACT_INVOCATION_ID must be a numeric Just process id")
 }
 anvil_impact_skip_prefix := if anvil_impact_mode != "" {
     "# "
 } else if anvil_impact_cloud == "true" {
-    if trim(shell("git status --porcelain -- . " + quote(":(exclude)target/"))) == "" {
+    if trim(shell("git -C " + quote(justfile_directory()) + " status --porcelain -- . " + quote(":(exclude)target/"))) == "" {
         ""
     } else {
         error("anvil-impact: cloud impact computation requires a clean working tree; restore or commit checkout changes before running the impact job")
@@ -40,7 +40,7 @@ anvil_impact_skip_prefix := if anvil_impact_mode != "" {
 } else {
     ""
 }
-anvil_impact_config_arg := if path_exists(".delta.toml") == "true" { "--config " + quote(absolute_path(".delta.toml")) } else { "" }
+anvil_impact_config_arg := if path_exists(justfile_directory() / ".delta.toml") == "true" { "--config " + quote(justfile_directory() / ".delta.toml") } else { "" }
 anvil_impact_toolchain := if anvil_impact_mode == "" {
     trim(shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot"))
 } else {
@@ -89,7 +89,11 @@ workspace_rust_version_line := if anvil_root_msrv == "" {
 workspace_rust_version := replace(workspace_rust_version_line, "workspace-rust-version=", "")
 
 anvil_stable_toolchain_arg := if env("RUSTUP_TOOLCHAIN", "") == "" {
-    if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
+    if path_exists(anvil_workspace_directory + "/rust-toolchain.toml") == "true" {
+        ""
+    } else if path_exists(anvil_workspace_directory + "/rust-toolchain") == "true" {
+        ""
+    } else if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
         ""
     } else if path_exists(justfile_directory() + "/rust-toolchain") == "true" {
         ""

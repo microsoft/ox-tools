@@ -57,7 +57,8 @@
 //! source requires **Rust 1.97 or newer**. Generated recipes require
 //! **Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is needed
 //! for container commands and as the recipe interpreter on Windows.
-//! They target one Cargo workspace or single-crate package at the repository root.
+//! They target one Cargo workspace or single-crate package, at the repository
+//! root or in a nested directory. Generated files stay at the Git root.
 //! Older adopter toolchains and multi-workspace orchestration are unsupported.
 //!
 //! Install the generator:

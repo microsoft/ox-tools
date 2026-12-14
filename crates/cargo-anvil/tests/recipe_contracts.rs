@@ -249,7 +249,7 @@ fn coverage_is_one_domain_tool_invocation() {
     assert!(recipes.contains("cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once --"));
     assert!(recipes.contains("{{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run"));
     assert!(recipes.contains("--configuration all-features --configuration no-default-features"));
-    assert!(recipes.contains("--coverage-dir target/coverage"));
+    assert!(recipes.contains(r#"--coverage-dir {{ quote(anvil_target_directory / "coverage") }}"#));
     assert!(recipes.contains("--no-coverage-target aarch64-pc-windows-msvc"));
     assert!(!recipes.contains("Invoke-AnvilLcovReport"));
     assert!(!recipes.contains("llvm-cov.rsp"));
@@ -377,7 +377,7 @@ fn impact_delegates_snapshot_management_to_delta_without_a_shell_script() {
     assert!(check.contains(r#"[env("GIT_LFS_SKIP_SMUDGE", "1")]"#));
     assert!(helper.contains(r#"shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot")"#));
     assert!(helper.contains("cloud impact computation requires a clean working tree"));
-    assert!(helper.contains(r#""target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID"#));
+    assert!(helper.contains(r#"anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID"#));
     assert!(helper.contains(r#"if read(file) == """#));
     assert!(helper.contains("download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR"));
     for recipes in [check, helper] {

@@ -900,6 +900,10 @@ steps:
 
 export RUSTUP_AUTO_INSTALL := "0"
 
+set working-directory := "."
+anvil_workspace_directory := justfile_directory() / "."
+anvil_target_directory := justfile_directory() / "target"
+
 import 'setup.just'
 import 'helpers.just'
 import 'checks.just'
@@ -924,7 +928,7 @@ alias anvil := anvil-pr
 [env("RUSTUP_TOOLCHAIN", anvil_impact_toolchain)]
 [env("GIT_LFS_SKIP_SMUDGE", "1")]
 anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required") (_anvil-impact-consume-flag "unsafe-rs-touched") && _anvil-impact-detect-unsafe
-    @{{ anvil_impact_skip_prefix }}{{ if path_exists(".delta.toml") == "true" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
+    @{{ anvil_impact_skip_prefix }}{{ if anvil_impact_config_arg != "" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --modified --format packages --output {{ quote(anvil_impact_input_dir + "/modified.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --affected --format packages --output {{ quote(anvil_impact_input_dir + "/affected.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --required --format packages --output {{ quote(anvil_impact_input_dir + "/required.packages") }}
@@ -978,14 +982,14 @@ anvil-clippy: anvil-clippy-validate-prereqs anvil-impact
 # Validate dependency licenses, bans, sources, and advisories.
 [arg("advisories", long, pattern='(?:true|false)')]
 anvil-deny advisories="true": anvil-deny-validate-prereqs
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} deny check {{ if advisories == "true" { "all" } else { "bans licenses sources" } }}
+    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} deny --config {{ quote(justfile_directory() / "deny.toml") }} check {{ if advisories == "true" { "all" } else { "bans licenses sources" } }}
 
 anvil_test_feature_policy := justfile_directory() + "/.anvil/deny-test-features.json"
 
 # Reject test-only features in dependencies and defaults of publishable packages.
 [group("anvil")]
 anvil-deny-test-features: anvil-deny-test-features-validate-prereqs
-    cargo ensure-no-test-features --manifest-path {{ quote(justfile_directory() + "/Cargo.toml") }} {{ if path_exists(anvil_test_feature_policy) == "true" { "--policy " + quote(anvil_test_feature_policy) } else { "" } }}
+    cargo ensure-no-test-features --manifest-path {{ quote(anvil_workspace_directory + "/Cargo.toml") }} {{ if path_exists(anvil_test_feature_policy) == "true" { "--policy " + quote(anvil_test_feature_policy) } else { "" } }}
 
 # Build required-package documentation with rustdoc warnings denied.
 [arg("open", long, value="true")]
@@ -1032,7 +1036,7 @@ anvil-license-headers: anvil-license-headers-validate-prereqs
 
 # Run affected tests and enforce coverage policy in supported feature modes.
 anvil-llvm-cov: anvil-llvm-cov-validate-prereqs anvil-impact
-    cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- {{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run --configuration all-features --configuration no-default-features --coverage-dir target/coverage --no-coverage-target aarch64-pc-windows-msvc
+    cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- {{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run --configuration all-features --configuration no-default-features --coverage-dir {{ quote(anvil_target_directory / "coverage") }} --no-coverage-target aarch64-pc-windows-msvc
 
 # Run affected Loom test targets with the Loom configuration.
 anvil-loom: anvil-loom-validate-prereqs anvil-impact
@@ -1062,12 +1066,12 @@ anvil-msrv-test: anvil-msrv-test-validate-prereqs anvil-impact
 # Mutation-test code changed from the selected base branch.
 anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
     {{ anvil_mutants_diff_skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- . ":(exclude)scripts/publish-gh-release.rs"
-    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ quote(anvil_mutants_diff_file) }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ quote(anvil_mutants_diff_file) }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}
     {{ anvil_mutants_diff_skip_prefix }}rm {{ quote(anvil_mutants_diff_file) }}
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
-    cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}
 
 # Validate the current pull request title against repository policy.
 anvil-pr-title: anvil-pr-title-validate-prereqs
@@ -1079,7 +1083,7 @@ anvil-readme fix="false": (_anvil-readme if fix == "true" { "generate" } else { 
 # Verify generated crate READMEs are current.
 anvil-readme-check: (_anvil-readme "check")
 
-anvil_release_candidates_file := "target/anvil/release-candidates-" + just_pid() + ".json"
+anvil_release_candidates_file := anvil_target_directory / ("anvil/release-candidates-" + just_pid() + ".json")
 
 # Print the publishable new or version-changed workspace packages as JSON.
 [group("anvil")]
@@ -2491,20 +2495,20 @@ anvil_impact_mode := if anvil_impact_override != "" {
 export ANVIL_IMPACT_INVOCATION_ID := env("ANVIL_IMPACT_INVOCATION_ID", just_pid())
 anvil_impact_cloud := if env("GITHUB_ACTIONS", "") == "true" { "true" } else if env("TF_BUILD", "") == "True" { "true" } else { "false" }
 anvil_impact_input_dir := if anvil_impact_mode == "consume" {
-    env("ANVIL_IMPACT_INPUT_DIR", "target/anvil/impact")
+    env("ANVIL_IMPACT_INPUT_DIR", anvil_target_directory / "anvil/impact")
 } else if anvil_impact_mode == "off" {
-    "target/anvil/impact"
+    anvil_target_directory / "anvil/impact"
 } else if anvil_impact_cloud == "true" {
-    "target/anvil/impact"
+    anvil_target_directory / "anvil/impact"
 } else if ANVIL_IMPACT_INVOCATION_ID =~ '^\d+$' {
-    "target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID
+    anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID
 } else {
     error("ANVIL_IMPACT_INVOCATION_ID must be a numeric Just process id")
 }
 anvil_impact_skip_prefix := if anvil_impact_mode != "" {
     "# "
 } else if anvil_impact_cloud == "true" {
-    if trim(shell("git status --porcelain -- . " + quote(":(exclude)target/"))) == "" {
+    if trim(shell("git -C " + quote(justfile_directory()) + " status --porcelain -- . " + quote(":(exclude)target/"))) == "" {
         ""
     } else {
         error("anvil-impact: cloud impact computation requires a clean working tree; restore or commit checkout changes before running the impact job")
@@ -2512,7 +2516,7 @@ anvil_impact_skip_prefix := if anvil_impact_mode != "" {
 } else {
     ""
 }
-anvil_impact_config_arg := if path_exists(".delta.toml") == "true" { "--config " + quote(absolute_path(".delta.toml")) } else { "" }
+anvil_impact_config_arg := if path_exists(justfile_directory() / ".delta.toml") == "true" { "--config " + quote(justfile_directory() / ".delta.toml") } else { "" }
 anvil_impact_toolchain := if anvil_impact_mode == "" {
     trim(shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot"))
 } else {
@@ -2561,7 +2565,11 @@ workspace_rust_version_line := if anvil_root_msrv == "" {
 workspace_rust_version := replace(workspace_rust_version_line, "workspace-rust-version=", "")
 
 anvil_stable_toolchain_arg := if env("RUSTUP_TOOLCHAIN", "") == "" {
-    if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
+    if path_exists(anvil_workspace_directory + "/rust-toolchain.toml") == "true" {
+        ""
+    } else if path_exists(anvil_workspace_directory + "/rust-toolchain") == "true" {
+        ""
+    } else if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
         ""
     } else if path_exists(justfile_directory() + "/rust-toolchain") == "true" {
         ""
