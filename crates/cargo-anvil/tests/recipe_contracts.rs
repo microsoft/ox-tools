@@ -459,8 +459,19 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     assert!(helper.contains(
         r#""--cfg\u{1f}anvil_miri_exhaustive" + if anvil_miri_encoded_rustflags_set == "false" { "" } else if anvil_miri_encoded_rustflags == "" { "" } else { "\u{1f}" + anvil_miri_encoded_rustflags }"#
     ));
-    assert!(helper.contains(r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#));
-    assert!(helper.contains(r#"[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]"#));
+    assert!(helper.contains(
+        r#"[private]
+[no-exit-message]
+[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
+_anvil-scheduled-miri-rustflags:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri-checks
+
+[private]
+[no-exit-message]
+[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]
+_anvil-scheduled-miri-encoded-rustflags:
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri-checks"#
+    ));
     assert!(helper.contains(
         "_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs\n    \
          {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri\n    \
@@ -482,8 +493,17 @@ fn scheduled_miri_profiles_inherit_exhaustive_cfg_while_pr_miri_omits_it() {
     let miri_body = miri_helper.body();
     assert!(miri_body.contains(r#"env("CARGO_ENCODED_RUSTFLAGS", "\u{0}")"#));
     assert!(miri_body.contains("Environment values cannot contain NUL"));
-    assert!(miri_body.contains("_anvil-miri-test-encoded"));
-    assert!(miri_body.contains("_anvil-miri-test-rustflags"));
+    assert!(miri_body.contains(
+        r#"[private]
+[no-exit-message]
+_anvil-miri-test-encoded profile package="" test_filter="" example="" profile_cfg=(if profile == "tree-borrows" { "miri_tree_borrows" } else if profile == "strict-provenance" { "miri_strict_provenance" } else if profile == "race-coverage" { "miri_race_coverage" } else { "" }) $CARGO_ENCODED_RUSTFLAGS=(if profile_cfg == "" { anvil_miri_encoded_rustflags } else { "--cfg\u{1f}" + profile_cfg + "\u{1f}" + anvil_miri_encoded_rustflags }):
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-miri-test-run {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}
+
+[private]
+[no-exit-message]
+_anvil-miri-test-rustflags profile package="" test_filter="" example="" $RUSTFLAGS=(trim(if profile == "tree-borrows" { "--cfg miri_tree_borrows " + env("RUSTFLAGS", "") } else if profile == "strict-provenance" { "--cfg miri_strict_provenance " + env("RUSTFLAGS", "") } else if profile == "race-coverage" { "--cfg miri_race_coverage " + env("RUSTFLAGS", "") } else { env("RUSTFLAGS", "") })):
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-miri-test-run {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}"#
+    ));
     for profile in ["miri_tree_borrows", "miri_strict_provenance", "miri_race_coverage"] {
         assert!(miri_body.contains(profile));
     }
