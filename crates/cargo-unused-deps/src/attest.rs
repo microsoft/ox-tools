@@ -3,6 +3,7 @@
 
 //! Local compiler records. Paths and argv in this module never enter a portable leg.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -268,7 +269,7 @@ fn dep_info_paths(text: &str) -> Result<Vec<PathBuf>> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Extern {
-    pub path: Option<PathBuf>,
+    pub paths: BTreeSet<PathBuf>,
     pub modifiers: BTreeSet<String>,
 }
 
@@ -316,23 +317,42 @@ pub(super) fn emit_mode(args: &[String]) -> Option<EmitMode> {
 }
 
 pub(super) fn externs(args: &[String]) -> Result<BTreeMap<String, Extern>> {
-    let mut externs = BTreeMap::new();
+    let mut externs: BTreeMap<String, Extern> = BTreeMap::new();
     for spec in values(args, "--extern")? {
         let (slot, path) = spec
             .split_once('=')
             .map_or((spec, None), |(slot, path)| (slot, Some(PathBuf::from(path))));
-        let (options, alias) = slot.split_once(':').unwrap_or(("", slot));
+        let (options, alias) = slot.split_once(':').map_or((None, slot), |(options, alias)| (Some(options), alias));
         if !identifier(alias) || path.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
             ohno::bail!("malformed compiler extern slot {slot:?}");
         }
         let mut modifiers = BTreeSet::new();
-        for option in options.split(',').filter(|option| !option.is_empty()) {
+        for option in options.into_iter().flat_map(|options| options.split(',')) {
             if !matches!(option, "priv" | "noprelude" | "nounused" | "force") || !modifiers.insert(option.to_owned()) {
                 ohno::bail!("unsupported extern modifier {option:?} on {alias}");
             }
         }
-        if externs.insert(alias.to_owned(), Extern { path, modifiers }).is_some() {
-            ohno::bail!("multiple compiler extern slots named {alias}");
+        let noprelude = modifiers.contains("noprelude");
+        let entry = externs.entry(alias.to_owned());
+        if noprelude && path.is_none() && !matches!(&entry, Entry::Occupied(entry) if !entry.get().paths.is_empty()) {
+            ohno::bail!("compiler extern modifier noprelude requires an explicit path for {alias}");
+        }
+        match entry {
+            Entry::Vacant(entry) => {
+                entry.insert(Extern {
+                    paths: path.into_iter().collect(),
+                    modifiers,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                let slot = entry.get_mut();
+                slot.paths.extend(path);
+                // Unlike the other modifiers, `noprelude` must be present on every occurrence.
+                if !noprelude {
+                    slot.modifiers.remove("noprelude");
+                }
+                slot.modifiers.extend(modifiers.into_iter().filter(|option| option != "noprelude"));
+            }
         }
     }
     Ok(externs)
@@ -577,15 +597,46 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_plain_and_exempt_externs_and_rejects_duplicate_slots() {
-        let mut args = ["--extern=alias=first", "--extern", "nounused:owner=second"]
-            .map(str::to_owned)
-            .to_vec();
-        let slots = externs(&args).unwrap();
-        assert!(slots["alias"].modifiers.is_empty());
-        assert!(slots["owner"].modifiers.contains("nounused"));
-        args.push("--extern=alias=other".into());
-        let error = externs(&args).unwrap_err();
-        assert!(error.to_string().contains("multiple compiler extern slots named alias"), "{error}");
+    fn folds_extern_occurrences_without_losing_paths_or_effective_modifiers() {
+        let args = [
+            "--extern=noprelude,priv:alias=first",
+            "--extern",
+            "noprelude,priv:alias=first",
+            "--extern=noprelude,nounused:alias=second",
+            "--extern=noprelude:kept=first",
+            "--extern=noprelude:kept",
+        ];
+        let slots = externs(&args.map(str::to_owned)).unwrap();
+        assert_eq!(slots["alias"].paths, BTreeSet::from(["first".into(), "second".into()]));
+        assert_eq!(
+            slots["alias"].modifiers,
+            BTreeSet::from(["priv".into(), "nounused".into(), "noprelude".into()])
+        );
+        assert_eq!(slots["kept"].modifiers, BTreeSet::from(["noprelude".into()]));
+
+        let mut args = args.map(str::to_owned).to_vec();
+        args.extend(["--extern=force:alias".into(), "--extern=noprelude:alias".into()]);
+        let folded = externs(&args).unwrap();
+        assert_eq!(folded["alias"].paths, slots["alias"].paths);
+        assert_eq!(
+            folded["alias"].modifiers,
+            BTreeSet::from(["priv".into(), "nounused".into(), "force".into()])
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_extern_occurrences_even_when_another_occurrence_is_valid() {
+        for (invalid, diagnostic) in [
+            ("--extern=:alias=first", "unsupported extern modifier"),
+            ("--extern=priv,,nounused:alias=first", "unsupported extern modifier"),
+            ("--extern=noprelude,unknown:alias=first", "unsupported extern modifier"),
+            ("--extern=noprelude:alias", "requires an explicit path"),
+            ("--extern=alias=", "malformed compiler extern slot"),
+            ("--extern=bad-alias=first", "malformed compiler extern slot"),
+        ] {
+            let args = [invalid, "--extern=alias=first"].map(str::to_owned);
+            let error = externs(&args).unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{error}");
+        }
     }
 }

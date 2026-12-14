@@ -515,11 +515,18 @@ fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_
         {
             return Ok(false);
         }
-        let Some(path) = &slot.path else {
-            return Ok(false);
-        };
-        let path = normalized(&cwd.join(path))?;
-        let Some(&producer) = artifacts.by_output.get(&path) else {
+        let mut producer: Option<&Artifact> = None;
+        for path in &slot.paths {
+            let path = normalized(&cwd.join(path))?;
+            let Some(&record) = artifacts.by_output.get(&path) else {
+                return Ok(false);
+            };
+            if producer.is_some_and(|previous| !std::ptr::eq(previous, record)) {
+                return Ok(false);
+            }
+            producer = Some(record);
+        }
+        let Some(producer) = producer else {
             return Ok(false);
         };
         if !artifact_matches(&edge.producer, producer, packages)? || !artifacts.mode_matches(&edge.producer, producer) {
@@ -527,7 +534,7 @@ fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_
         }
     }
     let injected = slots.get("proc_macro").is_some_and(|slot| {
-        slot.path.is_none()
+        slot.paths.is_empty()
             && slot.modifiers.is_empty()
             && job.consumer.target.kind.iter().any(|kind| kind == "proc-macro")
             && !job.edges.iter().any(|edge| edge.alias == "proc_macro")
@@ -1191,6 +1198,172 @@ mod tests {
             assert_eq!(mode_matches("build", mode), build, "{args:?}");
             assert!(mode_matches("test", mode) && mode_matches("doctest", mode), "{args:?}");
         }
+    }
+
+    fn write_extern_fixture(root: &Path) -> PathBuf {
+        let manifest = root.join("Cargo.toml");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("helper").join("src")).unwrap();
+        fs::write(
+            &manifest,
+            "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nhelper = { path = \"helper\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("helper").join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("helper").join("src").join("lib.rs"), "pub fn example() {}\n").unwrap();
+        fs::write(root.join("src").join("lib.rs"), "pub fn example() { helper::example(); }\n").unwrap();
+        manifest
+    }
+
+    fn capture_fixture_compilation(command: &mut Command, root: &Path) -> (Invocation, Vec<Artifact>) {
+        let wrapper_source = root.join("wrapper.rs");
+        let wrapper = root.join(format!("wrapper{}", std::env::consts::EXE_SUFFIX));
+        fs::write(
+            &wrapper_source,
+            r#"use std::io::Write as _;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let rustc = args.next().unwrap();
+    let args: Vec<_> = args.collect();
+    let output = std::process::Command::new(rustc).args(&args).output().unwrap();
+    if args.windows(2).any(|pair| pair == ["--crate-name", "app"]) {
+        std::fs::write("fixture-argv", args.join("\0")).unwrap();
+        std::fs::write("fixture-diagnostics", &output.stderr).unwrap();
+    }
+    std::io::stdout().write_all(&output.stdout).unwrap();
+    std::io::stderr().write_all(&output.stderr).unwrap();
+    std::process::exit(output.status.code().unwrap_or(1));
+}"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        run(Command::new(rustc).arg(wrapper_source).arg("-o").arg(&wrapper), "fixture wrapper").unwrap();
+        let cargo_output = run(command.env("RUSTC_WRAPPER", wrapper), "fixture rustc with repeated externs").unwrap();
+        let diagnostics = attest::diagnostic_stream(&fs::read(root.join("fixture-diagnostics")).unwrap()).unwrap();
+        let capture = Invocation {
+            args: fs::read_to_string(root.join("fixture-argv"))
+                .unwrap()
+                .split('\0')
+                .map(str::to_owned)
+                .collect(),
+            cwd: root.to_owned(),
+            manifest_dir: root.to_owned(),
+            outputs: diagnostics.artifacts,
+            unused: diagnostics.unused,
+            dep_info: None,
+        };
+        (capture, artifacts(&cargo_output).unwrap())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "builds a Cargo fixture and observes the real compiler invocation")]
+    fn repeated_externs_bind_only_to_one_cargo_artifact_record() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = fixture.path();
+        let manifest = write_extern_fixture(root);
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let command = |subcommand| {
+            let mut command = Command::new(&cargo);
+            command
+                .current_dir(root)
+                .args([subcommand, "--lib", "--offline"])
+                .arg("--target-dir")
+                .arg(root.join("target"))
+                .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER");
+            command
+        };
+        let metadata = cargo_metadata::MetadataCommand::new().manifest_path(&manifest).exec().unwrap();
+        let packages = Packages::new(&metadata, false).unwrap();
+        let owner = &packages.ids[&metadata.root_package().unwrap().id.repr];
+        let selected = BTreeSet::from([owner.clone()]);
+        let graph = unit_graph(command("build").env("RUSTC_BOOTSTRAP", "1")).unwrap();
+        let plan = Plan::parse(graph, &packages, &selected, Phase::Plain).unwrap();
+        let [job] = plan.jobs.as_slice() else {
+            panic!("expected one planned fixture job");
+        };
+
+        let messages = run(command("build").arg("--message-format=json"), "fixture build").unwrap();
+        let initial_artifacts = artifacts(&messages).unwrap();
+        let producer = initial_artifacts.iter().find(|artifact| artifact.target.name == "helper").unwrap();
+        let output = |extension| {
+            producer
+                .filenames
+                .iter()
+                .find(|path| path.extension().is_some_and(|ext| ext == extension))
+                .unwrap_or_else(|| panic!("Cargo did not report helper {extension}: {:?}", producer.filenames))
+        };
+        let rlib = output("rlib");
+        let rmeta = output("rmeta");
+        let extern_arg = |path: &Path| format!("--extern=helper={}", path.display());
+
+        let (observation, mut compiled) = capture_fixture_compilation(
+            command("rustc")
+                .arg("--message-format=json")
+                .args(["--", &extern_arg(rlib), &extern_arg(rmeta)]),
+            root,
+        );
+        let raw_externs = attest::values(&observation.args, "--extern").unwrap();
+        for path in [rlib, rmeta] {
+            assert!(
+                raw_externs.contains(&format!("helper={}", path.display()).as_str()),
+                "{raw_externs:?}"
+            );
+        }
+        let by_output = index_artifacts(&compiled).unwrap();
+        let consumer = bind_output(&observation, &compiled, &by_output).unwrap();
+        let index = CompilerArtifacts {
+            by_output,
+            modes: BTreeMap::from([(std::ptr::from_ref(consumer), attest::emit_mode(&observation.args))]),
+        };
+        verify_compiler_input(&observation, consumer).unwrap();
+        let app = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: NATIVE,
+            cfg: &[],
+            platforms: None,
+        };
+        assert!(job_matches(job, consumer, &observation, &packages, &index, &app).unwrap());
+        let single = [extern_arg(rlib)];
+        let repeat = [extern_arg(rlib), extern_arg(rlib)];
+        assert_eq!(attest::externs(&single).unwrap(), attest::externs(&repeat).unwrap());
+        let reversed = [extern_arg(rmeta), extern_arg(rlib)];
+        for args in [&single[..], &repeat, &reversed] {
+            assert!(extern_matches(job, args, root, &packages, &index).unwrap());
+        }
+        assert!(!extern_matches(job, &["--extern=helper".into()], root, &packages, &index).unwrap());
+        let forced = [extern_arg(rlib), "--extern=force:helper".into()];
+        assert!(!extern_matches(job, &forced, root, &packages, &index).unwrap());
+        let unindexed = root.join("unindexed.rmeta");
+        fs::copy(rmeta, &unindexed).unwrap();
+        let missing = [extern_arg(rlib), extern_arg(&unindexed)];
+        assert!(!extern_matches(job, &missing, root, &packages, &index).unwrap());
+
+        let mut other = artifacts(&messages)
+            .unwrap()
+            .into_iter()
+            .find(|artifact| artifact.target.name == "helper")
+            .unwrap();
+        let producer = compiled.iter_mut().find(|artifact| artifact.target.name == "helper").unwrap();
+        producer.filenames.retain(|path| path != rmeta);
+        other.filenames.retain(|path| path == rmeta);
+        compiled.push(other);
+        let split = CompilerArtifacts {
+            by_output: index_artifacts(&compiled).unwrap(),
+            modes: BTreeMap::new(),
+        };
+        for path in [rlib, rmeta] {
+            assert!(extern_matches(job, &[extern_arg(path)], root, &packages, &split).unwrap());
+        }
+        assert!(!extern_matches(job, &reversed, root, &packages, &split).unwrap());
     }
 
     fn published_plan_fixture() -> (Plan, CheckEvidence) {

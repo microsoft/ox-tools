@@ -631,10 +631,11 @@ fn effective_config(native: &str) -> Result<Vec<String>> {
     {
         ohno::bail!("cannot attest target flags, Cargo environment, or included configuration in the native recipe");
     }
+    let split = |flags: &str| flags.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let configured = |value: &serde_json::Value| -> Result<Vec<String>> {
         match value {
             serde_json::Value::Null => Ok(Vec::new()),
-            serde_json::Value::String(flags) => Ok(flags.split_ascii_whitespace().map(str::to_owned).collect()),
+            serde_json::Value::String(flags) => Ok(split(flags)),
             _ => serde_json::from_value(value.clone()).into_app_err("invalid Cargo flags configuration"),
         }
     };
@@ -651,6 +652,24 @@ fn effective_config(native: &str) -> Result<Vec<String>> {
         configured(&config["build"]["rustflags"])?
     };
     validate_flags(&flags)?;
+    let host = &config["host"];
+    let host_env = format!("CARGO_HOST_{}_RUSTFLAGS", native.replace('-', "_").to_ascii_uppercase());
+    // Cargo consults the triple-specific environment setting only if that host table exists.
+    for (table, env) in [
+        (host, Some("CARGO_HOST_RUSTFLAGS")),
+        (&host[native], host[native].is_object().then_some(host_env.as_str())),
+    ] {
+        let file = table.get("rustflags");
+        let env = env.and_then(std::env::var_os);
+        let attested = |candidate: Vec<String>| candidate == flags && validate_flags(&candidate).is_ok();
+        // Cargo appends same-level environment flags to file flags, even for string-valued files.
+        if (file.is_some() && env.is_some() && !flags.is_empty())
+            || file.is_some_and(|value| !configured(value).is_ok_and(attested))
+            || env.is_some_and(|value| !value.to_str().is_some_and(|value| attested(split(value))))
+        {
+            ohno::bail!("cannot attest Cargo host rustflags for the portable native recipe");
+        }
+    }
     for key in [
         "RUSTDOC",
         "CARGO_BUILD_RUSTDOC",

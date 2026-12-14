@@ -17,6 +17,15 @@ For check and build jobs that otherwise look alike, the compiler's recorded
 emissions distinguish metadata-only checks from linking builds. An extern's
 mode can only be witnessed by the compiler invocation that produced its
 artifact, not by the filename or by the consumer's emissions.
+Repeated `--extern` options for one alias describe one local compiler slot.
+Every distinct explicit path must resolve to an output of the same Cargo
+artifact record, which must match the planned producer. Pathless occurrences
+cannot replace that proof, and an unindexed output or a different record
+cannot be ignored. The effective modifiers follow rustc: `priv`, `nounused`,
+and `force` apply if present on any occurrence, while `noprelude` applies only
+if present on every occurrence. Each `noprelude` occurrence requires an
+explicit path on that occurrence or an earlier one. The checker still rejects
+effective `force` and publishes neither the paths nor a path representative.
 Test compilation and an actual `--test` harness are separate observation facts:
 `harness = false` library and binary tests still receive dev-dependencies.
 Harness coverage continues to require the actual `--test` invocations requested
@@ -70,6 +79,17 @@ coverage comes from the successful publisher's compile-only rustdoc suite.
 A checksum detects a mismatch with the trusted publisher's artifact; it does
 not authenticate an untrusted compiler or job. See the crate usage
 documentation for the commands.
+
+The portable recipe attests one rustflags vector per native context.
+Matrix collection checks the publisher's host, and reconciliation checks
+both its actual host and each publisher's native context, even when every
+leg is foreign to the verifier. Generic and matching-triple Cargo host
+rustflags declarations, including environment settings Cargo consumes,
+must each match the attested vector and satisfy the same flag allowlist.
+The guard also rejects incompatible declarations that Cargo would shadow
+and combinations it cannot attest, rather than replaying Cargo's host flag
+precedence. Rejection is an operational error before publication or a matrix
+verdict; ordinary checking still leaves host rustflags under Cargo's control.
 
 The matrix fingerprints the actual bytes of Git-inventoried files and
 `Cargo.lock`. All legs and the verifier need identical inventoried bytes, not

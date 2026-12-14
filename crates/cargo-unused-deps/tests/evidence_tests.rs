@@ -509,15 +509,20 @@ fn mode_fixture(root: &Path) {
 }
 
 fn nightly_rustc() -> bool {
+    nightly_host().is_some()
+}
+
+fn nightly_host() -> Option<String> {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .arg("-vV")
         .output()
         .unwrap();
     assert!(rustc.status.success());
-    String::from_utf8(rustc.stdout)
-        .unwrap()
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    version
         .lines()
         .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
+        .then(|| version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap().to_owned())
 }
 
 fn assert_mode_buckets(leg: &serde_json::Value) {
@@ -729,25 +734,8 @@ fn strict_command(fixture: &Path) -> Command {
 }
 
 fn reconcile_fixture(fixture: &Path, triple: &str, artifact: &Path, bytes: &[u8], code: i32, expected: &str) {
-    use std::fmt::Write as _;
-
-    use sha2::{Digest as _, Sha256};
     fs::write(artifact, bytes).unwrap();
-    let mut checksum = String::new();
-    for byte in Sha256::digest(bytes) {
-        write!(checksum, "{byte:02x}").unwrap();
-    }
-    let result = strict_command(fixture)
-        .arg("--reconcile")
-        .arg(artifact)
-        .args([
-            "--require-native",
-            triple,
-            "--require-job",
-            "native",
-            "--require-checksum",
-            &checksum,
-        ])
+    let result = reconcile_command(strict_command(fixture), triple, artifact, bytes)
         .output()
         .unwrap();
     let messages = format!(
@@ -757,6 +745,236 @@ fn reconcile_fixture(fixture: &Path, triple: &str, artifact: &Path, bytes: &[u8]
     );
     assert_eq!(result.status.code(), Some(code), "{messages}");
     assert!(messages.contains(expected), "{messages}");
+}
+
+fn reconcile_command(mut command: Command, triple: &str, artifact: &Path, bytes: &[u8]) -> Command {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest as _, Sha256};
+    let mut checksum = String::new();
+    for byte in Sha256::digest(bytes) {
+        write!(checksum, "{byte:02x}").unwrap();
+    }
+    command.arg("--reconcile").arg(artifact).args([
+        "--require-native",
+        triple,
+        "--require-job",
+        "native",
+        "--require-checksum",
+        &checksum,
+    ]);
+    command
+}
+
+#[test]
+fn matrix_rejects_unattested_cargo_host_rustflags() {
+    let Some(host) = nightly_host() else {
+        eprintln!("skipping host rustflags fixture: matrix mode requires nightly rustc");
+        return;
+    };
+
+    let rustc = host_rustflags_rustc();
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let fixture = dir.path().join("fixture");
+    let cargo_home = dir.path().join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    host_rustflags_fixture(&fixture);
+
+    let host_env = "CARGO_HOST_RUSTFLAGS";
+    let triple_env = format!("CARGO_HOST_{}_RUSTFLAGS", host.replace('-', "_").to_ascii_uppercase());
+    let command = |flags: &str| host_rustflags_command(&fixture, &cargo_home, &rustc, flags, &triple_env);
+    let config = |host_settings: &str| write_host_rustflags_config(&cargo_home, host_settings);
+    let artifact = dir.path().join("leg.json");
+    let rejected = dir.path().join("rejected.json");
+    let generic = "[host]\nrustflags = [\"--cfg\", \"audit_use\"]\n";
+    let matching = format!("[host.{host}]\nrustflags = \"--cfg audit_use\"\n");
+    let matching_table = format!("[host.{host}]\n");
+    let marker = "--cfg audit_use";
+    let cpu = "-C target-cpu=generic";
+    let equivalent = format!("[host]\nrustflags = \"{cpu}\"\n[host.{host}]\nrustflags = [\"-C\", \"target-cpu=generic\"]\n");
+
+    config("");
+    let clean = collect_fixture(command(""), &artifact);
+    assert_eq!(clean.status.code(), Some(0), "{}", String::from_utf8_lossy(&clean.stderr));
+    let original = fs::read(&artifact).unwrap();
+
+    for (settings, env, flags) in [
+        (generic, None, ""),
+        (&matching, None, ""),
+        ("", Some((host_env, marker)), ""),
+        (&matching_table, Some((triple_env.as_str(), marker)), ""),
+        (&format!("{generic}{matching_table}rustflags = []\n"), None, ""),
+        ("[host]\nrustflags = []\n", None, cpu),
+        ("[host]\nrustflags = \"-C target-cpu=x86-64\"\n", None, cpu),
+        (&equivalent, Some((triple_env.as_str(), cpu)), cpu),
+        ("[host]\nrustflags = \"-C target-cpu=generic\"\n", Some((host_env, cpu)), cpu),
+    ] {
+        config(settings);
+        let mut invocation = command(flags);
+        if let Some((key, value)) = env {
+            invocation.env(key, value);
+        }
+        assert_unattested_host_flags(&collect_fixture(invocation, &rejected));
+        assert!(!rejected.exists(), "rejected settings published an evidence artifact");
+    }
+
+    config(generic);
+    assert_unattested_host_flags(&reconcile_command(command(""), &host, &artifact, &original).output().unwrap());
+    config("");
+    let verdict = reconcile_command(command(""), &host, &artifact, &original).output().unwrap();
+    let stderr = String::from_utf8_lossy(&verdict.stderr);
+    assert_eq!(verdict.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("app [build-dependencies] helper: no compiled unit loaded it"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&artifact).unwrap(), original);
+
+    let foreign = if host == "x86_64-apple-darwin" {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-apple-darwin"
+    };
+    let unrelated = format!("[host.{foreign}]\nrustflags = \"--cfg audit_use\"\n");
+    for (index, settings, env, flags) in [
+        (0, equivalent.as_str(), None, cpu),
+        (1, "", Some((host_env, cpu)), cpu),
+        (2, "", Some((triple_env.as_str(), marker)), ""),
+        (3, unrelated.as_str(), None, ""),
+    ] {
+        config(settings);
+        let mut invocation = command(flags);
+        if let Some((key, value)) = env {
+            invocation.env(key, value);
+        }
+        let output = collect_fixture(invocation, &dir.path().join(format!("accepted-{index}.json")));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "case {index}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let bytes = synthetic_foreign_evidence(&original, foreign);
+    let artifact = dir.path().join("foreign.json");
+    fs::write(&artifact, &bytes).unwrap();
+    let reconcile_foreign = || reconcile_command(command(""), foreign, &artifact, &bytes).output().unwrap();
+    config(&matching);
+    assert_unattested_host_flags(&reconcile_foreign());
+    config("");
+    let control = reconcile_foreign();
+    let stderr = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        (control.status.code() == Some(2) && stderr.contains("plan differs from independent Cargo target/job coverage"))
+            || (control.status.code() == Some(1) && stderr.contains("app [build-dependencies] helper: no compiled unit loaded it")),
+        "{stderr}"
+    );
+}
+
+fn host_rustflags_rustc() -> PathBuf {
+    // Resolve the compiler before isolating CARGO_HOME, which can change shim routing.
+    let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("failed to run rustc --print sysroot for the host rustflags fixture");
+    assert!(
+        output.status.success(),
+        "rustc --print sysroot failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sysroot = String::from_utf8(output.stdout).expect("rustc --print sysroot must return a UTF-8 path");
+    let sysroot = Path::new(sysroot.trim());
+    assert!(
+        sysroot.is_absolute(),
+        "rustc reported a non-absolute sysroot: '{}'",
+        sysroot.display()
+    );
+    sysroot.join("bin").join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn host_rustflags_fixture(fixture: &Path) {
+    for (path, contents) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"helper\"]\nresolver = \"2\"\n\
+             [package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\ndoctest = false\n[build-dependencies]\nhelper = { path = \"helper\" }\n",
+        ),
+        ("build.rs", "fn main() { #[cfg(audit_use)] helper::use_me(); }\n"),
+        ("src/lib.rs", "pub fn example() {}\n"),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("helper/src/lib.rs", "pub fn use_me() {}\n"),
+    ] {
+        let path = fixture.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    initialize_strict_fixture(fixture);
+}
+
+fn write_host_rustflags_config(cargo_home: &Path, host_settings: &str) {
+    fs::write(
+        cargo_home.join("config.toml"),
+        format!(
+            "target-applies-to-host = false\n\
+             [unstable]\nhost-config = true\ntarget-applies-to-host = true\n{host_settings}"
+        ),
+    )
+    .unwrap();
+}
+
+fn host_rustflags_command(fixture: &Path, cargo_home: &Path, rustc: &Path, flags: &str, triple_env: &str) -> Command {
+    let mut command = strict_command(fixture);
+    command
+        .env("CARGO_HOME", cargo_home)
+        .env("RUSTC", rustc)
+        .env("RUSTFLAGS", flags)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_HOST_RUSTFLAGS")
+        .env_remove(triple_env);
+    command
+}
+
+fn collect_fixture(mut command: Command, path: &Path) -> std::process::Output {
+    command
+        .arg("--collect")
+        .arg(path)
+        .args(["--publisher-job", "native"])
+        .output()
+        .unwrap()
+}
+
+fn synthetic_foreign_evidence(original: &[u8], foreign: &str) -> Vec<u8> {
+    // Rewrite the native labels only to exercise planning for a foreign-only matrix.
+    // This is not evidence of a foreign compilation.
+    let cfg = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--target", foreign, "--print", "cfg"])
+        .output()
+        .unwrap();
+    assert!(cfg.status.success(), "{}", String::from_utf8_lossy(&cfg.stderr));
+    let cfg = String::from_utf8(cfg.stdout).unwrap();
+    let mut cfg: Vec<_> = cfg.lines().collect();
+    cfg.sort_unstable();
+    let mut synthetic: serde_json::Value = serde_json::from_slice(original).unwrap();
+    synthetic["native"]["triple"] = foreign.into();
+    synthetic["native"]["cfg"] = serde_json::json!(cfg);
+    serde_json::to_vec(&synthetic).unwrap()
+}
+
+fn assert_unattested_host_flags(output: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "Dependency audit incomplete: cannot attest Cargo host rustflags for the portable native recipe"
+    );
+    assert!(output.stdout.is_empty(), "host flag rejection must not issue a dependency verdict");
 }
 
 fn has_target(target: &serde_json::Value, kind: &str) -> bool {
