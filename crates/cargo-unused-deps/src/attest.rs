@@ -391,6 +391,8 @@ pub(super) struct DiagnosticStream {
 pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
     let mut stream = DiagnosticStream::default();
     let mut forced = false;
+    let mut saw_unused_summary = false;
+    let mut saw_unused_diagnostic = false;
     for line in std::str::from_utf8(stderr).into_app_err("rustc diagnostics are not UTF-8")?.lines() {
         let message: serde_json::Value = serde_json::from_str(line).into_app_err("invalid rustc JSON diagnostic stream")?;
         match message["$message_type"].as_str() {
@@ -403,7 +405,39 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
                 }
                 stream.artifacts.insert(path.into());
             }
+            Some("unused_extern") => {
+                // rustc emits a single summary instead of individual lint diagnostics in this mode.
+                if saw_unused_summary || saw_unused_diagnostic {
+                    ohno::bail!("repeated or mixed rustc unused_extern summary");
+                }
+                saw_unused_summary = true;
+                let level = message["lint_level"].as_str();
+                if !matches!(level, Some("expect" | "warn" | "force-warn" | "deny" | "forbid")) {
+                    ohno::bail!("invalid lint level in rustc unused_extern summary");
+                }
+                let names = message["unused_extern_names"]
+                    .as_array()
+                    .ok_or_else(|| ohno::app_err!("rustc unused_extern summary did not identify its alias list"))?;
+                if !names.is_empty() {
+                    if level != Some("force-warn") {
+                        ohno::bail!("missing forced-lint diagnostic attestation for {LINT}");
+                    }
+                    forced = true;
+                }
+                for name in names {
+                    let Some(alias) = name.as_str().filter(|alias| identifier(alias)) else {
+                        ohno::bail!("invalid alias in rustc unused_extern summary");
+                    };
+                    if !stream.unused.insert(alias.into()) {
+                        ohno::bail!("duplicate alias in rustc unused_extern summary");
+                    }
+                }
+            }
             Some("diagnostic") if message["code"]["code"].as_str() == Some(LINT) => {
+                if saw_unused_summary {
+                    ohno::bail!("repeated or mixed rustc unused_extern summary");
+                }
+                saw_unused_diagnostic = true;
                 let Some((alias, consumer)) = message["message"]
                     .as_str()
                     .and_then(|text| text.strip_prefix("extern crate `"))
@@ -642,6 +676,62 @@ mod tests {
         }
         let error = diagnostic_stream(b"{\"$message_type\":").unwrap_err();
         assert!(error.to_string().contains("invalid rustc JSON diagnostic stream"), "{error}");
+    }
+
+    #[test]
+    fn unused_extern_summaries_keep_artifacts_and_attest_only_listed_aliases() {
+        let artifact = r#"{"$message_type":"artifact","artifact":"consumer.d","emit":"dep-info"}"#;
+        for level in ["expect", "warn", "force-warn", "deny", "forbid"] {
+            let input =
+                format!("{artifact}\n{{\"$message_type\":\"unused_extern\",\"lint_level\":\"{level}\",\"unused_extern_names\":[]}}");
+            let stream = diagnostic_stream(input.as_bytes()).unwrap();
+            assert!(stream.unused.is_empty());
+            assert_eq!(stream.artifacts, BTreeSet::from(["consumer.d".into()]));
+            assert_eq!(stream.dep_info, [PathBuf::from("consumer.d")]);
+        }
+
+        let summary = br#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["first","second_alias"]}"#;
+        let stream = diagnostic_stream(summary).unwrap();
+        assert_eq!(stream.unused, BTreeSet::from(["first".into(), "second_alias".into()]));
+    }
+
+    #[test]
+    fn rejects_invalid_unused_extern_summaries_and_unknown_messages() {
+        for input in [
+            r#"{"$message_type":"unused_extern","unused_extern_names":[]}"#,
+            r#"{"$message_type":"unused_extern","lint_level":1,"unused_extern_names":[]}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"allow","unused_extern_names":[]}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"warn"}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":"alias"}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[1]}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["a-b"]}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["alias","alias"]}"#,
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["alias"]}"#,
+            r#"{"$message_type":"unused_externs","lint_level":"force-warn","unused_extern_names":[]}"#,
+        ] {
+            assert!(diagnostic_stream(input.as_bytes()).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn rejects_repeated_or_mixed_unused_extern_summaries_even_when_empty() {
+        let summary = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
+        let diagnostic = serde_json::json!({
+            "$message_type": "diagnostic",
+            "level": "warning",
+            "code": {"code": LINT},
+            "message": "extern crate `alias` is unused in crate `consumer`",
+            "children": [{
+                "level": "note",
+                "message": "requested on the command line with `--force-warn unused-crate-dependencies`"
+            }]
+        })
+        .to_string();
+        for (first, second) in [(summary, summary), (summary, &diagnostic), (&diagnostic, summary)] {
+            let input = format!("{first}\n{second}");
+            let error = diagnostic_stream(input.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains("repeated or mixed"), "{error}");
+        }
     }
 
     #[test]
