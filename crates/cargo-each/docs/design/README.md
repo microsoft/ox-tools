@@ -632,6 +632,13 @@ The producer command and redirection stay outside cargo-each. Nested Cargo
 fields remain available through ordinary JSON placeholders such as
 `{json:target.name}`.
 
+## Verification
+
+Miri covers the in-process selection, parsing, planning, and small identity
+regressions. Individual large identity-dispatch matrices run natively: repeatedly
+parsing CLI arguments and metadata adds interpreter cost without additional
+ownership or aliasing coverage. Native and mutation runs retain every assertion.
+
 ## 7. Rejected alternatives
 
 - **Extend cargo-delta to emit ready-to-run commands.** Couples impact analysis

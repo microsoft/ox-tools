@@ -148,6 +148,10 @@ fn dispatch(checkout: &str, options: &[&str]) -> Vec<Invocation> {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native dispatch matrix repeats Clap/metadata setup; selection and plan unit tests retain interpreter coverage"
+)]
 fn dispatch_resolves_only_workspace_packages_and_applies_existing_filters() {
     let checkout = "checkout with spaces";
     for (options, expected) in [
@@ -419,6 +423,10 @@ fn dispatch_source_selection(
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native input/output matrix repeats Clap/metadata setup; exact metadata ID cases retain interpreter coverage"
+)]
 fn source_selection_input_and_output_forms_are_independent() {
     let checkout = "checkout with spaces";
     let former_spec = expected_selector(checkout, "alpha");
@@ -444,6 +452,10 @@ fn source_selection_input_and_output_forms_are_independent() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native validation matrix repeats Clap/metadata setup; package-file and selector unit tests retain interpreter coverage"
+)]
 fn opaque_metadata_ids_bypass_only_ordinary_file_selector_validation() {
     for id in ["alpha 0.1.0 (path+file:///old/checkout)", "opaque future metadata ID"] {
         for (options, contents) in [
@@ -480,6 +492,10 @@ fn opaque_metadata_ids_bypass_only_ordinary_file_selector_validation() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native selection matrix repeats Clap/metadata setup; selection and plan unit tests retain interpreter coverage"
+)]
 fn cargo_specs_preserve_selection_policy_and_mixed_input_order() {
     let checkout = "checkout with spaces";
     let former_spec = expected_selector(checkout, "alpha");
