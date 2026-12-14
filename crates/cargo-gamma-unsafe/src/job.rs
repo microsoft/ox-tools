@@ -44,16 +44,22 @@ mod job_watchdog;
 #[path = "../tests/support/job_child.rs"]
 mod test_child;
 
-/// The fallible Win32 operations used by the release and job algorithms.
+/// The Win32 operations used to release a suspended child.
+trait ReleaseCalls {
+    /// Returns a failure sentinel or transfers one live, exclusively owned, closeable handle.
+    fn thread_snapshot(&self) -> HANDLE;
+    fn first_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
+    fn next_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
+    /// Returns null on failure or transfers one live, exclusively owned, closeable handle.
+    fn open_thread(&self, thread: u32) -> HANDLE;
+    fn resume_thread(&self, thread: HANDLE) -> u32;
+}
+
+/// The Win32 operations used by the job algorithms.
 ///
 /// Production and tests run the same algorithms. Tests replace only this dependency with scripted
 /// calls or individual injected native failures.
 trait NativeCalls {
-    fn thread_snapshot(&self) -> HANDLE;
-    fn first_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
-    fn next_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
-    fn open_thread(&self, thread: u32) -> HANDLE;
-    fn resume_thread(&self, thread: HANDLE) -> u32;
     fn create_job(&self) -> HANDLE;
     fn create_completion_port(&self) -> HANDLE;
     fn associate_completion_port(&self, job: HANDLE, association: &mut JOBOBJECT_ASSOCIATE_COMPLETION_PORT) -> bool;
@@ -78,7 +84,7 @@ const fn thread_identifier(thread: u32) -> u32 {
     thread
 }
 
-impl NativeCalls for SystemCalls {
+impl ReleaseCalls for SystemCalls {
     fn thread_snapshot(&self) -> HANDLE {
         // SAFETY: the arguments are a flag word and a process id, and no caller memory is touched.
         // #[gamma::skip(all, tag = "native-boundary", reason = "Windows accepts reserved or irrelevant flag/process-id bits for a thread-only system snapshot, so altered arguments are not reliably observable across supported Windows versions")]
@@ -109,7 +115,9 @@ impl NativeCalls for SystemCalls {
         // SAFETY: the handle was opened with `THREAD_SUSPEND_RESUME`.
         unsafe { ResumeThread(thread) }
     }
+}
 
+impl NativeCalls for SystemCalls {
     fn create_job(&self) -> HANDLE {
         // SAFETY: null arguments request an unnamed job with default security.
         unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) }
@@ -237,11 +245,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-impl NativeCalls for FaultInjectingCalls {
+impl ReleaseCalls for FaultInjectingCalls {
     fn thread_snapshot(&self) -> HANDLE {
-        if let Some(result) = release_script::snapshot() {
-            return result;
-        }
         if native_faults::fired(NativeCall::Snapshot) {
             INVALID_HANDLE_VALUE
         } else {
@@ -250,23 +255,14 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn first_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool {
-        if let Some(result) = release_script::first(entry) {
-            return result;
-        }
         !native_faults::fired(NativeCall::ThreadEnumeration) && SystemCalls.first_thread(snapshot, entry)
     }
 
     fn next_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool {
-        if let Some(result) = release_script::next() {
-            return result;
-        }
         SystemCalls.next_thread(snapshot, entry)
     }
 
     fn open_thread(&self, thread: u32) -> HANDLE {
-        if let Some(result) = release_script::open(thread) {
-            return result;
-        }
         LAST_OPEN_THREAD_REQUEST.set(Some(thread));
         if native_faults::fired(NativeCall::OpenThread) {
             core::ptr::null_mut()
@@ -276,16 +272,16 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn resume_thread(&self, thread: HANDLE) -> u32 {
-        if let Some(result) = release_script::resume() {
-            return result;
-        }
         if native_faults::fired(NativeCall::ResumeThread) {
             u32::MAX
         } else {
             SystemCalls.resume_thread(thread)
         }
     }
+}
 
+#[cfg(test)]
+impl NativeCalls for FaultInjectingCalls {
     fn create_job(&self) -> HANDLE {
         if job_creation_script::call(job_creation_script::Call::CreateJob) {
             return job_creation_script::JOB;
@@ -367,111 +363,6 @@ impl NativeCalls for FaultInjectingCalls {
     }
 }
 
-#[cfg(test)]
-mod release_script {
-    use std::os::windows::io::IntoRawHandle as _;
-
-    use super::*;
-
-    const PROCESS: u32 = 234;
-    const THREAD: u32 = 456;
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum Call {
-        Snapshot,
-        First,
-        Next,
-        Open(u32),
-        Resume,
-    }
-
-    struct Script {
-        snapshot: Option<OwnedHandle>,
-        thread: Option<OwnedHandle>,
-        fail_enumeration: bool,
-        calls: Vec<Call>,
-    }
-
-    thread_local! {
-        static SCRIPT: RefCell<Option<Script>> = const { RefCell::new(None) };
-    }
-
-    struct ClearScript;
-
-    impl Drop for ClearScript {
-        fn drop(&mut self) {
-            let _ = SCRIPT.take();
-        }
-    }
-
-    fn call<T>(operation: Call, run: impl FnOnce(&mut Script) -> T) -> Option<T> {
-        SCRIPT.with_borrow_mut(|slot| {
-            let script = slot.as_mut()?;
-            script.calls.push(operation);
-            Some(run(script))
-        })
-    }
-
-    pub(super) fn snapshot() -> Option<HANDLE> {
-        call(Call::Snapshot, |script| {
-            script
-                .snapshot
-                .take()
-                .expect("the release algorithm acquires one snapshot")
-                .into_raw_handle()
-        })
-    }
-
-    pub(super) fn first(entry: &mut THREADENTRY32) -> Option<bool> {
-        call(Call::First, |script| {
-            if script.fail_enumeration {
-                return false;
-            }
-            entry.th32OwnerProcessID = PROCESS;
-            entry.th32ThreadID = THREAD;
-            true
-        })
-    }
-
-    pub(super) fn next() -> Option<bool> {
-        call(Call::Next, |_| false)
-    }
-
-    pub(super) fn open(thread: u32) -> Option<HANDLE> {
-        call(Call::Open(thread), |script| {
-            script.thread.take().map_or_else(core::ptr::null_mut, OwnedHandle::into_raw_handle)
-        })
-    }
-
-    pub(super) fn resume() -> Option<u32> {
-        call(Call::Resume, |_| u32::MAX)
-    }
-
-    pub(super) fn run(snapshot: OwnedHandle, thread: Option<OwnedHandle>, fault: NativeCall, check_peers: impl FnOnce()) {
-        assert!(SCRIPT.with_borrow(Option::is_none), "release scripts cannot nest");
-        let _clear = ClearScript;
-        let _previous = SCRIPT.replace(Some(Script {
-            snapshot: Some(snapshot),
-            thread,
-            fail_enumeration: matches!(fault, NativeCall::ThreadEnumeration),
-            calls: Vec::new(),
-        }));
-
-        let released = release(PROCESS);
-        // Check before dropping the script: a resource never acquired by release must not appear
-        // closed merely because the test subsequently drops the unused writer.
-        check_peers();
-        assert!(!released, "{fault:?} must fail release");
-        let expected: &[Call] = match fault {
-            NativeCall::ThreadEnumeration => &[Call::Snapshot, Call::First],
-            NativeCall::OpenThread => &[Call::Snapshot, Call::First, Call::Open(THREAD)],
-            NativeCall::ResumeThread => &[Call::Snapshot, Call::First, Call::Open(THREAD), Call::Resume],
-            _ => panic!("unexpected scripted release fault: {fault:?}"),
-        };
-        SCRIPT.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().calls, expected, "{fault:?}"));
-    }
-}
-
 #[cfg(not(test))]
 static NATIVE_CALLS: SystemCalls = SystemCalls;
 #[cfg(test)]
@@ -516,24 +407,23 @@ pub fn start_suspended(command: &mut Command) {
 #[must_use]
 // #[gamma::skip(fn_value.bool_true, reason = "reporting release without resuming the child's only thread leaves its owner waiting indefinitely for a process that cannot run")]
 pub fn release(process: u32) -> bool {
-    let snapshot = thread_snapshot();
+    release_with(process, &NATIVE_CALLS)
+}
+
+// #[gamma::skip(fn_value.bool_true, reason = "reporting release without resuming the child's only thread leaves its owner waiting indefinitely for a process that cannot run")]
+fn release_with(process: u32, calls: &impl ReleaseCalls) -> bool {
+    let snapshot = calls.thread_snapshot();
 
     // #[gamma::skip(cond.always_false, reason = "letting either Win32 failure sentinel reach OwnedHandle::from_raw_handle would violate that unsafe constructor's live-handle precondition, so the mutant cannot be observed safely")]
     if !valid_snapshot(snapshot) {
         return false;
     }
 
-    // SAFETY: the handle was just returned by `CreateToolhelp32Snapshot` and is neither null
-    // nor the invalid sentinel, and ownership of it is not held anywhere else. Wrapping it
-    // here is what closes it once, on every path out of this function.
+    // SAFETY: the failure sentinels were rejected, so the backend transferred one live,
+    // exclusively owned handle. Wrapping it closes it once on every exit.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
 
-    snapshot_thread(&snapshot, process).is_some_and(resume)
-}
-
-/// Takes the thread snapshot [`release`] scans.
-fn thread_snapshot() -> HANDLE {
-    NATIVE_CALLS.thread_snapshot()
+    snapshot_thread(&snapshot, process, calls).is_some_and(|thread| resume(thread, calls))
 }
 
 fn valid_snapshot(snapshot: HANDLE) -> bool {
@@ -541,11 +431,11 @@ fn valid_snapshot(snapshot: HANDLE) -> bool {
 }
 
 /// The id of the one thread a suspended child has, if the snapshot still lists it.
-fn snapshot_thread(snapshot: &OwnedHandle, process: u32) -> Option<u32> {
+fn snapshot_thread(snapshot: &OwnedHandle, process: u32, calls: &impl ReleaseCalls) -> Option<u32> {
     main_thread(
         process,
-        |entry| NATIVE_CALLS.first_thread(snapshot.as_raw_handle(), entry),
-        |entry| NATIVE_CALLS.next_thread(snapshot.as_raw_handle(), entry),
+        |entry| calls.first_thread(snapshot.as_raw_handle(), entry),
+        |entry| calls.next_thread(snapshot.as_raw_handle(), entry),
     )
 }
 
@@ -586,8 +476,8 @@ const fn thread_owned_by(entry: &THREADENTRY32, process: u32) -> Option<u32> {
 
 /// Resumes one thread, reporting whether it actually came out of suspension.
 // #[gamma::skip(fn_value.bool_true, reason = "reporting success without opening and resuming the thread leaves the suspended child alive forever")]
-fn resume(thread: u32) -> bool {
-    let handle = open_thread(thread);
+fn resume(thread: u32, calls: &impl ReleaseCalls) -> bool {
+    let handle = open_thread(thread, calls);
 
     // #[gamma::skip(cond.always_false, reason = "letting a null OpenThread result reach OwnedHandle::from_raw_handle would violate that unsafe constructor's live-handle precondition, so the mutant cannot be observed safely")]
     if !valid_handle(handle) {
@@ -595,17 +485,17 @@ fn resume(thread: u32) -> bool {
         return false;
     }
 
-    // SAFETY: the handle was just returned by `OpenThread` and is not null, and nothing else
-    // owns it, so this is what closes it exactly once when the function returns.
+    // SAFETY: the null failure result was rejected, so the backend transferred one live,
+    // exclusively owned handle. Wrapping it closes it once when this function returns.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
 
     // #[gamma::skip(call.replace_with_default, call_result.default, tag = "timeout", reason = "defaulting the suspension count either skips ResumeThread or reports success on its failure, leaving suspended children waiting forever; campaign logs 4175 and 4212")]
-    previous_suspension_count(&handle) != u32::MAX
+    previous_suspension_count(&handle, calls) != u32::MAX
 }
 
 /// Opens the child's one thread for resumption.
-fn open_thread(thread: u32) -> HANDLE {
-    NATIVE_CALLS.open_thread(thread_identifier(thread))
+fn open_thread(thread: u32, calls: &impl ReleaseCalls) -> HANDLE {
+    calls.open_thread(thread_identifier(thread))
 }
 
 fn valid_handle(handle: HANDLE) -> bool {
@@ -617,8 +507,8 @@ fn valid_handle(handle: HANDLE) -> bool {
 /// The handle is still owned by the caller, so the failure a test injects here leaves it to be
 /// closed on the way out exactly as a real failure would.
 // #[gamma::skip(all, tag = "timeout", reason = "replacing the ResumeThread call with a count reports success without releasing the child, so the owner waits indefinitely")]
-fn previous_suspension_count(handle: &OwnedHandle) -> u32 {
-    NATIVE_CALLS.resume_thread(handle.as_raw_handle())
+fn previous_suspension_count(handle: &OwnedHandle, calls: &impl ReleaseCalls) -> u32 {
+    calls.resume_thread(handle.as_raw_handle())
 }
 
 /// A Windows job object holding one child and everything it goes on to spawn.
@@ -915,6 +805,7 @@ mod job_creation_script;
 #[cfg(all(test, not(miri)))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::os::windows::io::IntoRawHandle as _;
     use std::process::{ExitStatus, Stdio};
     use std::sync::Arc;
     use std::{env, thread};
@@ -1069,7 +960,7 @@ mod tests {
     fn resume_passes_the_exact_thread_identifier_to_the_native_adapter() {
         for thread in [1, 41, u32::MAX - 1] {
             let _fault = native_faults::arm(NativeCall::OpenThread);
-            assert!(!resume(thread));
+            assert!(!resume(thread, &NATIVE_CALLS));
             assert_eq!(LAST_OPEN_THREAD_REQUEST.get(), Some(thread));
         }
     }
@@ -1193,14 +1084,17 @@ mod tests {
         // SAFETY: this takes no arguments and returns the calling thread's numeric identifier.
         let current = unsafe { GetCurrentThreadId() };
         LAST_OPEN_THREAD_REQUEST.set(None);
-        let opened = open_thread(current);
+        let opened = open_thread(current, &NATIVE_CALLS);
 
         assert!(valid_handle(opened), "the wrapper must open the requested current thread");
         assert_eq!(LAST_OPEN_THREAD_REQUEST.get(), Some(current));
 
         // SAFETY: the successful call above returned this newly owned handle.
         drop(unsafe { OwnedHandle::from_raw_handle(opened) });
-        assert!(!valid_handle(open_thread(u32::MAX)), "the wrapper must not redirect an invalid id");
+        assert!(
+            !valid_handle(open_thread(u32::MAX, &NATIVE_CALLS)),
+            "the wrapper must not redirect an invalid id"
+        );
     }
 
     #[test]
@@ -1290,7 +1184,7 @@ mod tests {
 
         // SAFETY: the successful snapshot call above returned this newly owned handle.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let thread = snapshot_thread(&snapshot, child.id()).expect("the suspended child's thread is listed");
+        let thread = snapshot_thread(&snapshot, child.id(), &SystemCalls).expect("the suspended child's thread is listed");
         let opened = SystemCalls.open_thread(thread);
 
         assert!(valid_handle(opened), "the child thread can be opened for resumption");
@@ -1511,7 +1405,7 @@ mod tests {
 
         // SAFETY: the successful snapshot call above returned this newly owned handle.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let thread = snapshot_thread(&snapshot, child.id()).expect("the suspended child's thread is listed");
+        let thread = snapshot_thread(&snapshot, child.id(), &SystemCalls).expect("the suspended child's thread is listed");
         let handle = SystemCalls.open_thread(thread);
 
         assert!(!handle.is_null(), "the suspended thread can be opened");
@@ -1900,9 +1794,65 @@ mod tests {
         }
     }
 
+    const PROCESS: u32 = 234;
+    const THREAD: u32 = 456;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReleaseCall {
+        Snapshot,
+        First,
+        Next,
+        Open(u32),
+        Resume,
+    }
+
+    struct ReleaseFake {
+        snapshot: Cell<Option<OwnedHandle>>,
+        thread: Cell<Option<OwnedHandle>>,
+        fail_enumeration: bool,
+        calls: RefCell<Vec<ReleaseCall>>,
+    }
+
+    impl ReleaseCalls for ReleaseFake {
+        fn thread_snapshot(&self) -> HANDLE {
+            self.calls.borrow_mut().push(ReleaseCall::Snapshot);
+            self.snapshot
+                .take()
+                .expect("the release algorithm acquires one snapshot")
+                .into_raw_handle()
+        }
+
+        fn first_thread(&self, _snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool {
+            self.calls.borrow_mut().push(ReleaseCall::First);
+            if self.fail_enumeration {
+                return false;
+            }
+            entry.th32OwnerProcessID = PROCESS;
+            entry.th32ThreadID = THREAD;
+            true
+        }
+
+        fn next_thread(&self, _snapshot: HANDLE, _entry: &mut THREADENTRY32) -> bool {
+            self.calls.borrow_mut().push(ReleaseCall::Next);
+            false
+        }
+
+        fn open_thread(&self, thread: u32) -> HANDLE {
+            self.calls.borrow_mut().push(ReleaseCall::Open(thread));
+            self.thread.take().map_or_else(core::ptr::null_mut, OwnedHandle::into_raw_handle)
+        }
+
+        fn resume_thread(&self, _thread: HANDLE) -> u32 {
+            self.calls.borrow_mut().push(ReleaseCall::Resume);
+            u32::MAX
+        }
+    }
+
     /// A failed resume closes the snapshot and thread handles it opened on the way to failing.
     #[test]
     fn a_failed_resume_closes_what_it_opened() {
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+
         for fault in [NativeCall::ThreadEnumeration, NativeCall::OpenThread, NativeCall::ResumeThread] {
             let (snapshot_peer, snapshot) = non_inheritable_pipe();
             let (thread_peer, thread) = if matches!(fault, NativeCall::ResumeThread) {
@@ -1912,25 +1862,43 @@ mod tests {
                 (None, None)
             };
 
-            release_script::run(snapshot, thread, fault, || {
-                use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+            let fake = ReleaseFake {
+                snapshot: Cell::new(Some(snapshot)),
+                thread: Cell::new(thread),
+                fail_enumeration: matches!(fault, NativeCall::ThreadEnumeration),
+                calls: RefCell::new(Vec::new()),
+            };
+            assert!(!release_with(PROCESS, &fake), "{fault:?} must fail release");
 
-                let broken = Some(i32::try_from(ERROR_BROKEN_PIPE).expect("the Win32 broken-pipe code fits in i32"));
+            // Check before the fake drops: an unused writer must not appear closed merely
+            // because the fixture releases it.
+            let broken = Some(i32::try_from(ERROR_BROKEN_PIPE).expect("the Win32 broken-pipe code fits in i32"));
+            assert_eq!(
+                peek_pipe(&snapshot_peer)
+                    .expect_err("release must close the snapshot owner")
+                    .raw_os_error(),
+                broken,
+                "{fault:?}: snapshot writer"
+            );
+            if let Some(peer) = &thread_peer {
                 assert_eq!(
-                    peek_pipe(&snapshot_peer)
-                        .expect_err("release must close the snapshot owner")
-                        .raw_os_error(),
+                    peek_pipe(peer).expect_err("release must close the thread owner").raw_os_error(),
                     broken,
-                    "{fault:?}: snapshot writer"
+                    "{fault:?}: thread writer"
                 );
-                if let Some(peer) = &thread_peer {
-                    assert_eq!(
-                        peek_pipe(peer).expect_err("release must close the thread owner").raw_os_error(),
-                        broken,
-                        "{fault:?}: thread writer"
-                    );
-                }
-            });
+            }
+            let expected: &[ReleaseCall] = match fault {
+                NativeCall::ThreadEnumeration => &[ReleaseCall::Snapshot, ReleaseCall::First],
+                NativeCall::OpenThread => &[ReleaseCall::Snapshot, ReleaseCall::First, ReleaseCall::Open(THREAD)],
+                NativeCall::ResumeThread => &[
+                    ReleaseCall::Snapshot,
+                    ReleaseCall::First,
+                    ReleaseCall::Open(THREAD),
+                    ReleaseCall::Resume,
+                ],
+                _ => panic!("unexpected fixture release fault: {fault:?}"),
+            };
+            assert_eq!(fake.calls.borrow().as_slice(), expected, "{fault:?}");
         }
     }
 
