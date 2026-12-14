@@ -114,11 +114,17 @@ cargo test --locked -p cargo-gamma-lib --features system-tests --lib testing::te
 The existing Anvil native tests/coverage and runtime-analysis jobs provision
 the compiler and run all features. Ordinary builds also compile the helper
 body as part of the package build script. When host and target match, the
-script copies its executable into its own `OUT_DIR` under the helper name
-and publishes a path hint; cross-target builds publish no host helper hint.
-Only testing code uses the hint at runtime: real helper consumers prefer an
-explicit override, then a usable hint, then the runtime compiler fallback.
-Normal library runtime does not resolve or launch the helper.
+script publishes a path hint only after copying its executable into `OUT_DIR`
+under the helper name or verifying that the existing image is identical.
+A publication read or copy failure warns without failing the build and
+omits the hint until a later build-script run publishes successfully.
+Cross-target builds neither attempt publication nor emit a hint.
+Only testing code uses the hint: an explicit override must be an absolute
+UTF-8 path to a file or it fails without fallback. With no override, helper
+consumers use a usable hint or fall back to runtime compilation. The native
+parity test instead skips only when the hint is absent and fails when the
+configured path does not name a file. Normal library runtime does not
+resolve or launch the helper.
 
 ## Immutable inputs and owned outputs
 

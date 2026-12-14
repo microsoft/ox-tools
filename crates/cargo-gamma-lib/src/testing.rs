@@ -1165,10 +1165,36 @@ mod resolver_tests {
 mod tests {
     use super::*;
 
+    fn parity_helper_path(hint: Option<&str>, is_file: impl FnOnce(&Utf8Path) -> bool) -> Option<&Utf8Path> {
+        let path = Utf8Path::new(hint?);
+        assert!(is_file(path), "configured build helper is not a file: {path}");
+        Some(path)
+    }
+
+    #[test]
+    fn parity_helper_path_skips_an_absent_hint_without_probing() {
+        assert!(parity_helper_path(None, |_| panic!("an absent hint must not be probed")).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "configured build helper is not a file: synthetic-missing-helper")]
+    fn parity_helper_path_rejects_a_configured_non_file() {
+        _ = parity_helper_path(Some("synthetic-missing-helper"), |_| false);
+    }
+
+    #[test]
+    fn parity_helper_path_keeps_the_configured_file() {
+        let hint = "synthetic-present-helper";
+        assert_eq!(
+            parity_helper_path(Some(hint), |path| path == Utf8Path::new(hint)),
+            Some(Utf8Path::new(hint))
+        );
+    }
+
     #[test]
     #[cfg(feature = "system-tests")]
     fn build_bound_helper_matches_the_runtime_fallback_as_a_direct_executable() {
-        let Some(bound) = BUILT_HELPER.map(Utf8Path::new).filter(|path| path.is_file()) else {
+        let Some(bound) = parity_helper_path(BUILT_HELPER, Utf8Path::is_file) else {
             eprintln!("no same-host build helper is available for direct invocation parity");
             return;
         };

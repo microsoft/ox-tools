@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Publishes this build-script image under a private helper name on same-host builds.
+//! Tries to publish this build-script image under a private helper name on same-host builds.
 
 use std::path::PathBuf;
 use std::{env, fs, io};
@@ -26,12 +26,13 @@ fn main() -> io::Result<()> {
     let target = env::var_os("TARGET").expect("Cargo provides the build-script target");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides the build-script output directory"));
     if let Some(destination) = helper_target::bound_helper_path(&host, &target, &out) {
-        // Windows cannot overwrite an identical image while another process is executing it.
-        let image = fs::read(&executable)?;
-        if !fs::read(&destination).is_ok_and(|existing| existing == image) {
-            let _copied = fs::copy(&executable, &destination)?;
-        }
-        println!("cargo::rustc-env=CARGO_GAMMA_BUILT_HELPER={}", destination.display());
+        helper_target::publish_bound_helper(
+            &executable,
+            &destination,
+            |path| fs::read(path),
+            |source, destination| fs::copy(source, destination),
+            |line| println!("{line}"),
+        );
     }
     Ok(())
 }
