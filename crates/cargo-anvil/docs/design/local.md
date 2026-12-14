@@ -16,11 +16,16 @@ The recipe validators currently check toolchain availability and workspace MSRV
 compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
-Local execution also requires rustup and **just 1.51.0+**. PowerShell 7+
+Local execution also requires rustup and **just 1.53.0+**. PowerShell 7+
 (`pwsh`) is needed for container commands and as the recipe interpreter on
 Windows. Non-container recipes use portable Just logic and Cargo tools. Impact
 analysis uses cargo-delta. Setup installs catalog tools and Rust components;
 install the prerequisites needed by the selected recipes before invoking them.
+
+When adopting Anvil 0.34.0, check `just --version` in the same environment
+that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before
+running the regenerated recipes. For a Cargo installation, use
+`cargo install --locked --version ">=1.53.0" just`.
 
 ## 1. File layout
 
@@ -69,9 +74,9 @@ just anvil-pr-validate-prereqs
 just --show anvil-clippy-setup
 ```
 
-Checks validate prerequisites before execution. Groups and tiers validate their
-prerequisites up front. Validation is read-only and reports how to install
-missing tools; it does not run setup automatically.
+Required groups and tiers validate their prerequisites up front. Validation
+is read-only and reports how to install missing tools; it does not run setup
+automatically. Release observation prerequisites are not part of that gate.
 
 Tiers execute natively. To use the pinned Linux container explicitly:
 
@@ -245,6 +250,86 @@ directory, using an absolute path or a path relative to the recipe's working
 directory. All three package files and `unsafe-rs-touched` are required. The
 override is ignored outside consume mode. Container execution rejects a
 consume-mode directory override because it names a host path.
+
+## Release-candidate discovery
+
+`just anvil-release-candidates` emits one JSON document to standard output.
+It does not create a report file. Diagnostics go to standard error; a failed
+discovery exits nonzero without emitting a report. Callers may inspect, capture,
+pipe, or save the JSON.
+
+Discovery compares effective Cargo versions for every current workspace member
+with a Git baseline. It includes saved, uncommitted manifest edits and honors
+workspace inheritance. It does not use impact scope. No group schedules it as a
+separate check; advisory archive validation runs it as a prerequisite.
+
+Discovery shares impact's override order: `BASE_REF`, the ADO PR target, then
+the GitHub PR target. With no override, both default to `origin/main`; only
+discovery falls back to `origin/master` if `origin/main` is absent. The baseline
+must exist locally and is resolved once to an exact commit, not a merge base.
+A publishing caller can set `BASE_REF=HEAD^`; no PR context is required.
+Discovery reads the baseline in a temporary detached worktree with the selected
+toolchain. Like impact,
+discovery uses `RUNNER_TEMP`, then `AGENT_TEMPDIRECTORY`, then the OS temp
+directory. It removes the worktree before emitting the report. A missing
+baseline workspace manifest means an empty inventory; invalid existing manifests
+fail.
+
+Packages with `publish = false` are excluded. Unrestricted publication and
+nonempty named-registry lists qualify. Matching uses the exact Cargo package
+name: a move is not a new package, but a renamed package is. Newly added
+publishable packages qualify, as do existing publishable packages with a
+stable version increase or a version change involving a prerelease. Removed
+packages, unchanged versions, and build-metadata-only changes do not qualify.
+A decrease between stable versions fails with the package and versions.
+Enabling publication alone does not qualify an existing package.
+
+The report is a JSON array of candidates, or `[]` when nothing qualifies.
+Each candidate contains `name`, workspace-relative `manifest_path`,
+`old_version`, `new_version`, and `classification`.
+
+A package absent from the baseline is `new` and has a null `old_version`.
+For an existing package, `classification` describes the version transition,
+not proven API compatibility. Any qualifying change involving a prerelease
+is `breaking`, regardless of precedence. For example, `1.2.3-beta` to
+`1.2.3-alpha` qualifies. Stable transitions are `breaking` for a major change,
+a minor change under `0.x`, or a patch change under `0.0.x`; other stable
+increases are `compatible`.
+
+Discovery does not validate package contents, API changes, dependency
+availability, or registry publication state. It does not sort candidates,
+define consumer subsets, propagate candidates through dependencies, or
+determine publishing order.
+
+## Release dependency validation
+
+`just anvil-release-dependencies` uses a shared discovery prerequisite. Ark
+writes the full JSON array to `target/anvil/release-candidates-<just-pid>.json`
+once per Just invocation. Each dependent check reads that file; concurrent
+invocations use distinct paths. An empty array succeeds without packaging.
+
+Install Ark with `just anvil-pr-release-setup`. Both release recipes are
+plain Just commands that run Ark with Anvil's selected toolchain from the
+workspace root. Archive validation always passes `--registry crates-io`;
+it does not infer a publish destination or filter out named-registry packages.
+Ark packages the candidates together and runs the tests shipped in each
+archive with all features, no default features, and default features.
+
+Neither standalone recipe publishes anything. Both return a nonzero exit
+status on failure.
+
+## Release observations
+
+`anvil-pr` includes `anvil-pr-release` in observation mode. The group invokes
+`anvil-release-dependencies` without propagating its failure. If discovery
+fails, archive validation does not start. Run the standalone recipe for a
+strict exit status; Ark and Just report failures in the command output.
+
+Full-catalog setup (`just anvil-setup`) installs Ark for the release check.
+The normal PR setup and prerequisite gate do not require Ark. Configured CI
+runs release observations on each PR runner platform, independently of impact
+analysis, and keeps the outcomes in the job logs rather than posting a PR
+comment.
 
 ## 5. Miri execution customization
 

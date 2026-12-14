@@ -16,4 +16,4 @@ anvil_pr_miri_skip := ""
 [no-exit-message]
 [env("ANVIL_IMPACT", "off")]
 _anvil-unscoped name:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override off {{ if name == "full" { "--set anvil_pr_miri_skip true" } else { "" } }} _anvil-{{ name }}
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set rust_nightly {{ quote(rust_nightly) }} --set anvil_impact_override off {{ if name == "full" { "--set anvil_pr_miri_skip true" } else { "" } }} _anvil-{{ name }}

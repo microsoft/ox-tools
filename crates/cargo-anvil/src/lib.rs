@@ -55,8 +55,8 @@
 //! Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
 //! the repository's declared MSRV. Building this release of cargo-anvil from
 //! source requires **Rust 1.97 or newer**. Generated recipes require
-//! **Just 1.51.0 or newer**, Git, and rustup. PowerShell Core (`pwsh`) is
-//! needed for container commands and as the recipe interpreter on Windows.
+//! **Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is needed
+//! for container commands and as the recipe interpreter on Windows.
 //! They target one Cargo workspace or single-crate package at the repository root.
 //! Older adopter toolchains and multi-workspace orchestration are unsupported.
 //!
@@ -146,10 +146,9 @@
 //!
 //! ## Pull-request and scheduled validation
 //!
-//! The pull-request tier is impact-scoped. It computes which workspace
-//! packages changed and which packages depend on them, then gives each check
-//! the scope required for correctness. Independent groups run in parallel in
-//! the generated cloud workflow:
+//! The pull-request tier uses impact analysis to identify changed workspace
+//! packages and their dependents, then gives each scoped check the inputs it
+//! needs. Independent groups run in parallel in the generated cloud workflow:
 //!
 //! - **fast checks** cover formatting, Clippy, documentation, dependency
 //!   policy, spelling, README drift, API compatibility, and metadata;
@@ -159,6 +158,12 @@
 //!   minimum supported Rust version;
 //! - **fuzzing** runs a short Bolero fuzzing pass on Linux;
 //! - **mutation testing** tests mutants in the pull-request diff.
+//!
+//! The tier also checks packaged archives for release candidates across the
+//! workspace, independently of impact analysis. A failed release check does
+//! not fail the tier. To run it directly and get a nonzero exit status on
+//! failure, run `just anvil-release-dependencies` with `cargo-ark` installed
+//! (`just anvil-pr-release-setup` installs Ark). The check targets crates.io.
 //!
 //! The scheduled tier runs full-workspace backstops and expensive checks that
 //! do not belong on every pull request, including runtime analysis (Miri
@@ -337,6 +342,32 @@
 //!
 //! ```text
 //! #[cfg_attr(miri, ignore = "spawns a process")]
+//! ```
+//!
+//! Pull-request and direct `anvil-miri` runs do not set
+//! `cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
+//! inputs there. The scheduled runtime-analysis group enables
+//! `cfg(anvil_miri_exhaustive)` for adopter tests to use in its four Miri
+//! profiles. Cargo fingerprints the input mode.
+//!
+//! If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+//! selects it and retains its existing arguments. Otherwise, Anvil selects
+//! `RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+//! environment source with `build.rustflags` or `target.*.rustflags`. Put any
+//! required extra flags in the selected environment variable. Cargo Careful
+//! and Loom keep their normal compiler environments.
+//!
+//! Generated `Cargo.toml` lint configuration also lists
+//! `cfg(anvil_miri_exhaustive)` in
+//! `[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+//! therefore accept the cfg without an `unexpected_cfgs` warning. An adopter
+//! that takes ownership of this lint assignment must keep the entry.
+//!
+//! ```text
+//! #[cfg(any(not(miri), anvil_miri_exhaustive))]
+//! let inputs = exhaustive_inputs();
+//! #[cfg(all(miri, not(anvil_miri_exhaustive)))]
+//! let inputs = representative_inputs();
 //! ```
 //!
 //! The scheduled Tree Borrows, strict-provenance, and race-coverage profiles

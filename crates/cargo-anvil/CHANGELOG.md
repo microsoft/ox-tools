@@ -2,60 +2,45 @@
 
 ## [Unreleased]
 
-## [0.34.0] - 2026-12-11
+## [0.35.0] - 2026-12-14
 
 - ✨ Features
 
-  - cargo-anvil: isolate authenticated dependency preparation
+  - cargo-anvil: add exhaustive scheduled Miri cfg
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: consume Spellotron 0.1.2 and prepare 0.33.6 ([#469](https://github.com/microsoft/ox-tools/pull/469))
-  - cargo-anvil: reject colliding preparation credential names
-  - cargo-anvil: normalize remote hostnames in backend detection and bump to 0.33.5 ([#468](https://github.com/microsoft/ox-tools/pull/468))
-  - cargo-anvil: inspect every credential and cache path
-  - cargo-anvil: reconcile upstream container setup and layout
-  - cargo-anvil: recognize prebundled binary installer
-  - cargo-anvil: enable list settings in image bootstrap
-  - cargo-anvil: use documented list-to-string conversion
-  - cargo-anvil: join list-valued container arguments
-  - cargo-anvil: reject preparation engine selector overrides
-  - cargo-anvil: inspect regular hard-linked cache files
-  - cargo-anvil: select preparation tools outside workspace overrides
-  - cargo-anvil: inspect preparation output incrementally
-  - cargo-anvil: bound preparation cache inspection memory
+  - cargo-anvil: forward Miri nightly override
+  - cargo-anvil: propagate Miri impact mode
+  - cargo-anvil: reuse Miri impact selection
+  - cargo-anvil: avoid empty encoded Miri argument
+  - cargo-anvil: centralize Miri flag dispatch
+  - cargo-anvil: preserve encoded Miri profile cfgs
+  - cargo-anvil: handle empty encoded Rust flags
+  - cargo-anvil: preserve encoded Rust flags
+  - cargo-anvil: validate scheduled tools before Miri
+  - cargo-anvil: preserve Loom flags in scheduled analysis
 
-- ✔️ Tasks
+- 📚 Documentation
 
-  - cargo-anvil: merge current main for Spellotron update
-  - cargo-anvil: regenerate credential name validation artifacts
-  - cargo-anvil: regenerate release metadata after target merge
-  - cargo-anvil: merge current main for backend fix
-  - cargo-anvil: regenerate credential inspection artifacts
-  - cargo-anvil: regenerate 0.34.0 metadata after main merge
-  - cargo-anvil: merge current main for conflict repair
-  - cargo-anvil: release v0.34.0
-  - cargo-anvil: reconcile current main Loom catalog
-  - cargo-anvil: reconcile current main formatting release
-  - cargo-anvil: reconcile current main catalog
-  - cargo-anvil: regenerate installer detection artifacts
-  - cargo-anvil: regenerate bootstrap setting artifacts
-  - cargo-anvil: regenerate list conversion artifacts
-  - cargo-anvil: regenerate list argument artifacts
-  - cargo-anvil: reconcile consolidated main catalog
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate reserved engine-control artifacts
-  - cargo-anvil: regenerate regular hard-link inspection artifacts
-  - cargo-anvil: regenerate image tool provenance artifacts
-  - cargo-anvil: regenerate incremental capture artifacts
-  - cargo-anvil: regenerate bounded preparation artifacts
-  - cargo-anvil: reconcile main release metadata
-  - cargo-anvil: regenerate the optional preparation catalog
+  - cargo-anvil: clarify scheduled Miri cfg behavior
+  - cargo-anvil: document exhaustive cfg allowlist
+  - cargo-anvil: keep native test inputs exhaustive
+  - cargo-anvil: regenerate README
 
-- 🧩 Miscellaneous
+- ♻️ Code Refactoring
 
-  - Merge origin/main into ox-loop/8158314
-  - Merge current main and repair cargo-anvil lockfile
+  - cargo-anvil: select scheduled Miri wrapper directly
+
+## [0.34.0] - 2026-12-11
+
+- ⚠️ Breaking
+
+  - cargo-anvil: upgrade Just 1.51/1.52 to 1.53.0 or newer
+
+- ✨ Features
+
+  - cargo-anvil: add non-blocking PR release validation
 
 ## [0.33.6] - 2026-12-10
 
