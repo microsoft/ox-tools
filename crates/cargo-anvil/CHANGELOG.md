@@ -22,6 +22,7 @@
 
 - 📚 Documentation
 
+  - cargo-anvil: document exhaustive cfg allowlist
   - cargo-anvil: keep native test inputs exhaustive
   - cargo-anvil: regenerate README
 
