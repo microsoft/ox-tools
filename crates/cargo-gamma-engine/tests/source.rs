@@ -87,6 +87,10 @@ fn boolean_replacements_preserve_borrowed_field_types() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native namespace matrix; small source and borrowed-field cases retain interpreter coverage"
+)]
 fn enum_valued_static_arrays_retain_promotion_without_hiding_runtime_calls() {
     let file = SourceFile::parse(
         "subject.rs",
@@ -231,6 +235,10 @@ fn inner_variant_imports_shadow_bindings_without_hiding_runtime_calls() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native namespace matrix; small source and borrowed-field cases retain interpreter coverage"
+)]
 fn generic_constructor_names_respect_value_and_type_namespaces() {
     let file = SourceFile::parse(
         "subject.rs",
@@ -359,6 +367,10 @@ fn absolute_self_crate_constructors_resolve_enums_from_other_sources() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native import-resolution matrix; absolute_self_crate_constructors retains a small cross-source case"
+)]
 fn imported_external_constructors_do_not_borrow_local_enum_identity() {
     let file = SourceFile::parse(
         "lib.rs",
@@ -417,6 +429,10 @@ fn imported_external_constructors_do_not_borrow_local_enum_identity() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native cross-source matrix; absolute_self_crate_constructors retains a small cross-source case"
+)]
 fn borrowed_enum_arrays_resolve_variants_from_other_source_modules() {
     let file = SourceFile::parse(
         "client.rs",

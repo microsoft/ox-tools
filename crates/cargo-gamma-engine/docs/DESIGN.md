@@ -315,6 +315,13 @@ and schema behavior with guards inactive and active. Checked-in immutable
 fixtures keep source-inspection tests independent of instrumentation applied
 to the implementation itself.
 
+Miri retains small source and schema cases, including borrowed values, closure
+instrumentation, and bounded parser inputs. Large namespace-resolution matrices
+run natively: their assertions concern candidate identity and generated text in
+safe code, rather than additional ownership or aliasing behavior. Individual
+tests carry the interpreter exclusion and its reason; native assertions and
+mutation coverage remain unchanged.
+
 Traversal structure, concrete analysis allowances, text encoding, and test
 mechanics are recorded in the [implementation guide](IMPLEMENTATION.md).
 
