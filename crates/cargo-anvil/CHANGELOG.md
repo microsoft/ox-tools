@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: reuse Miri impact selection
   - cargo-anvil: avoid empty encoded Miri argument
   - cargo-anvil: centralize Miri flag dispatch
   - cargo-anvil: preserve encoded Miri profile cfgs
