@@ -6,6 +6,7 @@
 use cargo_anvil::artifacts::justfile::checks::{careful, loom};
 use cargo_anvil::artifacts::justfile::groups::{pr_miri, scheduled_runtime_analysis as scheduled_runtime_analysis_group};
 use cargo_anvil::artifacts::justfile::helpers::checks::miri;
+use cargo_anvil::artifacts::justfile::helpers::common;
 use cargo_anvil::artifacts::justfile::helpers::groups::scheduled_runtime_analysis as scheduled_runtime_analysis_helper;
 
 fn recipe_block<'a>(body: &'a str, recipe: &str) -> &'a str {
@@ -34,6 +35,13 @@ fn scheduled_dispatch_scopes_exhaustive_flags_to_miri() {
     let group = scheduled_runtime_analysis_group().body().to_owned();
     assert!(group.contains(r#"anvil-scheduled-runtime-analysis: (_anvil-unscoped "scheduled-runtime-analysis")"#));
 
+    let common = common().body().to_owned();
+    let unscoped = recipe_block(&common, "_anvil-unscoped ");
+    assert_contains_all(
+        unscoped,
+        &["--set rust_nightly {{ quote(rust_nightly) }}", "--set anvil_impact_override off"],
+    );
+
     let helper = scheduled_runtime_analysis_helper().body().to_owned();
     let dispatch = recipe_block(&helper, "_anvil-scheduled-runtime-analysis:");
     assert_contains_all(
@@ -46,12 +54,14 @@ fn scheduled_dispatch_scopes_exhaustive_flags_to_miri() {
             "anvil-loom",
         ],
     );
+    assert_eq!(dispatch.matches("--set rust_nightly {{ quote(rust_nightly) }}").count(), 3);
 
     let rustflags = recipe_block(&helper, "_anvil-scheduled-miri-rustflags:");
     assert_contains_all(
         rustflags,
         &[
             r#"[env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]"#,
+            "--set rust_nightly {{ quote(rust_nightly) }}",
             "_anvil-scheduled-miri-checks",
         ],
     );
@@ -60,6 +70,7 @@ fn scheduled_dispatch_scopes_exhaustive_flags_to_miri() {
         encoded,
         &[
             r#"[env("CARGO_ENCODED_RUSTFLAGS", anvil_miri_exhaustive_encoded_rustflags)]"#,
+            "--set rust_nightly {{ quote(rust_nightly) }}",
             "_anvil-scheduled-miri-checks",
         ],
     );
