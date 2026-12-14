@@ -23,10 +23,6 @@ use tempfile::TempDir;
 
 #[path = "support/child_test.rs"]
 mod child_test;
-#[path = "support/macros.rs"]
-mod macros;
-#[path = "support/rustflags.rs"]
-mod rustflags;
 
 /// Exit code for a run in which every gate passed.
 const EXIT_OK: i32 = 0;
@@ -224,9 +220,9 @@ fn workspace(source: &str) -> TempDir {
     dir
 }
 
-/// Builds two test binaries that declare the same resource through both supported attribute scopes.
+/// Builds two dependency-free test targets carrying the pre-expanded resource marker protocol.
 ///
-/// The generated crate has no dependencies and Cargo networking is disabled.
+/// The real public macro consumer and checkout agreement tests separately verify macro expansion.
 fn resource_workspace() -> TempDir {
     let dir = workspace(
         "
@@ -244,41 +240,50 @@ fn hold_resource(scope: &str, peer: &str) {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    // Gamma runs the harnesses from its scratch copy; keep the evidence in the owning fixture.
+    let root = std::path::Path::new(env!("GAMMA_RESOURCE_FIXTURE_ROOT"));
     let active = std::env::var("GAMMA_ACTIVE").unwrap_or_else(|_| "baseline".to_owned());
-    let ready = format!(".resource-ready-{scope}-{active}");
-    let peer_ready = format!(".resource-ready-{peer}-{active}");
+    let ready = root.join(format!(".resource-ready-{scope}-{active}"));
+    let peer_ready = root.join(format!(".resource-ready-{peer}-{active}"));
     fs::write(&ready, "").expect("could not publish resource readiness");
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !std::path::Path::new(&peer_ready).exists() && Instant::now() < deadline {
+    while !peer_ready.exists() && Instant::now() < deadline {
         thread::yield_now();
     }
 
-    let ownership = OpenOptions::new().write(true).create_new(true).open(".resource-owner");
+    let owner = root.join(".resource-owner");
+    let ownership = OpenOptions::new().write(true).create_new(true).open(&owner);
     if ownership.is_err() {
-        fs::write(".resource-overlap", format!("{scope}:{active}")).expect("could not record overlap");
+        fs::write(root.join(".resource-overlap"), format!("{scope}:{active}")).expect("could not record overlap");
         panic!("resource capacity one admitted overlapping test processes");
     }
     thread::sleep(Duration::from_millis(100));
-    fs::remove_file(".resource-owner").expect("could not release resource ownership");
+    fs::remove_file(owner).expect("could not release resource ownership");
 }
 "#;
     let function = r#"
-#[gamma::resource("exclusive")]
 #[test]
 fn function_scoped_resource() {
     hold_resource("function", "module");
     assert!(subject::accepts(1));
 }
+
+#[test]
+#[ignore = "cargo-gamma scheduling metadata"]
+fn __cargo_gamma_resource_6578636c7573697665_test_66756e6374696f6e5f73636f7065645f7265736f75726365() {}
 "#;
     fs::write(root.join("tests/function.rs"), format!("{support}\n{function}")).expect("could not write the function-scoped resource test");
     let module = r#"
-#[gamma::resource("exclusive")]
 mod resource_tests {
     #[test]
     fn module_scoped_resource() {
         super::hold_resource("module", "function");
         assert!(subject::accepts(1));
     }
+
+    #[test]
+    #[ignore = "cargo-gamma scheduling metadata"]
+    fn __cargo_gamma_resource_6578636c7573697665_binary() {}
 }
 "#;
     fs::write(root.join("tests/module.rs"), format!("{support}\n{module}")).expect("could not write the module-scoped resource test");
@@ -287,29 +292,23 @@ mod resource_tests {
 }
 
 fn with_resource_workspace(test: &str, check: impl FnOnce(&Path)) {
-    const CHILD_ROOT: &str = "GAMMA_RESOURCE_MACRO_CHILD_ROOT";
+    const CHILD_ROOT: &str = "GAMMA_RESOURCE_FIXTURE_ROOT";
     if let Some(root) = env::var_os(CHILD_ROOT) {
         check(Path::new(&root));
         return;
     }
 
     let directory = resource_workspace();
-    let local_macro = macros::copy_gamma_macro(directory.path());
-    let external = format!("gamma={}", local_macro.display());
-    let mut configuration = toml_edit::DocumentMut::new();
-    configuration["build"]["rustflags"] = toml_edit::value(toml_edit::Array::from_iter(["--extern", external.as_str()]));
-    write_project(directory.path(), &[(".cargo/config.toml", &configuration.to_string())]);
-
-    let mut flags = rustflags::inherited();
-    for flag in ["--extern", external.as_str()] {
-        rustflags::append(&mut flags, flag);
-    }
-
-    // The parent owns the project while a child test uses its macro flags without mutating global environment.
+    let root = directory.path();
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home).expect("could not create the resource fixture's empty Cargo home");
+    // Keep Cargo settings private without mutating the parent harness's environment.
     let output = Command::new(env::current_exe().expect("the test harness has a current executable"))
         .args(["--exact", test, "--nocapture"])
-        .env(CHILD_ROOT, directory.path())
-        .env("CARGO_ENCODED_RUSTFLAGS", flags)
+        .env(CHILD_ROOT, root)
+        .env("CARGO_HOME", cargo_home)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("CARGO_BUILD_BUILD_DIR")
         .output()
         .expect("the resource test must be runnable in an isolated child process");
     assert!(
@@ -1269,10 +1268,10 @@ fn the_config_file_is_honoured_by_a_real_run() {
 fn resource_fixture_builds_without_a_registry_cache() {
     step_aside_if_nested!();
     with_resource_workspace("resource_fixture_builds_without_a_registry_cache", |root| {
-        let cargo_home = TempDir::new().expect("could not create an empty Cargo home");
+        let home = root.join("cargo-home");
+        assert!(fs::read_dir(&home).expect("open fixture Cargo home").next().is_none());
         let built = Command::new(env!("CARGO"))
             .current_dir(root)
-            .env("CARGO_HOME", cargo_home.path())
             .args(["test", "--offline", "--no-run", "--target-dir"])
             .arg(root.join("target"))
             .output()
@@ -1283,13 +1282,42 @@ fn resource_fixture_builds_without_a_registry_cache() {
             "the resource fixture must build offline with an empty Cargo home:\n{}",
             String::from_utf8_lossy(&built.stderr)
         );
+
+        let listed = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "test",
+                "--offline",
+                "--test",
+                "function",
+                "--test",
+                "module",
+                "--",
+                "--list",
+                "--ignored",
+                "--format",
+                "terse",
+            ])
+            .output()
+            .expect("Cargo can list the compiled fixture markers");
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        let listing = String::from_utf8(listed.stdout).expect("libtest lists UTF-8 test names");
+        let mut markers: Vec<_> = listing.lines().filter(|line| line.ends_with(": test")).collect();
+        markers.sort_unstable();
+        assert_eq!(
+            markers,
+            [
+                "__cargo_gamma_resource_6578636c7573697665_test_66756e6374696f6e5f73636f7065645f7265736f75726365: test",
+                "resource_tests::__cargo_gamma_resource_6578636c7573697665_binary: test",
+            ]
+        );
     });
 }
 
 #[test]
-fn resource_attributes_serialize_function_and_module_scopes_end_to_end() {
+fn resource_markers_serialize_function_and_module_scopes_end_to_end() {
     step_aside_if_nested!();
-    with_resource_workspace("resource_attributes_serialize_function_and_module_scopes_end_to_end", |root| {
+    with_resource_workspace("resource_markers_serialize_function_and_module_scopes_end_to_end", |root| {
         let (code, out, err) = session_on_with(
             Sink::default(),
             root,
@@ -1308,6 +1336,12 @@ fn resource_attributes_serialize_function_and_module_scopes_end_to_end() {
         let output = format!("{out}{err}");
 
         assert_eq!(code, EXIT_OK, "{output}");
+        for scope in ["function", "module"] {
+            assert!(
+                root.join(format!(".resource-ready-{scope}-baseline")).is_file(),
+                "the {scope}-scoped test did not publish baseline readiness:\n{output}"
+            );
+        }
         assert!(!root.join(".resource-overlap").exists(), "{output}");
     });
 }
