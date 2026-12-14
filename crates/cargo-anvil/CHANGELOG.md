@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: forward Miri nightly override
   - cargo-anvil: propagate Miri impact mode
   - cargo-anvil: reuse Miri impact selection
   - cargo-anvil: avoid empty encoded Miri argument
