@@ -53,7 +53,11 @@ LAUNCHER_JOBS = {"publish-pypi": "package-pypi.py", "publish-npm": "package-npm.
 HOST_DRAFT_JOB = "create-spellotron-release"
 HOST_CALL_JOB = "spellotron-distribution"
 HOST_JOBS = ("create-release", HOST_DRAFT_JOB, HOST_CALL_JOB)
-ARK_RELEASE = re.compile(r"\bcargo\s+(?:ark\s+|run\b[^\n]*?\s--\s+)publish-github-release(?=\s|$)")
+ARK_RELEASE = re.compile(
+    r"\bcargo[ \t]+(?:ark[ \t]+|run[ \t]+"
+    r"(?:(?!--[ \t])\S+[ \t]+)*--package[ \t]+cargo-ark[ \t]+"
+    r"(?:(?!--[ \t])\S+[ \t]+)*--[ \t]+)publish-github-release(?=\s|$)"
+)
 
 SECRET_REFERENCE = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)")
 COMPILE_COMMAND = re.compile(r"\b(?:cargo|rustc|cross)\b(?!-)|\bnpm\s+run\b")
