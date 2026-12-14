@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#![cfg(not(miri))]
 #![expect(clippy::unwrap_used, reason = "panic-on-failure idioms are appropriate in integration tests")]
 
 use cargo_anvil::artifacts::justfile::checks::{careful, loom};
