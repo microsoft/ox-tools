@@ -2,15 +2,17 @@
 
 ## [Unreleased]
 
-## [0.34.1] - 2026-12-14
+## [0.35.1] - 2026-12-14
 
 - ✨ Features
 
+  - cargo-anvil: add optional update agent hooks
   - cargo-anvil: add standalone extensible update automation
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
+  - cargo-anvil: derive frontmatter delimiter length
+  - cargo-anvil: mark ADO update template as generated
 
 - ✔️ Tasks
 
@@ -20,9 +22,35 @@
 
   - cargo-anvil: simplify update automation
 
-- 🧩 Miscellaneous
+## [0.35.0] - 2026-12-14
 
-  - Merge main into Anvil update automation
+- ✨ Features
+
+  - cargo-anvil: add exhaustive scheduled Miri cfg
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: forward Miri nightly override
+  - cargo-anvil: propagate Miri impact mode
+  - cargo-anvil: reuse Miri impact selection
+  - cargo-anvil: avoid empty encoded Miri argument
+  - cargo-anvil: centralize Miri flag dispatch
+  - cargo-anvil: preserve encoded Miri profile cfgs
+  - cargo-anvil: handle empty encoded Rust flags
+  - cargo-anvil: preserve encoded Rust flags
+  - cargo-anvil: validate scheduled tools before Miri
+  - cargo-anvil: preserve Loom flags in scheduled analysis
+
+- 📚 Documentation
+
+  - cargo-anvil: clarify scheduled Miri cfg behavior
+  - cargo-anvil: document exhaustive cfg allowlist
+  - cargo-anvil: keep native test inputs exhaustive
+  - cargo-anvil: regenerate README
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: select scheduled Miri wrapper directly
 
 ## [0.34.0] - 2026-12-11
 

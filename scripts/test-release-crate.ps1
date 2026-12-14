@@ -96,11 +96,24 @@ try {
     Invoke-FixtureGit add .
     Invoke-FixtureGit commit --quiet -m 'feat(single): initial release'
     Invoke-FixtureGit tag single-v0.1.0
+    'release preparation marker' | Add-Content (Join-Path $singleSrc 'lib.rs')
+    Invoke-FixtureGit commit --quiet -am 'chore(single): prepare 0.1.1 release'
+    'breaking release marker' | Add-Content (Join-Path $singleSrc 'lib.rs')
+    Invoke-FixtureGit commit --quiet -am 'chore(single)!: prepare breaking release'
+    'branch merge marker' | Add-Content (Join-Path $singleSrc 'lib.rs')
+    Invoke-FixtureGit commit --quiet -am 'Merge remote-tracking branch origin/main into feature'
     'pub fn value() -> u8 { 2 }' | Set-Content (Join-Path $singleSrc 'lib.rs')
     Invoke-FixtureGit add .
     Invoke-FixtureGit commit --quiet -m 'fix(single): sole unreleased change'
     & $releaseScript single -Version 0.2.0
-    Assert-Contains (Get-Content (Join-Path $singleFolder 'CHANGELOG.md') -Raw) 'sole unreleased change'
+    $singleNotes = Get-Content (Join-Path $singleFolder 'CHANGELOG.md') -Raw
+    Assert-Contains $singleNotes 'sole unreleased change'
+    Assert-Contains $singleNotes 'prepare breaking release'
+    foreach ($excluded in 'prepare 0.1.1 release', 'Merge remote-tracking branch') {
+        if ($singleNotes.Contains($excluded)) {
+            throw "Generated notes included release-maintenance history '$excluded'."
+        }
+    }
     $manifest = Get-Content Cargo.toml -Raw
     Assert-Contains $manifest 'single = { path = "crates/single", version = "=0.2.0" }'
     Assert-Contains $manifest $neighbor
