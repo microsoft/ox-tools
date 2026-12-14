@@ -10,6 +10,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: centralize Miri flag dispatch
   - cargo-anvil: preserve encoded Miri profile cfgs
   - cargo-anvil: handle empty encoded Rust flags
   - cargo-anvil: preserve encoded Rust flags
@@ -18,10 +19,12 @@
 
 - 📚 Documentation
 
+  - cargo-anvil: keep native test inputs exhaustive
   - cargo-anvil: regenerate README
 
 - ✔️ Tasks
 
+  - cargo-anvil: prepare 0.35.0 release
   - cargo-anvil: refresh 0.34.0 release
   - cargo-anvil: prepare 0.34.0 release
   - cargo-anvil: refresh 0.33.0 release
