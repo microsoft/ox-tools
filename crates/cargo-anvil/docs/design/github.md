@@ -77,8 +77,9 @@ The adoption skill, update skill, and repository-wide Anvil instructions under
 `.github/workflows/anvil-update.yml` runs only on `workflow_dispatch` by
 default; add a schedule when ready. Its read-only `generate` job checks the
 registry, runs the exact newer generator, and uploads a binary Git patch. Its
-write-enabled `publish` job applies that patch without running repository code,
-then pushes a branch and opens a draft pull request.
+`publish` job either applies that patch without running repository code and
+opens a draft pull request, or starts a GitHub Copilot task from the default
+branch.
 
 The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
 Repositories using another registry customize the root workflow to authenticate
@@ -86,13 +87,13 @@ and change that value. The jobs use standard GitHub-hosted tools: Cargo, Bash,
 Git, `jq`, and GitHub CLI.
 
 Set repository variable `ANVIL_UPDATE_AGENT` to `copilot` and configure secret
-`ANVIL_AGENT_TOKEN` to assign GitHub Copilot after a new draft PR is created.
-The token must be a user token accepted by the Copilot assignment API, with
-read/write access to Actions, contents, issues, and pull requests. The workflow
-passes the update branch, exact target version, and generated skill path. It
-waits only for assignment acceptance; the agent continues asynchronously. If
-assignment fails, the draft PR remains open and the workflow fails visibly.
-Existing update PRs are not assigned again.
+`ANVIL_AGENT_TOKEN` to let GitHub Copilot create and finish the draft update PR.
+The token must be a user-to-server token accepted by the Agent Tasks API and
+authorized for the repository; GitHub App installation tokens are not
+supported. The workflow passes the default branch, exact target version, and
+generated skill path. It waits only for task acceptance; the agent continues
+asynchronously. If task creation fails, no PR is created and the workflow fails
+visibly. Existing update PRs are not dispatched again.
 
 ## Impact scoping
 

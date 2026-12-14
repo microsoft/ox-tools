@@ -68,9 +68,10 @@ tool, queries `cargo search` for `cargo-<tool>`, rejects downgrades and duplicat
 pull requests, installs the exact new version, regenerates, and opens a draft
 pull request when files changed. A read-only generation job uploads a Git patch;
 a separate publication job receives the writer credential and applies the patch
-without running repository code. After a new PR is created, GitHub can
-optionally assign Copilot and ADO can run repository-provided `agentSteps`.
-Repositories own their schedule, Cargo authentication, and writer credential.
+without running repository code. GitHub can instead delegate the validated
+update to Copilot, which creates the draft PR from the default branch. ADO can
+run repository-provided `agentSteps` after PR creation. Repositories own their
+schedule, Cargo authentication, and writer credential.
 
 ## Running checks
 

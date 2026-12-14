@@ -230,10 +230,15 @@ mod tests {
         assert!(generate.contains("git diff --binary"));
         assert!(!generate.contains("contents: write"));
         assert!(publish.contains("contents: write"));
+        assert!(!publish.contains("issues: write"));
         assert!(publish.contains("git apply --index"));
+        assert!(publish.contains("vars.ANVIL_UPDATE_AGENT != 'copilot'"));
         assert!(publish.contains("ANVIL_UPDATE_AGENT == 'copilot'"));
         assert!(publish.contains("secrets.ANVIL_AGENT_TOKEN"));
-        assert!(publish.contains("copilot-swe-agent[bot]"));
+        assert!(publish.contains("/agents/repos/$GITHUB_REPOSITORY/tasks"));
+        assert!(publish.contains("create_pull_request: true"));
+        assert!(!publish.contains("copilot-swe-agent[bot]"));
+        assert!(!publish.contains("/issues/$PR_NUMBER/assignees"));
         assert!(publish.contains(".github/skills/cargo-anvil-update/SKILL.md"));
         assert!(spec.body.contains("cargo \"$tool\""));
         assert!(spec.body.contains("gh pr create --draft"));
