@@ -247,9 +247,9 @@ Adopter tests can keep pull-request Miri inputs representative while restoring
 the full input set for every scheduled Miri profile:
 
 ```rust
-#[cfg(anvil_miri_exhaustive)]
+#[cfg(any(not(miri), anvil_miri_exhaustive))]
 let inputs = exhaustive_inputs();
-#[cfg(not(anvil_miri_exhaustive))]
+#[cfg(all(miri, not(anvil_miri_exhaustive)))]
 let inputs = representative_inputs();
 ```
 

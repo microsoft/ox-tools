@@ -356,9 +356,9 @@
 //! normal compiler environments.
 //!
 //! ```text
-//! #[cfg(anvil_miri_exhaustive)]
+//! #[cfg(any(not(miri), anvil_miri_exhaustive))]
 //! let inputs = exhaustive_inputs();
-//! #[cfg(not(anvil_miri_exhaustive))]
+//! #[cfg(all(miri, not(anvil_miri_exhaustive)))]
 //! let inputs = representative_inputs();
 //! ```
 //!

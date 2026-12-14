@@ -356,9 +356,9 @@ Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and Loom keep their
 normal compiler environments.
 
 ```text
-#[cfg(anvil_miri_exhaustive)]
+#[cfg(any(not(miri), anvil_miri_exhaustive))]
 let inputs = exhaustive_inputs();
-#[cfg(not(anvil_miri_exhaustive))]
+#[cfg(all(miri, not(anvil_miri_exhaustive)))]
 let inputs = representative_inputs();
 ```
 
@@ -514,7 +514,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb4oUP9EbJtfsb12GbW9h3SiAbRWdByO0JlqgbIC_C95X8GMRhZIGDa2NhcmdvLWFudmlsZjAuMzUuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbzEoFimhRo58byw9ZLyAsqBYbez7ZNWp-wcIbcntYYv1nvphhZIGDa2NhcmdvLWFudmlsZjAuMzUuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
