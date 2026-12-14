@@ -944,23 +944,6 @@ stages:
                 echo "##vso[task.setvariable variable=ANVIL_UPDATE_SKIP]true"
                 exit 0
               fi
-              python3 - "$current" "$latest" <<'PY'
-              import sys
-
-              def semver_key(version):
-                  release = version.split("+", 1)[0]
-                  core, separator, prerelease = release.partition("-")
-                  major, minor, patch = (int(part) for part in core.split("."))
-                  identifiers = (
-                      tuple((0, int(part)) if part.isdigit() else (1, part) for part in prerelease.split("."))
-                      if separator
-                      else ()
-                  )
-                  return major, minor, patch, 0 if separator else 1, identifiers
-
-              if semver_key(sys.argv[2]) <= semver_key(sys.argv[1]):
-                  raise SystemExit(f"Refusing downgrade {sys.argv[1]} -> {sys.argv[2]}.")
-              PY
               title="chore(anvil): update $package to $latest"
               echo "##vso[task.setvariable variable=ANVIL_UPDATE_TOOL]$tool"
               echo "##vso[task.setvariable variable=ANVIL_UPDATE_PACKAGE]$package"
@@ -986,7 +969,7 @@ stages:
                 echo "##vso[task.setvariable variable=ANVIL_UPDATE_SKIP]true"
               fi
             displayName: Check repository update state
-            condition: ne(variables['ANVIL_UPDATE_SKIP'], 'true')
+            condition: and(succeeded(), ne(variables['ANVIL_UPDATE_SKIP'], 'true'))
             env:
               SYSTEM_ACCESSTOKEN: $(System.AccessToken)
               ANVIL_UPDATE_TITLE: $(ANVIL_UPDATE_TITLE)
@@ -994,7 +977,8 @@ stages:
               set -euo pipefail
               manifest=.anvil/manifest.toml
               [[ -f "$manifest" ]] || manifest=.anvil.lock
-              cargo install --locked --version "=$ANVIL_UPDATE_TARGET_VERSION" \
+              cargo install --locked \
+                --version "=$ANVIL_UPDATE_TARGET_VERSION,>$ANVIL_UPDATE_CURRENT_VERSION" \
                 --registry "$ANVIL_REGISTRY" "$ANVIL_UPDATE_PACKAGE"
               backend_args=()
               grep -Fq 'path = ".github/workflows/anvil-pr.yml"' "$manifest" &&
@@ -1017,7 +1001,7 @@ stages:
               echo "##vso[task.setvariable variable=targetVersion;isOutput=true]$ANVIL_UPDATE_TARGET_VERSION"
             name: update
             displayName: Generate Anvil update
-            condition: ne(variables['ANVIL_UPDATE_SKIP'], 'true')
+            condition: and(succeeded(), ne(variables['ANVIL_UPDATE_SKIP'], 'true'))
             env:
               ANVIL_REGISTRY: ${{ parameters.registry }}
               ANVIL_UPDATE_BRANCH: $(ANVIL_UPDATE_BRANCH)
@@ -1028,14 +1012,14 @@ stages:
               ANVIL_UPDATE_TARGET_VERSION: $(ANVIL_UPDATE_TARGET_VERSION)
           - task: PublishPipelineArtifact@1
             displayName: Publish generated patch
-            condition: eq(variables['update.hasChanges'], 'true')
+            condition: and(succeeded(), eq(variables['update.hasChanges'], 'true'))
             inputs:
               targetPath: $(Pipeline.Workspace)/anvil-update/update.patch
               artifact: anvil-update
 
       - job: publish
         dependsOn: generate
-        condition: eq(dependencies.generate.outputs['update.hasChanges'], 'true')
+        condition: and(succeeded(), eq(dependencies.generate.outputs['update.hasChanges'], 'true'))
         pool: ${{ parameters.linuxPool }}
         variables:
           ANVIL_UPDATE_BRANCH: $[ dependencies.generate.outputs['update.branch'] ]

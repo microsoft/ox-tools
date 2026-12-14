@@ -326,7 +326,7 @@ mod tests {
         let (generate, publish) = jobs.split_once("\n      - job: publish\n").unwrap();
         assert!(generate.contains("persistCredentials: false"));
         assert!(generate.contains("cargo search \"$package\""));
-        assert!(generate.contains("python3 - \"$current\" \"$latest\""));
+        assert!(generate.contains("--version \"=$ANVIL_UPDATE_TARGET_VERSION,>$ANVIL_UPDATE_CURRENT_VERSION\""));
         assert!(!generate.contains("sort -V"));
         assert!(generate.contains("backend_args+=(--backend github)"));
         assert!(generate.contains("backend_args+=(--backend ado)"));
@@ -337,7 +337,15 @@ mod tests {
         let install = generate.find("cargo install").unwrap();
         assert!(token < install);
         assert!(!generate[install..].contains("SYSTEM_ACCESSTOKEN"));
+        assert_eq!(
+            generate
+                .matches("condition: and(succeeded(), ne(variables['ANVIL_UPDATE_SKIP'], 'true'))")
+                .count(),
+            2
+        );
+        assert!(generate.contains("condition: and(succeeded(), eq(variables['update.hasChanges'], 'true'))"));
         assert!(publish.contains("acquireWriterTokenSteps"));
+        assert!(publish.contains("condition: and(succeeded(), eq(dependencies.generate.outputs['update.hasChanges'], 'true'))"));
         assert!(publish.contains("git apply --index"));
         assert!(publish.contains("ANVIL_UPDATE_PR_ID"));
         assert!(publish.contains("ANVIL_UPDATE_PR_URL"));

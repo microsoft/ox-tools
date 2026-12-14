@@ -83,8 +83,9 @@ branch.
 
 The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
 Repositories using another registry customize the root workflow to authenticate
-and change that value. The jobs use standard GitHub-hosted tools: Cargo, Bash,
-Python 3, Git, `jq`, and GitHub CLI.
+and change that value. Cargo's version-requirement parser enforces SemVer
+ordering. The jobs use standard GitHub-hosted tools: Cargo, Bash, Git, `jq`, and
+GitHub CLI.
 
 Without an agent, configure `ANVIL_PUBLISH_TOKEN` with a publication-only
 writer token that can push generated workflow changes and open pull requests.

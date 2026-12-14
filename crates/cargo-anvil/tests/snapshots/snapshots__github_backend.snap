@@ -4909,32 +4909,18 @@ jobs:
           latest="$(sed -nE "s/^$package = \"([^\"]+)\".*/\1/p" <<<"$search")"
           [[ -n "$latest" ]] || { echo "Package $package not found." >&2; exit 1; }
           [[ "$latest" != "$current" ]] || exit 0
-          python3 - "$current" "$latest" <<'PY'
-          import sys
-
-          def semver_key(version):
-              release = version.split("+", 1)[0]
-              core, separator, prerelease = release.partition("-")
-              major, minor, patch = (int(part) for part in core.split("."))
-              identifiers = (
-                  tuple((0, int(part)) if part.isdigit() else (1, part) for part in prerelease.split("."))
-                  if separator
-                  else ()
-              )
-              return major, minor, patch, 0 if separator else 1, identifiers
-
-          if semver_key(sys.argv[2]) <= semver_key(sys.argv[1]):
-              raise SystemExit(f"Refusing downgrade {sys.argv[1]} -> {sys.argv[2]}.")
-          PY
 
           title="chore(anvil): update $package to $latest"
           branch="anvil/update-$package-$latest"
-          TITLE="$title" BRANCH="$branch" \
-            gh pr list --state open --base "$DEFAULT_BRANCH" --limit 1000 --json title,headRefName \
-              --jq 'any(.[]; .title == env.TITLE or .headRefName == env.BRANCH)' |
-            grep -qx false || exit 0
+          existing="$(
+            TITLE="$title" BRANCH="$branch" \
+              gh pr list --state open --base "$DEFAULT_BRANCH" --limit 1000 --json title,headRefName \
+                --jq 'any(.[]; .title == env.TITLE or .headRefName == env.BRANCH)'
+          )"
+          [[ "$existing" == false ]] || exit 0
 
-          cargo install --locked --version "=$latest" --registry "$ANVIL_REGISTRY" "$package"
+          cargo install --locked --version "=$latest,>$current" \
+            --registry "$ANVIL_REGISTRY" "$package"
           backend_args=()
           grep -Fq 'path = ".github/workflows/anvil-pr.yml"' "$manifest" &&
             backend_args+=(--backend github)

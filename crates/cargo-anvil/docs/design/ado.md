@@ -85,8 +85,9 @@ The stage contains two jobs. `generate` detects the target without credentials,
 uses `System.AccessToken` only in a separate repository-metadata step, then runs
 the exact newer generator without that token and uploads a binary Git patch.
 It preserves every backend already adopted by the repository. The Linux pool
-must provide Python 3, Cargo, Bash, Git, `curl`, and `jq`. `publish` downloads
-and applies the patch without running repository code, then uses
+must provide Cargo, Bash, Git, `curl`, and `jq`. Cargo's version-requirement
+parser enforces SemVer ordering. `publish` downloads and applies the patch
+without running repository code, then uses
 `ANVIL_UPDATE_TOKEN` to push a branch and open a draft pull request. It exposes
 `ANVIL_UPDATE_PR_ID`, `ANVIL_UPDATE_PR_URL`, branch, tool, package, current and
 target versions, and the generated skill path before running `agentSteps`.
