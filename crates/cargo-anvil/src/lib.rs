@@ -346,14 +346,16 @@
 //!
 //! Pull-request and direct `anvil-miri` runs do not set
 //! `cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
-//! inputs there. The scheduled runtime-analysis group sets that cfg through
-//! Cargo's active Rust flags only for its Miri child execution. Standard Miri,
-//! Tree Borrows, strict provenance, and race coverage all inherit exhaustive
-//! adopter inputs. Cargo fingerprints the input mode. Anvil preserves
-//! `CARGO_ENCODED_RUSTFLAGS` when it is present, including an empty value. It
-//! also adds each specialized Miri profile cfg to those encoded flags.
-//! Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and Loom keep their
-//! normal compiler environments.
+//! inputs there. The scheduled runtime-analysis group enables
+//! `cfg(anvil_miri_exhaustive)` for adopter tests to use in its four Miri
+//! profiles. Cargo fingerprints the input mode.
+//!
+//! If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+//! selects it and retains its existing arguments. Otherwise, Anvil selects
+//! `RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+//! environment source with `build.rustflags` or `target.*.rustflags`. Put any
+//! required extra flags in the selected environment variable. Cargo Careful
+//! and Loom keep their normal compiler environments.
 //!
 //! Generated `Cargo.toml` lint configuration also lists
 //! `cfg(anvil_miri_exhaustive)` in

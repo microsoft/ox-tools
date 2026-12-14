@@ -220,13 +220,16 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 All runtime analysis checks cover the full workspace. Checks run sequentially
 within each platform job; executables within a Miri profile run concurrently.
-The group sets `cfg(anvil_miri_exhaustive)` through Cargo's active Rust flags
-only for the Miri child execution. Standard Miri and every specialized Miri
-profile inherit exhaustive adopter inputs. Cargo includes the mode in its
-fingerprint. Anvil preserves `CARGO_ENCODED_RUSTFLAGS` when it is present,
-including an empty value. It also adds each specialized Miri profile cfg to
-those encoded flags. Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and
-Loom keep their normal compiler environments.
+The group enables `cfg(anvil_miri_exhaustive)` for adopter tests to use in its
+four Miri profiles. Cargo includes the mode in its fingerprint.
+
+If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+selects it and retains its existing arguments. Otherwise, Anvil selects
+`RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+environment source with `build.rustflags` or `target.*.rustflags`. Adopters
+must put any required extra flags in the selected environment variable. Cargo
+Careful and Loom keep their normal compiler environments. See
+[Cargo's Rust flags precedence](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags).
 
 Generated `Cargo.toml` lint configuration also lists
 `cfg(anvil_miri_exhaustive)` in
