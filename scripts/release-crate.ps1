@@ -120,9 +120,11 @@ $script:PrReferenceRegex = [regex]'\s*(\(#(\d+)\))$'
 # Release preparation entries superseded by linked release history.
 $script:LinkedReleaseRegex = [regex]'(?:^|:\s*)(Release [a-zA-Z0-9_-]+ \d+\.\d+\.\d+)\s+\(#\d+\)$'
 
-# Changelog-only maintenance commits must not add themselves to the generated
-# release section on every same-version refresh.
-$script:GeneratedReleaseNotesRegex = [regex]'^(?:refresh|finalize|regenerate).*(?:release )?notes(?:\s+\(#\d+\))?$'
+# Release-maintenance commits must not add themselves to the generated section.
+$script:GeneratedReleaseNotesRegex = [regex]'^(?:(?:refresh|finalize|regenerate).*(?:release )?notes|(?:prepare|refresh).*\brelease)(?:\s+\(#\d+\))?$'
+
+# Branch integration history is not a consumer-visible release change.
+$script:MergeCommitRegex = [regex]'^Merge\b'
 
 # Pattern for semantic version format: major.minor.patch
 $script:SemanticVersionRegex = [regex]'^\d+\.\d+\.\d+$'
@@ -368,6 +370,10 @@ function Format-ConventionalCommits {
     )
 
     foreach ($message in $rawCommitMessages) {
+        if ($script:MergeCommitRegex.IsMatch($message)) {
+            continue
+        }
+
         $type = "miscellaneous"
         $scope = ""
         $description = $message
