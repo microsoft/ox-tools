@@ -671,8 +671,39 @@ foreach ($directory in @($false, $true)) {
     }
 }
 $needles = @('synthetic.hardlink+[credential]')
-[IO.File]::WriteAllText((Join-Path $outside 'clean'), 'clean outside content')
+$inside = Join-Path $cacheRoot 'inside'
+$alias = Join-Path $cacheRoot 'alias'
+New-Item -ItemType Directory -Path $inside | Out-Null
+[IO.File]::WriteAllText((Join-Path $inside 'clean'), 'clean cache content')
 $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+New-Item -ItemType $linkType -Path $alias -Target $inside | Out-Null
+Invoke-ActualCacheInspection
+Remove-Item -LiteralPath $alias -Force
+foreach ($suffix in @('', [string][char]0x20ac)) {
+    $directory = Join-Path $cacheRoot "target$suffix"
+    New-Item -ItemType Directory -Path (Join-Path $directory 'nested') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $directory 'nested/clean'), 'clean cache content')
+    if ($IsWindows) {
+        $credential = "TARGET$suffix"
+        $target = Join-Path $cacheRoot $credential
+    } else {
+        $credential = "target$suffix//nested"
+        $target = "$credential/clean"
+    }
+    New-Item -ItemType $linkType -Path $alias -Target $target | Out-Null
+    $rawTarget = (Get-Item -LiteralPath $alias).LinkTarget
+    if (-not $rawTarget.Contains($credential, [StringComparison]::Ordinal)) { throw 'fixture lost the raw link-target credential' }
+    $needles = @('absent.synthetic.credential', [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($credential)))
+    $rejected = $false
+    try { Invoke-ActualCacheInspection } catch {
+        if ($_.Exception.Message -ne 'preparation credential found in cache') { throw }
+        $rejected = $true
+    }
+    if (-not $rejected) { throw 'credential-bearing raw cache link target was accepted' }
+    Remove-Item -LiteralPath $alias -Force
+}
+$needles = @('synthetic.hardlink+[credential]')
+[IO.File]::WriteAllText((Join-Path $outside 'clean'), 'clean outside content')
 $escape = Join-Path $cacheRoot 'escape'
 New-Item -ItemType $linkType -Path $escape -Target $outside | Out-Null
 $rejected = $false
@@ -682,15 +713,15 @@ try { Invoke-ActualCacheInspection } catch {
 }
 if (-not $rejected) { throw 'cache target escape was accepted' }
 Remove-Item -LiteralPath $escape -Force
-Write-Output 'actual hard-linked clean bytes accepted, credential bytes rejected, and link escape rejected'
+Write-Output 'clean hard links and directory aliases accepted; credential bytes, paths, raw link targets and escapes rejected'
 '@
         $inspectionPath = Join-Path $root 'hardlink-inspection.ps1'
         Write-Fixture $inspectionPath ($scanner + "`nfunction Invoke-ActualCacheInspection {`n" + $inspection + "`n}`n" + $hardlinkCases)
         $inspected = Invoke-Native -Command $pwsh -Arguments @('-NoLogo', '-NoProfile', '-File', $inspectionPath) `
             -WorkingDirectory $root -TimeoutSeconds $operationTimeoutSeconds -AllowFailure
-        Assert-Equal 'actual cache enumeration accepts clean hard links and rejects leaks and escapes' 0 $inspected.ExitCode
-        Assert-Equal 'all actual cache-enumeration hard-link cases executed' `
-            'actual hard-linked clean bytes accepted, credential bytes rejected, and link escape rejected' $inspected.StdOut.Trim()
+        Assert-Equal 'actual cache enumeration accepts clean hard links and aliases and rejects all credential metadata and escapes' 0 $inspected.ExitCode
+        Assert-Equal 'all actual cache-enumeration cases executed' `
+            'clean hard links and directory aliases accepted; credential bytes, paths, raw link targets and escapes rejected' $inspected.StdOut.Trim()
         if ($inspected.ExitCode -ne 0) { Write-Detail $inspected.StdErr }
 
         $captureParts = $launcher.Split('function Invoke-Preparation([string[]]$Arguments) {', 2, [StringSplitOptions]::None)
@@ -1463,17 +1494,12 @@ edition = "2021"
 [workspace]
 '@
     Write-Fixture (Join-Path $repo 'fixture-git/src/lib.rs') 'pub fn answer() -> u8 { 7 }'
-    Write-Fixture (Join-Path $repo 'setup-git-dependency.ps1') @'
-$ErrorActionPreference = 'Stop'
-& git -C /workspace/repo/fixture-git init -q
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& git -C /workspace/repo/fixture-git add Cargo.toml src/lib.rs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& git -C /workspace/repo/fixture-git -c user.name=AnvilFixture -c user.email=fixture@example.invalid commit -qm fixture
-exit $LASTEXITCODE
-'@
-    Invoke-Engine -Arguments @('run', '--rm', '-v', "${engineRepo}:/workspace/repo", '-w', '/workspace/repo',
-        $preparedImage, 'pwsh', '-NoLogo', '-NoProfile', '-File', '/workspace/repo/setup-git-dependency.ps1') | Out-Null
+    $gitDependency = Join-Path $repo 'fixture-git'
+    Invoke-Native -Command 'git' -Arguments @('init', '-q') -WorkingDirectory $gitDependency | Out-Null
+    Invoke-Native -Command 'git' -Arguments @('-c', 'core.autocrlf=false', 'add', 'Cargo.toml', 'src/lib.rs') `
+        -WorkingDirectory $gitDependency | Out-Null
+    Invoke-Native -Command 'git' -Arguments @('-c', 'user.name=AnvilFixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture') `
+        -WorkingDirectory $gitDependency | Out-Null
     Write-Fixture (Join-Path $repo 'build.rs') @'
 fn main() {
     assert!(std::env::var_os("CARGO_REGISTRIES_FIXTURE_TOKEN").is_none());

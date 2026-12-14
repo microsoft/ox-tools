@@ -274,8 +274,8 @@ Preparation output is captured rather than streamed to the caller. Both
 streams are drained and inspected incrementally, retaining only enough text
 to detect credentials spanning reads; no output-size cap rejects an otherwise
 successful fetch. Any exact credential
-value in either output stream, any cache entry path or any cache-file bytes
-rejects preparation; incomplete inspection also fails. Sensitive diagnostics
+value in either output stream, any cache entry path, raw symbolic-link target
+or any cache-file bytes rejects preparation; incomplete inspection also fails. Sensitive diagnostics
 are withheld.
 Clean hard-linked regular files are usable just like other cache
 files; symbolic links and junctions must remain within the inspected caches.
@@ -293,9 +293,10 @@ after an upgrade or removal, and a fresh invocation cache has no such downloads.
 For prepared full-workspace checks, use the existing `ANVIL_IMPACT=off` control:
 
 ```powershell
+$previousImpact = $env:ANVIL_IMPACT
 $env:ANVIL_IMPACT = 'off'
 try { just anvil-container just anvil-pr }
-finally { Remove-Item Env:ANVIL_IMPACT }
+finally { $env:ANVIL_IMPACT = $previousImpact }
 ```
 
 This disables impact computation, not the checks: affected-package selections

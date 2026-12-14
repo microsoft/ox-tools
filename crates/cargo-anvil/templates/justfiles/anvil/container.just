@@ -1161,15 +1161,19 @@ anvil-container *command:
         })
         $roots = @('/usr/local/cargo/registry', '/usr/local/cargo/git')
         foreach ($root in $roots) {
-            foreach ($entry in Get-ChildItem -LiteralPath $root -Recurse -Force -FollowSymlink -ErrorAction Stop -WarningAction Stop) {
-                $entryPath = [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($entry.FullName))
-                foreach ($needle in $needles) {
-                    if ($entryPath.Contains($needle, [StringComparison]::Ordinal)) { throw 'preparation credential found in cache' }
-                }
+            foreach ($entry in Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction Stop -WarningAction Stop) {
+                $metadata = @($entry.FullName)
                 if ($entry.LinkType -in @('SymbolicLink', 'Junction')) {
+                    $metadata += $entry.LinkTarget
                     $target = $entry.ResolveLinkTarget($true)
-                    if (-not $target -or -not @($roots | Where-Object { $target.FullName.StartsWith("$_/", [StringComparison]::Ordinal) }).Count) {
+                    if (-not $target -or -not @($roots | Where-Object { $target.FullName.StartsWith("$_$([IO.Path]::DirectorySeparatorChar)", [StringComparison]::Ordinal) }).Count) {
                         throw 'cache inspection encountered a link outside the caches'
+                    }
+                }
+                foreach ($text in $metadata) {
+                    $entryPath = [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($text))
+                    foreach ($needle in $needles) {
+                        if ($entryPath.Contains($needle, [StringComparison]::Ordinal)) { throw 'preparation credential found in cache' }
                     }
                 }
                 if (-not $entry.PSIsContainer) {
