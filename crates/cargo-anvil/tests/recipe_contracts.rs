@@ -502,12 +502,12 @@ _anvil-miri-test profile package="" test_filter="" example="" child_mode=(if anv
         r#"[private]
 [no-exit-message]
 _anvil-miri-test-encoded profile package="" test_filter="" example="" profile_cfg=(if profile == "tree-borrows" { "miri_tree_borrows" } else if profile == "strict-provenance" { "miri_strict_provenance" } else if profile == "race-coverage" { "miri_race_coverage" } else { "" }) $CARGO_ENCODED_RUSTFLAGS=(if profile_cfg == "" { anvil_miri_encoded_rustflags } else if anvil_miri_encoded_rustflags == "" { "--cfg\u{1f}" + profile_cfg } else { "--cfg\u{1f}" + profile_cfg + "\u{1f}" + anvil_miri_encoded_rustflags }):
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-miri-test-run {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override {{ anvil_impact_mode }} _anvil-miri-test-run {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}
 
 [private]
 [no-exit-message]
 _anvil-miri-test-rustflags profile package="" test_filter="" example="" $RUSTFLAGS=(trim(if profile == "tree-borrows" { "--cfg miri_tree_borrows " + env("RUSTFLAGS", "") } else if profile == "strict-provenance" { "--cfg miri_strict_provenance " + env("RUSTFLAGS", "") } else if profile == "race-coverage" { "--cfg miri_race_coverage " + env("RUSTFLAGS", "") } else { env("RUSTFLAGS", "") })):
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-miri-test-run {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}"#
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set anvil_impact_override {{ anvil_impact_mode }} _anvil-miri-test-run {{ quote(profile) }} {{ quote(package) }} {{ quote(test_filter) }} {{ quote(example) }}"#
     ));
     for profile in ["miri_tree_borrows", "miri_strict_provenance", "miri_race_coverage"] {
         assert!(miri_body.contains(profile));
