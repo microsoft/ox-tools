@@ -188,7 +188,11 @@ fn categorize_commits(commits: &[String]) -> BTreeMap<Category, Vec<String>> {
                     Category::from(commit.type_())
                 };
                 let mut entry = commit.description().to_owned();
-                let explanations = commit.footers().iter().filter(|footer| footer.breaking()).map(Footer::value);
+                let explanations = commit
+                    .footers()
+                    .iter()
+                    .filter(|footer| matches!(footer.token().as_str(), "BREAKING CHANGE" | "BREAKING-CHANGE"))
+                    .map(Footer::value);
                 for (index, explanation) in explanations.enumerate() {
                     entry.push_str(if index == 0 { "\n" } else { "\n    >" });
                     for line in explanation.lines() {
@@ -597,6 +601,7 @@ mod tests {
             "feat(tool)!: require a new tool\n\nContext that should not appear.\n\nBREAKING CHANGE: Install v2 before regenerating.\n\nThen run `just check`.\nRefs: #41\nBREAKING-CHANGE: Remove the old tool.",
             "fix!: drop legacy configuration",
             "fix: change the cache layout\n\nBREAKING-CHANGE: Clear the old cache.",
+            "fix: use the default configuration\n\nbreaking-change: This should not be quoted.",
             "feat: add preview\n\nRefs: #42",
         ]
         .map(str::to_owned);
@@ -614,7 +619,9 @@ mod tests {
                 "  - change the cache layout\n\n",
                 "    > Clear the old cache.\n\n",
                 "- \u{2728} Features\n\n",
-                "  - add preview",
+                "  - add preview\n\n",
+                "- \u{1f41b} Bug Fixes\n\n",
+                "  - use the default configuration",
             )
         );
         Ok(())

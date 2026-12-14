@@ -101,7 +101,7 @@ A few pieces of active configuration were removed when the material went dormant
 contents are reproduced in the activation steps below:
 
 * the Spellotron jobs in `.github/workflows/publish-gh-release.yml`,
-* the `--draft` switch of `scripts/publish-gh-release.rs`,
+* a `--draft` switch for `cargo ark publish-github-release`,
 * the `[package.metadata.binstall]` table in `crates/cargo-spellotron/Cargo.toml`,
 * the npm, Docker, and pip entries in `.github/dependabot.yml`,
 * the nextest `ci` profile in `.config/nextest.toml`.
@@ -232,7 +232,7 @@ creates a draft, followed by a call to the distribution workflow. Make three cha
 Extend the header comment:
 
 ```yaml
-# pushes and is not intended to be run manually. A Spellotron release is created
+# A Spellotron release is created
 # as a draft, which `spellotron-release.yml` publishes once every asset is
 # attached and verified.
 ```
@@ -256,7 +256,7 @@ Exclude Spellotron tags from the ordinary job, and stop its checkout from persis
         persist-credentials: false
 ```
 
-Append the two Spellotron jobs, using the same action pins as the existing job:
+Append the two Spellotron jobs, using the same checkout pin as the existing job:
 
 ```yaml
   # A Spellotron release starts as a draft: the distribution workflow attaches and verifies every
@@ -276,14 +276,15 @@ Append the two Spellotron jobs, using the same action pins as the existing job:
         persist-credentials: false
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@<pin> # nightly
+      # With no explicit toolchain, rustup uses the pin in rust-toolchain.toml.
+      run: rustup toolchain install --profile minimal --no-self-update
 
     - name: Create the draft GitHub Release
       env:
         GH_TOKEN: ${{ github.token }}
         RELEASE_REPO: ${{ github.repository }}
         RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      run: cargo +nightly -Zscript scripts/publish-gh-release.rs --draft --repo "$RELEASE_REPO" "$RELEASE_TAG"
+      run: cargo run --locked --package cargo-ark -- publish-github-release "$RELEASE_TAG" --repo "$RELEASE_REPO" --draft
 
   spellotron-distribution:
     needs: create-spellotron-release
@@ -309,15 +310,14 @@ release as a draft; Spellotron's distribution workflow attaches and verifies the
 before it publishes the release.
 ```
 
-### 4. Restore draft releases in the release script
+### 4. Add draft releases to the Ark release publisher
 
-`scripts/publish-gh-release.rs` needs a `--draft` switch. Add the field to `Args`:
+In `crates/cargo-ark/src/publish_github_release.rs`, add a `--draft` field to `Args`:
 
 ```rust
-    /// create the release as an unpublished draft, for a later job to publish
-    /// once every asset is attached
-    #[argh(switch)]
-    draft: bool,
+    /// Create an unpublished draft for a later job to publish once all assets are attached.
+    #[arg(long)]
+    pub(super) draft: bool,
 ```
 
 Pass it on in `create_release`:
