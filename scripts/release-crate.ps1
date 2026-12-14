@@ -393,7 +393,7 @@ function Format-ConventionalCommits {
             continue
         }
 
-        if ($type -eq 'chore' -and $script:GeneratedReleaseNotesRegex.IsMatch($description)) {
+        if (-not $isBreaking -and $type -eq 'chore' -and $script:GeneratedReleaseNotesRegex.IsMatch($description)) {
             continue
         }
 
