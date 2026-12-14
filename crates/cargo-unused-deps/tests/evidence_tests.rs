@@ -165,6 +165,239 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     eprintln!("strict reconciliation fixture completed all assertions");
 }
 
+#[test]
+fn strict_sources_must_belong_to_the_git_inventory() {
+    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-vV")
+        .output()
+        .unwrap();
+    assert!(rustc.status.success());
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    if !version
+        .lines()
+        .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
+        || std::env::var_os("RUSTC_WRAPPER").is_some_and(|wrapper| !wrapper.is_empty())
+    {
+        eprintln!("skipping strict source fixture: matrix mode requires unwrapped nightly rustc");
+        return;
+    }
+    let triple = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let parent = tempfile::Builder::new()
+        .prefix("strict-sources-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let fixture = parent.path().join("fixture");
+    fs::create_dir(&fixture).unwrap();
+    strict_fixture(&fixture, triple);
+    let artifact = parent.path().join("leg.json");
+    let collect = || {
+        strict_command(&fixture)
+            .arg("--collect")
+            .arg(&artifact)
+            .args(["--publisher-job", "native"])
+            .output()
+            .unwrap()
+    };
+    let root = fixture.join("src/lib.rs");
+    let original = fs::read_to_string(&root).unwrap();
+    let tracked = fixture.join("src/with spaces.txt");
+    fs::write(&tracked, "initial content").unwrap();
+    let added = Command::new("git")
+        .current_dir(&fixture)
+        .args(["add", "--", "src/with spaces.txt"])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    fs::write(fixture.join(".gitignore"), "/src/ignored-*\n").unwrap();
+    fs::write(fixture.join("src/ignored-input.txt"), "not inventoried").unwrap();
+    let includes = format!("{original}\nconst _: &str = include_str!(\"with spaces.txt\");\n");
+    fs::write(&root, &includes).unwrap();
+    let collected = collect();
+    assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
+    let bytes = fs::read(&artifact).unwrap();
+    reconcile_fixture(&fixture, triple, &artifact, &bytes, 0, "No selected dependency problems");
+    fs::write(&tracked, "different content").unwrap();
+    reconcile_fixture(&fixture, triple, &artifact, &bytes, 2, "incompatible dependency audit evidence");
+    fs::remove_file(&artifact).unwrap();
+
+    let rejects = |path: &str, phase: &str| {
+        let output = collect();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(path) && stderr.contains(phase) && stderr.contains("is not in the Git input inventory"),
+            "{stderr}"
+        );
+        assert!(!artifact.exists());
+    };
+    fs::write(
+        &root,
+        format!("{includes}\nconst _: &[u8] = include_bytes!(\"ignored-input.txt\");\n"),
+    )
+    .unwrap();
+    rejects("ignored-input.txt", "source evidence for compiler target");
+
+    fs::write(&root, &includes).unwrap();
+    let manifest = fixture.join("helper/Cargo.toml");
+    let original_manifest = fs::read_to_string(&manifest).unwrap();
+    fs::write(fixture.join("src/ignored-lib.rs"), "pub fn use_me() {}\n").unwrap();
+    fs::write(&manifest, original_manifest.replace("../shared-helper.rs", "../src/ignored-lib.rs")).unwrap();
+    rejects("ignored-lib.rs", "source evidence for compiler target helper");
+
+    fs::write(&manifest, &original_manifest).unwrap();
+    fs::write(
+        &root,
+        format!(
+            "{includes}\n/// ```rust\n/// let _ = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/ignored-input.txt\"));\n/// ```\npub fn doctest_only() {{}}\n"
+        ),
+    )
+    .unwrap();
+    rejects("ignored-input.txt", "source evidence for doctest start-");
+}
+
+#[test]
+fn selected_library_is_checked_and_built_for_a_build_script() {
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = parent.path().join("fixture");
+    let target_dir = parent.path().join("target");
+    let artifact = parent.path().join("leg.json");
+    fs::create_dir(&root).unwrap();
+    mode_fixture(&root);
+
+    let check = || {
+        let mut check = command();
+        check
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .args(["unused-deps", "--workspace"]);
+        check
+    };
+    let clean = check().output().unwrap();
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+
+    // Coverage wraps the compiler; the strict artifact requires an unwrapped nightly.
+    if nightly_rustc() && !cfg!(coverage_nightly) {
+        initialize_strict_fixture(&root);
+        let collected = check()
+            .env_remove("RUSTC_BOOTSTRAP")
+            .args(["--evidence-run", "compile-modes", "--publisher-job", "native", "--collect"])
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(collected.status.success(), "{}", String::from_utf8_lossy(&collected.stderr));
+        let leg: serde_json::Value = serde_json::from_slice(&fs::read(&artifact).unwrap()).unwrap();
+        assert_mode_buckets(&leg);
+        eprintln!("compile-mode fixture verified both Cargo job multisets");
+    }
+
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "{}\n[dependencies]\ndead = {{ path = \"dead\" }}\n",
+            fs::read_to_string(root.join("Cargo.toml")).unwrap()
+        ),
+    )
+    .unwrap();
+    let unused = check().output().unwrap();
+    let stderr = String::from_utf8_lossy(&unused.stderr);
+    assert_eq!(unused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("[dependencies] dead: no compiled unit loaded it"), "{stderr}");
+    assert!(!stderr.contains("[build-dependencies] helper:"), "{stderr}");
+}
+
+fn mode_fixture(root: &Path) {
+    for (path, content) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [workspace]\nmembers = [\"helper\", \"dead\"]\nresolver = \"2\"\n\
+             [lib]\ndoctest = false\n\
+             [profile.dev]\ndebug = 0\n\
+             [profile.dev.build-override]\ndebug = 0\n\
+             [build-dependencies]\nhelper = { path = \"helper\" }\n",
+        ),
+        ("src/lib.rs", "pub fn f() {}\n"),
+        ("build.rs", "fn main() { helper::f(); }\n"),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ndoctest = false\n",
+        ),
+        ("helper/src/lib.rs", "pub fn f() {}\n"),
+        (
+            "dead/Cargo.toml",
+            "[package]\nname = \"dead\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ndoctest = false\n",
+        ),
+        ("dead/src/lib.rs", "pub fn f() {}\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+fn nightly_rustc() -> bool {
+    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-vV")
+        .output()
+        .unwrap();
+    assert!(rustc.status.success());
+    String::from_utf8(rustc.stdout)
+        .unwrap()
+        .lines()
+        .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
+}
+
+fn assert_mode_buckets(leg: &serde_json::Value) {
+    for phase in leg["checks"].as_array().unwrap() {
+        let rows = phase["observed"].as_array().unwrap();
+        let buckets = phase["expected"].as_array().unwrap();
+        let mut total = 0;
+        let mut helper_check = 0;
+        let mut helper_build = 0;
+        let mut helper_checks = Vec::new();
+        let mut helper_build_job = None;
+        for bucket in buckets {
+            let job = &bucket["job"];
+            let count = rows.iter().filter(|row| row["job"] == *job).count();
+            assert_eq!(count as u64, bucket["count"].as_u64().unwrap(), "{job}");
+            total += count;
+            if job["consumer"]["target"]["name"] == "helper" {
+                match job["consumer"]["mode"].as_str().unwrap() {
+                    "check" => {
+                        helper_check += count;
+                        helper_checks.push(job);
+                    }
+                    "build" => {
+                        helper_build += count;
+                        helper_build_job = Some(job);
+                    }
+                    mode => panic!("unexpected helper mode {mode}"),
+                }
+            }
+        }
+        assert_eq!(rows.len(), total);
+        assert_eq!(helper_build, 1);
+        let built = helper_build_job.unwrap();
+        assert!(
+            helper_checks.iter().any(|checked| {
+                ["target", "features", "profile", "platform"]
+                    .iter()
+                    .all(|field| checked["consumer"][field] == built["consumer"][field])
+                    && checked["edges"] == built["edges"]
+            }),
+            "fixture must collide on the old consumer match fields"
+        );
+        let all_targets = phase["phase"] == "all-targets";
+        assert_eq!(helper_check, if all_targets { 2 } else { 1 }, "{phase}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["job"]["consumer"]["target"]["name"] == "helper" && row["test_harness"] == true)
+                .count(),
+            usize::from(all_targets),
+        );
+    }
+}
+
 fn omit_library_harness(phase: &mut serde_json::Value) {
     // Both otherwise indistinguishable lib compilations share one bucket.
     let job = phase["observed"]
@@ -283,6 +516,10 @@ harness = false
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
     }
+    initialize_strict_fixture(root);
+}
+
+fn initialize_strict_fixture(root: &Path) {
     let locked = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .current_dir(root)
         .args(["generate-lockfile", "--offline"])
@@ -712,18 +949,7 @@ fn encoded_rustflags_are_preserved_by_the_compiler_wrapper() {
     );
 }
 
-#[test]
-fn an_environment_workspace_wrapper_is_chained() {
-    let fixture = Fixture::new(
-        &["used"],
-        &format!("[dependencies]\n{}", dep("used")),
-        "pub fn go() { used::f(); }\n",
-    );
-    let wrapper_source = fixture.dir.path().join("wrapper.rs");
-    let wrapper = fixture.dir.path().join(format!("wrapper{}", std::env::consts::EXE_SUFFIX));
-    fs::write(
-        &wrapper_source,
-        r#"fn main() {
+const FORWARDING_WRAPPER: &str = r#"fn main() {
     let mut args = std::env::args_os().skip(1);
     let rustc = args.next().expect("Cargo always supplies rustc");
     let args: Vec<_> = args.collect();
@@ -738,9 +964,12 @@ fn an_environment_workspace_wrapper_is_chained() {
     let status = std::process::Command::new(rustc).args(&args).status().expect("rustc must start");
     std::process::exit(status.code().unwrap_or(1));
 }
-"#,
-    )
-    .expect("failed to write wrapper source");
+"#;
+
+fn compile_wrapper(root: &Path, source: &str) -> PathBuf {
+    let wrapper_source = root.join("wrapper.rs");
+    let wrapper = root.join(format!("wrapper{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&wrapper_source, source).expect("failed to write wrapper source");
     let status = Command::new("rustc")
         .arg(&wrapper_source)
         .arg("-o")
@@ -748,7 +977,17 @@ fn an_environment_workspace_wrapper_is_chained() {
         .status()
         .expect("failed to compile wrapper");
     assert!(status.success(), "failed to compile wrapper");
+    wrapper
+}
 
+#[test]
+fn an_environment_workspace_wrapper_is_chained() {
+    let fixture = Fixture::new(
+        &["used"],
+        &format!("[dependencies]\n{}", dep("used")),
+        "pub fn go() { used::f(); }\n",
+    );
+    let wrapper = compile_wrapper(fixture.dir.path(), FORWARDING_WRAPPER);
     for variable in ["RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"] {
         let log = fixture.dir.path().join(format!("{variable}.log"));
         let output = command()
@@ -773,6 +1012,178 @@ fn an_environment_workspace_wrapper_is_chained() {
             "{variable} must run behind the evidence wrapper and receive its lint arguments"
         );
     }
+}
+
+#[test]
+fn a_workspace_wrapper_must_invoke_the_supplied_compiler_unchanged() {
+    let fixture = Fixture::new(&[], "", "pub fn go() {}\n");
+    for (source, diagnostic) in [
+        (
+            FORWARDING_WRAPPER.replace(
+                "let status =",
+                "if std::env::var_os(\"CARGO_UNUSED_DEPS_INNER_COMPILER\").is_some() { return; }\n    let status =",
+            ),
+            "did not invoke the supplied compiler",
+        ),
+        (
+            FORWARDING_WRAPPER.replace(
+                "let args: Vec<_> = args.collect();",
+                "let mut args: Vec<_> = args.collect();\n    if std::env::var_os(\"CARGO_UNUSED_DEPS_INNER_COMPILER\").is_some() { args.push(\"--test\".into()); }",
+            ),
+            "workspace wrapper changed compiler arguments",
+        ),
+    ] {
+        let wrapper = compile_wrapper(fixture.dir.path(), &source);
+        let output = command()
+            .args(["unused-deps", "--manifest-path"])
+            .arg(fixture.dir.path().join("Cargo.toml"))
+            .args(["--package", "main"])
+            .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && stderr.contains(diagnostic), "{stderr}");
+    }
+}
+
+#[test]
+fn explicit_host_target_keeps_target_and_host_predicates_separate() {
+    let fixture = Fixture::new(
+        &["probe-on", "probe-off"],
+        "[lib]\ndoctest = false\n\
+         [target.'cfg(d2_probe_config)'.build-dependencies]\nprobe-on = { path = \"../probe-on\" }\n\
+         [target.'cfg(not(d2_probe_config))'.build-dependencies]\nprobe-off = { path = \"../probe-off\" }\n\
+         [target.'cfg(d2_probe_config)'.dependencies]\nprobe-on = { path = \"../probe-on\" }\n\
+         [target.'cfg(not(d2_probe_config))'.dependencies]\nprobe-off = { path = \"../probe-off\" }\n",
+        "",
+    );
+    let root = fixture.dir.path();
+    let config = root.join(".cargo");
+    fs::create_dir(&config).unwrap();
+    let base = "[target.'cfg(any(unix, windows))']\nrustflags = [\"--cfg\", \"d2_probe_config\"]\n";
+    let build_script = root.join("main").join("build.rs");
+    let lib = root.join("main").join("src").join("lib.rs");
+    let callers = "#[cfg(d2_probe_config)] probe_on::f(); #[cfg(not(d2_probe_config))] probe_off::f();";
+    for (mode, build_dep, build_predicate) in [
+        ("implicit", "probe-on", "cfg(d2_probe_config)"),
+        ("environment", "probe-off", "cfg(not(d2_probe_config))"),
+        ("file", "probe-off", "cfg(not(d2_probe_config))"),
+        ("host-config", "probe-on", "cfg(d2_probe_config)"),
+    ] {
+        let contents = match mode {
+            "file" => format!("[build]\ntarget = \"host-tuple\"\n{base}"),
+            "host-config" => format!(
+                "target-applies-to-host = false\n\
+                 [unstable]\nhost-config = true\ntarget-applies-to-host = true\n\
+                 [host]\nrustflags = [\"--cfg\", \"d2_probe_config\"]\n\
+                 [build]\ntarget = \"host-tuple\"\n{base}"
+            ),
+            _ => base.into(),
+        };
+        fs::write(config.join("config.toml"), contents).unwrap();
+        let check = || {
+            let mut check = command();
+            check
+                .current_dir(root)
+                .args(["unused-deps", "--package", "main"])
+                .env_remove("CARGO_BUILD_TARGET");
+            if mode == "environment" {
+                check.env("CARGO_BUILD_TARGET", "host-tuple");
+            }
+            check.output().unwrap()
+        };
+        fs::write(&build_script, format!("fn main() {{ {callers} }}")).unwrap();
+        fs::write(&lib, format!("pub fn f() {{ {callers} }}")).unwrap();
+        let output = check();
+        assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+
+        fs::write(&build_script, "fn main() {}").unwrap();
+        let output = check();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(
+            stderr.contains(&format!("target.'{build_predicate}'.build-dependencies] {build_dep}:")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Found 1 dependency problem:"), "{stderr}");
+
+        fs::write(&build_script, format!("fn main() {{ {callers} }}")).unwrap();
+        fs::write(&lib, "").unwrap();
+        let output = check();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(stderr.contains("target.'cfg(d2_probe_config)'.dependencies] probe-on:"), "{stderr}");
+        assert!(stderr.contains("Found 1 dependency problem:"), "{stderr}");
+    }
+}
+
+#[test]
+fn ordinary_check_leaves_outer_wrappers_under_cargo_control() {
+    let fixture = Fixture::new(&["dead"], &format!("[dependencies]\n{}", dep("dead")), "pub fn go() {}\n");
+    let root = fixture.dir.path();
+    let wrapper = compile_wrapper(root, FORWARDING_WRAPPER);
+    for source in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "config.toml"] {
+        let log = root.join(format!("{source}.log"));
+        let mut check = command();
+        check
+            .current_dir(root)
+            .args(["unused-deps", "--package", "main"])
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .env("WRAPPER_LOG", &log);
+        if source == "config.toml" {
+            fs::create_dir(root.join(".cargo")).unwrap();
+            let value = serde_json::to_string(&wrapper).unwrap();
+            fs::write(root.join(".cargo").join(source), format!("[build]\nrustc-wrapper = {value}\n")).unwrap();
+        } else {
+            check.env(source, &wrapper);
+        }
+        let output = check.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{source}: {stderr}");
+        assert!(stderr.contains("dead: no compiled unit loaded it"), "{source}: {stderr}");
+        let forwarded = fs::read_to_string(log).unwrap();
+        assert!(forwarded.contains("\"--crate-name\", \"main\""), "{source}: {forwarded}");
+    }
+}
+
+#[test]
+fn ordinary_check_uses_cargo_cfg_and_environment_from_included_configuration() {
+    let fixture = Fixture::new(
+        &["used", "dead"],
+        &format!("[target.'cfg(d2_fixture)'.dependencies]\n{}{}", dep("used"), dep("dead")),
+        "pub fn go() { assert_eq!(env!(\"D2_FIXTURE_ENV\"), \"from-config\"); used::f(); }\n",
+    );
+    let root = fixture.dir.path();
+    let config = root.join(".cargo");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("config.toml"), "include = [\"fixture.toml\"]\n").unwrap();
+    let included = config.join("fixture.toml");
+    fs::write(
+        &included,
+        "[env]\nD2_FIXTURE_ENV = \"from-config\"\n[target.'cfg(any(unix, windows))']\nrustflags = [\"--cfg\", \"d2_fixture\"]\n",
+    )
+    .unwrap();
+    let check = || {
+        command()
+            .current_dir(root)
+            .args(["unused-deps", "--package", "main"])
+            .output()
+            .unwrap()
+    };
+    let output = check();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("dead: no compiled unit loaded it"), "{stderr}");
+    assert!(!stderr.contains("used: no compiled unit loaded it"), "{stderr}");
+
+    fs::write(included, "[build]\nrustc-workspace-wrapper = \"must-not-be-bypassed\"\n").unwrap();
+    let output = check();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("effective Cargo files configure a workspace rustc wrapper"),
+        "{stderr}"
+    );
 }
 
 #[test]

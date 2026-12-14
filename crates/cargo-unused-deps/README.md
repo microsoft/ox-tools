@@ -23,20 +23,20 @@ a gap:
   stay in the catalog without a consumer or an allow-list entry.
 * **Unused.** Which declared dependencies did no compiled unit load?
 * **Misplaced.** Which `[dependencies]` entries only development units load,
-  and therefore belong in `[dev-dependencies]`?
+  and therefore deserve a review of their normal scope?
 
 The last two are answered by rustc itself, through the
-`unused_crate_dependencies` lint, aggregated across every unit of a package:
-a dependency is unused only when every unit that had it in scope said so.
-Doctests are included, which no other tool manages – rustdoc discards the
-compiler’s output for them, so this binary stands in for the compiler rustdoc uses
-and keeps a copy.
+`unused_crate_dependencies` lint. The checker joins each successful compiler
+job and its effective externs to Cargo’s plan. A shared extern can cover more
+than one applicable manifest row, but cannot prove those rows are individually
+needed. The plain build is the only production witness. Doctests are compiled,
+not run, and ignored or expected-failure snippets do not establish use.
 
 ## Requirements
 
-Package-level checks require a nightly toolchain because compiling doctests
-without running them is unstable. The catalog-only invocation with no package
-selector is manifest-only and runs on stable.
+Package-level checks require nightly Cargo’s unit graph and nightly rustdoc’s
+compile-only test support. With no package selector, the catalog check remains
+manifest-only and runs on stable.
 
 ## Usage
 
@@ -89,6 +89,35 @@ Package selection scopes the compiled evidence only. The catalog check always
 reads every member, because “no member inherits this entry” is only true if
 every member was consulted. With no package specs or `--workspace`, no
 package is compiled and only that catalog check runs.
+
+### Native evidence
+
+A regular source check uses Cargo’s resolved compiler configuration. With
+one explicit Cargo build target, target and host jobs are evaluated separately,
+even when the target triple equals the host triple.
+For a matrix, run
+`--workspace --collect target/native.json --evidence-run <run> --publisher-job <job>`
+on each required native host with the same pinned toolchain and checked-out
+inputs. Use an ignored output location so published files do not become inputs.
+Collection succeeds when it writes an evidence file, even if it observes
+unused externs.
+
+The matrix fingerprints Git-inventoried files and checks local source prerequisites reported by the audited compiler invocations.
+It does not attest ignored files read only during doctest extraction.
+Track those files in Git before relying on cross-host reconciliation.
+
+For a regular source check, an environment-selected workspace compiler wrapper
+must invoke the supplied compiler with its arguments unchanged. Unset
+`RUSTC_WORKSPACE_WRAPPER` or `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` if it does
+not forward the compiler, as with `clippy-driver`.
+
+On the reconciliation job, pass `--workspace --evidence-run <run>` and, for each
+required job, one `--reconcile <path>`, `--require-native <triple>`,
+`--require-job <job>` and `--require-checksum <sha256>` in matching order. Obtain
+these identities and checksums from the current successful publishers, not from
+the evidence files. Reconciliation checks the checkout and does not compile.
+Exit codes are 0 for no selected findings, 1 for findings, and 2 for incomplete
+or incompatible evidence. Neither matrix mode accepts `--fix`.
 
 ## Configuration
 

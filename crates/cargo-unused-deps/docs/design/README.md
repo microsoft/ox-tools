@@ -13,6 +13,10 @@ The source check joins successful rustc processes to the selected jobs in Cargo'
 unit graph and to the compiler artifacts that supply each extern. It compares
 the number of jobs in each equivalent plan bucket and identifies development
 compilations from the bound artifact's `profile.test` and Cargo target kinds.
+For check and build jobs that otherwise look alike, the compiler's recorded
+emissions distinguish metadata-only checks from linking builds. An extern's
+mode can only be witnessed by the compiler invocation that produced its
+artifact, not by the filename or by the consumer's emissions.
 Test compilation and an actual `--test` harness are separate observation facts:
 `harness = false` library and binary tests still receive dev-dependencies.
 Harness coverage continues to require the actual `--test` invocations requested
@@ -36,7 +40,14 @@ normal obligation in its own configuration; an ordinary build from the
 all-targets phase cannot substitute for it. Inactive declarations do not vote.
 Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
 
-Single-host checking and matrix reconciliation judge the same observations.
+Ordinary checking uses Cargo's own target-info probes from the unit-graph
+planning invocation, rather than assembling rustflags or fingerprinting the
+checker. Cargo resolves included configuration, environment settings,
+target-specific flags and outer wrappers. With one explicit build target,
+declarations are evaluated using the consumer job's host or target cfg, even
+when the explicit target triple equals the host triple. Missing platform
+evidence is an operational error.
+
 Matrix collection records the source fingerprint, locked inputs, selected scope,
 native identity, plan, and observed slots. Reconciliation requires explicitly
 named current-run jobs, files, checksums and triples; it does not recompile or
@@ -52,6 +63,18 @@ coverage comes from the successful publisher's compile-only rustdoc suite.
 A checksum detects a mismatch with the trusted publisher's artifact; it does
 not authenticate an untrusted compiler or job. See the crate usage
 documentation for the commands.
+
+The matrix fingerprints Git-inventoried files and checks local source prerequisites reported by the audited compiler invocations.
+It does not attest ignored files read only during doctest extraction.
+Track those files in Git before relying on cross-host reconciliation.
+Collection checks rustc dep-info from both Cargo phases and from compilation
+of each successful doctest snippet. Files generated in `OUT_DIR` and ignored
+files included by those invocations are not eligible as matrix inputs; use
+ordinary checking for those builds. This check is not a trace of arbitrary
+filesystem reads by build scripts or procedural macros.
+
+Collection rejects evidence larger than the reader's 128 MiB limit (including
+the final newline) before publication.
 
 The sections below retain the original investigation and design rationale.
 Descriptions of target-level counters and their decision rules are historical.
@@ -186,6 +209,9 @@ installs a chaining `RUSTC_WORKSPACE_WRAPPER` and appends `--force-warn
 unused_crate_dependencies` after Cargo has resolved configured and environment flags.
 `--force-warn` cannot be lowered by crate attributes. Cargo's outer wrapper remains
 outside this one, and an environment-selected workspace wrapper is invoked behind it.
+The workspace wrapper must invoke the supplied compiler with the supplied arguments
+unchanged. A driver that compiles in-process, such as `clippy-driver`, cannot be
+attested through this chain. Unset the workspace wrapper for this check.
 If Cargo requests `unused-externs` or `unused-externs-silent` JSON output, the wrapper
 removes those options. The wrapper handles both `--json=...` and `--json ...`.
 Rustc otherwise emits separate unused-extern records instead of

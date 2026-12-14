@@ -41,7 +41,7 @@ pub(super) enum Role {
 }
 
 impl Role {
-    fn admits(self, kind: Kind) -> bool {
+    pub(super) fn admits(self, kind: Kind) -> bool {
         match self {
             Self::Ordinary => kind == Kind::Normal,
             Self::Development | Self::Doctest => matches!(kind, Kind::Normal | Kind::Dev),
@@ -175,20 +175,71 @@ impl Observation {
     }
 }
 
+pub(super) struct PlatformContext {
+    pub tuple: String,
+    pub cfg: Vec<Cfg>,
+}
+
+pub(super) type Platforms = BTreeMap<Option<String>, PlatformContext>;
+
+pub(super) fn custom_target(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
+pub(super) fn platform_key(target: Option<&str>) -> Result<Option<String>> {
+    target
+        .map(|target| {
+            if custom_target(target) {
+                let path = dunce::canonicalize(target).into_app_err("cannot resolve Cargo custom target specification")?;
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|path| ohno::app_err!("Cargo custom target specification path is not Unicode: {path:?}"))
+            } else if target.is_empty() {
+                Err(ohno::app_err!("empty Cargo target platform"))
+            } else {
+                Ok(target.to_owned())
+            }
+        })
+        .transpose()
+}
+
+pub(super) fn platform_context<'a>(platforms: &'a Platforms, platform: Option<&str>) -> Result<&'a PlatformContext> {
+    platforms.get(&platform_key(platform)?).ok_or_else(|| {
+        ohno::app_err!("missing Cargo compiler cfg probe for compile kind {platform:?}; a compiler wrapper may have hidden it")
+    })
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Applicability<'a> {
     pub declarations: &'a [Declaration],
     pub resolve: &'a [Resolution],
     pub native: &'a str,
     pub cfg: &'a [Cfg],
+    pub platforms: Option<&'a Platforms>,
 }
 
 impl Applicability<'_> {
     pub(super) fn active(&self, declaration: &Declaration) -> Result<bool> {
+        Self::active_on(declaration, self.native, self.cfg)
+    }
+
+    pub(super) fn active_for(&self, declaration: &Declaration, platform: Option<&str>) -> Result<bool> {
+        if let Some(platforms) = self.platforms {
+            let context = platform_context(platforms, platform)?;
+            Self::active_on(declaration, &context.tuple, &context.cfg)
+        } else {
+            self.active(declaration)
+        }
+    }
+
+    fn active_on(declaration: &Declaration, tuple: &str, cfg: &[Cfg]) -> Result<bool> {
         declaration.target.as_deref().map_or(Ok(true), |target| {
             let platform = target
                 .parse::<Platform>()
                 .into_app_err(format!("unsupported Cargo platform {target}"))?;
-            Ok(platform.matches(self.native, self.cfg))
+            Ok(platform.matches(tuple, cfg))
         })
     }
 
@@ -203,7 +254,10 @@ impl Applicability<'_> {
         }
 
         for (index, declaration) in self.declarations.iter().enumerate() {
-            if declaration.owner != job.consumer.target.package || !role.admits(declaration.kind) || !self.active(declaration)? {
+            if declaration.owner != job.consumer.target.package
+                || !role.admits(declaration.kind)
+                || !self.active_for(declaration, job.consumer.platform.as_deref())?
+            {
                 continue;
             }
             if declaration.optional && declaration.activators.is_disjoint(&job.consumer.features) {

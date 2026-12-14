@@ -15,7 +15,61 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 pub(super) const CAPTURE_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_RECORDS";
+pub(super) const PLATFORM_PROBE_VAR: &str = "CARGO_UNUSED_DEPS_PLATFORM_PROBES";
+pub(super) const SOURCE_PROBE_VAR: &str = "CARGO_UNUSED_DEPS_SOURCE_PROBES";
 pub(super) const LINT: &str = "unused_crate_dependencies";
+
+#[derive(Deserialize, Serialize)]
+pub(super) enum PlatformProbe {
+    Host(String),
+    Cfg { target: Option<String>, lines: Vec<String> },
+}
+
+fn record_probe(args: &[String], stdout: &[u8], path: &Path) -> Result<()> {
+    let output = || std::str::from_utf8(stdout).into_app_err("Cargo compiler probe response is not UTF-8");
+    let record = if args == ["-vV"] {
+        let output = output()?;
+        let hosts: Vec<_> = output.lines().filter_map(|line| line.strip_prefix("host: ")).collect();
+        let [host] = hosts.as_slice() else {
+            ohno::bail!("Cargo compiler identity probe did not identify one host");
+        };
+        if host.is_empty() || !host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+            ohno::bail!("Cargo compiler identity probe reported an invalid host tuple");
+        }
+        PlatformProbe::Host((*host).to_owned())
+    } else if values(args, "--crate-name")? == ["___"] && values(args, "--print")?.contains(&"cfg") {
+        if args.first().is_none_or(|first| first != "-")
+            || values(args, "--print")? != ["file-names", "sysroot", "split-debuginfo", "crate-name", "cfg"]
+        {
+            ohno::bail!("unsupported Cargo target-info probe arguments");
+        }
+        let targets = values(args, "--target")?;
+        let target = match targets.as_slice() {
+            [] => None,
+            [target] => crate::edges::platform_key(Some(target))?,
+            _ => ohno::bail!("Cargo target-info probe supplied multiple --target options"),
+        };
+        let output = output()?;
+        let mut lines = output.lines();
+        if !lines.by_ref().any(|line| line == "___") {
+            ohno::bail!("Cargo target-info probe response is missing its crate-name delimiter");
+        }
+        // Cargo 0.97 excludes the probe's own proc-macro crate type from platform cfg.
+        let lines: Vec<_> = lines.filter(|line| *line != "proc_macro").map(str::to_owned).collect();
+        crate::audit::parse_probe_cfg(&lines)?;
+        PlatformProbe::Cfg { target, lines }
+    } else {
+        return Ok(());
+    };
+    let mut bytes = serde_json::to_vec(&record).into_app_err("cannot encode Cargo compiler probe")?;
+    bytes.push(b'\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(&bytes))
+        .into_app_err("cannot retain Cargo compiler platform probe")
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +79,103 @@ pub(super) struct Invocation {
     pub args: Vec<String>,
     pub outputs: BTreeSet<PathBuf>,
     pub unused: BTreeSet<String>,
+    pub dep_info: Option<DepInfo>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DepInfo {
+    output: PathBuf,
+    text: String,
+}
+
+impl DepInfo {
+    pub(super) fn read(outputs: &[PathBuf], cwd: &Path) -> Result<Self> {
+        let [output] = outputs else {
+            ohno::bail!("expected exactly one rustc dep-info artifact notification, got {}", outputs.len());
+        };
+        let path = cwd.join(output);
+        let text = std::fs::read_to_string(&path).into_app_err(format!("cannot read rustc dep-info {}", path.display()))?;
+        Ok(Self {
+            output: output.clone(),
+            text,
+        })
+    }
+
+    pub(super) fn prerequisites(&self, cwd: &Path, primary: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
+        let rules = dep_info_rules(&self.text)?;
+        let source_rule = rules
+            .iter()
+            .filter(|(output, _)| dunce::simplified(&cwd.join(output)) == dunce::simplified(&cwd.join(&self.output)))
+            .collect::<Vec<_>>();
+        let [(_, prerequisites)] = source_rule.as_slice() else {
+            ohno::bail!("missing or ambiguous rule for rustc dep-info output {}", self.output.display());
+        };
+        if let Some(primary) = primary {
+            let primary = crate::audit::lexical_absolute(&cwd.join(primary))?;
+            if !prerequisites
+                .iter()
+                .any(|path| crate::audit::lexical_absolute(&cwd.join(path)).is_ok_and(|path| path == primary))
+            {
+                ohno::bail!("rustc dep-info does not identify primary input {}", primary.display());
+            }
+        }
+        Ok(rules.into_iter().flat_map(|(_, paths)| paths).map(|path| cwd.join(path)).collect())
+    }
+}
+
+fn dep_info_rules(text: &str) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
+    let mut rules = Vec::new();
+    let mut logical = String::new();
+    for line in text.lines() {
+        if logical.is_empty() && (line.trim().is_empty() || line.starts_with("# env-dep:")) {
+            continue;
+        }
+        if let Some(line) = line.strip_suffix('\\') {
+            logical.push_str(line);
+            logical.push(' ');
+            continue;
+        }
+        logical.push_str(line);
+        let separator = logical
+            .char_indices()
+            .find_map(|(index, ch)| {
+                (ch == ':' && logical[index + 1..].chars().next().is_none_or(|next| next == ' ' || next == '\t')).then_some(index)
+            })
+            .ok_or_else(|| ohno::app_err!("malformed rustc dep-info rule: {logical:?}"))?;
+        let targets = dep_info_paths(&logical[..separator])?;
+        let [target] = targets.as_slice() else {
+            ohno::bail!("rustc dep-info rule must identify one output: {logical:?}");
+        };
+        rules.push((target.clone(), dep_info_paths(&logical[separator + 1..])?));
+        logical.clear();
+    }
+    if !logical.is_empty() || rules.is_empty() {
+        ohno::bail!("incomplete rustc dep-info");
+    }
+    Ok(rules)
+}
+
+fn dep_info_paths(text: &str) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut path = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&' ') => {
+                chars.next();
+                path.push(' ');
+            }
+            ' ' if !path.is_empty() => paths.push(PathBuf::from(std::mem::take(&mut path))),
+            ' ' => {}
+            ch if ch.is_control() || ch == '\u{fffd}' => ohno::bail!("unrepresentable character in rustc dep-info path"),
+            ch => path.push(ch),
+        }
+    }
+    if !path.is_empty() {
+        paths.push(PathBuf::from(path));
+    }
+    Ok(paths)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +196,35 @@ pub(super) fn values<'a>(args: &'a [String], option: &str) -> Result<Vec<&'a str
         }
     }
     Ok(values)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EmitMode {
+    Check,
+    Build,
+}
+
+pub(super) fn emit_mode(args: &[String]) -> Option<EmitMode> {
+    let mut link = false;
+    let mut metadata = false;
+    for spec in values(args, "--emit").ok()?.into_iter().flat_map(|list| list.split(',')) {
+        let kind = match spec.split_once('=') {
+            Some((_, "")) => return None,
+            Some((kind, _)) => kind,
+            None => spec,
+        };
+        match kind {
+            "link" => link = true,
+            "metadata" => metadata = true,
+            "asm" | "llvm-bc" | "llvm-ir" | "obj" | "dep-info" | "mir" | "thin-link-bitcode" => {}
+            _ => return None,
+        }
+    }
+    match (link, metadata) {
+        (true, _) => Some(EmitMode::Build),
+        (false, true) => Some(EmitMode::Check),
+        (false, false) => None,
+    }
 }
 
 pub(super) fn externs(args: &[String]) -> Result<BTreeMap<String, Extern>> {
@@ -74,9 +254,15 @@ fn identifier(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
-pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
-    let mut artifacts = BTreeSet::new();
-    let mut unused = BTreeSet::new();
+#[derive(Debug, Default)]
+pub(super) struct DiagnosticStream {
+    pub artifacts: BTreeSet<PathBuf>,
+    pub unused: BTreeSet<String>,
+    pub dep_info: Vec<PathBuf>,
+}
+
+pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
+    let mut stream = DiagnosticStream::default();
     let mut forced = false;
     for line in std::str::from_utf8(stderr).into_app_err("rustc diagnostics are not UTF-8")?.lines() {
         let message: serde_json::Value = serde_json::from_str(line).into_app_err("invalid rustc JSON diagnostic stream")?;
@@ -85,7 +271,10 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<(BTreeSet<PathBuf>, BTr
                 let path = message["artifact"]
                     .as_str()
                     .ok_or_else(|| ohno::app_err!("rustc artifact message did not identify its output"))?;
-                artifacts.insert(PathBuf::from(path));
+                if message["emit"] == "dep-info" {
+                    stream.dep_info.push(path.into());
+                }
+                stream.artifacts.insert(path.into());
             }
             Some("diagnostic") if message["code"]["code"].as_str() == Some(LINT) => {
                 let Some((alias, consumer)) = message["message"]
@@ -102,7 +291,7 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<(BTreeSet<PathBuf>, BTr
                             && child["message"] == "requested on the command line with `--force-warn unused-crate-dependencies`"
                     })
                 });
-                if message["level"] != "warning" || !identifier(alias) || !identifier(consumer) || !unused.insert(alias.into()) {
+                if message["level"] != "warning" || !identifier(alias) || !identifier(consumer) || !stream.unused.insert(alias.into()) {
                     ohno::bail!("invalid {LINT} diagnostic for {alias}");
                 }
             }
@@ -117,11 +306,11 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<(BTreeSet<PathBuf>, BTr
             Some("diagnostic" | "future_incompat") => {}
             _ => ohno::bail!("unsupported message in rustc diagnostic stream"),
         }
-        if !unused.is_empty() && !forced {
+        if !stream.unused.is_empty() && !forced {
             ohno::bail!("missing forced-lint diagnostic attestation for {LINT}");
         }
     }
-    Ok((artifacts, unused))
+    Ok(stream)
 }
 
 pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture: &Path) -> Result<ExitCode> {
@@ -133,7 +322,11 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
         .write_all(&output.stderr)
         .into_app_err("failed to forward rustc stderr")?;
     if !output.status.success() {
-        return Ok(ExitCode::FAILURE);
+        return Ok(output
+            .status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .map_or(ExitCode::FAILURE, ExitCode::from));
     }
 
     let args: Vec<String> = arguments
@@ -144,13 +337,21 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
                 .ok_or_else(|| ohno::app_err!("non-Unicode rustc argument"))
         })
         .collect::<Result<_>>()?;
+    if let Some(probes) = std::env::var_os(PLATFORM_PROBE_VAR) {
+        record_probe(&args, &output.stdout, Path::new(&probes))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.iter().any(|arg| arg == "--print" || arg.starts_with("--print=")) || values(&args, "--crate-name")?.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
     if args.iter().any(|arg| arg.starts_with('@')) {
         ohno::bail!("opaque rustc response file in Cargo compiler invocation");
     }
-    let (outputs, unused) = diagnostic_stream(&output.stderr)?;
+    let DiagnosticStream {
+        artifacts: outputs,
+        unused,
+        dep_info,
+    } = diagnostic_stream(&output.stderr)?;
     let externs = externs(&args)?;
     if outputs.is_empty() || unused.iter().any(|alias| !externs.contains_key(alias)) {
         ohno::bail!("rustc compilation lacks an output attestation or reported an unbound extern");
@@ -159,12 +360,18 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
         .map(PathBuf::from)
         .ok_or_else(|| ohno::app_err!("rustc compilation is missing CARGO_MANIFEST_DIR"))?;
     let cwd = std::env::current_dir().into_app_err("cannot resolve compiler working directory")?;
+    let dep_info = if std::env::var_os(SOURCE_PROBE_VAR).is_some() {
+        Some(DepInfo::read(&dep_info, &cwd).into_app_err(format!("source evidence for compiler invocation {args:?}"))?)
+    } else {
+        None
+    };
     let record = Invocation {
         manifest_dir,
         cwd,
         args,
         outputs,
         unused,
+        dep_info,
     };
     let file = tempfile::Builder::new()
         .prefix("rustc-")
@@ -180,6 +387,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_rustc_dep_info_without_treating_drive_colons_or_targets_as_sources() {
+        let rules = dep_info_rules(
+            "C:\\out\\a.d: C:\\my\\ source\\lib.rs \\\r\n  include\\ file.txt\r\n\
+             C:\\out\\a.rmeta: C:\\my\\ source\\lib.rs\r\n\
+             include\\ file.txt:\r\n# env-dep:VALUE=x y\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rules,
+            [
+                (r"C:\out\a.d".into(), vec![r"C:\my source\lib.rs".into(), "include file.txt".into()]),
+                (r"C:\out\a.rmeta".into(), vec![r"C:\my source\lib.rs".into()]),
+                ("include file.txt".into(), vec![]),
+            ]
+        );
+        assert!(
+            dep_info_rules("foo.d: lib.rs \\\r\n")
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
+        assert!(dep_info_rules("foo.d lib.rs").unwrap_err().to_string().contains("malformed"));
+    }
+
+    #[test]
+    fn dep_info_must_be_notified_by_kind_and_identify_its_primary_input() {
+        let cwd = std::env::current_dir().unwrap();
+        let only_metadata = diagnostic_stream(br#"{"$message_type":"artifact","artifact":"named.d","emit":"metadata"}"#).unwrap();
+        let error = DepInfo::read(&only_metadata.dep_info, &cwd).unwrap_err();
+        assert!(error.to_string().contains("dep-info artifact notification"));
+        let evidence = DepInfo {
+            output: "named.d".into(),
+            text: "named.d: different.rs\ninput.rs:\n".into(),
+        };
+        let error = evidence.prerequisites(&cwd, Some(Path::new("input.rs"))).unwrap_err();
+        assert!(error.to_string().contains("does not identify primary input"));
+    }
+
+    #[test]
     fn captures_only_forced_lint_with_supported_shape() {
         let message = serde_json::json!({
             "$message_type": "diagnostic",
@@ -192,7 +438,7 @@ mod tests {
             }]
         });
         assert_eq!(
-            diagnostic_stream(message.to_string().as_bytes()).unwrap().1,
+            diagnostic_stream(message.to_string().as_bytes()).unwrap().unused,
             BTreeSet::from(["alias".to_owned()])
         );
         for (field, value, expected) in [

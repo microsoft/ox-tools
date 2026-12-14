@@ -154,6 +154,7 @@ pub(super) struct Compilation {
     pub cwd: std::path::PathBuf,
     pub args: Vec<String>,
     pub unused: std::collections::BTreeSet<String>,
+    dep_info: Option<crate::attest::DepInfo>,
     success: bool,
 }
 
@@ -223,16 +224,34 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         }
     }
     let expanded = stable_diagnostic_args(&expanded);
-    let output = Command::new(selected_rustc(|key| std::env::var_os(key)))
+    let strict = std::env::var_os(crate::attest::SOURCE_PROBE_VAR).is_some();
+    let mut compiler = Command::new(selected_rustc(|key| std::env::var_os(key)));
+    compiler
         .args(&expanded)
-        .args(["--force-warn", crate::attest::LINT, "--error-format=json"])
+        .args(["--force-warn", crate::attest::LINT, "--error-format=json"]);
+    let args = expanded.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    if strict {
+        // The unmerged rustdoc test builder supplies just the generated
+        // snippet on stdin. All file prerequisites are still audited.
+        if args.iter().filter(|arg| *arg == "-").count() != 1 {
+            ohno::bail!("unsupported primary source in rustdoc test builder invocation");
+        }
+        let parent = capture.parent().ok_or_else(|| ohno::app_err!("missing doctest output directory"))?;
+        let mut emit = OsString::from("--emit=dep-info=");
+        emit.push(parent.join(format!("{id}.d")));
+        if crate::attest::values(&args, "--emit")?.is_empty() {
+            emit.push(",link");
+        }
+        compiler.arg(emit).arg("--json=artifacts");
+    }
+    let output = compiler
         .stdin(Stdio::inherit())
         .output()
         .into_app_err("cannot run doctest compiler")?;
     std::io::stdout()
         .write_all(&output.stdout)
         .into_app_err("cannot forward doctest compiler stdout")?;
-    let (_, unused) = crate::attest::diagnostic_stream(&output.stderr)?;
+    let diagnostics = crate::attest::diagnostic_stream(&output.stderr)?;
     let mut stderr = std::io::stderr().lock();
     for line in std::str::from_utf8(&output.stderr)
         .into_app_err("doctest compiler output is not UTF-8")?
@@ -245,7 +264,6 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
                 .into_app_err("cannot forward doctest compiler diagnostics")?;
         }
     }
-    let args = expanded.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
     let cwd = std::env::current_dir().into_app_err("cannot resolve doctest compiler directory")?;
     let success = output.status.success();
     if output.status.code().is_none_or(|code| !matches!(code, 0 | 1)) {
@@ -254,8 +272,16 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
     let completion = Compilation {
         id: id.into(),
         args,
+        unused: diagnostics.unused,
+        dep_info: if strict && success {
+            Some(
+                crate::attest::DepInfo::read(&diagnostics.dep_info, &cwd)
+                    .into_app_err(format!("source evidence for doctest compiler {id}"))?,
+            )
+        } else {
+            None
+        },
         cwd,
-        unused,
         success,
     };
     let file = std::fs::OpenOptions::new()
@@ -279,7 +305,11 @@ fn attest_rustdoc(args: &[OsString]) -> Result<ExitCode> {
         .write(true)
         .open(capture.join("rustdoc-start"))
         .into_app_err("cannot record rustdoc start")?;
-    let output = Command::new(tool_or_default(std::env::var_os(INNER_RUSTDOC_VAR), "rustdoc"))
+    let mut rustdoc = Command::new(tool_or_default(std::env::var_os(INNER_RUSTDOC_VAR), "rustdoc"));
+    if std::env::var_os(crate::attest::SOURCE_PROBE_VAR).is_some() {
+        rustdoc.env_remove(crate::evidence::WRAPPER_VAR).env_remove("RUSTC_WRAPPER");
+    }
+    let output = rustdoc
         .args(args)
         .args([
             "-Z",
@@ -359,15 +389,67 @@ fn suite_counts(results: &[u8]) -> Result<(usize, Suite)> {
     Ok((listed, suite))
 }
 
+fn rustdoc_results(capture: &Path) -> Result<(usize, Suite, impl Iterator<Item = Compilation>)> {
+    let (listed, suite) = suite_counts(&std::fs::read(capture.join("rustdoc-completed")).into_app_err("missing rustdoc completion")?)?;
+    if !capture.join("rustdoc-start").is_file() {
+        ohno::bail!("missing rustdoc start");
+    }
+    let mut started = std::collections::BTreeSet::new();
+    let mut completed = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(capture).into_app_err("cannot enumerate doctest captures")? {
+        let entry = entry.into_app_err("cannot read doctest capture entry")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| ohno::app_err!("invalid doctest capture name: {name:?}"))?;
+        if name.starts_with("start-") {
+            started.insert(name);
+        } else if let Some(id) = name.strip_prefix("done-") {
+            let record: Compilation = serde_json::from_slice(&std::fs::read(entry.path()).into_app_err("cannot read doctest capture")?)
+                .into_app_err("invalid doctest compiler completion")?;
+            if record.id != id || completed.insert(record.id.clone(), record).is_some() {
+                ohno::bail!("duplicate or mislabeled doctest compiler completion");
+            }
+        } else if !matches!(name.as_str(), "rustdoc-start" | "rustdoc-completed") {
+            ohno::bail!("unexpected doctest record {name}");
+        }
+    }
+    if !started.iter().eq(completed.keys()) || completed.len() != suite.passed {
+        ohno::bail!("incomplete doctest compiler capture");
+    }
+    Ok((listed, suite, completed.into_values()))
+}
+
+fn compile_doctests(
+    mut command: Command,
+    target: &Path,
+    packages: &crate::plan::Packages<'_>,
+    sources: Option<&crate::audit::SourceInventory>,
+) -> Result<Vec<crate::plan::Artifact>> {
+    let compiler_capture = target.join("compiler-captures");
+    if sources.is_some() {
+        std::fs::create_dir_all(&compiler_capture).into_app_err("cannot create doctest prerequisite compiler capture directory")?;
+        crate::plan::install_source_wrapper(&mut command, &compiler_capture)?;
+    }
+    let messages = crate::plan::run(command.arg("--message-format=json"), "`cargo test --doc`")?;
+    let artifacts = crate::plan::artifacts(&messages)?;
+    if let Some(sources) = sources {
+        crate::plan::audit_compiler_sources(&artifacts, &compiler_capture, packages, sources)?;
+    }
+    Ok(artifacts)
+}
+
 pub(super) fn collect(
     manifest: &Path,
     workspace: &crate::Workspace,
     packages: &crate::plan::Packages<'_>,
     selected: &std::collections::BTreeSet<String>,
     app: &Applicability<'_>,
-    locked: bool,
-) -> Result<Vec<Coverage>> {
+    pending: Option<&std::collections::BTreeSet<usize>>,
+    sources: Option<&crate::audit::SourceInventory>,
+) -> Result<(Vec<Coverage>, std::collections::BTreeSet<usize>)> {
     let mut coverage = Vec::new();
+    let mut active = std::collections::BTreeSet::new();
     let rustdoc = selected_rustdoc()?;
     let shim = std::env::current_exe().into_app_err("cannot resolve rustdoc wrapper")?;
     let cargo = selected_cargo(|key| std::env::var_os(key));
@@ -398,54 +480,59 @@ pub(super) fn collect(
                 rustdoc.clone(),
                 &capture,
             );
-            if locked {
+            if pending.is_none() {
                 command.arg("--locked");
             }
             command
         };
-        let graph = crate::plan::run(
-            command().args(["-Z", "unstable-options", "--unit-graph"]),
-            "Cargo doctest unit graph",
-        )?;
-        let job = crate::plan::doctest_job(&graph, packages, package_id)?;
-        let messages = crate::plan::run(command().arg("--message-format=json"), "`cargo test --doc`")
-            .into_app_err(format!("failed while collecting doctest evidence for {}", package.name))?;
-        let artifacts = crate::plan::artifacts(&messages)?;
-        let (listed, suite) = suite_counts(&std::fs::read(capture.join("rustdoc-completed")).into_app_err("missing rustdoc completion")?)?;
-        if !capture.join("rustdoc-start").is_file() {
-            ohno::bail!("missing rustdoc start");
-        }
-        let mut started = std::collections::BTreeSet::new();
-        let mut completed = std::collections::BTreeMap::new();
-        for entry in std::fs::read_dir(&capture).into_app_err("cannot enumerate doctest captures")? {
-            let entry = entry.into_app_err("cannot read doctest capture entry")?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|name| ohno::app_err!("invalid doctest capture name: {name:?}"))?;
-            if name.starts_with("start-") {
-                started.insert(name);
-            } else if let Some(id) = name.strip_prefix("done-") {
-                let record: Compilation = serde_json::from_slice(&std::fs::read(entry.path()).into_app_err("cannot read doctest capture")?)
-                    .into_app_err("invalid doctest compiler completion")?;
-                if record.id != id || completed.insert(record.id.clone(), record).is_some() {
-                    ohno::bail!("duplicate or mislabeled doctest compiler completion");
+        let (job, platforms) = if pending.is_some() {
+            let (job, platforms) = crate::plan::ordinary_doctest_job(&mut command(), &capture, packages, package_id)?;
+            (job, Some(platforms))
+        } else {
+            let graph = crate::plan::run(
+                command().args(["-Z", "unstable-options", "--unit-graph"]),
+                "Cargo doctest unit graph",
+            )?;
+            (crate::plan::doctest_job(&graph, packages, package_id)?, None)
+        };
+        let app = Applicability {
+            platforms: platforms.as_ref(),
+            ..*app
+        };
+        if let Some(pending) = pending {
+            let mut eligible = false;
+            for (index, declaration) in app.declarations.iter().enumerate() {
+                if declaration.owner == *package_id
+                    && crate::edges::Role::Doctest.admits(declaration.kind)
+                    && app.active_for(declaration, job.consumer.platform.as_deref())?
+                    && (!declaration.optional || !declaration.activators.is_disjoint(&job.consumer.features))
+                {
+                    if !declaration.optional {
+                        active.insert(index);
+                    }
+                    eligible |= pending.contains(&index);
                 }
-            } else if !matches!(name.as_str(), "rustdoc-start" | "rustdoc-completed") {
-                ohno::bail!("unexpected doctest record {name}");
+            }
+            if !eligible {
+                continue;
             }
         }
-        if !started.iter().eq(completed.keys()) || completed.len() != suite.passed {
-            ohno::bail!("incomplete doctest compiler capture for {}", package.name);
-        }
+        let artifacts = compile_doctests(command(), &target, packages, sources)
+            .into_app_err(format!("failed while collecting doctest evidence for {}", package.name))?;
+        let (listed, suite, completed) = rustdoc_results(&capture).into_app_err(format!("doctest results for {}", package.name))?;
         let mut observed = Vec::new();
         let mut expected_failures = Vec::new();
         // Because the enclosing rustdoc suite passed, a failed compiler process
         // here was expected by that test. The complete start/result join above
         // ensures a shim error cannot impersonate such a result.
-        for record in completed.into_values() {
+        for record in completed {
             if record.success {
-                observed.push(crate::plan::bind_doctest(&job, record, &artifacts, packages, app)?);
+                if let Some(sources) = sources {
+                    sources
+                        .audit(record.dep_info.as_ref(), &record.cwd, None, None)
+                        .into_app_err(format!("source evidence for doctest {} of {}", record.id, package.name))?;
+                }
+                observed.push(crate::plan::bind_doctest(&job, record, &artifacts, packages, &app)?);
             } else {
                 expected_failures.push(format!("failure-{}", expected_failures.len()));
             }
@@ -461,7 +548,7 @@ pub(super) fn collect(
         });
     }
     coverage.sort_by(|left, right| left.job.cmp(&right.job));
-    Ok(coverage)
+    Ok((coverage, active))
 }
 
 #[cfg(test)]

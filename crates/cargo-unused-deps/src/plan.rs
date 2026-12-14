@@ -15,8 +15,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::Result;
-use crate::attest::{self, Invocation};
-use crate::edges::{Applicability, Edge, Job, Observation, Phase, Role, Slot, Target, Variant};
+use crate::attest::{self, EmitMode, Invocation};
+use crate::edges::{
+    Applicability, Edge, Job, Observation, Phase, PlatformContext, Platforms, Role, Slot, Target, Variant, platform_context, platform_key,
+};
 
 #[derive(Deserialize)]
 struct Graph {
@@ -447,6 +449,24 @@ fn artifact_matches(variant: &Variant, artifact: &Artifact, packages: &Packages<
         && profile(&artifact.profile)? == variant.profile)
 }
 
+fn mode_matches(planned: &str, observed: Option<EmitMode>) -> bool {
+    !matches!(
+        (planned, observed),
+        ("build", Some(EmitMode::Check)) | ("check", Some(EmitMode::Build))
+    )
+}
+
+struct CompilerArtifacts<'a> {
+    by_output: BTreeMap<PathBuf, &'a Artifact>,
+    modes: BTreeMap<*const Artifact, Option<EmitMode>>,
+}
+
+impl CompilerArtifacts<'_> {
+    fn mode_matches(&self, variant: &Variant, artifact: &Artifact) -> bool {
+        mode_matches(&variant.mode, self.modes.get(&std::ptr::from_ref(artifact)).copied().flatten())
+    }
+}
+
 fn normalized(path: &Path) -> Result<PathBuf> {
     dunce::canonicalize(path).into_app_err("cannot resolve compiler artifact path")
 }
@@ -456,28 +476,33 @@ fn job_matches(
     artifact: &Artifact,
     observation: &Invocation,
     packages: &Packages<'_>,
-    artifacts: &BTreeMap<PathBuf, &Artifact>,
+    artifacts: &CompilerArtifacts<'_>,
     app: &Applicability<'_>,
 ) -> Result<bool> {
-    if !artifact_matches(&job.consumer, artifact, packages)? {
+    if !artifact_matches(&job.consumer, artifact, packages)? || !artifacts.mode_matches(&job.consumer, artifact) {
         return Ok(false);
     }
-    let targets = attest::values(&observation.args, "--target")?;
-    if targets.as_slice() != job.consumer.platform.as_deref().into_iter().collect::<Vec<_>>().as_slice()
-        || targets.iter().any(|target| *target != app.native)
-    {
+    let matches_target = if let Some(platforms) = app.platforms {
+        let platform = job.consumer.platform.as_deref();
+        platform_context(platforms, platform)?;
+        compiler_platform_matches(&observation.args, platform)?
+    } else {
+        let targets = attest::values(&observation.args, "--target")?;
+        targets.as_slice() == job.consumer.platform.as_deref().into_iter().collect::<Vec<_>>().as_slice()
+            && targets.iter().all(|target| *target == app.native)
+    };
+    if !matches_target {
         return Ok(false);
     }
     extern_matches(job, &observation.args, &observation.cwd, packages, artifacts)
 }
 
-fn extern_matches(
-    job: &Job,
-    args: &[String],
-    cwd: &Path,
-    packages: &Packages<'_>,
-    artifacts: &BTreeMap<PathBuf, &Artifact>,
-) -> Result<bool> {
+fn compiler_platform_matches(args: &[String], expected: Option<&str>) -> Result<bool> {
+    let targets = attest::values(args, "--target")?;
+    Ok(targets.len() <= 1 && platform_key(targets.first().copied())? == platform_key(expected)?)
+}
+
+fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_>, artifacts: &CompilerArtifacts<'_>) -> Result<bool> {
     let slots = attest::externs(args)?;
     for edge in &job.edges {
         let Some(slot) = slots.get(&edge.alias) else {
@@ -494,10 +519,10 @@ fn extern_matches(
             return Ok(false);
         };
         let path = normalized(&cwd.join(path))?;
-        let Some(producer) = artifacts.get(&path) else {
+        let Some(&producer) = artifacts.by_output.get(&path) else {
             return Ok(false);
         };
-        if !artifact_matches(&edge.producer, producer, packages)? {
+        if !artifact_matches(&edge.producer, producer, packages)? || !artifacts.mode_matches(&edge.producer, producer) {
             return Ok(false);
         }
     }
@@ -515,48 +540,27 @@ fn extern_matches(
 
 fn bind(
     plan: Plan,
-    artifacts: &[Artifact],
-    captures: &Path,
+    records: Vec<CompilerRecord<'_>>,
+    index: &CompilerArtifacts<'_>,
     packages: &Packages<'_>,
     app: &Applicability<'_>,
     selected: &BTreeSet<String>,
     phase: Phase,
 ) -> Result<CheckEvidence> {
-    let by_output = index_artifacts(artifacts)?;
     let mut observed = Vec::new();
-    let mut bound = BTreeSet::new();
-    for entry in fs::read_dir(captures).into_app_err("cannot read compiler captures")? {
-        let entry = entry.into_app_err("cannot enumerate compiler captures")?;
-        let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
-            .into_app_err("cannot decode compiler capture")?;
-        let selected_package = packages.metadata.packages.iter().any(|package| {
-            selected.contains(&packages.ids[&package.id.repr])
-                && package
-                    .manifest_path
-                    .parent()
-                    .is_some_and(|dir| dunce::simplified(dir.as_std_path()) == dunce::simplified(&capture.manifest_dir))
-        });
+    for (id, capture, artifact) in records {
+        let package = packages
+            .ids
+            .get(&artifact.package_id)
+            .ok_or_else(|| ohno::app_err!("compiler artifact package is absent from resolved metadata"))?;
+        let selected_package = selected.contains(package);
         if !selected_package {
             continue;
         }
-        let artifact = bind_output(&capture, artifacts, &by_output)?;
-        if artifact.fresh || !bound.insert(std::ptr::from_ref(artifact)) {
-            ohno::bail!("fresh or replayed compiler artifact for {}", artifact.target.name);
-        }
-        if artifact
-            .manifest_path
-            .parent()
-            .is_none_or(|parent| dunce::simplified(parent) != dunce::simplified(&capture.manifest_dir))
-            || !capture
-                .args
-                .iter()
-                .any(|arg| dunce::simplified(&capture.cwd.join(arg)) == dunce::simplified(&artifact.target.src_path))
-        {
-            ohno::bail!("compiler source does not match Cargo artifact for {}", artifact.target.name);
-        }
+        verify_compiler_input(&capture, artifact)?;
         let mut choices = BTreeSet::new();
         for job in &plan.jobs {
-            if job_matches(job, artifact, &capture, packages, &by_output, app)? {
+            if job_matches(job, artifact, &capture, packages, index, app)? {
                 choices.insert(job);
             }
         }
@@ -580,8 +584,7 @@ fn bind(
             ohno::bail!("rustc --test disagrees with Cargo artifact profile for {}", artifact.target.name);
         }
         let mut observation = Observation {
-            id: entry
-                .file_name()
+            id: id
                 .into_string()
                 .map_err(|name| ohno::app_err!("invalid compiler invocation token: {name:?}"))?,
             phase,
@@ -604,6 +607,81 @@ fn bind(
     };
     evidence.validate(app)?;
     Ok(evidence)
+}
+
+fn verify_compiler_input(capture: &Invocation, artifact: &Artifact) -> Result<()> {
+    if artifact
+        .manifest_path
+        .parent()
+        .is_none_or(|parent| dunce::simplified(parent) != dunce::simplified(&capture.manifest_dir))
+        || !capture
+            .args
+            .iter()
+            .any(|arg| dunce::simplified(&capture.cwd.join(arg)) == dunce::simplified(&artifact.target.src_path))
+    {
+        ohno::bail!("compiler source does not match Cargo artifact for {}", artifact.target.name);
+    }
+    Ok(())
+}
+
+type CompilerRecord<'a> = (OsString, Invocation, &'a Artifact);
+
+fn compiler_records<'a>(
+    artifacts: &'a [Artifact],
+    captures: &Path,
+    packages: &Packages<'_>,
+    sources: Option<&crate::audit::SourceInventory>,
+) -> Result<(Vec<CompilerRecord<'a>>, CompilerArtifacts<'a>)> {
+    let mut index = CompilerArtifacts {
+        by_output: index_artifacts(artifacts)?,
+        modes: BTreeMap::new(),
+    };
+    let mut records = Vec::new();
+    for entry in fs::read_dir(captures).into_app_err("cannot read compiler captures")? {
+        let entry = entry.into_app_err("cannot enumerate compiler captures")?;
+        let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
+            .into_app_err("cannot decode compiler capture")?;
+        let artifact = bind_output(&capture, artifacts, &index.by_output)?;
+        if artifact.fresh
+            || index
+                .modes
+                .insert(std::ptr::from_ref(artifact), attest::emit_mode(&capture.args))
+                .is_some()
+        {
+            ohno::bail!("fresh or replayed compiler artifact for {}", artifact.target.name);
+        }
+        if let Some(sources) = sources {
+            verify_compiler_input(&capture, artifact)?;
+            let package = packages.package(&artifact.package_id)?;
+            let external = package
+                .source
+                .as_ref()
+                .and_then(|_| package.manifest_path.parent())
+                .map(cargo_metadata::camino::Utf8Path::as_std_path);
+            sources
+                .audit(capture.dep_info.as_ref(), &capture.cwd, Some(&artifact.target.src_path), external)
+                .into_app_err(format!("source evidence for compiler target {}", artifact.target.name))?;
+        }
+        records.push((entry.file_name(), capture, artifact));
+    }
+    if sources.is_some() {
+        for artifact in artifacts {
+            if !index.modes.contains_key(&std::ptr::from_ref(artifact)) {
+                ohno::bail!("missing rustc compiler source evidence for {}", artifact.target.src_path.display());
+            }
+        }
+    }
+    Ok((records, index))
+}
+
+pub(super) fn audit_compiler_sources(
+    artifacts: &[Artifact],
+    captures: &Path,
+    packages: &Packages<'_>,
+    sources: &crate::audit::SourceInventory,
+) -> Result<()> {
+    compiler_records(artifacts, captures, packages, Some(sources))?;
+    Ok(())
 }
 
 fn bind_output<'a>(capture: &Invocation, artifacts: &'a [Artifact], by_output: &BTreeMap<PathBuf, &'a Artifact>) -> Result<&'a Artifact> {
@@ -701,10 +779,18 @@ pub(super) fn bind_doctest(
     packages: &Packages<'_>,
     app: &Applicability<'_>,
 ) -> Result<Observation> {
-    let by_output = index_artifacts(artifacts)?;
-    if attest::values(&capture.args, "--target")? != [app.native]
-        || !extern_matches(job, &capture.args, &capture.cwd, packages, &by_output)?
-    {
+    let index = CompilerArtifacts {
+        by_output: index_artifacts(artifacts)?,
+        modes: BTreeMap::new(),
+    };
+    let expected = match app.platforms {
+        Some(platforms) => match job.consumer.platform.as_deref() {
+            Some(target) => target,
+            None => &platform_context(platforms, None)?.tuple,
+        },
+        None => app.native,
+    };
+    if !compiler_platform_matches(&capture.args, Some(expected))? || !extern_matches(job, &capture.args, &capture.cwd, packages, &index)? {
         ohno::bail!(
             "cannot bind doctest externs to the locked Cargo graph for {}",
             job.consumer.target.name
@@ -845,6 +931,96 @@ fn unit_graph(command: &mut Command) -> Result<Graph> {
     serde_json::from_slice(&graph).into_app_err("malformed Cargo unit graph")
 }
 
+fn install_workspace_wrapper(command: &mut Command, captures: &Path, ordinary: bool) -> Result<()> {
+    let executable = std::env::current_exe().into_app_err("cannot resolve checker executable")?;
+    command
+        .env("RUSTC_WORKSPACE_WRAPPER", executable)
+        .env(crate::evidence::WRAPPER_VAR, "1")
+        .env(attest::CAPTURE_VAR, captures);
+    if ordinary {
+        let inner = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER").filter(|value| !value.is_empty()));
+        if let Some(inner) = inner {
+            command.env(crate::evidence::INNER_WRAPPER_VAR, inner);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn install_source_wrapper(command: &mut Command, captures: &Path) -> Result<()> {
+    let executable = std::env::current_exe().into_app_err("cannot resolve checker executable")?;
+    // Cargo's workspace wrapper excludes path packages outside its member set.
+    command
+        .env("RUSTC_WRAPPER", executable)
+        .env(crate::evidence::WRAPPER_VAR, "1")
+        .env(attest::CAPTURE_VAR, captures)
+        .env(attest::SOURCE_PROBE_VAR, "1");
+    Ok(())
+}
+
+fn ordinary_graph(command: &mut Command, captures: &Path) -> Result<(Graph, Platforms)> {
+    let probes = tempfile::tempdir_in(captures).into_app_err("cannot create Cargo platform probe scope")?;
+    let log = probes.path().join("platforms.jsonl");
+    install_workspace_wrapper(command, captures, true)?;
+    let graph = unit_graph(command.env("CARGO_CACHE_RUSTC_INFO", "0").env(attest::PLATFORM_PROBE_VAR, &log))?;
+    let records = fs::read_to_string(log).into_app_err("missing Cargo target-info probes; a compiler wrapper may have hidden them")?;
+    let platforms = read_platforms(&records)?;
+    for unit in &graph.units {
+        platform_context(&platforms, unit.platform.as_deref())?;
+    }
+    Ok((graph, platforms))
+}
+
+fn read_platforms(records: &str) -> Result<Platforms> {
+    let mut host = None;
+    let mut cfg = BTreeMap::new();
+    for line in records.lines() {
+        match serde_json::from_str(line).into_app_err("malformed Cargo target-info record")? {
+            attest::PlatformProbe::Host(tuple) => {
+                if host.as_ref().is_some_and(|host| *host != tuple) {
+                    ohno::bail!("Cargo compiler identity probes disagree on the host tuple");
+                }
+                host = Some(tuple);
+            }
+            attest::PlatformProbe::Cfg { target, lines } => {
+                cfg.insert(target, crate::audit::parse_probe_cfg(&lines)?);
+            }
+        }
+    }
+    let host = host.ok_or_else(|| ohno::app_err!("missing Cargo compiler host identity probe"))?;
+    if !cfg.contains_key(&None) {
+        ohno::bail!("missing Cargo host cfg probe; a compiler wrapper may have hidden it");
+    }
+    if cfg.len() > 2 {
+        ohno::bail!("ordinary dependency checking supports at most one explicit Cargo build target");
+    }
+    cfg.into_iter()
+        .map(|(key, cfg)| {
+            let tuple = match &key {
+                None => host.clone(),
+                Some(target) if crate::edges::custom_target(target) => Path::new(target)
+                    .file_stem()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .ok_or_else(|| ohno::app_err!("cannot identify the Cargo custom target short name"))?
+                    .to_owned(),
+                Some(target) => target.clone(),
+            };
+            Ok((key, PlatformContext { tuple, cfg }))
+        })
+        .collect()
+}
+
+pub(super) fn ordinary_doctest_job(
+    command: &mut Command,
+    captures: &Path,
+    packages: &Packages<'_>,
+    package: &str,
+) -> Result<(Job, Platforms)> {
+    let (graph, platforms) = ordinary_graph(command, captures)?;
+    Ok((project_doctest(graph, packages, package)?, platforms))
+}
+
 pub(super) fn check(
     recipe: &Recipe<'_>,
     target: &Path,
@@ -852,34 +1028,39 @@ pub(super) fn check(
     selected: &BTreeSet<String>,
     app: &Applicability<'_>,
     phase: Phase,
-) -> Result<CheckEvidence> {
+    sources: Option<&crate::audit::SourceInventory>,
+) -> Result<(CheckEvidence, Option<Platforms>)> {
     let captures = target.join("captures");
     fs::create_dir_all(&captures).into_app_err("cannot create compiler capture directory")?;
-    let executable = std::env::current_exe().into_app_err("cannot resolve checker executable")?;
-    let command = || {
+    let command = || -> Result<Command> {
         let mut command = recipe.command(phase);
         command.arg("--target-dir").arg(dunce::simplified(target));
-        command
-            .env("RUSTC_WORKSPACE_WRAPPER", &executable)
-            .env(crate::evidence::WRAPPER_VAR, "1")
-            .env(attest::CAPTURE_VAR, &captures);
-        if !recipe.locked {
-            let inner = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
-                .filter(|value| !value.is_empty())
-                .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER").filter(|value| !value.is_empty()));
-            if let Some(inner) = inner {
-                command.env(crate::evidence::INNER_WRAPPER_VAR, inner);
-            }
+        if sources.is_some() {
+            install_source_wrapper(&mut command, &captures)?;
+        } else {
+            install_workspace_wrapper(&mut command, &captures, !recipe.locked)?;
         }
-        command
+        Ok(command)
     };
-    let graph = unit_graph(&mut command())?;
+    let (graph, platforms) = if recipe.locked {
+        (unit_graph(&mut command()?)?, None)
+    } else {
+        let (graph, platforms) = ordinary_graph(&mut command()?, &captures)?;
+        (graph, Some(platforms))
+    };
     let plan = Plan::parse(graph, packages, selected, phase)?;
     if recipe.locked {
         plan.verify_harness_roles(app)?;
     }
-    let messages = run(command().arg("--message-format=json"), "`cargo check`")?;
-    bind(plan, &artifacts(&messages)?, &captures, packages, app, selected, phase)
+    let messages = run(command()?.arg("--message-format=json"), "`cargo check`")?;
+    let app = Applicability {
+        platforms: platforms.as_ref(),
+        ..*app
+    };
+    let artifacts = artifacts(&messages)?;
+    let (records, index) = compiler_records(&artifacts, &captures, packages, sources)?;
+    let evidence = bind(plan, records, &index, packages, &app, selected, phase)?;
+    Ok((evidence, platforms))
 }
 
 pub(super) fn artifacts(messages: &[u8]) -> Result<Vec<Artifact>> {
@@ -913,6 +1094,61 @@ mod tests {
     use crate::edges::{Declaration, Kind, Resolution};
 
     const NATIVE: &str = "aarch64-pc-windows-msvc";
+
+    #[test]
+    fn compiler_platform_probes_keep_final_cfg_and_reject_mismatched_unit_kind() {
+        let probes = [
+            attest::PlatformProbe::Host(NATIVE.into()),
+            attest::PlatformProbe::Cfg {
+                target: None,
+                lines: vec!["host_only".into()],
+            },
+            attest::PlatformProbe::Cfg {
+                target: Some(NATIVE.into()),
+                lines: vec!["initial_target".into()],
+            },
+            attest::PlatformProbe::Cfg {
+                target: Some(NATIVE.into()),
+                lines: vec!["final_target".into()],
+            },
+        ];
+        let log = probes
+            .iter()
+            .map(|probe| serde_json::to_string(probe).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let platforms = read_platforms(&log).unwrap();
+        assert_eq!(
+            platform_context(&platforms, None).unwrap().cfg,
+            ["host_only".parse::<cargo_platform::Cfg>().unwrap()]
+        );
+        assert_eq!(
+            platform_context(&platforms, Some(NATIVE)).unwrap().cfg,
+            ["final_target".parse::<cargo_platform::Cfg>().unwrap()]
+        );
+        assert!(platform_context(&platforms, Some("x86_64-unknown-linux-gnu")).is_err());
+        assert!(!compiler_platform_matches(&[format!("--target={NATIVE}")], None).unwrap());
+        assert!(!compiler_platform_matches(&[], Some(NATIVE)).unwrap());
+        assert!(compiler_platform_matches(&[format!("--target={NATIVE}")], Some(NATIVE)).unwrap());
+    }
+
+    #[test]
+    fn emitted_kind_disambiguates_only_check_and_build_jobs() {
+        for (args, check, build) in [
+            (&["--emit=dep-info,metadata"][..], true, false),
+            (&["--emit", "dep-info,metadata", "--emit=link=some.rmeta"], false, true),
+            (&["--emit=metadata,unknown"], true, true),
+            (&["--emit=metadata,link="], true, true),
+            (&["--emit"], true, true),
+            (&[], true, true),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let mode = attest::emit_mode(&args);
+            assert_eq!(mode_matches("check", mode), check, "{args:?}");
+            assert_eq!(mode_matches("build", mode), build, "{args:?}");
+            assert!(mode_matches("test", mode) && mode_matches("doctest", mode), "{args:?}");
+        }
+    }
 
     fn published_plan_fixture() -> (Plan, CheckEvidence) {
         let job = |kind: &str, source: &str| Job {
@@ -983,6 +1219,7 @@ mod tests {
             resolve: &[],
             native: NATIVE,
             cfg: &[],
+            platforms: None,
         };
         check.validate(&app).unwrap();
         plan.verify_published(&check, NATIVE).unwrap();
@@ -1048,12 +1285,14 @@ mod tests {
             resolve: &[],
             native: "aarch64-pc-windows-msvc",
             cfg: &["windows".parse().unwrap()],
+            platforms: None,
         };
         let leg = Applicability {
             declarations: &[],
             resolve: &[],
             native: "x86_64-unknown-linux-gnu",
             cfg: &["unix".parse().unwrap()],
+            platforms: None,
         };
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
@@ -1144,6 +1383,7 @@ mod tests {
             }],
             native: "aarch64-pc-windows-msvc",
             cfg: &[],
+            platforms: None,
         };
         let [positive, harness] = all_targets_observations();
         let job = &positive.job;

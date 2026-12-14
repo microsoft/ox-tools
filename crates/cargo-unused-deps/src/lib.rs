@@ -84,12 +84,24 @@
 //!
 //! ## Native evidence
 //!
-//! A regular source check judges only the native host. For a matrix, run
+//! A regular source check uses Cargo's resolved compiler configuration. With
+//! one explicit Cargo build target, target and host jobs are evaluated separately,
+//! even when the target triple equals the host triple.
+//! For a matrix, run
 //! `--workspace --collect target/native.json --evidence-run <run> --publisher-job <job>`
 //! on each required native host with the same pinned toolchain and checked-out
 //! inputs. Use an ignored output location so published files do not become inputs.
-//! Collection succeeds when it writes a complete artifact, even if it observes
+//! Collection succeeds when it writes an evidence file, even if it observes
 //! unused externs.
+//!
+//! The matrix fingerprints Git-inventoried files and checks local source prerequisites reported by the audited compiler invocations.
+//! It does not attest ignored files read only during doctest extraction.
+//! Track those files in Git before relying on cross-host reconciliation.
+//!
+//! For a regular source check, an environment-selected workspace compiler wrapper
+//! must invoke the supplied compiler with its arguments unchanged. Unset
+//! `RUSTC_WORKSPACE_WRAPPER` or `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` if it does
+//! not forward the compiler, as with `clippy-driver`.
 //!
 //! On the reconciliation job, pass `--workspace --evidence-run <run>` and, for each
 //! required job, one `--reconcile <path>`, `--require-native <triple>`,
@@ -247,7 +259,10 @@ enum Commands {
         #[arg(long)]
         require_workspace: bool,
 
-        /// Write one complete native evidence file, without judging it
+        /// Write one native evidence file, without judging it
+        ///
+        /// The matrix fingerprints Git-inventoried files and checks local source prerequisites reported by the audited compiler invocations.
+        /// It does not attest ignored files read only during doctest extraction. Track those files in Git before relying on cross-host reconciliation.
         #[arg(long, requires_all = ["workspace", "evidence_run", "publisher_job"], conflicts_with_all = ["fix", "reconcile"])]
         collect: Option<PathBuf>,
 
@@ -327,6 +342,9 @@ fn dispatch_with(
     shim: impl FnOnce(&[OsString], &Path) -> Result<ExitCode>,
     run: impl FnOnce() -> Result<ExitCode>,
 ) -> Result<ExitCode> {
+    if environment(doctests::RUSTDOC_WRAPPER_VAR).is_some() && args.iter().any(|arg| arg == "--test-run-directory") {
+        return rustdoc(&args[1..]);
+    }
     if environment(evidence::WRAPPER_VAR).is_some() {
         return wrapper(&args[1..]);
     }

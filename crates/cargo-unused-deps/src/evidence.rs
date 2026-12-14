@@ -33,6 +33,7 @@ pub const WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_WRAPPER";
 pub(super) const INNER_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTC_WRAPPER";
 const INNER_COMPILER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_COMPILER";
 const INNER_ARGUMENTS_VAR: &str = "CARGO_UNUSED_DEPS_INNER_ARGUMENTS";
+const INNER_RECEIPT_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RECEIPT";
 
 /// One cargo target, which may be compiled as more than one unit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -321,6 +322,8 @@ fn has_workspace_wrapper_config(config: &str) -> Result<bool> {
 pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
     if let Some(capture) = env::var_os(crate::attest::CAPTURE_VAR) {
         if let Some(rustc) = env::var_os(INNER_COMPILER_VAR) {
+            let receipt = env::var_os(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
+            fs::File::create_new(receipt).into_app_err("cannot record workspace wrapper forwarding")?;
             let expected: Vec<OsString> =
                 serde_json::from_str(&env::var(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?)
                     .into_app_err("invalid wrapper argv attestation")?;
@@ -333,33 +336,49 @@ pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
                 .env_remove(WRAPPER_VAR)
                 .env_remove(INNER_COMPILER_VAR)
                 .env_remove(INNER_ARGUMENTS_VAR)
+                .env_remove(INNER_RECEIPT_VAR)
                 .stdin(Stdio::inherit());
             return crate::attest::run_compiler(command, args, Path::new(&capture));
         }
         let (rustc, arguments) = args
             .split_first()
             .into_app_err("rustc wrapper was invoked without a compiler path")?;
+        let probing = env::var_os(crate::attest::PLATFORM_PROBE_VAR).is_some();
+        let effective = if probing {
+            arguments.to_vec()
+        } else {
+            evidence_rustc_args(arguments)
+                .into_iter()
+                .map(Cow::into_owned)
+                .chain([OsString::from("--force-warn"), OsString::from(LINT)])
+                .collect()
+        };
         if let Some(inner) = env::var_os(INNER_WRAPPER_VAR) {
             let executable = env::current_exe().into_app_err("cannot resolve compiler attestation executable")?;
-            let mut effective = evidence_rustc_args(arguments).into_iter().map(Cow::into_owned).collect::<Vec<_>>();
-            effective.extend([OsString::from("--force-warn"), OsString::from(LINT)]);
             let expected = serde_json::to_string(&effective).into_app_err("cannot attest workspace wrapper arguments")?;
-            let status = Command::new(inner)
+            let handshake = tempfile::tempdir_in(&capture).into_app_err("cannot create workspace wrapper receipt directory")?;
+            let receipt = handshake.path().join("forwarded");
+            let status = Command::new(&inner)
                 .arg(executable)
                 .args(effective)
                 .env_remove(INNER_WRAPPER_VAR)
                 .env(INNER_COMPILER_VAR, rustc)
                 .env(INNER_ARGUMENTS_VAR, expected)
+                .env(INNER_RECEIPT_VAR, &receipt)
                 .status()
                 .into_app_err("cannot run chained workspace wrapper")?;
+            if !receipt.try_exists().into_app_err("cannot check workspace wrapper forwarding")? {
+                ohno::bail!(
+                    "workspace rustc wrapper {} did not invoke the supplied compiler; \
+                     cargo-unused-deps requires it to forward the compiler and arguments unchanged. \
+                     Unset RUSTC_WORKSPACE_WRAPPER or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER and retry",
+                    Path::new(&inner).display()
+                );
+            }
             return Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
         let mut command = Command::new(rustc);
-        command
-            .args(evidence_rustc_args(arguments))
-            .args(["--force-warn", LINT])
-            .env_remove(WRAPPER_VAR)
-            .stdin(Stdio::inherit());
+        command.args(effective).env_remove(WRAPPER_VAR).stdin(Stdio::inherit());
         return crate::attest::run_compiler(command, arguments, Path::new(&capture));
     }
     wrapper_with(args, std::env::var_os(INNER_WRAPPER_VAR), Command::status)

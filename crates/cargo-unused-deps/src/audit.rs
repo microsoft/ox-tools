@@ -327,7 +327,69 @@ fn text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).into_app_err("tool output was not Unicode")
 }
 
-fn checkout(root: &Path) -> Result<(String, String, String, bool, String)> {
+pub(super) fn lexical_absolute(path: &Path) -> Result<PathBuf> {
+    let path = dunce::simplified(path);
+    if !path.is_absolute() {
+        ohno::bail!("source path is not absolute: {}", path.display());
+    }
+    let mut absolute = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if absolute.pop() => {}
+            std::path::Component::ParentDir => ohno::bail!("source path escapes its volume: {}", path.display()),
+            part => absolute.push(part),
+        }
+    }
+    Ok(absolute)
+}
+
+struct Checkout {
+    repository: String,
+    commit: String,
+    tree: String,
+    dirty: bool,
+    source: String,
+    inventory: SourceInventory,
+}
+
+pub(super) struct SourceInventory {
+    root: PathBuf,
+    files: BTreeSet<String>,
+}
+
+impl SourceInventory {
+    pub(super) fn audit(
+        &self,
+        evidence: Option<&crate::attest::DepInfo>,
+        cwd: &Path,
+        primary: Option<&Path>,
+        external_package: Option<&Path>,
+    ) -> Result<()> {
+        let evidence = evidence.ok_or_else(|| ohno::app_err!("missing rustc dep-info evidence"))?;
+        for path in evidence.prerequisites(cwd, primary)? {
+            let lexical = lexical_absolute(&path)?;
+            let canonical = dunce::canonicalize(&path).into_app_err(format!("cannot resolve rustc source {}", path.display()))?;
+            if lexical != canonical {
+                ohno::bail!("rustc source uses a symlink or cannot be represented exactly: {}", path.display());
+            }
+            if let Ok(relative) = plan::portable_path(&self.root, &lexical) {
+                if self.files.contains(&relative) {
+                    continue;
+                }
+            } else if external_package.is_some_and(|root| lexical.starts_with(root)) {
+                continue;
+            }
+            ohno::bail!(
+                "rustc source {} is not in the Git input inventory; include it in Git's inventory or use ordinary checking",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn checkout(root: &Path) -> Result<Checkout> {
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
     let top = Path::new(text(&top)?.trim());
     let origin = git(top, &["remote", "get-url", "origin"])?;
@@ -352,7 +414,7 @@ fn checkout(root: &Path) -> Result<(String, String, String, bool, String)> {
         ohno::bail!("matrix mode needs a Git-inventoried workspace manifest (not an ignored workspace)");
     }
     let mut digest = Sha256::new();
-    for path in files {
+    for path in &files {
         let file = top.join(path);
         digest.update((path.len() as u64).to_le_bytes());
         digest.update(path.as_bytes());
@@ -367,7 +429,17 @@ fn checkout(root: &Path) -> Result<(String, String, String, bool, String)> {
             _ => ohno::bail!("matrix input is not a regular file: {path}"),
         }
     }
-    Ok((origin.to_owned(), commit, hex(&digest.finalize()), dirty, relative_root))
+    Ok(Checkout {
+        repository: origin.to_owned(),
+        commit,
+        tree: hex(&digest.finalize()),
+        dirty,
+        source: relative_root,
+        inventory: SourceInventory {
+            root: top,
+            files: files.into_iter().map(str::to_owned).collect(),
+        },
+    })
 }
 
 fn checkout_inputs(
@@ -376,11 +448,18 @@ fn checkout_inputs(
     selection: &PackageSelection,
     checks: &[Check],
     require_workspace: bool,
-) -> Result<Inputs> {
+) -> Result<(Inputs, SourceInventory)> {
     let root = manifest
         .parent()
         .ok_or_else(|| ohno::app_err!("workspace manifest has no parent"))?;
-    let (repository, commit, tree, dirty, source) = checkout(root)?;
+    let Checkout {
+        repository,
+        commit,
+        tree,
+        dirty,
+        source,
+        inventory,
+    } = checkout(root)?;
     let lock = sha(&canonical_bytes(
         fs::read(root.join("Cargo.lock")).into_app_err("matrix mode requires a readable Cargo.lock")?,
     ));
@@ -410,20 +489,23 @@ fn checkout_inputs(
         .filter(|(_, check)| check.wanted(checks))
         .map(|(name, _)| name.to_owned())
         .collect();
-    Ok(Inputs {
-        repository,
-        commit,
-        dirty,
-        tree,
-        lock,
-        source,
-        selected,
-        checks,
-        excluded,
-        require_workspace,
-        checker_version: env!("CARGO_PKG_VERSION").to_owned(),
-        checker_source: sha(checker_source.as_bytes()),
-    })
+    Ok((
+        Inputs {
+            repository,
+            commit,
+            dirty,
+            tree,
+            lock,
+            source,
+            selected,
+            checks,
+            excluded,
+            require_workspace,
+            checker_version: env!("CARGO_PKG_VERSION").to_owned(),
+            checker_source: sha(checker_source.as_bytes()),
+        },
+        inventory,
+    ))
 }
 
 fn read_tool_version(bytes: &[u8]) -> Result<(Tool, String)> {
@@ -461,25 +543,20 @@ fn rustc() -> Command {
     Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
 }
 
-fn native(strict: bool) -> Result<Native> {
+fn native() -> Result<Native> {
     let (cargo, cargo_host) = read_tool_version(&plan::run(cargo().args(["--version", "--verbose"]), "selected Cargo identity")?)?;
     let (rustc, triple) = read_tool_version(&plan::run(rustc().arg("-vV"), "selected rustc identity")?)?;
     if triple != cargo_host {
         ohno::bail!("Cargo host {cargo_host} differs from rustc host {triple}");
     }
-    let flags = effective_config(&triple, strict)?;
-    let rustdoc = if strict {
-        let (rustdoc, doc_host) = read_tool_version(&plan::run(
-            Command::new(crate::doctests::selected_rustdoc()?).arg("-vV"),
-            "selected rustdoc identity",
-        )?)?;
-        if doc_host != triple || rustdoc != rustc || !rustc.release.contains("nightly") {
-            ohno::bail!("matrix mode requires matching nightly rustc and rustdoc on the native host");
-        }
-        rustdoc
-    } else {
-        rustc.clone()
-    };
+    let flags = effective_config(&triple)?;
+    let (rustdoc, doc_host) = read_tool_version(&plan::run(
+        Command::new(crate::doctests::selected_rustdoc()?).arg("-vV"),
+        "selected rustdoc identity",
+    )?)?;
+    if doc_host != triple || rustdoc != rustc || !rustc.release.contains("nightly") {
+        ohno::bail!("matrix mode requires matching nightly rustc and rustdoc on the native host");
+    }
     let cfg = compiler_cfg(&triple, &flags)?;
     let executable = std::env::current_exe().into_app_err("cannot locate checker executable")?;
     let checker_binary = sha(&fs::read(executable).into_app_err("cannot fingerprint checker executable")?);
@@ -511,7 +588,15 @@ fn compiler_cfg(triple: &str, flags: &[String]) -> Result<Vec<String>> {
     Ok(cfg)
 }
 
-fn effective_config(native: &str, strict: bool) -> Result<Vec<String>> {
+fn cargo_config() -> Result<serde_json::Value> {
+    let output = plan::run(
+        cargo().args(["-Z", "unstable-options", "config", "get", "--format=json"]),
+        "effective Cargo config",
+    )?;
+    serde_json::from_slice(&output).into_app_err("cannot decode effective Cargo config")
+}
+
+fn effective_config(native: &str) -> Result<Vec<String>> {
     for key in [
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
@@ -519,17 +604,11 @@ fn effective_config(native: &str, strict: bool) -> Result<Vec<String>> {
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         "CARGO_BUILD_TARGET",
     ] {
-        if (strict || !matches!(key, "RUSTC_WORKSPACE_WRAPPER" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"))
-            && std::env::var_os(key).is_some_and(|value| !value.is_empty())
-        {
+        if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
             ohno::bail!("cannot attest the native recipe with {key} set");
         }
     }
-    let output = plan::run(
-        cargo().args(["-Z", "unstable-options", "config", "get", "--format=json"]),
-        "effective Cargo config",
-    )?;
-    let config: serde_json::Value = serde_json::from_slice(&output).into_app_err("cannot decode effective Cargo config")?;
+    let config = cargo_config()?;
     for field in ["target", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustdoc"] {
         if config["build"].get(field).is_some() {
             ohno::bail!("cannot attest Cargo build.{field} for the native recipe");
@@ -563,24 +642,45 @@ fn effective_config(native: &str, strict: bool) -> Result<Vec<String>> {
     } else {
         configured(&config["build"]["rustflags"])?
     };
-    if strict {
-        validate_flags(&flags)?;
-        for key in [
-            "RUSTDOC",
-            "CARGO_BUILD_RUSTDOC",
-            "RUSTDOCFLAGS",
-            "CARGO_ENCODED_RUSTDOCFLAGS",
-            "CARGO_BUILD_RUSTDOCFLAGS",
-        ] {
-            if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
-                ohno::bail!("cannot attest the native rustdoc recipe with {key} set");
-            }
-        }
-        if !config["build"]["rustdocflags"].is_null() || !config["target"][native]["rustdocflags"].is_null() {
-            ohno::bail!("cannot attest overridden rustdoc flags");
+    validate_flags(&flags)?;
+    for key in [
+        "RUSTDOC",
+        "CARGO_BUILD_RUSTDOC",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "CARGO_BUILD_RUSTDOCFLAGS",
+    ] {
+        if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
+            ohno::bail!("cannot attest the native rustdoc recipe with {key} set");
         }
     }
+    if !config["build"]["rustdocflags"].is_null() || !config["target"][native]["rustdocflags"].is_null() {
+        ohno::bail!("cannot attest overridden rustdoc flags");
+    }
     Ok(flags)
+}
+
+fn validate_ordinary_config() -> Result<()> {
+    crate::evidence::ensure_no_configured_workspace_wrapper()?;
+    let config = cargo_config()?;
+    if config["build"].get("rustc-workspace-wrapper").is_some()
+        || ["RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"]
+            .iter()
+            .any(|key| config["env"].get(key).is_some())
+    {
+        ohno::bail!(
+            "effective Cargo files configure a workspace rustc wrapper; cargo-unused-deps cannot safely interpose without bypassing it"
+        );
+    }
+    if config["build"]["target"].as_array().is_some_and(|targets| targets.len() != 1) {
+        ohno::bail!("ordinary dependency checking supports at most one explicit Cargo build target");
+    }
+    for field in ["rustc", "rustdoc"] {
+        if config["build"].get(field).is_some() {
+            ohno::bail!("cannot bind the doctest compiler to Cargo build.{field}; use RUSTC or RUSTDOC instead");
+        }
+    }
+    Ok(())
 }
 
 fn validate_flags(flags: &[String]) -> Result<()> {
@@ -600,6 +700,13 @@ pub(super) fn parse_cfg(lines: &[String]) -> Result<Vec<Cfg>> {
     if !lines.windows(2).all(|pair| pair[0] < pair[1]) || lines.is_empty() {
         ohno::bail!("missing or noncanonical native cfg");
     }
+    parse_probe_cfg(lines)
+}
+
+pub(super) fn parse_probe_cfg(lines: &[String]) -> Result<Vec<Cfg>> {
+    if lines.is_empty() {
+        ohno::bail!("Cargo compiler cfg probe returned no cfg");
+    }
     lines
         .iter()
         .map(|line| line.parse::<Cfg>().into_app_err("unsupported rustc cfg"))
@@ -608,6 +715,7 @@ pub(super) fn parse_cfg(lines: &[String]) -> Result<Vec<Cfg>> {
 
 struct Prepared {
     inputs: Inputs,
+    sources: SourceInventory,
     declarations: Vec<Declaration>,
     resolve: Vec<Resolution>,
     catalog: CatalogRows,
@@ -616,24 +724,34 @@ struct Prepared {
 fn capture_leg(context: &Context<'_>, recipe: &plan::Recipe<'_>, packages: &Packages<'_>, prepared: Prepared, job: String) -> Result<Leg> {
     let Prepared {
         inputs,
+        sources,
         declarations,
         resolve,
         catalog,
     } = prepared;
-    let native = native(true)?;
+    let native = native()?;
     let cfg = parse_cfg(&native.cfg)?;
     let app = Applicability {
         declarations: &declarations,
         resolve: &resolve,
         native: &native.triple,
         cfg: &cfg,
+        platforms: None,
     };
     let mut checks = Vec::new();
     for (phase, directory) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
         let target = context.workspace.evidence_target_dir.path().join(directory);
-        checks.push(plan::check(recipe, &target, packages, &inputs.selected, &app, phase)?);
+        checks.push(plan::check(recipe, &target, packages, &inputs.selected, &app, phase, Some(&sources))?.0);
     }
-    let doctests = crate::doctests::collect(recipe.manifest, context.workspace, packages, &inputs.selected, &app, true)?;
+    let (doctests, _) = crate::doctests::collect(
+        recipe.manifest,
+        context.workspace,
+        packages,
+        &inputs.selected,
+        &app,
+        None,
+        Some(&sources),
+    )?;
     let availability = availability(&app, &checks, &doctests)?;
     Ok(Leg {
         schema: 1,
@@ -719,6 +837,7 @@ fn validate_leg(
         resolve,
         native: &leg.native.triple,
         cfg: &cfg,
+        platforms: None,
     };
     for check in &leg.checks {
         check.validate(&app)?;
@@ -765,6 +884,14 @@ fn write_leg(path: &Path, leg: &Leg) -> Result<()> {
     let mut pending = tempfile::NamedTempFile::new_in(parent).into_app_err("cannot create pending evidence file")?;
     serde_json::to_writer(&mut pending, leg).into_app_err("cannot serialize native evidence")?;
     pending.write_all(b"\n").into_app_err("cannot finish native evidence")?;
+    publish_leg(pending, path)
+}
+
+fn publish_leg(pending: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let len = pending.as_file().metadata().into_app_err("cannot measure native evidence")?.len();
+    if len > MAX_LEG_BYTES {
+        ohno::bail!("native evidence exceeds size limit: {len} bytes (maximum {MAX_LEG_BYTES})");
+    }
     pending.as_file().sync_all().into_app_err("cannot flush native evidence")?;
     pending
         .persist_noclobber(path)
@@ -819,14 +946,16 @@ pub(super) fn run(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode) 
     }
 
     let declarations = inventory(context.workspace, &packages, context.selected_paths)?;
+    let (inputs, sources) = checkout_inputs(
+        recipe.manifest,
+        selected,
+        context.selection,
+        context.checks,
+        context.require_workspace,
+    )?;
     let prepared = Prepared {
-        inputs: checkout_inputs(
-            recipe.manifest,
-            selected,
-            context.selection,
-            context.checks,
-            context.require_workspace,
-        )?,
+        inputs,
+        sources,
         resolve: resolutions(&packages, &declarations)?,
         declarations,
         catalog: catalog(recipe.manifest)?,
@@ -841,7 +970,7 @@ pub(super) fn run_native(
     selected_paths: &BTreeSet<PathBuf>,
     checks: &[Check],
 ) -> Result<bool> {
-    crate::evidence::ensure_no_configured_workspace_wrapper()?;
+    validate_ordinary_config()?;
     let cargo = metadata(manifest, false)?;
     let packages = Packages::new(&cargo, false)?;
     let selected = cargo
@@ -855,13 +984,12 @@ pub(super) fn run_native(
     }
     let declarations = inventory(workspace, &packages, selected_paths)?;
     let resolve = resolutions(&packages, &declarations)?;
-    let native = native(false)?;
-    let cfg = parse_cfg(&native.cfg)?;
     let app = Applicability {
         declarations: &declarations,
         resolve: &resolve,
-        native: &native.triple,
-        cfg: &cfg,
+        native: "",
+        cfg: &[],
+        platforms: None,
     };
     let mut phases = Vec::new();
     let recipe = plan::Recipe {
@@ -871,27 +999,18 @@ pub(super) fn run_native(
     };
     for (phase, directory) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
         let target = workspace.evidence_target_dir.path().join(directory);
-        phases.push(plan::check(&recipe, &target, &packages, &selected, &app, phase)?);
+        let (evidence, platforms) = plan::check(&recipe, &target, &packages, &selected, &app, phase, None)?;
+        let platforms = platforms.ok_or_else(|| ohno::app_err!("ordinary check is missing its Cargo compiler platforms"))?;
+        phases.push((evidence, platforms));
     }
-    let doc_candidates = crate::verdict::native_doctest_candidates(&app, &phases, checks)?;
-    let docs = crate::doctests::collect(manifest, workspace, &packages, &doc_candidates, &app, false)?;
-    let failed = crate::verdict::judge_matrix(
-        &declarations,
-        [(
-            native.triple.as_str(),
-            native.cfg.as_slice(),
-            phases
-                .iter()
-                .flat_map(|phase| &phase.observed)
-                .chain(docs.iter().flat_map(|docs| &docs.observed)),
-        )],
-        checks,
-    )?;
+    let pending = crate::verdict::native_doctest_candidates(&app, &phases, checks);
+    let doc_candidates = pending.iter().map(|index| declarations[*index].owner.clone()).collect();
+    let (docs, active) = crate::doctests::collect(manifest, workspace, &packages, &doc_candidates, &app, Some(&pending), None)?;
+    let failed = crate::verdict::judge_ordinary(&app, &phases, &docs, active, checks)?;
     if !failed {
         println!(
-            "No selected dependency problems found in {} package(s) for native scope {}.",
-            selected.len(),
-            native.triple
+            "No selected dependency problems found in {} package(s) for Cargo's configured scope.",
+            selected.len()
         );
     }
     Ok(failed)
@@ -905,7 +1024,7 @@ fn run_matrix(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode, pack
                 ohno::bail!("collection requires a publisher job identity");
             }
             let leg = capture_leg(context, recipe, packages, prepared, job)?;
-            let current = checkout_inputs(
+            let (current, _) = checkout_inputs(
                 recipe.manifest,
                 leg.inputs.selected.clone(),
                 context.selection,
@@ -922,7 +1041,7 @@ fn run_matrix(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode, pack
                 &doctest_targets,
             )?;
             write_leg(&path, &leg)?;
-            println!("Collected complete native evidence for {} (not a verdict).", leg.native.triple);
+            println!("Collected native evidence for {} (not a verdict).", leg.native.triple);
             Ok(false)
         }
         Mode::Reconcile(paths, triples, jobs, digests) => {
@@ -931,6 +1050,7 @@ fn run_matrix(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode, pack
                 declarations,
                 resolve,
                 catalog,
+                ..
             } = prepared;
             if paths.len() != triples.len()
                 || triples.len() != jobs.len()
@@ -940,7 +1060,7 @@ fn run_matrix(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode, pack
             {
                 ohno::bail!("provide one evidence file, trusted native triple, publisher job and checksum per required leg");
             }
-            let verifier = native(true)?;
+            let verifier = native()?;
             let mut legs: Vec<Leg> = Vec::new();
             for (((path, triple), job), digest) in paths.iter().zip(&triples).zip(&jobs).zip(&digests) {
                 let leg = read_leg(path, digest)?;
@@ -951,7 +1071,7 @@ fn run_matrix(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode, pack
                 if verifier.rustc != leg.native.rustc || verifier.rustdoc != leg.native.rustdoc || verifier.cargo != leg.native.cargo {
                     ohno::bail!("published toolchain for {triple} differs from the reconciliation toolchain");
                 }
-                let expected_flags = effective_config(triple, true)?;
+                let expected_flags = effective_config(triple)?;
                 if leg.native.flags != expected_flags || leg.native.cfg != compiler_cfg(triple, &expected_flags)? {
                     ohno::bail!("published compiler flags or cfg differ from the trusted recipe for {triple}");
                 }
@@ -991,12 +1111,14 @@ fn verify_plan(recipe: &plan::Recipe<'_>, packages: &Packages<'_>, inputs: &Inpu
         resolve: &[],
         native: &verifier.triple,
         cfg: &parse_cfg(&verifier.cfg)?,
+        platforms: None,
     };
     let published = Applicability {
         declarations: &leg.declarations,
         resolve: &leg.resolve,
         native: &leg.native.triple,
         cfg: &parse_cfg(&leg.native.cfg)?,
+        platforms: None,
     };
     for check in &leg.checks {
         recipe.verify(check, packages, &inputs.selected, &host, &published)?;
@@ -1005,4 +1127,48 @@ fn verify_plan(recipe: &plan::Recipe<'_>, packages: &Packages<'_>, inputs: &Inpu
         recipe.verify_doctest(&docs.job, packages, &host, &published)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishes_leg_at_size_limit() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("evidence.json");
+        let pending = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        pending.as_file().set_len(MAX_LEG_BYTES).unwrap();
+
+        publish_leg(pending, &path).unwrap();
+
+        assert_eq!(fs::metadata(path).unwrap().len(), MAX_LEG_BYTES);
+    }
+
+    #[test]
+    fn rejects_leg_above_size_limit_without_publishing() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("evidence.json");
+        let pending = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        pending.as_file().set_len(MAX_LEG_BYTES + 1).unwrap();
+
+        let error = publish_leg(pending, &path).unwrap_err();
+
+        assert!(error.to_string().contains("exceeds size limit"), "{error}");
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn preserves_existing_leg_on_publication_conflict() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("evidence.json");
+        fs::write(&path, b"original evidence\n").unwrap();
+        let mut pending = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        pending.write_all(b"replacement evidence\n").unwrap();
+
+        let error = publish_leg(pending, &path).unwrap_err();
+
+        assert!(error.to_string().contains("cannot publish native evidence"), "{error}");
+        assert_eq!(fs::read(path).unwrap(), b"original evidence\n");
+    }
 }
