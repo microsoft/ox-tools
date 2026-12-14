@@ -17,6 +17,13 @@ For check and build jobs that otherwise look alike, the compiler's recorded
 emissions distinguish metadata-only checks from linking builds. An extern's
 mode can only be witnessed by the compiler invocation that produced its
 artifact, not by the filename or by the consumer's emissions.
+
+Cargo stdout can also contain plain text, such as output from a procedural
+macro. Both check and doctest collection skip non-JSON lines and JSON messages
+without a top-level `reason` of `"compiler-artifact"`. Messages identified as
+compiler artifacts must decode successfully, and missing artifact joins still
+fail evidence collection.
+
 Repeated `--extern` options for one alias describe one local compiler slot.
 Every distinct explicit path must resolve to an output of the same Cargo
 artifact record, which must match the planned producer. Pathless occurrences
@@ -100,7 +107,12 @@ these settings under Cargo's control.
 The matrix fingerprints the actual bytes of Git-inventoried files and
 `Cargo.lock`. All legs and the verifier need identical inventoried bytes, not
 just equivalent Git text (such as LF and CRLF variants).
-It does not attest ignored files read only during doctest extraction.
+Both collection and reconciliation require every local package manifest in
+locked Cargo metadata to belong to the Git inventory, including manifests of
+unselected packages and packages with no compiler capture. Ordinary checking
+does not require a Git inventory.
+
+The matrix does not attest ignored files read only during doctest extraction.
 Track those files in Git before relying on cross-host reconciliation.
 Collection checks rustc dep-info from both Cargo phases and from compilation
 of each successful doctest snippet. Files generated in `OUT_DIR` and ignored

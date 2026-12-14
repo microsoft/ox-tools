@@ -1110,8 +1110,11 @@ pub(super) fn artifacts(messages: &[u8]) -> Result<Vec<Artifact>> {
         .into_app_err("Cargo JSON output is not UTF-8")?
         .lines()
     {
-        let message: Value = serde_json::from_str(line).into_app_err("malformed Cargo message")?;
-        if message["reason"] == "compiler-artifact" {
+        // Procedural macros can write text to Cargo's stdout alongside JSON messages.
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if message.get("reason").and_then(Value::as_str) == Some("compiler-artifact") {
             artifacts.push(serde_json::from_value(message).into_app_err("malformed Cargo artifact")?);
         }
     }
@@ -1144,6 +1147,25 @@ mod tests {
     use crate::edges::{Declaration, Kind, Resolution};
 
     const NATIVE: &str = "aarch64-pc-windows-msvc";
+
+    #[test]
+    fn artifact_stream_distinguishes_text_diagnostics_and_artifacts() {
+        let messages = br#"macro stdout
+{"reason":"compiler-message","message":{"message":"a warning"}}
+{"reason":"compiler-artifact","package_id":"fixture","manifest_path":"Cargo.toml","target":{"kind":["lib"],"name":"fixture","src_path":"src/lib.rs","test":false},"profile":{"test":false},"features":[],"filenames":["libfixture.rmeta"],"fresh":false}
+{"reason":"compiler-artifact" is just text
+{"reason":["compiler-artifact"]}
+{"nested":{"reason":"compiler-artifact"}}
+"#;
+        let parsed = artifacts(messages).unwrap();
+        let [artifact] = parsed.as_slice() else {
+            panic!("expected exactly the fixture artifact");
+        };
+        assert_eq!(artifact.package_id, "fixture");
+        assert_eq!(artifact.filenames, [PathBuf::from("libfixture.rmeta")]);
+        let invalid = artifacts(br#"{"reason":"compiler-artifact","package_id":false}"#);
+        assert!(invalid.err().unwrap().to_string().contains("malformed Cargo artifact"));
+    }
 
     #[test]
     fn compiler_platform_probes_keep_final_cfg_and_reject_mismatched_unit_kind() {
@@ -1261,6 +1283,17 @@ fn main() {
         (capture, artifacts(&cargo_output).unwrap())
     }
 
+    fn assert_missing_artifact_is_rejected(capture: &Invocation) {
+        let missing = artifacts(b"{not an artifact}\n").unwrap();
+        let index = index_artifacts(&missing).unwrap();
+        let error = bind_output(capture, &missing, &index).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot bind distinct compiler output to a Cargo artifact")
+        );
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "builds a Cargo fixture and observes the real compiler invocation")]
     fn repeated_externs_bind_only_to_one_cargo_artifact_record() {
@@ -1310,6 +1343,7 @@ fn main() {
                 .args(["--", &extern_arg(rlib), &extern_arg(rmeta)]),
             root,
         );
+        assert_missing_artifact_is_rejected(&observation);
         let raw_externs = attest::values(&observation.args, "--extern").unwrap();
         for path in [rlib, rmeta] {
             assert!(

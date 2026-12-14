@@ -88,6 +88,18 @@ fn command() -> Command {
     command
 }
 
+fn with_isolated_cargo(mut command: Command, home: &Path) -> Command {
+    let rustdoc = rustdoc();
+    let executable = |name| rustdoc.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    command
+        .env("CARGO", executable("cargo"))
+        .env("RUSTC", executable("rustc"))
+        .env("RUSTDOC", rustdoc)
+        .env("CARGO_HOME", home)
+        .env("CARGO_NET_OFFLINE", "true");
+    command
+}
+
 #[test]
 fn reconciliation_rejects_self_consistent_target_omissions() {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
@@ -349,6 +361,117 @@ fn strict_sources_must_belong_to_the_git_inventory() {
     )
     .unwrap();
     rejects("ignored-input.txt", "source evidence for doctest start-");
+}
+
+#[test]
+fn strict_matrix_rejects_ignored_local_manifests_before_dispatch() {
+    let Some(triple) = nightly_host() else {
+        return;
+    };
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = dir.path().join("fixture");
+    let switch = "[package]\nname = \"switch\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    for (path, contents) in [
+        (
+            "Cargo.toml",
+            concat!(
+                "[workspace]\nmembers = [\"switch\"]\nexclude = [\"helper\"]\nresolver = \"2\"\n",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "[lib]\ndoctest = false\n",
+                "[dependencies]\nswitch = { path = \"switch\" }\nhelper = { path = \"helper\" }\n",
+            ),
+        ),
+        (".gitignore", "/switch/Cargo.toml\n/helper/Cargo.toml\n"),
+        ("src/lib.rs", "pub fn example() { switch::choose!(_, helper::used()); }\n"),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("helper/src/lib.rs", "pub fn used() {}\n"),
+        ("switch/Cargo.toml", switch),
+        (
+            "switch/src/lib.rs",
+            "#[macro_export]\nmacro_rules! choose { ($value:expr, $used:expr) => { $used }; (_, $used:expr) => { () }; }\n",
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    initialize_strict_fixture(&root);
+
+    let command = || {
+        let mut command = with_isolated_cargo(command(), &dir.path().join("cargo-home"));
+        command
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", dir.path().join("build"))
+            .arg("unused-deps");
+        command
+    };
+    let strict = || {
+        let mut command = command();
+        command
+            .env_remove("RUSTDOC")
+            .args(["--workspace", "--exclude", "switch", "--evidence-run", "coverage"]);
+        command
+    };
+    let ordinary = || command().args(["--package", "app"]).output().unwrap();
+    let control = dir.path().join("control.json");
+    let collected = collect_fixture(strict(), &control);
+    assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
+    let clean = ordinary();
+    assert_eq!(clean.status.code(), Some(0), "{}", String::from_utf8_lossy(&clean.stderr));
+
+    // Keep an inventoried control leg and remove only the unselected producer's
+    // manifest from the inventory. The source and locked resolution are unchanged.
+    let manifest = "switch/Cargo.toml";
+    let git = |args: &[&str]| {
+        let output = Command::new("git").current_dir(&root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["rm", "--cached", "--", manifest]);
+    let leg = dir.path().join("ignored.json");
+    let collected = collect_fixture(strict(), &leg);
+    // On a regression, try reconciling the leg actually produced with the ignored manifest.
+    let candidate = if leg.exists() { &leg } else { &control };
+
+    fs::write(root.join(manifest), switch.replace("2024", "2021")).unwrap();
+    let unused = ordinary();
+    let stderr = String::from_utf8_lossy(&unused.stderr);
+    assert_eq!(unused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("helper: no compiled unit loaded it"), "{stderr}");
+
+    let reconciled = reconcile_command(strict(), &triple, candidate, &fs::read(candidate).unwrap())
+        .output()
+        .unwrap();
+    for (mode, output) in [("collect", &collected), ("reconcile", &reconciled)] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.code() == Some(2)
+                && stderr.contains("switch")
+                && stderr.contains("Cargo.toml")
+                && stderr.contains("is not in the Git input inventory"),
+            "{mode}: {} {stderr}\ncollect: {} {} \nreconcile: {} {}",
+            output.status,
+            collected.status,
+            String::from_utf8_lossy(&collected.stderr),
+            reconciled.status,
+            String::from_utf8_lossy(&reconciled.stderr),
+        );
+    }
+    assert!(!leg.exists());
+
+    fs::write(root.join(manifest), switch).unwrap();
+    git(&["add", "--force", "--", manifest]);
+    git(&["rm", "--cached", "--", "helper/Cargo.toml"]);
+    let collected = collect_fixture(strict(), &leg);
+    let stderr = String::from_utf8_lossy(&collected.stderr);
+    assert_eq!(collected.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("helper") && stderr.contains("Cargo.toml") && stderr.contains("is not in the Git input inventory"),
+        "{stderr}"
+    );
+    assert!(!leg.exists());
 }
 
 #[test]
@@ -2316,10 +2439,10 @@ fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
 
 #[test]
 fn a_proc_macro_doctest_can_spare_a_dependency() {
-    let dir = TempDir::new().expect("failed to create temp dir");
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("failed to create temp dir");
     fs::write(
         dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"macro-fixture\", \"doctestdep\"]\nresolver = \"2\"\n",
+        "[workspace]\nmembers = [\"macro-fixture\", \"doctestdep\", \"printer\"]\nresolver = \"2\"\n",
     )
     .expect("failed to write workspace manifest");
 
@@ -2332,6 +2455,21 @@ fn a_proc_macro_doctest_can_spare_a_dependency() {
     .expect("failed to write dependency manifest");
     fs::write(dependency.join("src/lib.rs"), "pub fn used() {}\n").expect("failed to write dependency source");
 
+    let printer = dir.path().join("printer");
+    fs::create_dir_all(printer.join("src")).unwrap();
+    fs::write(
+        printer.join("Cargo.toml"),
+        "[package]\nname = \"printer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(
+        printer.join("src/lib.rs"),
+        "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\
+         #[proc_macro]\npub fn print(_: TokenStream) -> TokenStream {\n\
+         println!(\"macro stdout marker\"); println!(\"{{brace-leading macro stdout\"); TokenStream::new()\n}\n",
+    )
+    .unwrap();
+
     let proc_macro = dir.path().join("macro-fixture");
     fs::create_dir_all(proc_macro.join("src")).expect("failed to create proc-macro source dir");
     fs::write(
@@ -2339,7 +2477,7 @@ fn a_proc_macro_doctest_can_spare_a_dependency() {
         concat!(
             "[package]\nname = \"macro-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n",
             "[lib]\nproc-macro = true\n\n",
-            "[dependencies]\ndoctestdep = { path = \"../doctestdep\" }\n",
+            "[dependencies]\ndoctestdep = { path = \"../doctestdep\" }\nprinter = { path = \"../printer\" }\n",
         ),
     )
     .expect("failed to write proc-macro manifest");
@@ -2347,13 +2485,33 @@ fn a_proc_macro_doctest_can_spare_a_dependency() {
         proc_macro.join("src/lib.rs"),
         concat!(
             "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n",
+            "#[cfg(not(doc))]\nprinter::print!();\n",
             "/// ```rust\n/// doctestdep::used();\n/// ```\n",
             "#[proc_macro]\npub fn fixture(_input: TokenStream) -> TokenStream { TokenStream::new() }\n",
         ),
     )
     .expect("failed to write proc-macro source");
 
-    let output = command()
+    let cargo_home = dir.path().join("cargo-home");
+    let cargo = rustdoc().with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    for (phase, args) in [("check", &["check"][..]), ("docs", &["test", "--doc"][..])] {
+        let output = with_isolated_cargo(Command::new(&cargo), &cargo_home)
+            .current_dir(dir.path())
+            .args(args)
+            .args(["--package", "macro-fixture", "--message-format=json", "--target-dir"])
+            .arg(dir.path().join(phase))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{phase}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for marker in ["macro stdout marker", "{brace-leading macro stdout"] {
+            assert!(stdout.lines().any(|line| line == marker), "{phase}: {stdout}");
+        }
+    }
+
+    let output = with_isolated_cargo(command(), &cargo_home)
+        .current_dir(dir.path())
+        .env("CARGO_TARGET_DIR", dir.path().join("checker"))
         .arg("unused-deps")
         .arg("--manifest-path")
         .arg(dir.path().join("Cargo.toml"))
@@ -2361,8 +2519,8 @@ fn a_proc_macro_doctest_can_spare_a_dependency() {
         .output()
         .expect("failed to execute the binary");
 
-    assert!(!output.status.success(), "the normal dependency is used only for development");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("doctestdep: only development units load it"),
         "unexpected report: {stderr}"

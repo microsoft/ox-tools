@@ -993,6 +993,9 @@ pub(super) fn run(recipe: &plan::Recipe<'_>, context: &Context<'_>, mode: Mode) 
         context.checks,
         context.require_workspace,
     )?;
+    for package in cargo.packages.iter().filter(|package| package.source.is_none()) {
+        sources.audit_path(package.manifest_path.as_std_path(), None)?;
+    }
     let prepared = Prepared {
         inputs,
         sources,
