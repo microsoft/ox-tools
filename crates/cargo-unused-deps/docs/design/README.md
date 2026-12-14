@@ -12,8 +12,20 @@
 The source check joins successful rustc processes to the selected jobs in Cargo's
 unit graph and to the compiler artifacts that supply each extern. It compares
 the number of jobs in each equivalent plan bucket and identifies development
-compilations from actual `--test` arguments and Cargo target kinds. It does not
-deduce use by subtracting Cargo warning counts from artifact counts.
+compilations from the bound artifact's `profile.test` and Cargo target kinds.
+Test compilation and an actual `--test` harness are separate observation facts:
+`harness = false` library and binary tests still receive dev-dependencies.
+Harness coverage continues to require the actual `--test` invocations requested
+by the target's own manifest options, not another target sharing its source.
+It does not deduce use by subtracting Cargo warning counts from artifact counts.
+
+Target sources normally use package-relative identities. A source shared elsewhere
+inside the workspace uses a `workspace:`-prefixed workspace-relative identity.
+Native checking also permits sources and path dependencies outside the workspace,
+using local absolute source identities when needed; portable matrix collection
+rejects sources outside both the package and workspace boundaries. Explicit
+dependency renames, including a `package` entry equal to the declaration key,
+use Cargo's rename metadata rather than the producer library's name.
 
 A slot can cover multiple manifest declarations only where they are applicable
 to the same consumer and resolve to the same direct producer and extern alias.
@@ -31,8 +43,10 @@ named current-run jobs, files, checksums and triples; it does not recompile or
 infer missing legs. Before judging, it independently queries locked Cargo unit
 graphs in the verifier's checkout and compares job multiplicities, harness
 obligations, and doctest targets and jobs. An explicit-target graph still uses
-the verifier's host for host jobs; if platform-dependent host edges make that
-projection ambiguous, reconciliation fails operationally. Cargo plans the
+the verifier's host for host jobs; only build-dependencies affect build-script
+host units, while normal dependencies affect host-built libraries and proc macros.
+If platform-dependent host edges make that projection ambiguous, reconciliation
+fails operationally. Cargo plans the
 rustdoc jobs, not their individual compiler launches. Launch and completion
 coverage comes from the successful publisher's compile-only rustdoc suite.
 A checksum detects a mismatch with the trusted publisher's artifact; it does

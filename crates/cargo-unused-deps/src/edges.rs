@@ -146,6 +146,7 @@ pub(super) struct Observation {
     pub phase: Phase,
     pub job: Job,
     pub test_harness: bool,
+    pub test_compilation: bool,
     #[serde(deserialize_with = "canonical_set")]
     pub lint_unused: BTreeSet<String>,
     pub slots: Vec<Slot>,
@@ -154,8 +155,11 @@ pub(super) struct Observation {
 impl Observation {
     pub(super) fn role(&self) -> Result<Role> {
         let target = &self.job.consumer.target;
+        if self.test_harness && !self.test_compilation {
+            ohno::bail!("test harness {} is not a test compilation", target.name);
+        }
         if target.kind.iter().any(|kind| kind == "custom-build") {
-            if self.phase == Phase::Doctests || self.test_harness {
+            if self.phase == Phase::Doctests || self.test_compilation {
                 ohno::bail!("build script {} is not a test consumer", target.name);
             }
             return Ok(Role::Build);
@@ -163,7 +167,7 @@ impl Observation {
         if self.phase == Phase::Doctests {
             return Ok(Role::Doctest);
         }
-        let development = self.test_harness || target.kind.iter().any(|kind| matches!(kind.as_str(), "test" | "example" | "bench"));
+        let development = self.test_compilation || target.kind.iter().any(|kind| matches!(kind.as_str(), "test" | "example" | "bench"));
         if development && self.phase == Phase::Plain {
             ohno::bail!("development consumer {} reported in plain phase", target.name);
         }

@@ -100,16 +100,21 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
         .lines()
         .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
     {
+        eprintln!("skipping strict reconciliation fixture: matrix mode requires nightly rustc");
         return;
     }
     let triple = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let fixture = strict_fixture(&repository, triple);
-    let output_root = repository.join("target");
-    fs::create_dir_all(&output_root).unwrap();
-    let output = TempDir::new_in(output_root).unwrap();
-    let artifact = output.path().join("leg.json");
-    let collected = strict_command(fixture.path())
+    let parent = tempfile::Builder::new()
+        .prefix("strict-audit-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let fixture = parent.path().join("fixture");
+    let artifacts = parent.path().join("artifacts");
+    fs::create_dir(&fixture).unwrap();
+    fs::create_dir(&artifacts).unwrap();
+    strict_fixture(&fixture, triple);
+    let artifact = artifacts.join("leg.json");
+    let collected = strict_command(&fixture)
         .arg("--collect")
         .arg(&artifact)
         .args(["--publisher-job", "native"])
@@ -117,7 +122,7 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
         .unwrap();
     assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
     let original = fs::read(&artifact).unwrap();
-    reconcile_fixture(fixture.path(), triple, &artifact, &original, 0, "No selected dependency problems");
+    reconcile_fixture(&fixture, triple, &artifact, &original, 0, "No selected dependency problems");
 
     let evidence: serde_json::Value = serde_json::from_slice(&original).unwrap();
     let harnesses = evidence["checks"][1]["harnesses"].as_array().unwrap();
@@ -137,7 +142,7 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
         let mut omitted = evidence.clone();
         omit_target(&mut omitted["checks"][phase], kind);
         reconcile_fixture(
-            fixture.path(),
+            &fixture,
             triple,
             &artifact,
             &serde_json::to_vec(&omitted).unwrap(),
@@ -148,7 +153,7 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     let mut omitted = evidence.clone();
     omit_library_harness(&mut omitted["checks"][1]);
     reconcile_fixture(
-        fixture.path(),
+        &fixture,
         triple,
         &artifact,
         &serde_json::to_vec(&omitted).unwrap(),
@@ -156,7 +161,8 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
         "published AllTargets plan differs from independent Cargo target/job coverage",
     );
 
-    reject_missing_phases(fixture.path(), triple, &artifact, evidence);
+    reject_missing_phases(&fixture, triple, &artifact, evidence);
+    eprintln!("strict reconciliation fixture completed all assertions");
 }
 
 fn omit_library_harness(phase: &mut serde_json::Value) {
@@ -220,9 +226,7 @@ fn reject_missing_phases(fixture: &Path, triple: &str, artifact: &Path, mut evid
     );
 }
 
-fn strict_fixture(repository: &Path, triple: &str) -> TempDir {
-    let fixture = tempfile::Builder::new().prefix("strict-audit-").tempdir_in(repository).unwrap();
-    let root = fixture.path();
+fn strict_fixture(root: &Path, triple: &str) {
     let manifest = format!(
         r#"
 [workspace]
@@ -260,9 +264,10 @@ harness = false
     for (path, source) in [
         (
             "helper/Cargo.toml",
-            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\ndev = []\nnever = []\n",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\npath = \"../shared-helper.rs\"\n[features]\ndev = []\nnever = []\n",
         ),
-        ("helper/src/lib.rs", "pub fn use_me() {}\n"),
+        ("shared-helper.rs", "pub fn use_me() {}\n"),
         (
             "src/lib.rs",
             "/// ```rust\n/// app::use_me();\n/// ```\npub fn use_me() { alias::use_me(); }\n",
@@ -284,13 +289,31 @@ harness = false
         .output()
         .unwrap();
     assert!(locked.status.success(), "{}", String::from_utf8_lossy(&locked.stderr));
-    fixture
+
+    for args in [
+        &["init", "--template="][..],
+        &["config", "--local", "user.name", "Strict Audit Fixture"],
+        &["config", "--local", "user.email", "strict-audit@example.invalid"],
+        &["config", "--local", "commit.gpgSign", "false"],
+        &["remote", "add", "origin", "https://example.invalid/strict-audit.git"],
+        &["add", "--force", "--", "."],
+        &["-c", "core.hooksPath=.git/hooks", "commit", "-m", "Add strict audit fixture"],
+    ] {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("failed to launch Git for the strict audit fixture");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
 }
 
 fn strict_command(fixture: &Path) -> Command {
     let mut command = Command::new(binary());
     command
         .current_dir(fixture)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", fixture.with_file_name("build"))
         .args(["unused-deps", "--workspace", "--exclude", "helper", "--evidence-run", "coverage"]);
     command
 }
@@ -520,6 +543,128 @@ impl Fixture {
 /// A dependency reference in the manifest body, pointing at a leaf crate.
 fn dep(name: &str) -> String {
     format!("{name} = {{ path = \"../{name}\" }}\n")
+}
+
+#[test]
+fn cargo_config_explicit_same_name_rename_uses_the_declared_extern() {
+    for (package, alias) in [("package = \"foo\", ", "foo"), ("", "bar")] {
+        let fixture = Fixture::new(
+            &["foo"],
+            &format!("[dependencies]\nfoo = {{ {package}path = \"../foo\" }}\n"),
+            &format!("pub fn go() {{ {alias}::f(); }}\n"),
+        );
+        let manifest = fixture.dir.path().join("foo").join("Cargo.toml");
+        let mut contents = fs::read_to_string(&manifest).unwrap();
+        contents.push_str("\n[lib]\nname = \"bar\"\n");
+        fs::write(manifest, contents).unwrap();
+        let output = command()
+            .args(["unused-deps", "--package", "main", "--manifest-path"])
+            .arg(fixture.dir.path().join("Cargo.toml"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{alias}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn cargo_config_harnessless_library_and_binary_keep_dev_dependencies() {
+    for (kind, source, code) in [
+        ("lib", "#[cfg(test)] fn main() { helper::f(); }\n", 0),
+        ("bin", "fn main() { #[cfg(test)] helper::f(); }\n", 0),
+        ("bin", "fn main() {}\n", 1),
+    ] {
+        let body = format!("[{kind}]\nharness = false\n[dev-dependencies]\n{}", dep("helper"));
+        let body = if kind == "bin" {
+            body.replacen("[bin]", "[[bin]]\nname = \"main\"", 1)
+        } else {
+            body
+        };
+        let fixture = Fixture::new(&["helper"], &body, source);
+        if kind == "bin" {
+            fs::remove_file(fixture.dir.path().join("main").join("src").join("lib.rs")).unwrap();
+            fs::write(fixture.dir.path().join("main").join("src").join("main.rs"), source).unwrap();
+        }
+        let output = command()
+            .args(["unused-deps", "--package", "main", "--manifest-path"])
+            .arg(fixture.dir.path().join("Cargo.toml"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{kind}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        if code == 1 {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("helper: no compiled unit loaded it"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
+
+#[test]
+fn cargo_config_shared_workspace_target_source_is_supported() {
+    let fixture = Fixture::new(
+        &["helper"],
+        &format!(
+            "[lib]\npath = \"../shared.rs\"\n[dependencies]\n{}\n\
+             [[bin]]\nname = \"shared-bin\"\npath = \"../shared-bin.rs\"\nharness = false\n",
+            dep("helper")
+        ),
+        "",
+    );
+    fs::write(fixture.dir.path().join("shared.rs"), "pub fn go() { helper::f(); }\n").unwrap();
+    fs::write(fixture.dir.path().join("shared-bin.rs"), "fn main() { helper::f(); }\n").unwrap();
+    let output = command()
+        .args(["unused-deps", "--package", "main", "--manifest-path"])
+        .arg(fixture.dir.path().join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn cargo_config_native_sources_and_dependencies_can_be_outside_the_workspace() {
+    let fixture = Fixture::new(
+        &["helper"],
+        &format!("[dependencies]\n{}", dep("helper")),
+        "pub fn go() { helper::f(); }\n",
+    );
+    let root = fixture.dir.path();
+    fs::remove_file(root.join("Cargo.toml")).unwrap();
+    let manifest = root.join("main").join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{contents}\n[workspace]\n[lib]\npath = \"../shared.rs\"\n")).unwrap();
+    fs::write(root.join("shared.rs"), "pub fn go() { helper::f(); }\n").unwrap();
+    let output = command()
+        .args(["unused-deps", "--package", "main", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn cargo_config_named_bins_sharing_source_keep_distinct_harness_options() {
+    let fixture = Fixture::new(
+        &["helper"],
+        &format!(
+            "[dependencies]\n{}\n[[bin]]\nname = \"first\"\npath = \"src/shared.rs\"\nharness = false\n\
+             [[bin]]\nname = \"second\"\npath = \"src/shared.rs\"\nharness = true\n",
+            dep("helper")
+        ),
+        "pub fn go() { helper::f(); }\n",
+    )
+    .with_file("src/shared.rs", "fn main() { helper::f(); }\n");
+    let output = command()
+        .args(["unused-deps", "--package", "main", "--manifest-path"])
+        .arg(fixture.dir.path().join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

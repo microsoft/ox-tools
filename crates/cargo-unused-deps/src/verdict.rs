@@ -457,6 +457,7 @@ mod tests {
             id: "0".into(),
             phase,
             test_harness,
+            test_compilation: test_harness,
             job: Job {
                 consumer: variant("owner"),
                 edges: vec![edge.clone()],

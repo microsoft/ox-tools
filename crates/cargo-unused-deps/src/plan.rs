@@ -85,6 +85,7 @@ pub(super) fn portable_path(root: &Path, path: &Path) -> Result<String> {
 pub(super) struct Packages<'a> {
     pub metadata: &'a Metadata,
     pub ids: BTreeMap<String, String>,
+    portable: bool,
 }
 
 impl<'a> Packages<'a> {
@@ -129,7 +130,7 @@ impl<'a> Packages<'a> {
             };
             ids.insert(package.id.repr.clone(), id);
         }
-        Ok(Self { metadata, ids })
+        Ok(Self { metadata, ids, portable })
     }
 
     fn package(&self, id: &str) -> Result<&Package> {
@@ -146,11 +147,22 @@ impl<'a> Packages<'a> {
             .manifest_path
             .parent()
             .ok_or_else(|| ohno::app_err!("package manifest has no parent"))?;
+        let source = normalized(&target.src_path)?;
+        let source = portable_path(root.as_std_path(), &source).or_else(|_| {
+            match portable_path(self.metadata.workspace_root.as_std_path(), &source) {
+                Ok(path) => Ok(format!("workspace:{path}")),
+                Err(_) if !self.portable => source
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ohno::app_err!("non-Unicode Cargo source path")),
+                Err(error) => Err(error).into_app_err("Cargo target source is outside the portable workspace boundary"),
+            }
+        })?;
         Ok(Target {
             package: self.ids[id].clone(),
             kind: target.kind.clone(),
             name: target.name.clone(),
-            source: portable_path(root.as_std_path(), &target.src_path)?,
+            source,
         })
     }
 
@@ -348,6 +360,17 @@ impl Plan {
         })
     }
 
+    fn verify_published(&self, check: &CheckEvidence, native: &str) -> Result<()> {
+        if self.expected != check.expected || self.harnesses != check.harnesses {
+            ohno::bail!(
+                "published {:?} plan differs from independent Cargo target/job coverage for {}",
+                check.phase,
+                native
+            );
+        }
+        Ok(())
+    }
+
     fn verify_harness_jobs(&self, observed: &[Observation]) -> Result<()> {
         for job in observed.iter().filter(|job| job.test_harness) {
             let target = &job.job.consumer.target;
@@ -402,11 +425,15 @@ fn target_option(document: &toml_edit::DocumentMut, target: &Target, key: &str) 
     for kind in ["bin", "example", "test", "bench"] {
         if target.kind.iter().any(|value| value == kind) {
             let explicit = document.get(kind)?.as_array_of_tables()?.iter().find(|table| {
-                table.get("name").and_then(toml_edit::Item::as_str) == Some(target.name.as_str())
-                    || table
-                        .get("path")
-                        .and_then(toml_edit::Item::as_str)
-                        .is_some_and(|path| Path::new(path) == Path::new(&target.source))
+                table.get("name").and_then(toml_edit::Item::as_str).map_or_else(
+                    || {
+                        table
+                            .get("path")
+                            .and_then(toml_edit::Item::as_str)
+                            .is_some_and(|path| Path::new(path) == Path::new(&target.source))
+                    },
+                    |name| name == target.name,
+                )
             })?;
             return explicit.get(key).and_then(toml_edit::Item::as_bool);
         }
@@ -546,11 +573,10 @@ fn bind(
         };
         let test_harness = capture.args.iter().any(|arg| arg == "--test");
         let configured_harness = manifest_harness(packages.package(&artifact.package_id)?, &job.consumer.target)?;
-        if artifact.profile["test"]
+        let test_compilation = artifact.profile["test"]
             .as_bool()
-            .map(|test_profile| test_profile && configured_harness)
-            != Some(test_harness)
-        {
+            .ok_or_else(|| ohno::app_err!("Cargo artifact is missing its test profile"))?;
+        if (test_compilation && configured_harness) != test_harness {
             ohno::bail!("rustc --test disagrees with Cargo artifact profile for {}", artifact.target.name);
         }
         let mut observation = Observation {
@@ -561,6 +587,7 @@ fn bind(
             phase,
             job: job.clone(),
             test_harness,
+            test_compilation,
             lint_unused: capture.unused,
             slots: Vec::new(),
         };
@@ -619,6 +646,7 @@ pub(super) fn canonicalize_observations(observed: &mut [Observation]) {
     observed.sort_by(|left, right| {
         left.job
             .cmp(&right.job)
+            .then(left.test_compilation.cmp(&right.test_compilation))
             .then(left.test_harness.cmp(&right.test_harness))
             .then(left.lint_unused.cmp(&right.lint_unused))
             .then(left.slots.cmp(&right.slots))
@@ -687,6 +715,7 @@ pub(super) fn bind_doctest(
         phase: Phase::Doctests,
         job: job.clone(),
         test_harness: capture.args.iter().any(|arg| arg == "--test"),
+        test_compilation: true,
         lint_unused: capture.unused,
         slots: Vec::new(),
     };
@@ -733,13 +762,7 @@ impl Recipe<'_> {
         let mut graph = unit_graph(&mut command)?;
         project_native(&mut graph, packages, host, leg)?;
         let plan = Plan::parse(graph, packages, selected, check.phase)?;
-        if plan.expected != check.expected || plan.harnesses != check.harnesses {
-            ohno::bail!(
-                "published {:?} plan differs from independent Cargo target/job coverage for {}",
-                check.phase,
-                leg.native
-            );
-        }
+        plan.verify_published(check, leg.native)?;
         plan.verify_harness_roles(leg)?;
         plan.verify_harness_jobs(&check.observed)
     }
@@ -792,7 +815,12 @@ fn project_native(graph: &mut Graph, packages: &Packages<'_>, host: &Applicabili
             Some(target) => ohno::bail!("unexpected Cargo platform {target} while planning {}", leg.native),
             None => {
                 let package = packages.package(&unit.pkg_id)?;
-                for dep in &package.dependencies {
+                let kind = if unit.target.kind.iter().any(|kind| kind == "custom-build") {
+                    cargo_metadata::DependencyKind::Build
+                } else {
+                    cargo_metadata::DependencyKind::Normal
+                };
+                for dep in package.dependencies.iter().filter(|dependency| dependency.kind == kind) {
                     if dep
                         .target
                         .as_ref()
@@ -884,8 +912,173 @@ mod tests {
     use super::*;
     use crate::edges::{Declaration, Kind, Resolution};
 
+    const NATIVE: &str = "aarch64-pc-windows-msvc";
+
+    fn published_plan_fixture() -> (Plan, CheckEvidence) {
+        let job = |kind: &str, source: &str| Job {
+            consumer: Variant {
+                target: Target {
+                    package: "app".into(),
+                    kind: vec![kind.into()],
+                    name: "app".into(),
+                    source: source.into(),
+                },
+                mode: "check".into(),
+                features: BTreeSet::new(),
+                profile: String::new(),
+                plan_profile: String::new(),
+                platform: None,
+            },
+            edges: Vec::new(),
+        };
+        let bin = job("bin", "src/main.rs");
+        let lib = job("lib", "src/lib.rs");
+        let expected = || {
+            vec![
+                Bucket {
+                    job: bin.clone(),
+                    count: 1,
+                },
+                Bucket {
+                    job: lib.clone(),
+                    count: 1,
+                },
+            ]
+        };
+        let harnesses = || {
+            vec![Harnesses {
+                target: lib.consumer.target.clone(),
+                count: 1,
+            }]
+        };
+        let observation = |id: &str, job: &Job, test_harness| Observation {
+            id: id.into(),
+            phase: Phase::AllTargets,
+            job: job.clone(),
+            test_harness,
+            test_compilation: test_harness,
+            lint_unused: BTreeSet::new(),
+            slots: Vec::new(),
+        };
+        let plan = Plan {
+            jobs: vec![bin.clone(), lib.clone()],
+            expected: expected(),
+            harnesses: harnesses(),
+            harness_jobs: BTreeMap::from([(lib.consumer.target.clone(), BTreeSet::from([lib.clone()]))]),
+        };
+        let check = CheckEvidence {
+            phase: Phase::AllTargets,
+            expected: expected(),
+            harnesses: harnesses(),
+            observed: vec![observation("0", &bin, false), observation("1", &lib, true)],
+        };
+        (plan, check)
+    }
+
     #[test]
-    fn a_valid_positive_does_not_cover_incomplete_or_replayed_jobs() {
+    fn independent_plan_rejects_self_consistent_target_omission() {
+        let (plan, mut check) = published_plan_fixture();
+        let app = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: NATIVE,
+            cfg: &[],
+        };
+        check.validate(&app).unwrap();
+        plan.verify_published(&check, NATIVE).unwrap();
+
+        assert_eq!(check.expected.remove(0).job.consumer.target.kind, ["bin"]);
+        assert!(!check.observed.remove(0).test_harness);
+        check.observed[0].id = "0".into();
+        check.validate(&app).unwrap();
+
+        let error = plan.verify_published(&check, NATIVE).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "published AllTargets plan differs from independent Cargo target/job coverage for {NATIVE}"
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn independent_plan_rejects_changed_harness_declaration() {
+        let (plan, mut check) = published_plan_fixture();
+        plan.verify_published(&check, NATIVE).unwrap();
+
+        check.harnesses[0].count = 2;
+        let error = plan.verify_published(&check, NATIVE).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "published AllTargets plan differs from independent Cargo target/job coverage for {NATIVE}"
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "queries Cargo metadata and unit graphs through subprocesses")]
+    fn foreign_plans_ignore_normal_dependencies_only_for_build_script_host_units() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = fixture.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("helper").join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [workspace]\nmembers = [\"helper\"]\nresolver = \"2\"\n\
+             [target.'cfg(windows)'.dependencies]\nhelper = { path = \"helper\" }\n",
+        )
+        .unwrap();
+        fs::write(root.join("src").join("lib.rs"), "").unwrap();
+        fs::write(root.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("helper").join("src").join("lib.rs"), "").unwrap();
+        fs::write(
+            root.join("helper").join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(root.join("Cargo.toml"))
+            .exec()
+            .unwrap();
+        let packages = Packages::new(&metadata, true).unwrap();
+        let host = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: "aarch64-pc-windows-msvc",
+            cfg: &["windows".parse().unwrap()],
+        };
+        let leg = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: "x86_64-unknown-linux-gnu",
+            cfg: &["unix".parse().unwrap()],
+        };
+        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        command
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args(["check", "--target", leg.native, "--manifest-path"]);
+        command.arg(root.join("Cargo.toml"));
+        let mut graph = unit_graph(&mut command).unwrap();
+        project_native(&mut graph, &packages, &host, &leg).unwrap();
+
+        let manifest = root.join("Cargo.toml");
+        let contents = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, format!("{contents}\n[lib]\nproc-macro = true\n")).unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new().manifest_path(&manifest).exec().unwrap();
+        let packages = Packages::new(&metadata, true).unwrap();
+        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        command
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args(["check", "--target", leg.native, "--manifest-path"])
+            .arg(&manifest);
+        let mut graph = unit_graph(&mut command).unwrap();
+        let error = project_native(&mut graph, &packages, &host, &leg).unwrap_err();
+        assert!(error.to_string().contains("platform-dependent edge helper"), "{error}");
+    }
+
+    fn all_targets_observations() -> [Observation; 2] {
         let variant = |package: &str| Variant {
             target: Target {
                 package: package.into(),
@@ -910,6 +1103,24 @@ mod tests {
             consumer: variant("root"),
             edges: vec![edge.clone()],
         };
+        let observation = |id: &str, test_harness| Observation {
+            id: id.into(),
+            phase: Phase::AllTargets,
+            job: job.clone(),
+            test_harness,
+            test_compilation: test_harness,
+            lint_unused: BTreeSet::new(),
+            slots: vec![Slot {
+                edge: edge.clone(),
+                members: vec![0],
+                unused: false,
+            }],
+        };
+        [observation("0", false), observation("1", true)]
+    }
+
+    #[test]
+    fn a_valid_positive_does_not_cover_incomplete_or_replayed_jobs() {
         let declaration = Declaration {
             manifest: "Cargo.toml".into(),
             owner: "root".into(),
@@ -934,20 +1145,8 @@ mod tests {
             native: "aarch64-pc-windows-msvc",
             cfg: &[],
         };
-        let observation = |id: &str, test_harness| Observation {
-            id: id.into(),
-            phase: Phase::AllTargets,
-            job: job.clone(),
-            test_harness,
-            lint_unused: BTreeSet::new(),
-            slots: vec![Slot {
-                edge: edge.clone(),
-                members: vec![0],
-                unused: false,
-            }],
-        };
-        let positive = observation("0", false);
-        let harness = observation("1", true);
+        let [positive, harness] = all_targets_observations();
+        let job = &positive.job;
         let evidence = |observed| CheckEvidence {
             phase: Phase::AllTargets,
             expected: vec![Bucket {
@@ -961,30 +1160,54 @@ mod tests {
             observed,
         };
         evidence(vec![positive.clone(), harness.clone()]).validate(&app).unwrap();
-        assert!(evidence(vec![positive.clone()]).validate(&app).is_err());
-        for damaged in [
-            Observation {
-                id: "0".into(),
-                ..harness.clone()
-            },
-            Observation {
-                test_harness: false,
-                ..harness.clone()
-            },
-            Observation {
-                phase: Phase::Plain,
-                ..harness.clone()
-            },
-            Observation {
-                slots: Vec::new(),
-                ..harness.clone()
-            },
-            Observation {
-                lint_unused: BTreeSet::from(["unrelated".into()]),
-                ..harness
-            },
+        let error = evidence(vec![positive.clone()]).validate(&app).unwrap_err();
+        assert!(error.to_string().contains("compiler jobs do not cover"), "{error}");
+        for (damaged, expected) in [
+            (
+                Observation {
+                    id: "0".into(),
+                    ..harness.clone()
+                },
+                "duplicate or wrong-phase compiler job",
+            ),
+            (
+                Observation {
+                    test_harness: false,
+                    ..harness.clone()
+                },
+                "actual harnesses do not match requested target coverage",
+            ),
+            (
+                Observation {
+                    phase: Phase::Plain,
+                    ..harness.clone()
+                },
+                "duplicate or wrong-phase compiler job",
+            ),
+            (
+                Observation {
+                    slots: Vec::new(),
+                    ..harness.clone()
+                },
+                "extern slots or declaration membership",
+            ),
+            (
+                Observation {
+                    lint_unused: BTreeSet::from(["unrelated".into()]),
+                    ..harness.clone()
+                },
+                "unused extern diagnostics do not match",
+            ),
+            (
+                Observation {
+                    test_compilation: false,
+                    ..harness
+                },
+                "is not a test compilation",
+            ),
         ] {
-            assert!(evidence(vec![positive.clone(), damaged]).validate(&app).is_err());
+            let error = evidence(vec![positive.clone(), damaged]).validate(&app).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 }

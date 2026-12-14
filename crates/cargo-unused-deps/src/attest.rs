@@ -195,12 +195,21 @@ mod tests {
             diagnostic_stream(message.to_string().as_bytes()).unwrap().1,
             BTreeSet::from(["alias".to_owned()])
         );
-        for (field, value) in [("message", "unrecognized warning"), ("level", "error")] {
+        for (field, value, expected) in [
+            (
+                "message",
+                "unrecognized warning",
+                "unsupported unused_crate_dependencies diagnostic message",
+            ),
+            ("level", "error", "invalid unused_crate_dependencies diagnostic for alias"),
+        ] {
             let mut malformed = message.clone();
             malformed[field] = value.into();
-            diagnostic_stream(malformed.to_string().as_bytes()).unwrap_err();
+            let error = diagnostic_stream(malformed.to_string().as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
-        diagnostic_stream(b"{\"$message_type\":").unwrap_err();
+        let error = diagnostic_stream(b"{\"$message_type\":").unwrap_err();
+        assert!(error.to_string().contains("invalid rustc JSON diagnostic stream"), "{error}");
     }
 
     #[test]
@@ -212,6 +221,7 @@ mod tests {
         assert!(slots["alias"].modifiers.is_empty());
         assert!(slots["owner"].modifiers.contains("nounused"));
         args.push("--extern=alias=other".into());
-        externs(&args).unwrap_err();
+        let error = externs(&args).unwrap_err();
+        assert!(error.to_string().contains("multiple compiler extern slots named alias"), "{error}");
     }
 }

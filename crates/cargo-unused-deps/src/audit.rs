@@ -221,6 +221,18 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
             .map(str::parse::<cargo_platform::Platform>)
             .transpose()
             .into_app_err("invalid declaration platform")?;
+        let renamed = packages
+            .metadata
+            .packages
+            .iter()
+            .find(|package| package.id == owner.id)
+            .is_some_and(|package| {
+                package.dependencies.iter().any(|dependency| {
+                    dependency.rename.as_deref() == Some(declaration.name.as_str())
+                        && from_cargo(dependency.kind) == Some(declaration.kind)
+                        && dependency.target == predicate
+                })
+            });
         for dependency in &owner.deps {
             let source = packages
                 .metadata
@@ -236,7 +248,7 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
             {
                 continue;
             }
-            if declaration.name != declaration.package && dependency.name != declaration.name.replace('-', "_") {
+            if renamed && dependency.name != declaration.name.replace('-', "_") {
                 continue;
             }
             let Some(alias) = source
@@ -254,7 +266,7 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
             else {
                 continue;
             };
-            if declaration.name == declaration.package && dependency.name != alias {
+            if !renamed && dependency.name != alias {
                 continue;
             }
             rows.insert(Resolution {
