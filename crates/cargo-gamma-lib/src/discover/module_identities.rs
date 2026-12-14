@@ -163,6 +163,22 @@ mod tests {
     use crate::error::error;
 
     #[test]
+    fn a_path_without_an_owned_module_directory_produces_no_declarations() {
+        let ast = syn::parse_file("mod child;").unwrap();
+        assert!(
+            declarations_with(
+                Utf8Path::new(""),
+                &ast,
+                &CfgSet::unconditional(),
+                |_| panic!("a source without a filename has no child module path"),
+                |_| panic!("a source without a filename has no child module path")
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn parent_relative_module_paths_retain_the_complete_crate_layout() {
         let root = Utf8PathBuf::from("source/bin/tool/main.rs");
         let child = Utf8PathBuf::from("source/shared.rs");

@@ -924,6 +924,52 @@ mod final_survivor_tests {
     }
 
     #[test]
+    fn compiler_census_ties_use_attribution_then_package_then_mutator() {
+        let mut plan = plan();
+        let mut converger = Converger::default();
+        plan.mutants = [
+            (1, "b", "first", false),
+            (2, "a", "second", false),
+            (3, "a", "first", true),
+            (4, "a", "first", false),
+        ]
+        .map(|(ordinal, package, mutator, replacement)| {
+            converger.census.insert(
+                ordinal,
+                CompilerReason {
+                    code: "E0001".into(),
+                    category: "same reason".into(),
+                    evidence: if replacement {
+                        blame::AttributionEvidence::ReplacementPrimary
+                    } else {
+                        blame::AttributionEvidence::OtherDiagnostic
+                    },
+                },
+            );
+            Mutant {
+                ordinal,
+                package: package.into(),
+                mutator: mutator.into(),
+                ..crate::fixtures::mutant()
+            }
+        })
+        .into();
+        assert_eq!(
+            converger
+                .tally(&plan)
+                .iter()
+                .map(|row| (row.replacement_site, row.package.as_str(), row.mutator.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (false, "a", "first"),
+                (false, "a", "second"),
+                (false, "b", "first"),
+                (true, "a", "first")
+            ]
+        );
+    }
+
+    #[test]
     fn recovered_native_manifest_separators_resolve_without_a_fallback_package_id() {
         let mut plan = plan();
         plan.specs.insert("selected".into(), ("members/selected".into(), "1.0.0".into()));

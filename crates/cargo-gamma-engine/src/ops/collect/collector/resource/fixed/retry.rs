@@ -23,8 +23,8 @@ pub(in super::super::super) use effects::{CacheEntries, Effects};
 pub(in super::super::super) struct CachePrefix {
     population: String,
     ordinal: String,
-    cache: Vec<String>,
-    empty_guard: Option<Vec<String>>,
+    cache: [String; 2],
+    empty_guard: Option<[String; 2]>,
     parameters: Vec<String>,
 }
 
@@ -55,11 +55,6 @@ impl CachePrefix {
                 FnArg::Receiver(argument)
                     if argument.attrs.is_empty() && matches!(argument.kind, syn::ReceiverKind::Reference(_, _, Some(_))) =>
                 {
-                    if
-                    // #[gamma::skip(cond.always_false, reason = "Supported Rust signatures permit at most one receiver, and typed arguments never set this flag.", tag = "equivalent")]
-                    receiver {
-                        return None;
-                    }
                     receiver = true;
                 }
                 FnArg::Typed(argument) if argument.attrs.is_empty() => {
@@ -103,7 +98,10 @@ impl CachePrefix {
                 return None;
             }
             statement = statements.next()?;
-            Some(path)
+            Some(
+                path.try_into()
+                    .expect("field_type accepted exactly a parameter and its named field"),
+            )
         } else {
             None
         };
@@ -185,7 +183,9 @@ impl CachePrefix {
         Some(Self {
             population,
             ordinal,
-            cache,
+            cache: cache
+                .try_into()
+                .expect("field_type accepted exactly a parameter and its named field"),
             empty_guard,
             parameters: parameter_order,
         })
@@ -195,12 +195,12 @@ impl CachePrefix {
         (&self.population, &self.ordinal)
     }
 
-    pub(in super::super::super) fn cache(&self) -> &[String] {
+    pub(in super::super::super) fn cache(&self) -> &[String; 2] {
         &self.cache
     }
 
-    pub(in super::super::super) fn empty_guard(&self) -> Option<&[String]> {
-        self.empty_guard.as_deref()
+    pub(in super::super::super) fn empty_guard(&self) -> Option<&[String; 2]> {
+        self.empty_guard.as_ref()
     }
 
     /// Reads a bounded exact snapshot without executing the unknown miss suffix.
@@ -318,11 +318,6 @@ impl<'a> Scope<'a> {
                         && implementation.generics.where_clause.is_none() =>
                 {
                     let Type::Path(owner) = &*implementation.self_ty else { return None };
-                    if
-                    // #[gamma::skip(cond.always_false, reason = "The following get_ident independently rejects qualified paths through its singleton/no-leading-colon requirements.", tag = "equivalent")]
-                    owner.qself.is_some() {
-                        return None;
-                    }
                     let owner = owner.path.get_ident()?.to_string();
                     if
                     // #[gamma::skip(cond.always_false, literal.str_to_empty, reason = "Final owner validation requires a local struct; neither Self nor an empty string can name a parsed struct.", tag = "equivalent")]
@@ -371,9 +366,11 @@ impl<'a> Scope<'a> {
             return false;
         }
         // #[gamma::skip(iter.first_to_last, reason = "The preceding exact singleton check makes first and last identical.", tag = "equivalent")]
-        let Some(segment) = path.path.segments.first() else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "The preceding exact singleton check guarantees this segment exists.", tag = "equivalent")]
-        };
+        let segment = path
+            .path
+            .segments
+            .first()
+            .expect("the preceding check requires exactly one path segment");
         self.records.get(&segment.ident.to_string()).is_some_and(|record| {
             record.attrs.iter().any(|attribute| {
                 // #[gamma::skip(logical.and_remove_left, reason = "Scope only retains record attributes already certified as derive(Copy/Clone) by record_attributes.", tag = "equivalent")]
@@ -391,12 +388,6 @@ impl<'a> Scope<'a> {
             return None;
         };
         let Type::Path(record) = &*reference.elem else { return None };
-        if
-        // #[gamma::skip(cond.always_false, reason = "The following path.get_ident independently rejects parsed qualified-self paths.", tag = "equivalent")]
-        record.qself.is_some() {
-            return None;
-        }
-
         let record = self.records.get(&record.path.get_ident()?.to_string())?;
         record
             .fields

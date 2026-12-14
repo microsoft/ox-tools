@@ -2,16 +2,15 @@
 // *.test.js beside it and reports through Mocha's TAP-free default reporter, failing the process
 // when any test fails so `npm run test:integration` exits non-zero.
 
+import { readdir } from "node:fs/promises";
 import * as path from "node:path";
 
-import { glob } from "glob";
-import Mocha from "mocha";
-
 export async function run(): Promise<void> {
+  const { default: Mocha } = await import("mocha");
   const mocha = new Mocha({ ui: "tdd", color: true, timeout: 60_000 });
   const suiteRoot = __dirname;
 
-  const files = await glob("**/*.test.js", { cwd: suiteRoot });
+  const files = (await readdir(suiteRoot, { recursive: true })).filter((file) => file.endsWith(".test.js"));
   // A stable order so the extension suite, which restores the fixture it edits, runs before the
   // task suite that reads the same workspace.
   for (const file of files.sort()) {

@@ -75,6 +75,15 @@ fn local_root_shadowing_cannot_reuse_an_outer_projection_as_its_own_field() {
 }
 
 #[test]
+fn focused_match_rejects_reference_and_subpattern_bindings_without_changing_the_pattern() {
+    for pattern in ["ref bound", "bound @ _"] {
+        let original: Block = parse_str(&format!("{{ match ch {{ {pattern} => {{ ready = false; }} }} }}")).unwrap();
+        let mutated: Block = parse_str(&format!("{{ match ch {{ {pattern} => {{}} }} }}")).unwrap();
+        assert!(changed_arm(&original, &mutated).is_none(), "{pattern}");
+    }
+}
+
+#[test]
 fn focused_match_shape_checks_attach_metadata_to_the_exact_match_and_arm_block_nodes() {
     let original: Block = parse_quote!({
         match ch {
@@ -1502,7 +1511,10 @@ fn initializer_evidence_keeps_only_consecutive_constant_declarations_before_the_
 #[test]
 fn projection_sites_keep_named_and_tuple_fields_in_visit_order_but_reject_computed_roots() {
     let expression: Expr = parse_quote!((state.inner.count, tuple.0.1, factory().value, array[0].field));
-    let actual = projection_sites(&expression);
+    let actual = projection_sites(&expression)
+        .into_iter()
+        .map(|(name, field)| (name, Expr::Field(field.clone())))
+        .collect::<Vec<_>>();
     assert_eq!(
         actual,
         vec![

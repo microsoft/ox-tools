@@ -224,10 +224,10 @@ impl Splices {
         dirty.sort_unstable();
 
         'dirty_files: for position in dirty {
-            let Some(file) = plan.files.get(position) else {
-                // #[gamma::skip(loop.continue_to_break, reason = "dirty positions come exclusively from file_index. refresh_plan_index clears that map whenever the plan identity changes or file count shrinks; every stored index is inserted from plan.files.enumerate(), so all such positions remain below the current file count. Thus plan.files.get(position) cannot be None at this exact continue label, even when file contents/order change.", tag = "equivalent")]
-                continue 'dirty_files;
-            };
+            let file = plan
+                .files
+                .get(position)
+                .expect("refresh_plan_index rebuilds positions from the current plan files");
             if let Some((_ordinals, previous)) = self.placed.get(&file.path) {
                 for ordinal in previous.keys() {
                     let _removed = Arc::make_mut(&mut self.guards).remove(ordinal);

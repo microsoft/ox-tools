@@ -191,6 +191,15 @@ fn direct_grouping_checks_isolate_callback_output_growth_and_final_assignment_re
     }
     let before = group_loop();
     assert_eq!(grouping().check(&before, &multiplied(&before)), Some(()));
+    for replacement in [
+        parse_quote!(boundary();),
+        parse_quote!(let renamed = input.entries[cursor..].iter().position(|entry| entry.path != path).map_or(input.entries.len(), |offset| cursor * offset);),
+    ] {
+        let mut after = multiplied(&before);
+        let Expr::While(node) = &mut after else { unreachable!() };
+        node.body.stmts[1] = replacement;
+        assert_eq!(grouping().check(&before, &after), None);
+    }
 }
 
 #[test]

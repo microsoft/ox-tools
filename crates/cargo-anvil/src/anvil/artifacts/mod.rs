@@ -30,8 +30,8 @@ use crate::catalog::{Artifact, ComposedHost};
 /// The impact-scoping mode a group's CI job runs under -- the word emitted into
 /// `export ANVIL_IMPACT=<mode>` in the group's action/step template.
 ///
-/// PR groups download the `target/anvil/impact` artifact and trust it verbatim
-/// (`consume`); scheduled groups force `off` so every tier runs full-workspace.
+/// Impact-scoped PR groups download the `target/anvil/impact` artifact and
+/// trust it verbatim (`consume`); release and scheduled groups turn impact `off`.
 /// This is the single source of truth for the tier-to-mode policy, shared by
 /// both the GitHub and ADO backends (the per-backend `GROUPS` lists remain
 /// render inventories, but the *policy* answer lives here once). The match is
@@ -44,9 +44,9 @@ use crate::catalog::{Artifact, ComposedHost};
 pub(crate) fn impact_mode(group: &str) -> &'static str {
     match group {
         "pr-fast" | "pr-test" | "pr-msrv" | "pr-fuzzing" | "pr-mutants" | "pr-miri" => "consume",
-        "scheduled-test" | "scheduled-advisories" | "scheduled-runtime-analysis" | "scheduled-exhaustive" => "off",
+        "pr-release" | "scheduled-test" | "scheduled-advisories" | "scheduled-runtime-analysis" | "scheduled-exhaustive" => "off",
         other => {
-            panic!("impact_mode: unclassified group '{other}'; add it to the pr/scheduled arms in artifacts::impact_mode")
+            panic!("impact_mode: unclassified group '{other}'; add it to artifacts::impact_mode")
         }
     }
 }
@@ -66,9 +66,11 @@ pub(crate) fn anvil_artifacts() -> Vec<Artifact> {
         region::workspace_rust_lints(),
         region::workspace_rustdoc_lints(),
         region::workspace_clippy_lints(),
+        region::workspace_spellotron(),
         region::single_crate_rust_lints(),
         region::single_crate_rustdoc_lints(),
         region::single_crate_clippy_lints(),
+        region::single_crate_spellotron(),
         region::member_lints(),
         region::deny_advisories(),
         region::deny_licenses(),
@@ -76,9 +78,6 @@ pub(crate) fn anvil_artifacts() -> Vec<Artifact> {
         region::deny_sources(),
         region::rustfmt(),
         region::delta(),
-        region::spellcheck(),
-        region::spellcheck_hunspell(),
-        region::spellcheck_quirks(),
         region::clippy(),
         region::gitattributes(),
     ];
@@ -295,9 +294,11 @@ mod tests {
             region::workspace_rust_lints(),
             region::workspace_rustdoc_lints(),
             region::workspace_clippy_lints(),
+            region::workspace_spellotron(),
             region::single_crate_rust_lints(),
             region::single_crate_rustdoc_lints(),
             region::single_crate_clippy_lints(),
+            region::single_crate_spellotron(),
             region::member_lints(),
             region::deny_advisories(),
             region::deny_licenses(),
@@ -305,9 +306,6 @@ mod tests {
             region::deny_sources(),
             region::rustfmt(),
             region::delta(),
-            region::spellcheck(),
-            region::spellcheck_hunspell(),
-            region::spellcheck_quirks(),
             region::clippy(),
             region::gitattributes(),
             github::setup_action(),

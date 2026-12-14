@@ -734,6 +734,26 @@ mod survivor_tests {
     }
 
     #[test]
+    fn outside_absolute_paths_and_ambiguous_suffixes_cannot_select_an_unrelated_file() {
+        let root = Utf8Path::new(if cfg!(windows) { r"C:\workspace" } else { "/workspace" });
+        let outside = root.parent().unwrap().join("elsewhere/untracked.rs");
+        assert_eq!(
+            locate_with(&outside, &outside, root, &HashSet::default(), &[], |_| panic!(
+                "outside absolute paths must not be probed"
+            )),
+            None
+        );
+        let candidates = [Utf8PathBuf::from("src/selected.rs"), Utf8PathBuf::from("selected.rs")];
+        let path = Utf8Path::new("prefix/src/selected.rs");
+        assert_eq!(
+            locate_with(path, path, root, &HashSet::default(), &candidates, |_| panic!(
+                "an ambiguous Rust suffix must not be probed"
+            )),
+            None
+        );
+    }
+
+    #[test]
     fn survivor_malformed_hunk_ranges_are_ignored_without_panicking() {
         for input in ["", "-", "-1", "-1 x2", "-x +2", "-1 +x", "-1,wat +2", "-1 +2,wat", "-1  +2"] {
             assert_eq!(hunk_header(input), None, "{input:?}");

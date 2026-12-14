@@ -76,7 +76,7 @@ def validate_vscodeignore() -> list[str]:
     # TypeScript sources and sourcemaps must be.
     if "node_modules/**" in patterns or "node_modules" in patterns:
         problems.append(".vscodeignore excludes node_modules, but the unbundled client needs it")
-    for required in ("src/**", "**/*.ts", "**/*.map"):
+    for required in ("src/**", "**/*.ts", "**/*.map", ".vscode-test*/**"):
         if required not in patterns:
             problems.append(f".vscodeignore does not exclude {required}, so vsce would ship it")
     return problems
@@ -107,6 +107,8 @@ def validate_vsix(vsix: pathlib.Path) -> list[str]:
             problems.append("the .vsix does not bundle the vscode-languageclient runtime")
         if any(name.endswith(".ts") for name in names):
             problems.append("the .vsix ships TypeScript sources it should have excluded")
+        if any(part.startswith(".vscode-test") for name in names for part in pathlib.PurePosixPath(name).parts):
+            problems.append("the .vsix ships editor-test downloads or scratch workspaces")
 
     return problems
 

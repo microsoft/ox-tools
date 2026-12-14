@@ -12,7 +12,7 @@ pub enum Eligible {
     ///
     /// Eligible by default, and still the second-best answer: a timeout that is cached keeps the
     /// mutant in the score and costs nothing on re-runs, whereas suppressing it removes it from the
-    /// denominator. This is for sites that are permanently un-mutatable — a hand-written spin loop,
+    /// denominator. This is for sites that are permanently impossible to mutate — a hand-written spin loop,
     /// a driver poll, a reactor — where the team wants that recorded where the next reader sees it.
     Timeout,
 

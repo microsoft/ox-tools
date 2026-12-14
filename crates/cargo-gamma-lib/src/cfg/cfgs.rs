@@ -78,9 +78,12 @@ mod tests {
 
     #[test]
     fn an_unknown_package_is_left_alone() {
-        let cfgs = Cfgs::new(&CfgSet::parse("unix\n"), &HashMap::default());
+        let cfgs =
+            Cfgs::new(&CfgSet::parse("unix\n"), &HashMap::default()).feature_uncertainty(&crate::HashSet::from_iter(["nobody".to_owned()]));
 
         assert!(cfgs.for_package("nobody").holds_str("windows"));
+        assert!(cfgs.for_package("nobody").holds_str("feature = \"unknown\""));
+        assert!(cfgs.for_package("nobody").holds_str("not(feature = \"unknown\")"));
     }
 
     /// Every set the collector is handed comes from here, so this is where `--cfg test` has to be

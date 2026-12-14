@@ -231,6 +231,10 @@ mod tests {
         assert!(!generate.contains("contents: write"));
         assert!(publish.contains("contents: write"));
         assert!(publish.contains("git apply --index"));
+        assert!(publish.contains("ANVIL_UPDATE_AGENT == 'copilot'"));
+        assert!(publish.contains("secrets.ANVIL_AGENT_TOKEN"));
+        assert!(publish.contains("copilot-swe-agent[bot]"));
+        assert!(publish.contains(".github/skills/cargo-anvil-update/SKILL.md"));
         assert!(spec.body.contains("cargo \"$tool\""));
         assert!(spec.body.contains("gh pr create --draft"));
         assert!(!spec.body.contains(".ps1"));

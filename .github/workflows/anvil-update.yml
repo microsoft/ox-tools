@@ -22,6 +22,10 @@ jobs:
       has_changes: ${{ steps.update.outputs.has_changes }}
       branch: ${{ steps.update.outputs.branch }}
       title: ${{ steps.update.outputs.title }}
+      tool: ${{ steps.update.outputs.tool }}
+      package: ${{ steps.update.outputs.package }}
+      current_version: ${{ steps.update.outputs.current_version }}
+      target_version: ${{ steps.update.outputs.target_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +69,10 @@ jobs:
           echo "has_changes=true" >> "$GITHUB_OUTPUT"
           echo "branch=anvil/update-$package-$latest" >> "$GITHUB_OUTPUT"
           echo "title=$title" >> "$GITHUB_OUTPUT"
+          echo "tool=$tool" >> "$GITHUB_OUTPUT"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "current_version=$current" >> "$GITHUB_OUTPUT"
+          echo "target_version=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Upload generated patch
         if: steps.update.outputs.has_changes == 'true'
@@ -79,7 +87,9 @@ jobs:
     if: needs.generate.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: write
+      issues: write
       pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,12 +102,17 @@ jobs:
           path: ${{ runner.temp }}/anvil-update
 
       - name: Open draft pull request
+        id: pr
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BRANCH: ${{ needs.generate.outputs.branch }}
           TITLE: ${{ needs.generate.outputs.title }}
+          TOOL: ${{ needs.generate.outputs.tool }}
+          PACKAGE: ${{ needs.generate.outputs.package }}
+          CURRENT_VERSION: ${{ needs.generate.outputs.current_version }}
+          TARGET_VERSION: ${{ needs.generate.outputs.target_version }}
         run: |
           set -euo pipefail
           git apply --index "$RUNNER_TEMP/anvil-update/update.patch"
@@ -107,4 +122,46 @@ jobs:
           git commit -m "$TITLE"
           git push origin "$BRANCH"
           gh pr create --draft --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
-            --body "Automated Anvil update. Follow \`.github/skills/cargo-anvil-update/SKILL.md\` for validation or compatibility fixes."
+            --body "Automated update of \`$PACKAGE\` from \`$CURRENT_VERSION\` to \`$TARGET_VERSION\`.
+
+Generator: \`cargo $TOOL\`
+Validation:
+- Pending agent or human validation
+
+Remaining blockers: none identified yet
+Agent dispatch: see workflow result
+
+Follow \`.github/skills/cargo-anvil-update/SKILL.md\` for compatibility fixes and validation."
+          pr="$(gh pr view "$BRANCH" --json number,url)"
+          echo "number=$(jq -r .number <<<"$pr")" >> "$GITHUB_OUTPUT"
+          echo "url=$(jq -r .url <<<"$pr")" >> "$GITHUB_OUTPUT"
+
+      - name: Assign GitHub Copilot
+        if: vars.ANVIL_UPDATE_AGENT == 'copilot'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ANVIL_AGENT_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          BRANCH: ${{ needs.generate.outputs.branch }}
+          TOOL: ${{ needs.generate.outputs.tool }}
+          PACKAGE: ${{ needs.generate.outputs.package }}
+          CURRENT_VERSION: ${{ needs.generate.outputs.current_version }}
+          TARGET_VERSION: ${{ needs.generate.outputs.target_version }}
+          SKILL_PATH: .github/skills/cargo-anvil-update/SKILL.md
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" ]] || { echo "ANVIL_AGENT_TOKEN is required." >&2; exit 1; }
+          gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/assignees" \
+            --input - <<EOF
+          {
+            "assignees": ["copilot-swe-agent[bot]"],
+            "agent_assignment": {
+              "target_repo": "$GITHUB_REPOSITORY",
+              "base_branch": "$BRANCH",
+              "custom_instructions": "Work on existing draft PR $PR_URL. Use $SKILL_PATH. Update $PACKAGE from $CURRENT_VERSION to exactly $TARGET_VERSION. Fix only update-caused problems, validate, update the PR description, and never merge."
+            }
+          }
+          EOF

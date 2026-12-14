@@ -993,6 +993,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blockless_closure_restoration_retains_the_move_without_inventing_an_ownership_region() {
+        let source = "fn consume(_: String) {}
+            const RESET: fn(String) = |mut value| (consume(value), value = String::new()).1;";
+        let file = parse_file(source).unwrap();
+        let actual = evidence(&file, &CfgSet::unconditional());
+        let assignment_start = source.find("value = String::new()").unwrap();
+        let assignment = assignment_start..assignment_start + "value = String::new()".len();
+        let moved_start = source.find("consume(value)").unwrap() + "consume(".len();
+        let moved = &actual.reinitializations[&assignment];
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].extent().byte_range(), moved_start..moved_start + "value".len());
+        assert!(!actual.ownership_regions.contains_key(&assignment));
+        assert!(!actual.invalid_ownership.contains_key(&assignment));
+    }
+
+    #[test]
     fn read_only_consumers_survive_cfg_delegation_and_specialized_lexical_visitors() {
         for source in [
             "struct S; impl S { #[cfg(any())] fn hidden() { count(bytes().first()); } }",

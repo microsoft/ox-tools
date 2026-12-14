@@ -1242,6 +1242,37 @@ mod tests {
         fails_at_every_line(1, |host| summarize(host, &plan, Styler::new(false), listings));
     }
 
+    #[test]
+    fn footer_writer_failures_propagate_after_stats_idle_directives_and_advice() {
+        let mut population = plan();
+        population.idle = vec![crate::suppress::Idle {
+            file: "src/a.rs".into(),
+            line: 1,
+            selectors: "all".into(),
+            reason: None,
+        }];
+        let listings = Listings {
+            promotable: Some(true),
+            suppressible: Some(true),
+            stats: Some(Stats {
+                elapsed: Duration::from_secs(1),
+                binaries: 1,
+                launches: 1,
+                successful_hints: 0,
+            }),
+            ..Listings::default()
+        };
+        for tested in [true, false] {
+            if !tested {
+                population.mutants.clear();
+            }
+            let mut complete = Sink::default();
+            summarize(&mut complete, &population, Styler::new(false), listings).unwrap();
+            let lines = complete.out().lines().count() + complete.err().lines().count();
+            fails_at_every_line(lines, |host| summarize(host, &population, Styler::new(false), listings));
+        }
+    }
+
     /// And on the diagnostic stream carrying the session notes.
     #[test]
     fn a_closed_diagnostic_stream_fails_the_session_notes() {

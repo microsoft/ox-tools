@@ -11,22 +11,23 @@ that floor universally.
 
 | Group | Checks |
 |-------|--------|
-| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), audit, unused-deps, udeps, external-types |
+| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), unused-deps, udeps, external-types |
 | `pr-test` | llvm-cov, doc-test, examples |
 | `pr-msrv` | msrv-test |
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
 | `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
+| `pr-release` | release-dependencies (observation only) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
-| `scheduled-advisories` | deny, audit, aprz, clippy |
+| `scheduled-advisories` | deny, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
 | `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
-`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs every
-PR group except `pr-fast`. `anvil-scheduled` runs the scheduled groups, and
-`anvil-full` runs both tiers. Local groups run sequentially; CI runs independent
-groups in parallel. Checks within a group run sequentially and a failure stops
-the group.
+`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs the
+test, MSRV, fuzzing, mutation, and conditional Miri groups. `anvil-scheduled`
+runs the scheduled groups, and `anvil-full` runs both tiers. Local groups run
+sequentially; CI runs independent groups in parallel. Checks within a required
+group run sequentially and a failure stops the group.
 
 ### Default CI platforms
 
@@ -57,18 +58,17 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `deny-test-features` | Rejects denied feature requests on production dependencies and in the default features of publishable packages. |
 | `doc-build` | Builds all-features documentation for selected packages without dependency documentation; rustdoc warnings fail. Local `--open` opens the result. |
 | `readme-check` | Checks generated READMEs for publishable crates except `[package.metadata.ox-gen-readme]` opt-outs. Library/proc-macro rustdoc takes precedence over binary rustdoc. |
-| `spellcheck` | Checks spelling with cargo-spellcheck and repository configuration. |
+| `spellcheck` | Checks spelling across the repository root with cargo-spellotron, ignoring per-user configuration. Anvil manages the built-in technical vocabularies in `Cargo.toml` metadata; the repository owns `spellotron.toml` and its word lists. Planning notes report a leftover cargo-spellcheck `spellcheck.toml`, and a `.spelling` word list that no `vocabulary.word-files` setting Spellotron reads names (in `spellotron.toml` or the root `Cargo.toml`'s `[workspace.metadata.spellotron]` and `[package.metadata.spellotron]` tables, at the top level or in an override), as migration work. |
 | `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
 | `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
-| `audit` | Checks the lockfile against security advisories. |
+| `audit` | Explicit-only alternative for checking the lockfile against security advisories; not included in default groups. |
 | `unused-deps` | Always checks workspace dependency inheritance; compiler-backed checks for unused/misplaced package dependencies use the required impact tier and include doctest evidence. Check-only by default; local `--fix` removes uninherited workspace catalog entries only. |
 | `udeps` | Checks unused dependencies with all features, both for default targets and for all targets. This catches unused dev-dependencies and regular dependencies used only by tests, benches, or examples. |
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
 `unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
-`cargo-unused-deps 0.3.0` pin. Workspaces that keep uninherited paths to their own
-members can allow-list those entries with 0.3.0, or install 0.3.1 or later,
-which preserves them without an allow-list. The recipe passes the required impact tier directly
+`cargo-unused-deps 0.3.3` pin. Uninherited paths to workspace members are
+preserved without an allow-list. The recipe passes the required impact tier directly
 with `--package-file`, or `--workspace` when impact is disabled, without a
 PowerShell wrapper. An empty package file still runs the workspace inheritance
 check; malformed or unreadable files fail before checks or fixes. The checker
@@ -202,9 +202,14 @@ before the next one.
 Cargo-deny runs all checks in this scheduled group, including advisories. In
 `pr-fast`, it checks only bans, licenses, and sources. Direct `just anvil-deny`
 runs all checks; `just anvil-deny --advisories false` selects the PR subset.
-`cargo-audit` runs in `pr-fast` and `scheduled-advisories`.
+`cargo-audit` is available only through explicit `just anvil-audit` invocation,
+not through the default groups or their prerequisite setup. Whole-catalog
+`just anvil-setup` and `just anvil-validate-prereqs` still install and validate
+its prerequisites; scoped `just anvil-audit-setup` is also callable. Cargo-deny's
+scheduled advisory check provides the default RustSec vulnerability coverage
+without duplicating scans or making newly published advisories block PRs.
 
-`deny`, `audit`, and `aprz` check external policy, vulnerability, and dependency
+`deny` and `aprz` check external policy, vulnerability, and dependency
 risk data; `clippy` checks the selected compiler's lint set. Despite the group
 name, failures are enforcing. APRZ uses `GITHUB_TOKEN` or an authenticated `gh`
 CLI when available. Without either, it warns and proceeds unauthenticated,
@@ -335,3 +340,15 @@ Dirty local trees snapshot the files on disk and produce the same package
 selections as that content committed to a clean tree. `ANVIL_IMPACT=off`
 disables scoping; `consume` reads an existing CI artifact. See
 [impact controls and failures](./local.md#4-impact-scoping-via-the-anvil-impact-recipe).
+
+## 6. Release validation
+
+`just anvil-release-candidates` compares full-workspace versions and emits a
+candidate report. Discovery is separate from code-impact analysis and does
+not replace the advisory SemVer check.
+
+`just anvil-release-dependencies` consumes that report and builds and tests
+the packaged candidate archives. Both standalone recipes fail on errors.
+`anvil-pr-release` observes archive validation without affecting the PR
+verdict. Candidate discovery is a prerequisite, not a check.
+See [release observations](./local.md#release-observations).

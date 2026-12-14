@@ -141,7 +141,7 @@ pub(crate) fn reject_collisions(outputs: &[(&str, &Utf8Path)]) -> Result<()> {
     for &(name, path) in outputs {
         // A path with a regular file where a directory is needed cannot be physically resolved,
         // but that is a publication error rather than an output-alias error. Keep validation
-        // from pre-empting the writer's more useful diagnostic while still catching identical
+        // from preempting the writer's more useful diagnostic while still catching identical
         // lexical spellings among such invalid paths.
         let destination = match physical(path) {
             Ok(destination) => destination,

@@ -7,14 +7,14 @@
 //! emitter invocation, plan accumulation, and final apply/summarize.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::{env, io};
 
 use ohno::{AppError, IntoAppError as _, app_err, bail};
 use tracing::info;
 
 use crate::anvil::artifacts;
-use crate::anvil::artifacts::region::DELTA_REGION_ID;
+use crate::anvil::artifacts::region::{DELTA_REGION_ID, SPELLOTRON_REGION_ID, WORKSPACE_SPELLOTRON_REGION_ID};
 use crate::backend::{self, Backend};
 use crate::catalog::Catalog;
 use crate::catalog::artifact::{Artifact, ComposedHost, HostSelector, RegionSpec};
@@ -30,7 +30,7 @@ use crate::plan::{Plan, PlanItem, Target};
 use crate::region::upsert_region;
 use crate::region::{
     CommentSyntax, HostScanner, MarkerRepair, RegionPlacement, find_region, legacy_lint_region_id, lint_region_placement,
-    raw_marker_line_present, remove_region, xml_comment_scan_failed, xml_document_root,
+    metadata_region_placement, raw_marker_line_present, remove_region, xml_comment_scan_failed, xml_document_root,
 };
 use crate::workspace::{self, Workspace};
 
@@ -406,8 +406,108 @@ fn build_plan_with_hosts(
     validate_array_plan(repo_root, &plan, hosts, &array_hosts, &mut original_hosts)?;
     validate_projected_json_placements(repo_root, manifest, &plan, hosts)?;
     plan_dependabot_exclusions(repo_root, backends, catalog, &mut plan, hosts)?;
+    if composed
+        .live
+        .iter()
+        .any(|(_, id)| id == WORKSPACE_SPELLOTRON_REGION_ID || id == SPELLOTRON_REGION_ID)
+    {
+        note_spelling_migration_leftovers(repo_root, &mut plan, hosts)?;
+    }
 
     Ok(plan)
+}
+
+/// Reports cargo-spellcheck configuration that the Spellotron check no longer reads.
+///
+/// The files are repository-owned, so Anvil only explains what is left to migrate rather than
+/// deleting them.
+fn note_spelling_migration_leftovers(repo_root: &Path, plan: &mut Plan, hosts: &mut HostTextCache) -> Result<(), AppError> {
+    if hosts.get_or_read(repo_root, "spellcheck.toml")?.is_some() {
+        plan.note(
+            "spellcheck.toml configures cargo-spellcheck, which anvil-spellcheck no longer runs. \
+             Move any settings you still need into spellotron.toml, then delete spellcheck.toml.",
+        );
+    }
+    if hosts.get_or_read(repo_root, ".spelling")?.is_some() {
+        let spellotron = hosts.get_or_read(repo_root, "spellotron.toml")?;
+        let manifest = hosts.get_or_read(repo_root, "Cargo.toml")?;
+        if !reads_word_file(spellotron.as_deref(), manifest.as_deref(), repo_root, ".spelling") {
+            plan.note(
+                ".spelling is a cargo-spellcheck word list that no Spellotron configuration reads. \
+                 Move its words into a word list named by `word-files` in spellotron.toml, then delete .spelling.",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the `spellotron.toml` text or the `[workspace.metadata.spellotron]` and
+/// `[package.metadata.spellotron]` tables of the root manifest text, both read from `repo_root`,
+/// list `file` in a `vocabulary.word-files` setting, at the top level or in an override.
+///
+/// Entries resolve against `repo_root` the way Spellotron resolves them, so `./.spelling`,
+/// `../<repo>/.spelling`, and the absolute path all name the same file, while an entry whose `..`
+/// climbs out of the file system names nothing. A document that does not parse counts as listing
+/// `file`, so a broken configuration is never told to drop a word list it might still use.
+fn reads_word_file(spellotron: Option<&str>, manifest: Option<&str>, repo_root: &Path, file: &str) -> bool {
+    fn lists(config: &dyn toml_edit::TableLike, names: &dyn Fn(&str) -> bool) -> bool {
+        let vocabulary_lists = |table: &dyn toml_edit::TableLike| {
+            table
+                .get("vocabulary")
+                .and_then(|vocabulary| vocabulary.get("word-files"))
+                .and_then(toml_edit::Item::as_array)
+                .is_some_and(|list| list.iter().filter_map(toml_edit::Value::as_str).any(names))
+        };
+        let overrides = config.get("overrides");
+        vocabulary_lists(config)
+            || overrides
+                .and_then(toml_edit::Item::as_array_of_tables)
+                .is_some_and(|tables| tables.iter().any(|table| vocabulary_lists(table)))
+            || overrides.and_then(toml_edit::Item::as_array).is_some_and(|values| {
+                values
+                    .iter()
+                    .filter_map(toml_edit::Value::as_inline_table)
+                    .any(|table| vocabulary_lists(table))
+            })
+    }
+    fn metadata_lists(document: &toml_edit::DocumentMut, section: &str, names: &dyn Fn(&str) -> bool) -> bool {
+        document
+            .get(section)
+            .and_then(|section| section.get("metadata"))
+            .and_then(|metadata| metadata.get("spellotron"))
+            .and_then(toml_edit::Item::as_table_like)
+            .is_some_and(|config| lists(config, names))
+    }
+    fn parsed(text: Option<&str>, lists: impl Fn(&toml_edit::DocumentMut) -> bool) -> bool {
+        text.is_some_and(|text| text.parse::<toml_edit::DocumentMut>().map_or(true, |document| lists(&document)))
+    }
+    let wanted = resolved_path(repo_root, file);
+    let names = |entry: &str| resolved_path(repo_root, entry) == wanted;
+    parsed(spellotron, |document| lists(document.as_table(), &names))
+        || parsed(manifest, |document| {
+            metadata_lists(document, "workspace", &names) || metadata_lists(document, "package", &names)
+        })
+}
+
+/// `entry` joined onto `base` and resolved lexically, the way Spellotron resolves configured
+/// paths: `\` separates components on every platform, `\\?\C:` and `C:` name the same drive, and
+/// the result is `None` when a `..` climbs above the root.
+fn resolved_path(base: &Path, entry: &str) -> Option<PathBuf> {
+    let base = base.to_string_lossy();
+    let base = Path::new(base.strip_prefix(r"\\?\").unwrap_or(&base));
+    let mut resolved = PathBuf::new();
+    // #[gamma::skip(literal.char_to_nul, tag = "equivalent", reason = "Windows already separates components at `\\`, so the conversion is observable only on Unix, whose runs kill this mutant.")]
+    for component in base.join(entry.replace('\\', "/")).components() {
+        match component {
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    Some(resolved)
 }
 
 fn plan_dependabot_exclusions(
@@ -1800,21 +1900,11 @@ fn composed_placement(order: &[&str], scaffold: &str, id: &str, text: Option<&st
 }
 
 fn region_placement(region_id: &str, syntax: CommentSyntax, current: Option<&str>) -> Result<RegionPlacement, String> {
-    if syntax == CommentSyntax::Hash && matches!(region_id, DELTA_REGION_ID | "anvil-spellcheck-root") {
+    if syntax == CommentSyntax::Hash && region_id == DELTA_REGION_ID {
         return Ok(RegionPlacement::Start);
     }
     if syntax == CommentSyntax::Hash
-        && matches!(region_id, "anvil-spellcheck-hunspell" | "anvil-spellcheck-quirks")
-        && let Some(old) = current.and_then(|text| find_region(text, "anvil-spellcheck", CommentSyntax::Hash).ok().flatten())
-        && crate::region::ends_in_toml_table(old.body_str(), &["Hunspell", "quirks"])
-    {
-        // Install the replacement tables before retiring the combined block:
-        // its trailing user settings must still follow Hunspell.quirks. An
-        // empty block establishes no table context; append replacements instead.
-        return Ok(RegionPlacement::At(old.start_line.start));
-    }
-    if syntax == CommentSyntax::Hash
-        && let Some(placement) = lint_region_placement(region_id, current)
+        && let Some(placement) = lint_region_placement(region_id, current).or_else(|| metadata_region_placement(region_id, current))
     {
         return Ok(placement);
     }
@@ -3148,20 +3238,6 @@ mod tests {
         }
         let error = region_placement("survivor", CommentSyntax::Xml, Some("<root>\n</other>\n")).unwrap_err();
         assert_eq!(error, "the XML host closes `other` while `root` is still open");
-        let text = "# >>> anvil-managed: anvil-spellcheck\n[Hunspell.quirks]\n# <<< anvil-managed: anvil-spellcheck\n";
-        for id in ["anvil-spellcheck-hunspell", "anvil-spellcheck-quirks", "other"] {
-            for syntax in [CommentSyntax::Hash, CommentSyntax::SlashSlash] {
-                assert_eq!(
-                    region_placement(id, syntax, Some(text)).unwrap(),
-                    if syntax == CommentSyntax::Hash && id != "other" {
-                        RegionPlacement::At(0)
-                    } else {
-                        RegionPlacement::End
-                    },
-                    "{id} {syntax:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -6555,7 +6631,7 @@ mod tests {
         let source = "[plugins]\ndefault = [\n# >>> anvil-managed: orphan\n\"user\",\n# <<< anvil-managed: orphan\n]\n";
         let neighbor = RegionSpec {
             host: HostSelector::Path("config.toml".to_owned()),
-            id: RegionId::new("anvil-spellcheck-root"),
+            id: RegionId::new(DELTA_REGION_ID),
             body: "[plugins]\nmode = true\n".to_owned(),
             syntax: CommentSyntax::Hash,
         };
@@ -7531,7 +7607,6 @@ mod tests {
             "deny.toml",
             "rustfmt.toml",
             ".delta.toml",
-            "spellcheck.toml",
             "clippy.toml",
         ] {
             assert!(tmp.path().join(expected).is_file(), "expected '{expected}' after update");
@@ -7542,6 +7617,7 @@ mod tests {
             "anvil-workspace-rust-lints",
             "anvil-workspace-rustdoc-lints",
             "anvil-workspace-clippy-lints",
+            "anvil-workspace-spellotron",
         ] {
             assert!(root_manifest.contains(&format!("# >>> anvil-managed: {region}")));
         }
@@ -8046,7 +8122,7 @@ mod tests {
 
     #[test]
     fn xml_region_ids_that_match_toml_special_cases_still_insert_inside_root() {
-        for id in ["anvil-rust-lints", "anvil-delta", "anvil-spellcheck-root"] {
+        for id in ["anvil-rust-lints", "anvil-delta"] {
             assert_eq!(
                 region_placement(id, CommentSyntax::Xml, Some("<Project>\n</Project>\n")),
                 Ok(RegionPlacement::At("<Project>\n".len()))
@@ -8436,100 +8512,6 @@ mod tests {
             assert_eq!(run_update(&next, &local_only(), tmp.path()).unwrap().plan.refusals().len(), 0);
             assert!(!Manifest::load(tmp.path()).unwrap().regions.keys().any(|key| key.id == "old"));
             assert!(!run_update(&next, &local_only(), tmp.path()).unwrap().plan.has_changes());
-        }
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem")]
-    #[test]
-    fn shipped_spellcheck_split_migrates_and_adopts_matching_root_settings() {
-        let header = "# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT License.\n";
-        let body = [
-            include_str!("../templates/regions/spellcheck.toml"),
-            include_str!("../templates/regions/spellcheck-hunspell.toml"),
-            include_str!("../templates/regions/spellcheck-quirks.toml"),
-        ]
-        .join("\n");
-        for (managed, newline) in [(true, "\n"), (true, "\r\n"), (false, "\n")] {
-            let tmp = empty_workspace();
-            if managed {
-                let old = one_region_catalog("spellcheck.toml", "anvil-spellcheck", &body);
-                run_update(&old, &local_only(), tmp.path()).unwrap();
-            } else {
-                write(&tmp.path().join("spellcheck.toml"), &body);
-            }
-            let path = tmp.path().join("spellcheck.toml");
-            let input = format!(
-                "{header}{}\n# repository quirks\nallow_dashes = true\n",
-                fs::read_to_string(&path).unwrap()
-            )
-            .replace("\r\n", "\n")
-            .replace('\n', newline);
-            write(&path, &input);
-            let before = input.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(before["Hunspell"]["quirks"]["allow_dashes"].as_bool(), Some(true));
-            let catalog = Catalog::anvil();
-            let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-            assert!(outcome.plan.refusals().is_empty(), "{:?}", outcome.plan.refusals());
-            let output = fs::read_to_string(tmp.path().join("spellcheck.toml")).unwrap();
-            assert!(output.starts_with(&header.replace('\n', newline)), "{output}");
-            assert_eq!(output.matches("Copyright (c) Microsoft Corporation.").count(), 1);
-            assert!(find_region(&output, "anvil-spellcheck", CommentSyntax::Hash).unwrap().is_none());
-            let parsed = output.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(parsed["dev_comments"].as_bool(), Some(false));
-            assert_eq!(parsed["skip_readme"].as_bool(), Some(false));
-            assert!(parsed["Hunspell"]["quirks"].is_table());
-            assert_eq!(
-                parsed["Hunspell"]["quirks"].get("allow_dashes").and_then(toml_edit::Item::as_bool),
-                before["Hunspell"]["quirks"]["allow_dashes"].as_bool()
-            );
-            assert!(!parsed.contains_key("allow_dashes"));
-            assert!(output.contains("# repository quirks"));
-            if newline == "\r\n" {
-                assert!(!output.replace("\r\n", "").contains('\n'));
-            }
-            assert!(!run_update(&catalog, &local_only(), tmp.path()).unwrap().plan.has_changes());
-        }
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem")]
-    #[test]
-    fn empty_spellcheck_retirement_preserves_conflicting_user_root_settings() {
-        for body in ["", " \t\n"] {
-            let tmp = empty_workspace();
-            let path = tmp.path().join("spellcheck.toml");
-            let old = one_region_catalog("spellcheck.toml", "anvil-spellcheck", "[Hunspell.quirks]\n");
-            run_update(&old, &local_only(), tmp.path()).unwrap();
-            let input = format!(
-                "{}dev_comments = true\n",
-                upsert_region("", "anvil-spellcheck", body, CommentSyntax::Hash).unwrap()
-            );
-            write(&path, &input);
-            let before = input.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(before["dev_comments"].as_bool(), Some(true));
-            let catalog = Catalog::anvil();
-            for pass in 0..2 {
-                let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-                assert_eq!(outcome.plan.refusals().len(), 1);
-                assert!(outcome.plan.refusals()[0].contains("anvil-spellcheck-root"));
-                if pass == 1 {
-                    assert!(!outcome.plan.has_changes());
-                }
-                let output = fs::read_to_string(&path).unwrap();
-                let parsed = output.parse::<toml_edit::DocumentMut>().unwrap();
-                assert_eq!(
-                    parsed.get("dev_comments").and_then(toml_edit::Item::as_bool),
-                    before["dev_comments"].as_bool()
-                );
-                assert!(parsed["Hunspell"].get("dev_comments").is_none());
-                assert!(parsed["Hunspell"]["quirks"].get("dev_comments").is_none());
-                assert!(
-                    !Manifest::load(tmp.path())
-                        .unwrap()
-                        .regions
-                        .keys()
-                        .any(|key| key.id == "anvil-spellcheck")
-                );
-            }
         }
     }
 
@@ -9559,6 +9541,167 @@ mod tests {
         let _ = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
         let second = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
         assert!(!second.plan.has_changes());
+    }
+
+    #[test]
+    fn spelling_migration_leftovers_are_noted_unless_spellotron_reads_them() {
+        let notes = |files: &[(&str, &str)]| {
+            let mut hosts = HostTextCache {
+                read: |_| Ok(None),
+                ..HostTextCache::default()
+            };
+            for (path, text) in files {
+                hosts.texts.insert((*path).to_owned(), Some((*text).to_owned()));
+            }
+            let mut plan = Plan::default();
+            note_spelling_migration_leftovers(Path::new("memory"), &mut plan, &mut hosts).unwrap();
+            plan.notes().to_vec()
+        };
+        let spelling = |config: &str| notes(&[(".spelling", "word\n"), ("spellotron.toml", config)]);
+
+        assert_eq!(notes(&[]), Vec::<String>::new());
+        let leftover = notes(&[("spellcheck.toml", "[Hunspell]\n")]);
+        assert_eq!(leftover.len(), 1);
+        assert!(leftover[0].contains("then delete spellcheck.toml"), "{leftover:?}");
+
+        let unread = notes(&[(".spelling", "word\n")]);
+        assert_eq!(unread.len(), 1);
+        assert!(unread[0].contains("then delete .spelling"), "{unread:?}");
+        for unreferenced in [
+            "[vocabulary]\nword-files = [\"words.txt\"]\n",
+            "[files]\nexclude = [\".spelling\"]\n",
+            "[other.vocabulary]\nword-files = [\".spelling\"]\n",
+            "[vocabulary]\nword-files = [\"../.spelling\"]\n",
+            "[vocabulary]\nword-files = [\"a/../../.spelling\"]\n",
+            "[vocabulary]\nword-files = [\"../other/.spelling\"]\n",
+        ] {
+            assert_eq!(spelling(unreferenced), unread, "{unreferenced}");
+        }
+        for referenced in [
+            "[vocabulary]\nword-files = [\"words.txt\", \".spelling\"]\n",
+            "[[overrides]]\npaths = [\"docs/**\"]\n\n[[overrides]]\npaths = [\"src/**\"]\n\n[overrides.vocabulary]\nword-files = [\"./.spelling\"]\n",
+            "[vocabulary]\nword-files = ['.\\.spelling']\n",
+            "[vocabulary]\nword-files = [\"x/../.spelling\"]\n",
+            "[vocabulary]\nword-files = [\".//.spelling\"]\n",
+            "[vocabulary]\nword-files = [\"../memory/.spelling\"]\n",
+            "vocabulary = { word-files = [\".spelling\"] }\n",
+            "overrides = [{ paths = [\"docs/**\"] }, { paths = [\"src/**\"], vocabulary = { word-files = [\".spelling\"] } }]\n",
+            "not toml = [\n",
+        ] {
+            assert!(spelling(referenced).is_empty(), "{referenced}");
+        }
+        let manifest = |text: &str| notes(&[(".spelling", "word\n"), ("Cargo.toml", text)]);
+        for referenced in [
+            "[workspace.metadata.spellotron.vocabulary]\nword-files = [\".spelling\"]\n",
+            "[package.metadata.spellotron]\nvocabulary.word-files = [\".spelling\"]\n",
+            "not toml = [\n",
+        ] {
+            assert!(manifest(referenced).is_empty(), "{referenced}");
+        }
+        for unreferenced in [
+            "[workspace.metadata.docs]\nword-files = [\".spelling\"]\n",
+            "[package.metadata.docs.vocabulary]\nword-files = [\".spelling\"]\n",
+        ] {
+            assert_eq!(manifest(unreferenced), unread, "{unreferenced}");
+        }
+    }
+
+    #[test]
+    fn spelling_migration_leftovers_propagate_read_failures() {
+        let files = ["spellcheck.toml", ".spelling", "spellotron.toml", "Cargo.toml"];
+        for unreadable in files {
+            let mut hosts = HostTextCache {
+                read: |_| Err(app_err!("unreadable")),
+                ..HostTextCache::default()
+            };
+            for file in files.into_iter().take_while(|file| *file != unreadable) {
+                let _ = hosts
+                    .texts
+                    .insert(file.to_owned(), (file == ".spelling").then(|| "word\n".to_owned()));
+            }
+
+            let result = note_spelling_migration_leftovers(Path::new("memory"), &mut Plan::default(), &mut hosts);
+
+            let _ = result.expect_err(unreadable);
+        }
+    }
+
+    #[test]
+    fn word_files_resolve_against_the_canonical_repository_root() {
+        let windows = cfg!(windows);
+        let root = if windows { r"\\?\C:\work\repo" } else { "/work/repo" };
+        let names = |entry: &str| {
+            let config = format!("[vocabulary]\nword-files = [{entry:?}]\n");
+            reads_word_file(Some(&config), None, Path::new(root), ".spelling")
+        };
+
+        for entry in ["../repo/.spelling", "../../work/repo/.spelling", "/work/repo/.spelling"] {
+            assert!(names(entry), "{entry}");
+        }
+        for entry in ["../.spelling", "../../../../.spelling", "/work/.spelling", "D:/work/repo/.spelling"] {
+            assert!(!names(entry), "{entry}");
+        }
+        assert_eq!(names("c:/work/repo/.spelling"), windows);
+        assert_eq!(
+            resolved_path(Path::new(r"\\?\C:\work\repo"), ".spelling"),
+            resolved_path(Path::new(r"C:\work\repo"), ".spelling")
+        );
+    }
+    #[test]
+    fn spelling_migration_leftovers_are_noted_only_when_the_catalog_manages_spellotron() {
+        let notes = |catalog: &Catalog, has_workspace_table: bool| {
+            let mut hosts = HostTextCache {
+                read: |_| Ok(None),
+                ..memory_hosts()
+            };
+            hosts.set("spellcheck.toml", "[Hunspell]\n".to_owned());
+            let workspace = Workspace {
+                members: Vec::new(),
+                has_workspace_table,
+            };
+            build_plan_with_hosts(Path::new("memory"), &workspace, &Manifest::default(), &[], catalog, &mut hosts)
+                .unwrap()
+                .notes()
+                .len()
+        };
+        let spellotron = Catalog::builder(test_cli())
+            .with_artifact(artifacts::region::workspace_spellotron())
+            .with_artifact(artifacts::region::single_crate_spellotron())
+            .build()
+            .unwrap();
+        let workspace_only = Catalog::builder(test_cli())
+            .with_artifact(artifacts::region::workspace_spellotron())
+            .build()
+            .unwrap();
+
+        assert_eq!(notes(&spellotron, true), 1);
+        assert_eq!(notes(&spellotron, false), 1);
+        assert_eq!(notes(&workspace_only, false), 0);
+        assert_eq!(notes(&empty_catalog(), true), 0);
+
+        let mut unreadable = HostTextCache {
+            read: |path| {
+                if path.ends_with("spellcheck.toml") {
+                    Err(app_err!("unreadable"))
+                } else {
+                    Ok(None)
+                }
+            },
+            ..memory_hosts()
+        };
+        let workspace = Workspace {
+            members: Vec::new(),
+            has_workspace_table: true,
+        };
+        let result = build_plan_with_hosts(
+            Path::new("memory"),
+            &workspace,
+            &Manifest::default(),
+            &[],
+            &spellotron,
+            &mut unreadable,
+        );
+        let _ = result.expect_err("an unreadable spellcheck.toml fails the plan");
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]

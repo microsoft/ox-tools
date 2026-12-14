@@ -94,10 +94,9 @@ impl Collector<'_> {
                 continue;
             }
             let mut path = callee.path.segments.iter().map(|part| part.ident.to_string()).collect::<Vec<_>>();
-            let Some(first) = path.first() else {
-                // #[gamma::skip(loop.continue_to_break, reason = "Parsed callee paths contain a segment, and mapping segments preserves nonempty length.", tag = "equivalent")]
-                continue;
-            };
+            let first = path
+                .first()
+                .expect("mapping parsed callee segments preserves their nonempty length");
             if self.bindings.contains_key(first)
                 || shadows.contains(first)
                 || self.generics.contains(first)
@@ -211,13 +210,6 @@ impl Collector<'_> {
                     }
                 }
             }
-            if let Some(ty) = self.standard_constructor_type(&call)
-                && let Some(kind @ (Binding::Vec | Binding::VecChar)) = self.resource_binding(&ty, &self.scope_path)
-            {
-                let _prior = bindings.insert(name, kind);
-                // #[gamma::skip(loop.continue_to_break, reason = "standard_constructor_type recognizes String, Result, wrapper, I/O, and time owners, never Vec. Aliases resolve before owner matching, so none of its returned types can satisfy this Vec/VecChar resource_binding pattern.", tag = "equivalent")]
-                continue;
-            }
             let Some(signature) = self.call_signature(&call.func) else {
                 continue;
             };
@@ -261,6 +253,29 @@ mod tests {
     use crate::ops::collect::collector::indexes::{ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, block_id};
     use crate::ops::registry::Selection;
     use crate::parse::SourceFile;
+
+    #[test]
+    fn enclosing_pattern_exhaustion_withholds_otherwise_resolvable_stable_calls() {
+        for count in [2, 256] {
+            let pattern = (0..count).map(|at| format!("binding_{at}")).collect::<Vec<_>>().join(",");
+            with_loop(
+                &format!(
+                    "fn helper(value: char) -> bool {{ true }}
+                     fn run() {{ match input {{ ({pattern}) => {{ while ready {{ helper('x'); }} }} }} }}"
+                ),
+                |collector, expression| {
+                    assert_eq!(
+                        calls(collector, expression),
+                        if count == 2 {
+                            HashMap::from_iter([("helper".into(), (vec![Binding::Char], Binding::Bool, false))])
+                        } else {
+                            HashMap::default()
+                        }
+                    );
+                },
+            );
+        }
+    }
 
     #[test]
     fn qualified_self_cannot_reuse_a_resolvable_module_helper() {
@@ -470,6 +485,7 @@ mod tests {
             ("let rows = std::collections::HashMap::new();", None),
             ("let rows = String::new();", None),
             ("let rows = custom::Vec::new();", None),
+            ("let rows = <T as Factory>::new();", None),
         ] {
             let prefix = if source.contains("custom::") {
                 "mod custom {pub struct Vec;}"

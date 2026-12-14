@@ -17,6 +17,9 @@ parameters:
   - name: publishSteps
     type: stepList
     default: []
+  - name: agentSteps
+    type: stepList
+    default: []
 
 stages:
   - stage: anvil_update
@@ -69,6 +72,10 @@ stages:
               echo "##vso[task.setvariable variable=hasChanges;isOutput=true]true"
               echo "##vso[task.setvariable variable=branch;isOutput=true]anvil/update-$package-$latest"
               echo "##vso[task.setvariable variable=title;isOutput=true]$title"
+              echo "##vso[task.setvariable variable=tool;isOutput=true]$tool"
+              echo "##vso[task.setvariable variable=package;isOutput=true]$package"
+              echo "##vso[task.setvariable variable=currentVersion;isOutput=true]$current"
+              echo "##vso[task.setvariable variable=targetVersion;isOutput=true]$latest"
             name: update
             displayName: Generate Anvil update
             env:
@@ -88,6 +95,11 @@ stages:
         variables:
           ANVIL_UPDATE_BRANCH: $[ dependencies.generate.outputs['update.branch'] ]
           ANVIL_UPDATE_TITLE: $[ dependencies.generate.outputs['update.title'] ]
+          ANVIL_UPDATE_TOOL: $[ dependencies.generate.outputs['update.tool'] ]
+          ANVIL_UPDATE_PACKAGE: $[ dependencies.generate.outputs['update.package'] ]
+          ANVIL_UPDATE_CURRENT_VERSION: $[ dependencies.generate.outputs['update.currentVersion'] ]
+          ANVIL_UPDATE_TARGET_VERSION: $[ dependencies.generate.outputs['update.targetVersion'] ]
+          ANVIL_UPDATE_SKILL_PATH: .github/skills/cargo-anvil-update/SKILL.md
         steps:
           - checkout: self
             fetchDepth: 0
@@ -111,15 +123,28 @@ stages:
                   git -c "http.extraHeader=Authorization: Bearer $ANVIL_UPDATE_TOKEN" \
                     push "$BUILD_REPOSITORY_URI" "$ANVIL_UPDATE_BRANCH"
 
-                  jq -n --arg source "refs/heads/$ANVIL_UPDATE_BRANCH" \
+                  created="$(jq -n --arg source "refs/heads/$ANVIL_UPDATE_BRANCH" \
                     --arg target "$BUILD_SOURCEBRANCH" --arg title "$ANVIL_UPDATE_TITLE" \
-                    '{sourceRefName:$source,targetRefName:$target,title:$title,isDraft:true}' |
+                    --arg package "$ANVIL_UPDATE_PACKAGE" \
+                    --arg current "$ANVIL_UPDATE_CURRENT_VERSION" \
+                    --arg targetVersion "$ANVIL_UPDATE_TARGET_VERSION" \
+                    --arg tool "$ANVIL_UPDATE_TOOL" \
+                    '{sourceRefName:$source,targetRefName:$target,title:$title,isDraft:true,
+                      description:("Automated update of `" + $package + "` from `" + $current +
+                      "` to `" + $targetVersion + "`.\n\nGenerator: `cargo " + $tool +
+                      "`\nValidation:\n- Pending agent or human validation\n\nRemaining blockers: none identified yet\nAgent dispatch: see pipeline result\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.")}' |
                     curl -fsS -X POST -H "Authorization: Bearer $ANVIL_UPDATE_TOKEN" \
                       -H "Content-Type: application/json" --data-binary @- \
-                      "$SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECTID/_apis/git/repositories/$BUILD_REPOSITORY_ID/pullrequests?api-version=7.1"
+                      "$SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECTID/_apis/git/repositories/$BUILD_REPOSITORY_ID/pullrequests?api-version=7.1")"
+                  pr_id="$(jq -r .pullRequestId <<<"$created")"
+                  pr_url="$SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECTID/_git/$BUILD_REPOSITORY_ID/pullrequest/$pr_id"
+                  echo "##vso[task.setvariable variable=ANVIL_UPDATE_PR_ID]$pr_id"
+                  echo "##vso[task.setvariable variable=ANVIL_UPDATE_PR_URL]$pr_url"
                 displayName: Open draft Anvil update pull request
                 env:
                   ANVIL_UPDATE_TOKEN: $(ANVIL_UPDATE_TOKEN)
           - ${{ else }}:
               - ${{ each step in parameters.publishSteps }}:
                   - ${{ step }}
+          - ${{ each step in parameters.agentSteps }}:
+              - ${{ step }}

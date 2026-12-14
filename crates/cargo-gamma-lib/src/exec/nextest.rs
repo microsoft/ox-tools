@@ -143,7 +143,8 @@ impl Harness {
     /// `only` narrows the run to specific tests. A narrowed run keeps nextest's default of failing
     /// when nothing matched: an empty selection means the filterset and the built tree disagree,
     /// not that the mutant survived. Nextest also intersects command-line filtersets with its own
-    /// `default-filter`, so a named probe can legitimately have an empty intersection.
+    /// `default-filter`, so a named probe can legitimately have an empty intersection. Exit
+    /// settlement treats that named no-match result as inconclusive and continues the ordinary sweep.
     ///
     /// # Errors
     ///
@@ -190,9 +191,8 @@ impl Harness {
         // directly, such a binary reports no tests and exits clean, and it must mean the same
         // thing here.
         //
-        // Only for a whole-binary run. A narrowed run stands in for the binary and its absence of
-        // failures is read as a verdict, so suppressing the empty-run exit code there would turn
-        // "the filterset matched nothing" into "the mutant survived".
+        // Only for a whole-binary run. Suppressing a named probe's empty-run exit would fabricate
+        // pass evidence instead of preserving an inconclusive result for the ordinary sweep.
         if only.is_empty() {
             let _ = command.args(["--no-tests", "pass"]);
         }

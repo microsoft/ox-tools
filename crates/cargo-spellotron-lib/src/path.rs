@@ -3,6 +3,8 @@
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
+use crate::{Error, IoOperation};
+
 /// `path` made absolute against the absolute directory `working`, with `.` and `..` resolved
 /// lexically, or `None` if a `..` would climb above the file-system root.
 ///
@@ -37,6 +39,41 @@ pub(crate) fn normalize(path: &Utf8Path) -> Option<Utf8PathBuf> {
     Some(normalized)
 }
 
+/// `start` and the directories above it, ending with the nearest one containing a `.git` marker
+/// or with the file-system root when there is none.
+///
+/// Configuration above a repository root belongs to whatever directory the checkout happens to sit
+/// in, not to the project, so the searches for it stop there.
+pub(crate) fn project_ancestors(
+    start: &Utf8Path,
+    mut marker_exists: impl FnMut(&Utf8Path) -> std::io::Result<bool>,
+) -> impl Iterator<Item = Result<&Utf8Path, Error>> {
+    let mut ancestors = start.ancestors();
+    let mut past_repository_root = false;
+
+    std::iter::from_fn(move || {
+        if past_repository_root {
+            return None;
+        }
+        let directory = ancestors.next()?;
+        let marker = directory.join(".git");
+        Some(match marker_exists(&marker) {
+            Ok(is_root) => {
+                past_repository_root = is_root;
+                Ok(directory)
+            }
+            Err(source) => {
+                past_repository_root = true;
+                Err(Error::Io {
+                    operation: IoOperation::Read,
+                    path: marker,
+                    source,
+                })
+            }
+        })
+    })
+}
+
 /// Renders a repository path with the separators used by portable text formats.
 #[must_use]
 #[cfg(not(windows))]
@@ -69,7 +106,43 @@ pub(crate) fn portable(path: &Utf8Path) -> String {
 mod tests {
     use camino::{Utf8Path, Utf8PathBuf};
 
-    use super::{absolute, portable};
+    use super::{absolute, portable, project_ancestors};
+    use crate::{Error, IoOperation};
+
+    #[test]
+    fn repository_discovery_never_probes_above_the_boundary() {
+        let root = working();
+        let nested = root.join("src");
+        for start in [&root, &nested] {
+            let mut probed = Vec::new();
+            let found = project_ancestors(start, |marker| {
+                probed.push(marker.to_owned());
+                Ok(marker == root.join(".git"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .expect("scripted lookups succeed");
+            let expected = if start == &root {
+                vec![root.clone()]
+            } else {
+                vec![nested.clone(), root.clone()]
+            };
+            assert_eq!(found, expected);
+            assert_eq!(probed, expected.iter().map(|directory| directory.join(".git")).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_marker_error_ends_the_walk_without_probing_parents() {
+        let root = working();
+        let mut walk = project_ancestors(&root, |marker| {
+            assert_eq!(marker, root.join(".git"));
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        let error = walk.next().expect("the marker is inspected").expect_err("the marker is unreadable");
+        assert!(matches!(error, Error::Io { operation: IoOperation::Read, path, source }
+            if path == root.join(".git") && source.kind() == std::io::ErrorKind::PermissionDenied));
+        assert!(walk.next().is_none());
+    }
 
     fn working() -> Utf8PathBuf {
         if cfg!(windows) {

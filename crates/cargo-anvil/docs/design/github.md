@@ -57,7 +57,18 @@ secrets in the shell environment rather than interpolating them into Just
 command text. Local Just runs are unchanged.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. These are agent guidance, not CI jobs.
+under `.github/skills/code-review/`. The rules flag added or changed Cargo
+crate build script steps when only test code consumes the output or setting. Steps
+needed by production builds are outside this rule, even when tests also use
+their output. The rules prefer per-test mutable resources. When the behavior
+under test requires sharing a mutable resource, every reader and writer must
+use the same `serial_test` lock from setup through cleanup. Use `serial` within
+one process; for a resource shared across test processes, every accessing
+process must use `file_serial` with the same lock file. Custom locks and
+workarounds for serializing tests are forbidden; production synchronization
+being tested is outside this restriction.
+
+These are agent guidance, not CI jobs.
 The adoption skill, update skill, and repository-wide Anvil instructions under
 `.github/` are emitted for all backends.
 
@@ -73,6 +84,15 @@ The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
 Repositories using another registry customize the root workflow to authenticate
 and change that value. The jobs use standard GitHub-hosted tools: Cargo, Bash,
 Git, `jq`, and GitHub CLI.
+
+Set repository variable `ANVIL_UPDATE_AGENT` to `copilot` and configure secret
+`ANVIL_AGENT_TOKEN` to assign GitHub Copilot after a new draft PR is created.
+The token must be a user token accepted by the Copilot assignment API, with
+read/write access to Actions, contents, issues, and pull requests. The workflow
+passes the update branch, exact target version, and generated skill path. It
+waits only for assignment acceptance; the agent continues asynchronously. If
+assignment fails, the draft PR remains open and the workflow fails visibly.
+Existing update PRs are not assigned again.
 
 ## Impact scoping
 
@@ -104,6 +124,11 @@ which is allowed to skip when `impact-linux` reports `unsafe_touched == 'false'`
 It has the same name for pull requests and merge groups, so matrix changes do
 not require enumerating new required checks.
 
+Release observations run on all four PR runner platforms, without consuming
+impact artifacts. They use the event's target commit and log each check's
+outcome. The jobs are non-blocking and are not dependencies of `Required
+Anvil checks`; do not add them to the repository's required contexts.
+
 `pr-fast` retrieves the current PR title from GitHub immediately before running
 each matrix leg. Reruns therefore validate title edits, not the original event
 payload. Lookup failures fail the leg; merge-group runs skip title validation.
@@ -117,7 +142,7 @@ and D:, even after earlier failures. It writes no files and scans no directories
 Reporting failures do not change the checks' verdict. These are final
 observations, not peak usage; runner termination can prevent reporting.
 
-The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.51.0
+The generated configuration requires Rust/Cargo 1.95 or newer and Just 1.53.0
 or newer. Individual tools can impose higher requirements. Stable-toolchain
 selection follows the [local contract](./local.md): caller
 `RUSTUP_TOOLCHAIN`, then native rustup toolchain-file selection, then the root
@@ -126,9 +151,8 @@ dedicated MSRV group uses the root MSRV and skips when none is declared.
 
 Setup expects rustup proxies on `PATH`, bootstraps cargo-binstall and Just, and
 installs the selected group's tools and public toolchains. Custom/path
-toolchains remain the runner owner's responsibility. GitHub-hosted Linux setup
-installs `libclang-dev` for spellcheck groups; self-hosted runners must provision
-system dependencies themselves.
+toolchains remain the runner owner's responsibility. Self-hosted runners must
+provision system dependencies themselves.
 
 The cargo-binstall action receives up to three outer attempts with bounded
 delays. Any action failure is retryable, including HTTP responses that the

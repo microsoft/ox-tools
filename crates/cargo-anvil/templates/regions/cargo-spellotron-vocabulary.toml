@@ -1,0 +1,4 @@
+# Technical vocabularies built into Spellotron, so common programming and Rust
+# terms are not reported. Spellotron adds these to the word lists configured in
+# the repository's spellotron.toml.
+domain-vocabularies = ["code", "rust"]

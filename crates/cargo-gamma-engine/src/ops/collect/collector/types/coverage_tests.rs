@@ -1684,6 +1684,7 @@ fn generic_local_primitive_named_types_keep_their_explicit_default_templates() {
         assert!(!types.package_declares_default(&ty));
         assert!(types.local_generic_default(&ty));
         assert!(types.has_proven_default(&ty));
+        assert!(!types.local_generic_default(&parse_quote!(bool)));
     });
 }
 

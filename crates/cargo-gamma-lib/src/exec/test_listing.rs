@@ -275,7 +275,7 @@ impl ListingChild for ProcessTree {
         Self::observe(self)
     }
 
-    // #[gamma::skip(fn_value.ok, reason = "This thin adapter invokes native ProcessTree termination. Scripted ListingChild tests cover termination requests and failures, but cannot exercise this actual adapter without spawning a real child.", tag = "native-boundary")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn terminate_tree(&mut self) -> io::Result<()> {
         Self::terminate(self).map(|_status| ())
     }
@@ -360,11 +360,10 @@ fn finish_listing_with(
     {
         let detail = format!("the test process exited with {status}");
         #[cfg(windows)]
-        let detail = if let Some(code) = status.code() {
+        let detail = {
+            let code = status.code().expect("Windows process exit statuses always contain an exit code");
             let code = u32::from_ne_bytes(code.to_ne_bytes());
             format!("{detail} (0x{code:08X})")
-        } else {
-            detail
         };
         problems.insert(0, detail);
     }

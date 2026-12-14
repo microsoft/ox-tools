@@ -58,6 +58,16 @@ collision-checked, with a short identity digest added only when needed.
 Artifact publication is separate from the cache, and `--artifact-dir` moves
 the complete user-facing set.
 
+Merged gate evidence is derived after the merger withdraws obsolete identities
+and retains verdicts with compatible presentations. Status-reason helpers
+distinguish schema-compatible `Ignored` records that mean plain suppression,
+never-built work, or flaky evidence, because those categories have different
+gate consequences despite sharing a report status. Aggregate input counts are
+not the grading population: gates consume the retained population, whose
+verdict table and externally visible rules are defined in
+[`DESIGN.md`](DESIGN.md#verdicts-scoring-and-exit-behavior) and
+[`CMDLINE.md`](CMDLINE.md#exit-status).
+
 ## Source evidence
 
 One survey retains declaration evidence for its lifetime, keyed by source path

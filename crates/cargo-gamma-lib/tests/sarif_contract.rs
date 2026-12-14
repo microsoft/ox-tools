@@ -54,7 +54,7 @@ fn emitted() -> Value {
         assign_production_identity(mutant);
     }
 
-    let (text, truncation) = sarif(&mutants, &root(), Level::Warning).expect("the log serializes");
+    let (text, truncation) = sarif(&mutants, &root(), Level::Warning);
 
     assert!(truncation.is_none(), "the fixture is not near either cap");
 

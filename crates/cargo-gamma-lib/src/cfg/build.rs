@@ -27,7 +27,7 @@ use toml::{Table, Value};
 use crate::HashMap;
 
 /// A compiler-wrapper configuration and whether Cargo Gamma may safely interpose around it.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum RustcWrapperChain {
     /// Leave malformed configuration to Cargo rather than select a different executable.
     StandDown,
@@ -35,8 +35,37 @@ pub(crate) enum RustcWrapperChain {
     Interpose(Option<std::ffi::OsString>),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RUSTC_WRAPPER_CHAIN: std::cell::RefCell<Option<RustcWrapperChain>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Overrides [`rustc_wrapper_chain`] on the current thread for deterministic unit tests.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn with_rustc_wrapper_chain<T>(chain: RustcWrapperChain, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<RustcWrapperChain>);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RUSTC_WRAPPER_CHAIN.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
+        }
+    }
+
+    let previous = TEST_RUSTC_WRAPPER_CHAIN.with_borrow_mut(|slot| slot.replace(chain));
+    let _reset = Reset(previous);
+    body()
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
+    #[cfg(test)]
+    if let Some(chain) = TEST_RUSTC_WRAPPER_CHAIN.with_borrow(Clone::clone) {
+        return chain;
+    }
+
     rustc_wrapper_chain_using(root, |name| env::var_os(name), &Environment::ambient())
 }
 
@@ -1426,6 +1455,30 @@ mod tests {
                 "[env].{key} changes child environment, not Cargo's selected wrapper"
             );
         }
+    }
+
+    #[test]
+    fn relative_wrapper_paths_require_a_declaring_config_directory() {
+        assert_eq!(
+            configured_wrapper_chain(None, || vec![(
+                toml::from_str("[build]\nrustc-wrapper = 'tools/wrapper'").unwrap(),
+                "config.toml".into(),
+            )]),
+            RustcWrapperChain::StandDown
+        );
+    }
+
+    #[test]
+    fn string_lists_ignore_nonstring_values_without_manufacturing_configuration() {
+        let config = CargoConfig {
+            tables: vec![(
+                toml::from_str("[build]\ntarget = 42\nrustflags = ['--cfg', 7, 'custom']").unwrap(),
+                "config.toml".into(),
+            )],
+            ..CargoConfig::default()
+        };
+        assert_eq!(config.strings(&["build", "target"]), Vec::<String>::new());
+        assert_eq!(config.strings(&["build", "rustflags"]), ["--cfg", "custom"]);
     }
 
     #[test]

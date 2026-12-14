@@ -762,6 +762,8 @@ mod ownership_regressions {
             assert_eq!(effects.uses.len(), 1);
             effects.visit_expr(&expression("module::constant"));
             assert_eq!(effects.uses.len(), 1);
+            effects.visit_expr(&expression("unknown!(value)"));
+            assert_eq!(effects.uses.len(), 1, "an unknown macro cannot provide format-capture evidence");
             effects.visit_expr(&expression("value = 0"));
             assert!(!effects.supported);
         });

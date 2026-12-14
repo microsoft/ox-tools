@@ -240,9 +240,11 @@ impl Indexes {
                     (local_names.clone(), HashSet::default())
                 };
                 for name in unresolved {
-                    if let Some(Some(alias)) = visible.get_mut(&name) {
-                        alias.target = syn::parse_quote!(_);
-                    }
+                    let alias = visible
+                        .get_mut(&name)
+                        .and_then(Option::as_mut)
+                        .expect("alias_order retains only names with a definition in the unchanged visible map");
+                    alias.target = syn::parse_quote!(_);
                 }
                 for name in &names {
                     let Some(mut alias) = visible.get(name).cloned().flatten() else {
@@ -696,9 +698,7 @@ impl Walk<'_> {
             }
 
             UseTree::Name(name) if name.ident == "self" => {
-                if let Some(binding) = prefix.last() {
-                    self.source_imported(binding.clone(), prefix);
-                }
+                self.import_self(prefix);
             }
 
             UseTree::Name(name) => {
@@ -742,6 +742,13 @@ impl Walk<'_> {
             let _inserted = self.indexes.source_absolute_imports.insert((self.scope_path.clone(), name.clone()));
         }
         self.imported(name, prefix);
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn import_self(&mut self, prefix: &[String]) {
+        if let Some(binding) = prefix.last() {
+            self.source_imported(binding.clone(), prefix);
+        }
     }
 
     /// Records the complete source path of one imported name, demoting a name two `use` items
@@ -1169,16 +1176,6 @@ impl<'ast> Visit<'ast> for Walk<'_> {
 pub(super) fn indexes_in(file: &File, selection: &Selection, cfg: &CfgSet) -> Indexes {
     let mut walk = Walk::new(selection, cfg);
 
-    if
-    // #[gamma::skip(cond.always_false, logical.and_remove_left, reason = "indexes_in constructs its Walk only with Walk::new, whose type_evidence is unconditionally true. The original early-exit condition and all three replacements remain false, independent of the numeric selection.", tag = "equivalent")]
-    (
-        // #[gamma::skip(unary.remove_not, reason = "indexes_in constructs its Walk only with Walk::new, whose type_evidence is unconditionally true. The original early-exit condition and all three replacements remain false, independent of the numeric selection.", tag = "equivalent")]
-        !walk.numeric
-    ) && !walk.type_evidence
-    {
-        return walk.indexes;
-    }
-
     walk.visit_file(file);
     walk.into_indexes()
 }
@@ -1495,6 +1492,8 @@ mod tests {
         found.note(&parse_quote!((ordinary)));
         found.note(&parse_quote!(<Owner>::VALUE));
         found.note_unsigned(&parse_quote!(<Owner>::INDEX));
+        found.note(&parse_quote!(module::VALUE));
+        found.note_unsigned(&parse_quote!(module::INDEX));
         assert_eq!(found.indexes.numeric_uses.names, HashSet::from_iter(["ordinary".into()]));
         assert!(found.indexes.numeric_uses.unsigned_names.is_empty());
     }

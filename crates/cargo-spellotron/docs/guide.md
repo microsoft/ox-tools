@@ -521,7 +521,10 @@ line changes nothing until you change its value.
 ### Where the file lives
 
 `spellotron` walks up from the working directory looking for `spellotron.toml`, so it behaves the
-same from anywhere in a project. Your own configuration lives in the platform's usual place;
+same from anywhere in a project. The walk stops at the repository root (the nearest directory
+containing `.git`). Outside a Git repository, it continues to the file-system root.
+An error inspecting a `.git` marker stops discovery and is reported.
+Your own configuration lives in the platform's usual place;
 `spellotron config explain` reports the path.
 
 ### Precedence

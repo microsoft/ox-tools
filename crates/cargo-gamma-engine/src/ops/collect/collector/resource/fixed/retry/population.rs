@@ -221,9 +221,11 @@ fn collection_type(call: &syn::ExprMethodCall) -> bool {
         return false;
     }
     // #[gamma::skip(iter.first_to_last, reason = "The preceding exact singleton path check makes first and last identical.", tag = "equivalent")]
-    let Some(segment) = ty.path.segments.first() else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "The preceding exact singleton path check guarantees this segment exists.", tag = "equivalent")]
-    };
+    let segment = ty
+        .path
+        .segments
+        .first()
+        .expect("the preceding check requires exactly one path segment");
     let syn::PathArguments::AngleBracketed(element) = &segment.arguments else {
         return false;
     };

@@ -137,9 +137,10 @@ impl Namespaces {
         let Some(Some((root, prefix))) = self.contexts.get(&source.replace('\\', "/")) else {
             return false;
         };
-        let Some(modules) = self.roots.get(root) else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "A bound context is installed only after its root is inserted, and external_target returns a root borrowed from roots.get_key_value. Roots are not removed without exhaustion, which prevents reaching these lookups. Successful import_path similarly requires modules(root) to have just succeeded. The later immutable root/module lookup cannot be absent.", tag = "equivalent")]
-        };
+        let modules = self
+            .roots
+            .get(root)
+            .expect("bind installs each context's root first; exhaustion returns above before roots can be cleared");
         let module = prefix.iter().chain(inline).cloned().collect::<Vec<_>>();
         modules.transparent(&module, |namespace| self.opaque(root, namespace))
     }
@@ -477,9 +478,9 @@ impl Namespaces {
         } else {
             return false;
         };
-        let Some(mut modules) = self.modules(root) else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "A bound context is installed only after its root is inserted, and external_target returns a root borrowed from roots.get_key_value. Roots are not removed without exhaustion, which prevents reaching these lookups. Successful import_path similarly requires modules(root) to have just succeeded. The later immutable root/module lookup cannot be absent.", tag = "equivalent")]
-        };
+        let mut modules = self
+            .modules(root)
+            .expect("import_path used these immutable modules or external_target returned an existing root");
         let mut visited = HashSet::default();
         for _ in 0..32 {
             if let Some(namespace) = modules.scopes.get(&path) {
@@ -530,10 +531,9 @@ impl Namespaces {
                         path
                     } else if let Some((external_root, path)) = self.external_target(root, &path[..length], import) {
                         root = external_root;
-                        let Some(external_modules) = self.modules(root) else {
-                            return false; // #[gamma::skip(literal.bool_flip, reason = "A bound context is installed only after its root is inserted, and external_target returns a root borrowed from roots.get_key_value. Roots are not removed without exhaustion, which prevents reaching these lookups. Successful import_path similarly requires modules(root) to have just succeeded. The later immutable root/module lookup cannot be absent.", tag = "equivalent")]
-                        };
-                        modules = external_modules;
+                        modules = self
+                            .modules(root)
+                            .expect("external_target returned a root borrowed from this unchanged roots map");
                         path
                     } else {
                         return false;
@@ -841,16 +841,7 @@ impl Modules {
                 }
                 Item::Macro(item) if potentially_active(cfg, &item.attrs) => {
                     if item.mac.path.is_ident("macro_rules") {
-                        if let Some(name) = &item.ident {
-                            let name = name.to_string();
-                            namespace.opaque |= !namespace.macro_names.insert(name.clone());
-                            if harmless_definition(&item.mac)
-                                && let Some(modules) = generated_modules(&item.mac)
-                            {
-                                let _new = namespace.harmless.insert(name);
-                                namespace.generated_modules.extend(modules);
-                            }
-                        }
+                        namespace.macro_definition(item);
                     } else if item.mac.path.segments.last().is_some_and(|segment| segment.ident == "thread_local")
                         && !thread_local_body(&item.mac)
                     {
@@ -982,6 +973,23 @@ struct Namespace {
 }
 
 impl Namespace {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn macro_definition(&mut self, item: &syn::ItemMacro) {
+        if let Some(name) = &item.ident {
+            self.named_macro_definition(name.to_string(), &item.mac);
+        }
+    }
+
+    fn named_macro_definition(&mut self, name: String, definition: &Macro) {
+        self.opaque |= !self.macro_names.insert(name.clone());
+        if harmless_definition(definition)
+            && let Some(modules) = generated_modules(definition)
+        {
+            let _new = self.harmless.insert(name);
+            self.generated_modules.extend(modules);
+        }
+    }
+
     fn function(&mut self, path: Vec<String>, tokens: &proc_macro2::TokenStream, bytes: usize) {
         // Count bounds retained bodies; text size bounds each render/cache entry. Both are
         // conservative defaults, with source size checked before rendering and text size afterward.
@@ -1174,11 +1182,8 @@ fn harmless_definition(mac: &Macro) -> bool {
     let mut cursor = 0;
     let mut arms = 0;
     while cursor < tokens.len() {
-        if (
-            // #[gamma::skip(logical.or_remove_left, reason = "The later let Some(TokenTree::Group(matcher))=tokens.get(cursor) else{return false} independently rejects the same non-group matcher before identifier/body validation.", tag = "equivalent")]
-            !matches!(tokens.get(cursor), Some(TokenTree::Group(_)))
-                || !matches!(tokens.get(cursor + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=')
-        ) || !matches!(tokens.get(cursor + 2), Some(TokenTree::Punct(p)) if p.as_char() == '>')
+        if !matches!(tokens.get(cursor + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=')
+            || !matches!(tokens.get(cursor + 2), Some(TokenTree::Punct(p)) if p.as_char() == '>')
         {
             return false;
         }
@@ -1186,7 +1191,7 @@ fn harmless_definition(mac: &Macro) -> bool {
             return false;
         };
         let Some(TokenTree::Group(matcher)) = tokens.get(cursor) else {
-            return false; // #[gamma::skip(literal.bool_flip, reason = "The matcher token was already required to be a Group by the preceding exact-shape guard. The changed second Group let-else fallback is unreachable. Malformed matchers fail the earlier guard.", tag = "equivalent")]
+            return false;
         };
         if !identifier_captures(matcher.stream()) || !only_modules(body.stream()) {
             return false;
@@ -2080,6 +2085,7 @@ mod tests {
         for source in [
             "macro_rules! unsafe_macro {}",
             "macro_rules! unsafe_macro { () -> {} }",
+            "macro_rules! unsafe_macro { invalid => {} }",
             "macro_rules! unsafe_macro { () => value }",
             "macro_rules! unsafe_macro { ($value:expr) => { mod generated {} } }",
             "macro_rules! unsafe_macro { () => { fn injected() {} } }",

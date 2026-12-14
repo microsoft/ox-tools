@@ -286,9 +286,7 @@ pub(crate) fn dependencies(list: &str) -> Vec<String> {
     while let Some(character) = characters.next() {
         match character {
             '\\' if characters.peek().is_some_and(|next| next.is_whitespace()) => {
-                if let Some(escaped) = characters.next() {
-                    path.push(escaped);
-                }
+                path.push(characters.next().expect("peek just observed an escaped whitespace character"));
             }
 
             character if character.is_whitespace() => {
@@ -522,6 +520,8 @@ mod final_survivor_tests {
     fn evidence_preserves_artifact_counts_and_sorted_unique_target_labels() {
         let lines = [
             json!({"reason":"compiler-artifact", "fresh":true}),
+            json!({"reason":"compiler-artifact", "fresh":false}),
+            json!({"reason":"compiler-message", "message":{"level":"error"}}),
             json!({"reason":"compiler-artifact", "target":{"name":"z", "kind":["bin"]}}),
             json!({"reason":"compiler-artifact", "target":{"name":"a", "kind":[]}, "profile":{"test":true}}),
             json!({"reason":"compiler-artifact", "target":{"name":"z", "kind":["bin"]}}),
@@ -537,7 +537,7 @@ mod final_survivor_tests {
         );
         let mut expected = BuildEvidence {
             fresh: 1,
-            rebuilt: 3,
+            rebuilt: 4,
             rebuilt_targets: vec!["a (test)".into(), "z (bin)".into()],
             failed_targets: vec![
                 "a (proc-macro)".into(),

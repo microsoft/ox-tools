@@ -4,7 +4,7 @@
 [package]
 name = "cargo-spellotron-text"
 description = "Internal text primitives for cargo-spellotron"
-version = "0.1.1"
+version = "0.1.2"
 readme = "README.md"
 keywords = ["cargo", "spellcheck", "spelling"]
 categories = ["development-tools"]

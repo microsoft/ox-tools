@@ -163,9 +163,11 @@ fn evaluate_expression(program: &Program, name: &str, context: &Context) -> Resu
 static METRIC_KEYS: LazyLock<crate::HashMap<&'static str, Arc<String>>> = LazyLock::new(|| {
     let mut keys = crate::hash_map_with_capacity(METRIC_DEFINITIONS.len());
     for def in METRIC_DEFINITIONS {
-        if let Some((_, suffix)) = def.name.split_once('.') {
-            let _ = keys.insert(def.name, Arc::new(suffix.to_string()));
-        }
+        let (_, suffix) = def
+            .name
+            .split_once('.')
+            .expect("built-in metric definitions use category.name keys");
+        let _ = keys.insert(def.name, Arc::new(suffix.to_string()));
     }
     keys
 });

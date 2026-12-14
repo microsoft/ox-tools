@@ -1,7 +1,0 @@
-# Check spelling in code comments marked as dev/developer comments
-# (e.g., `// TODO:`, `// FIXME:`). Set to false to skip them.
-dev_comments = false
-
-# Whether to skip spell checking README files. Set to false to include
-# README files in spell checking.
-skip_readme = false

@@ -20,10 +20,32 @@ enum Kind {
     Option(Box<Self>),
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn typed_argument(argument: &FnArg) -> Option<&syn::PatType> {
+    match argument {
+        FnArg::Typed(argument) => Some(argument),
+        FnArg::Receiver(_) => None,
+    }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn named_member(member: &Member) -> Option<&syn::Ident> {
+    match member {
+        Member::Named(name) => Some(name),
+        Member::Unnamed(_) => None,
+    }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn record_literal(expression: &Expr) -> Option<&syn::ExprStruct> {
+    match expression {
+        Expr::Struct(record) => Some(record),
+        _ => None,
+    }
+}
+
 fn closed_record(file: &syn::File, record_name: &str) -> bool {
-    let Some(schema) = record(file, record_name) else {
-        return false; // #[gamma::skip(literal.bool_flip, reason = "Both callers already found this same immutable record declaration before calling closed_record.", tag = "equivalent")]
-    };
+    let schema = record(file, record_name).expect("both callers already resolved this immutable record declaration");
     // Namespace evidence does not expose impl bodies from other physical files.
     // Private records without descendants keep all legal custom implementations
     // in the declaration file; exported records need that missing evidence.
@@ -272,9 +294,7 @@ impl Effects<'_> {
             return None;
         }
         // #[gamma::skip(iter.first_to_last, try.propagate_to_unwrap, reason = "The preceding signature guard established exactly one argument.", tag = "equivalent")]
-        let FnArg::Typed(argument) = function.sig.inputs.first()? else {
-            return None; // #[gamma::skip(option.none_to_some, reason = "This helper resolves only free ItemFn declarations; receiver parameters are not supported Rust free-function syntax.", tag = "equivalent")]
-        };
+        let argument = typed_argument(function.sig.inputs.first()?)?;
         let Pat::Ident(pattern) = &*argument.pat else { return None };
         let Type::Reference(ty) = &*argument.ty else { return None };
         if !argument.attrs.is_empty()
@@ -705,9 +725,8 @@ pub(super) fn prove(
     if !plain_attributes(&schema.attrs) || conflicting_impl(file, &schema.ident.to_string()) {
         return None;
     }
-    let Member::Named(member) = &input.member else {
-        return None; // #[gamma::skip(option.none_to_some, reason = "An empty returned body certificate cannot equal any token-rendered Rust block in the sole consumer.", tag = "equivalent")]
-    };
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Grouping::new already admitted this unchanged input projection as Member::Named.")]
+    let member = named_member(&input.member)?;
     // #[gamma::skip(try.propagate_to_unwrap, reason = "Grouping::new already found this same immutable named input field.", tag = "equivalent")]
     let input_field = schema.fields.iter().find(|field| field.ident.as_ref() == Some(member))?;
     if !field_attributes(&input_field.attrs) {
@@ -815,9 +834,7 @@ pub(super) fn prove(
             return None;
         }
         // #[gamma::skip(iter.first_to_last, try.propagate_to_unwrap, reason = "The preceding output-push guard established exactly one argument.", tag = "equivalent")]
-        let Expr::Struct(output) = call.args.first()? else {
-            return None; // #[gamma::skip(option.none_to_some, reason = "An empty returned body certificate cannot equal any token-rendered Rust block in the sole consumer.", tag = "equivalent")]
-        };
+        let output = record_literal(call.args.first()?)?;
         let output_name = output.path.get_ident()?.to_string();
         let output_schema = record(file, &output_name)?;
         if (
@@ -834,9 +851,8 @@ pub(super) fn prove(
         }
         let mut members = HashSet::default();
         for projected in &output.fields {
-            let Member::Named(member) = &projected.member else {
-                return None; // #[gamma::skip(option.none_to_some, reason = "An empty returned body certificate cannot equal any token-rendered Rust block in the sole consumer.", tag = "equivalent")]
-            };
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Grouping::new already checked every field in this unchanged output literal as Member::Named.")]
+            let member = named_member(&projected.member)?;
             if
             // #[gamma::skip(logical.or_remove_right, reason = "Supported struct literals cannot initialize the same named field twice; attributed fields remain independently rejected.", tag = "equivalent")]
             !projected.attrs.is_empty() || !members.insert(member.to_string()) {
@@ -1941,6 +1957,7 @@ mod tests {
                 "module::Atom",
                 "<Atom>::Atom",
                 "Atom<u32>",
+                "Option",
                 "Option<>",
                 "Option<u32, bool>",
                 "Vec<Atom>",

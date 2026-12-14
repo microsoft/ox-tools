@@ -23,7 +23,7 @@ const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build
 
 /// A manifest in the copied tree, edited in place.
 ///
-/// Edits go through `toml_edit` rather than a parse-and-reserialise, so a manifest comes back out
+/// Edits go through `toml_edit` rather than a parse-and-reserialize, so a manifest comes back out
 /// with its comments, key order and formatting exactly as the user wrote them. Only the values
 /// actually changed are touched.
 #[derive(Debug)]
@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn comments_and_formatting_survive() {
-        // The whole reason for editing rather than reserialising.
+        // The whole reason for editing rather than reserializing.
         let text = "# keep me\n[dependencies]\n# and me\nshared = { path = \"../shared\" }  # trailing\n";
         let fixed = fixed(text, "/src/app");
 

@@ -68,6 +68,7 @@ const GROUPS: &[&str] = &[
     "pr-fuzzing",
     "pr-mutants",
     "pr-miri",
+    "pr-release",
     "scheduled-test",
     "scheduled-advisories",
     "scheduled-runtime-analysis",
@@ -199,10 +200,9 @@ pub fn scheduled_stages() -> Artifact {
 
 /// Opt-in Anvil update stage template, emitted at `.anvil/ado/update.yml`.
 ///
-/// Include this template from `.anvil/ado/custom/scheduled-stages.yml`. By
-/// default it runs standalone `detect`, `generate`, and no-checkout `publish`
-/// jobs; supplying `dispatchSteps` switches to `detect` followed by a
-/// no-checkout `dispatch` job for an external agent.
+/// Include this template from `.anvil/ado/custom/scheduled-stages.yml`. It
+/// generates a patch without writer credentials, publishes a draft PR in a
+/// separate job, and then runs optional repository-provided `agentSteps`.
 #[must_use]
 pub fn update_stages() -> Artifact {
     Artifact::backend_file(Backend::Ado, ".anvil/ado/update.yml", UPDATE_STAGES)
@@ -251,6 +251,7 @@ pub(crate) const GROUP_STEPS: &[(&str, &str)] = &[
     ("pr-fuzzing", ".anvil/ado/steps/pr-fuzzing.yml"),
     ("pr-mutants", ".anvil/ado/steps/pr-mutants.yml"),
     ("pr-miri", ".anvil/ado/steps/pr-miri.yml"),
+    ("pr-release", ".anvil/ado/steps/pr-release.yml"),
     ("scheduled-test", ".anvil/ado/steps/scheduled-test.yml"),
     ("scheduled-advisories", ".anvil/ado/steps/scheduled-advisories.yml"),
     ("scheduled-runtime-analysis", ".anvil/ado/steps/scheduled-runtime-analysis.yml"),
@@ -329,6 +330,10 @@ mod tests {
         assert!(!generate.contains("ANVIL_UPDATE_TOKEN"));
         assert!(publish.contains("acquireWriterTokenSteps"));
         assert!(publish.contains("git apply --index"));
+        assert!(publish.contains("ANVIL_UPDATE_PR_ID"));
+        assert!(publish.contains("ANVIL_UPDATE_PR_URL"));
+        assert!(publish.contains("agentSteps"));
+        assert!(publish.find("ANVIL_UPDATE_PR_ID").unwrap() < publish.rfind("parameters.agentSteps").unwrap());
         assert!(spec.body.contains("isDraft:true"));
         assert!(spec.body.contains("publishSteps"));
         assert!(!spec.body.contains(".ps1"));

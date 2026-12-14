@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-14
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: clarify ungraded max-flaky diagnostics and gate docs
+  - cargo-gamma: simplify union ungradeable guard and cover merge gate mutants
+  - cargo-gamma: report over-budget flaky merge gates before ungraded score
+
+- ✔️ Tasks
+
+  - cargo-gamma: refresh v0.9.2 changelogs
+  - cargo-gamma: regenerate v0.9.2 changelogs from v0.9.1 boundary
+  - cargo-gamma: release v0.9.2
+
+- 🧩 Miscellaneous
+
+  - cargo-gamma: vacuously pass gates for all-unviable and all-ignored populations
+
+## [0.9.1] - 2026-12-10
+
+- ✨ Features
+
+  - cargo-anvil: use cargo-spellotron 0.1.1 and cargo-gamma 0.9.0 ([#448](https://github.com/microsoft/ox-tools/pull/448))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: continue after stale nextest test hints ([#450](https://github.com/microsoft/ox-tools/pull/450))
+  - cargo-anvil: normalize remote hostnames in backend detection and bump to 0.33.5 ([#468](https://github.com/microsoft/ox-tools/pull/468))
+
+- ✔️ Tasks
+
+  - set 100% coverage requirement, add missing tests and coverage exclusion ([#447](https://github.com/microsoft/ox-tools/pull/447))
+
+- ♻️ Code Refactoring
+
+  - cargo-gamma: replace self-copied test executables with in-process coverage ([#433](https://github.com/microsoft/ox-tools/pull/433))
+
 ## [0.9.0] - 2026-12-04
 
 - 🐛 Bug Fixes
@@ -103,6 +140,16 @@
 
   - Release cargo-gamma 0.3.0 ([#227](https://github.com/microsoft/ox-tools/pull/227))
   - Address Sander's 'Tsunami of Feedback' ([#221](https://github.com/microsoft/ox-tools/pull/221))
+
+## [0.2.1] - 2026-09-09
+
+- ✨ Features
+
+  - anvil: replace legacy CI with aggregate gate ([#158](https://github.com/microsoft/ox-tools/pull/158))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: stabilize builds and baseline diagnostics ([#163](https://github.com/microsoft/ox-tools/pull/163))
 
 ## [0.2.0] - 2026-09-03
 

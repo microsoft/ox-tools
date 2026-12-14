@@ -608,11 +608,11 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
 
     let mut relative = PathBuf::new();
     for component in &from[common..] {
-        match component {
-            Component::Normal(_) => relative.push(".."),
-            Component::CurDir => {}
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+        // Components normalizes interior dots; a leading dot is already in the common prefix.
+        if !matches!(component, Component::Normal(_)) {
+            return None;
         }
+        relative.push("..");
     }
     for component in &to[common..] {
         relative.push(component.as_os_str());
@@ -1757,13 +1757,14 @@ pub(crate) fn filter_reports_with_compiler_loader(
     let mut sources = SourceIndex::from_metadata(metadata)?;
     sources.index_reported_member_sources(&reports, metadata)?;
     // A measured graph-gap source must survive even when all its counters are test-only.
-    // #[gamma::skip(try.propagate_to_unwrap, reason = "Empty-visit entries are inserted only for measured sources beneath a member directory; retained_source_path therefore succeeds through attributed_path.", tag = "equivalent")]
     let provenance_witness = sources
         .files
         .iter()
         .find(|(_, source)| source.visit_contexts.is_empty())
-        .map(|(canonical, source)| sources.retained_source_path(canonical, source))
-        .transpose()?;
+        .map(|(canonical, _)| {
+            attributed_path(&sources.member_dirs, canonical)
+                .expect("empty-visit sources are inserted only beneath an indexed member directory")
+        });
     if let Some(warning) = sources.conservative_warning() {
         eprintln!("{warning}");
     }

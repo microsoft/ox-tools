@@ -8,7 +8,7 @@ use std::env;
 use camino::{Utf8Path, Utf8PathBuf};
 
 use super::cli::CommonArgs;
-use crate::config::{self, Layers, Source};
+use crate::config::{self, Layers, RawConfig, Source};
 use crate::{Error, path};
 
 /// The directory configuration is resolved against, and the layers found there.
@@ -24,8 +24,11 @@ use crate::{Error, path};
 pub fn layers_for(common: &CommonArgs) -> Result<(Utf8PathBuf, Layers), Error> {
     // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Only a working directory the operating system cannot report, or one whose name is not UTF-8, makes this fail; tests cannot produce either without changing the process working directory.")]
     let working = working_directory()?;
-    layers_with(common, config::user_file, &working)
+    layers_with(common, config::user_file, config::manifest_layers, &working)
 }
+
+/// Finds the Cargo manifest settings at and above a directory, outermost first.
+pub(crate) type ManifestLookup = fn(&Utf8Path) -> Result<Vec<(Utf8PathBuf, RawConfig)>, Error>;
 
 /// The directory the tool was run from, which relative paths on the command line are relative to.
 ///
@@ -43,7 +46,18 @@ pub(crate) fn working_directory() -> Result<Utf8PathBuf, Error> {
 pub(super) fn layers_with(
     common: &CommonArgs,
     user_file: fn() -> Option<Utf8PathBuf>,
+    manifest_layers: ManifestLookup,
     working: &Utf8Path,
+) -> Result<(Utf8PathBuf, Layers), Error> {
+    layers_with_project_lookup(common, user_file, manifest_layers, working, config::find_project_file)
+}
+
+pub(super) fn layers_with_project_lookup(
+    common: &CommonArgs,
+    user_file: fn() -> Option<Utf8PathBuf>,
+    manifest_layers: ManifestLookup,
+    working: &Utf8Path,
+    find_project_file: impl FnOnce(&Utf8Path) -> Result<Option<Utf8PathBuf>, Error>,
 ) -> Result<(Utf8PathBuf, Layers), Error> {
     let directory = match &common.directory {
         Some(directory) => anchored(working, directory)?,
@@ -64,7 +78,7 @@ pub(super) fn layers_with(
 
     // Settings written in a Cargo manifest sit between the user's opinions and the project's own
     // file, and are found the same way from wherever the tool was invoked.
-    for (path, raw) in config::manifest_layers(&directory)? {
+    for (path, raw) in manifest_layers(&directory)? {
         layers.push(Source::Manifest(path), raw);
     }
 
@@ -80,7 +94,7 @@ pub(super) fn layers_with(
 
         (root, Some(path))
     } else {
-        let found = config::find_project_file(&directory);
+        let found = find_project_file(&directory)?;
         let root = found
             .as_deref()
             .and_then(Utf8Path::parent)
@@ -126,13 +140,13 @@ fn directory_from(directory: std::io::Result<std::path::PathBuf>) -> Result<Utf8
 mod tests {
     use std::fs;
 
-    use camino::Utf8PathBuf;
+    use camino::{Utf8Path, Utf8PathBuf};
 
     use super::{directory_from, layers_for, layers_with};
     use crate::Error;
     use crate::commands::cli::CommonArgs;
-    use crate::config::Source;
     use crate::config::harness::temp;
+    use crate::config::{RawConfig, Source};
 
     #[test]
     fn the_users_own_configuration_file_is_one_of_the_layers() {
@@ -205,6 +219,35 @@ mod tests {
     }
 
     #[test]
+    fn project_discovery_errors_stop_command_layering() {
+        let working = working();
+        let common = CommonArgs {
+            config: None,
+            directory: Some(working.clone()),
+            no_user_config: true,
+            color: crate::commands::ColorMode::Auto,
+        };
+        let marker = working.join(".git");
+        let error = super::layers_with_project_lookup(
+            &common,
+            || panic!("user configuration is disabled"),
+            no_manifests,
+            &working,
+            |directory| {
+                assert_eq!(directory, working);
+                Err(Error::Io {
+                    operation: crate::IoOperation::Read,
+                    path: marker.clone(),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                })
+            },
+        )
+        .expect_err("a discovery error must not become a panic or a default configuration");
+        assert!(matches!(error, Error::Io { operation: crate::IoOperation::Read, path, source }
+            if path == marker && source.kind() == std::io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
     fn a_working_directory_that_is_no_longer_there_is_reported_rather_than_guessed_at() {
         let error =
             directory_from(Err(std::io::Error::from(std::io::ErrorKind::NotFound))).expect_err("there is no working directory any more");
@@ -234,11 +277,12 @@ mod tests {
             color: crate::commands::ColorMode::Auto,
         };
 
-        let (_root, layers) = layers_with(&common, unreadable_user_file, &working()).expect("the user's file is not consulted");
+        let (_root, layers) =
+            layers_with(&common, unreadable_user_file, no_manifests, &working()).expect("the user's file is not consulted");
         assert!(layers.entries().is_empty(), "{:?}", layers.entries());
 
         common.no_user_config = false;
-        let error = layers_with(&common, unreadable_user_file, &working()).expect_err("the user's file does not parse");
+        let error = layers_with(&common, unreadable_user_file, no_manifests, &working()).expect_err("the user's file does not parse");
         assert!(
             matches!(&error, Error::Config { path, .. } if Some(path) == unreadable_user_file().as_ref()),
             "{error:?}"
@@ -277,7 +321,8 @@ mod tests {
     fn a_bare_config_file_name_makes_the_working_directory_the_root() {
         let working = crate::path::normalize(&project_fixture()).expect("the fixture path stays inside its file system");
 
-        let (root, layers) = layers_with(&named_config("spellotron.toml", None), no_user_file, &working).expect("the named file is read");
+        let (root, layers) =
+            layers_with(&named_config("spellotron.toml", None), no_user_file, no_manifests, &working).expect("the named file is read");
 
         assert_eq!(root, working);
         let sources: Vec<Source> = layers.entries().iter().map(|(source, _)| source.clone()).collect();
@@ -289,26 +334,41 @@ mod tests {
         let working = crate::path::normalize(&project_fixture()).expect("the fixture path stays inside its file system");
         let parent = working.parent().expect("the fixture has a parent").to_owned();
 
-        let (root, _layers) = layers_with(&named_config("./project/../project/spellotron.toml", None), no_user_file, &parent)
-            .expect("the named file is read");
+        let (root, _layers) = layers_with(
+            &named_config("./project/../project/spellotron.toml", None),
+            no_user_file,
+            no_manifests,
+            &parent,
+        )
+        .expect("the named file is read");
         assert_eq!(root, working);
 
         let missing = named_config("missing-spellotron.toml", Some("."));
-        let error = layers_with(&missing, no_user_file, &working).expect_err("the named file is absent");
+        let error = layers_with(&missing, no_user_file, no_manifests, &working).expect_err("the named file is absent");
         assert!(
             matches!(&error, Error::Io { path, .. } if *path == working.join("missing-spellotron.toml")),
             "{error:?}"
         );
 
-        let error = layers_with(&named_config("spellotron.toml", Some("/../outside")), no_user_file, &working)
-            .expect_err("the directory climbs above the file-system root");
+        let error = layers_with(
+            &named_config("spellotron.toml", Some("/../outside")),
+            no_user_file,
+            no_manifests,
+            &working,
+        )
+        .expect_err("the directory climbs above the file-system root");
         assert!(
             matches!(&error, Error::Io { source, .. } if source.to_string() == "path escapes its filesystem root"),
             "{error:?}"
         );
 
-        let error = layers_with(&named_config("/../outside/spellotron.toml", None), no_user_file, &working)
-            .expect_err("the configuration file climbs above the file-system root");
+        let error = layers_with(
+            &named_config("/../outside/spellotron.toml", None),
+            no_user_file,
+            no_manifests,
+            &working,
+        )
+        .expect_err("the configuration file climbs above the file-system root");
         assert!(
             matches!(&error, Error::Io { path, source, .. }
                 if path == "/../outside/spellotron.toml" && source.to_string() == "path escapes its filesystem root"),
@@ -318,6 +378,14 @@ mod tests {
 
     const fn no_user_file() -> Option<Utf8PathBuf> {
         None
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "has the signature of the manifest lookup that layers_with takes"
+    )]
+    fn no_manifests(_directory: &Utf8Path) -> Result<Vec<(Utf8PathBuf, RawConfig)>, Error> {
+        Ok(Vec::new())
     }
 
     #[cfg(unix)]

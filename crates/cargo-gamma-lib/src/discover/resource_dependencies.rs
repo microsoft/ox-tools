@@ -59,7 +59,10 @@ pub(super) fn of(metadata: &Metadata) -> Vec<Dependency> {
             }
             for target in &owner.targets {
                 for (alias, package) in &aliases {
-                    if let Some(Some(template)) = templates.get(&package.id) {
+                    if let Some(template) = templates
+                        .get(&package.id)
+                        .expect("every alias package was inserted before visiting targets")
+                    {
                         dependencies.push(template.materialize(target.src_path.as_str(), alias));
                     }
                 }
@@ -227,6 +230,30 @@ mod tests {
         package.targets[0].kind = from_str(r#"["lib", "rlib"]"#).unwrap();
         let dependency = dependency(&metadata, "src/root.rs", "renamed", &package).unwrap();
         assert_eq!(dependency.library_root.as_deref(), Some(package.targets[0].src_path.as_str()));
+    }
+
+    #[test]
+    fn missing_resolved_dependency_nodes_withhold_direct_and_nested_alias_evidence() {
+        let mut metadata = metadata();
+        let baseline = of(&metadata);
+        assert!(baseline.iter().any(|dependency| dependency.import_name == "renamed_beta"));
+        assert!(baseline.iter().any(|dependency| dependency.import_name == "renamed_beta::leaf"));
+        let missing = metadata.packages[1].id.clone();
+        metadata.resolve.as_mut().unwrap().nodes.retain(|node| node.id != missing);
+        let dependencies = of(&metadata);
+        assert_eq!(dependencies.len(), 2);
+        assert!(dependencies.iter().all(|dependency| {
+            dependency.import_name == "dev_leaf"
+                && dependency.package_id == metadata.packages[2].id.to_string()
+                && dependency.registry_closure
+        }));
+        assert_eq!(
+            dependencies
+                .iter()
+                .map(|dependency| dependency.crate_root.as_str())
+                .collect::<HashSet<_>>(),
+            metadata.packages[0].targets.iter().map(|target| target.src_path.as_str()).collect()
+        );
     }
 
     #[test]

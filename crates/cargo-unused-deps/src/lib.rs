@@ -579,8 +579,8 @@ fn source_checks_with(
 ) -> Result<bool> {
     let plain_target_dir = workspace.evidence_target_dir.path().join("plain");
     let all_target_dir = workspace.evidence_target_dir.path().join("all-targets");
-    // Two passes: default targets first, where a report can only have come from
-    // a target's single plain unit, then everything.
+    // Keep production evidence from default targets separate from the pass
+    // that also compiles development units.
     let plain = gather(manifest_path, selection_flags, &plain_target_dir, false)?;
     let all = gather(manifest_path, selection_flags, &all_target_dir, true)?;
 
@@ -925,7 +925,7 @@ fn write_back_with_fault(
 /// would look like an entry nobody inherits.
 fn members_of(manifest_path: &Path) -> Result<Vec<PathBuf>> {
     let metadata = MetadataCommand::new()
-        .manifest_path(manifest_path)
+        .manifest_path(dunce::simplified(manifest_path))
         .no_deps()
         .exec()
         .into_app_err(format!("failed to enumerate the workspace members of {}", manifest_path.display()))?;
@@ -976,7 +976,10 @@ struct Workspace {
 /// Read every member's declarations, the workspace allow-list, and where to build.
 fn workspace_of(manifest_path: &Path) -> Result<Workspace> {
     workspace_of_with(manifest_path, || {
-        MetadataCommand::new().manifest_path(manifest_path).no_deps().exec()
+        MetadataCommand::new()
+            .manifest_path(dunce::simplified(manifest_path))
+            .no_deps()
+            .exec()
     })
 }
 
@@ -1652,6 +1655,7 @@ mod source_campaign_tests {
                 name: format!("{section:?}"),
                 section,
                 target: None,
+                optional: false,
                 feature_referenced: false,
             })
             .to_vec();

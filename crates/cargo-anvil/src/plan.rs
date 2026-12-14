@@ -125,7 +125,7 @@ impl PlanItem {
     /// stale `L` from older binary versions (e.g. before line-ending
     /// normalization landed) gets self-healed once the file is observed
     /// in sync with the current template. Without this, a subsequent
-    /// template change would mis-classify as `Propose` instead of
+    /// template change would misclassify as `Propose` instead of
     /// `Write` because the algorithm would see `F ≠ L` and assume user
     /// customization.
     #[must_use]
@@ -1293,7 +1293,7 @@ mod tests {
         // a different hash function (e.g. pre-line-ending-normalization),
         // and the current binary observes F == T (InSync), the manifest
         // L gets self-healed to the current T. Without this refresh,
-        // the next template change would mis-classify as Propose
+        // the next template change would misclassify as Propose
         // because the algorithm would see F ≠ L and assume user
         // customization.
         let tmp = TempDir::new().unwrap();

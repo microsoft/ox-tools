@@ -19,15 +19,9 @@ repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-aprz"
 [package.metadata.docs.rs]
 all-features = true
 
-# Coverage opt-out. `cargo-aprz` is a thin binary over `cargo-aprz-lib`:
-# every item in `main.rs` is annotated `#[cfg_attr(coverage_nightly,
-# coverage(off))]`, and its process-level integration test does not instrument
-# the subprocess, so under the nightly anvil-llvm-cov run it produces no
-# instrumented regions. Without this
-# opt-out cargo-coverage-gate classifies it as NO DATA (exit 2). The
-# behaviour it wraps is covered through `cargo-aprz-lib::run`.
+# This excluded native entry point delegates its covered behavior to cargo-aprz-lib.
 [package.metadata.coverage-gate]
-min-lines-percent = 0.0
+expect-no-coverable-lines = true
 
 [[bin]]
 name = "cargo-aprz"

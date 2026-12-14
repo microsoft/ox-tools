@@ -532,9 +532,21 @@ mod config {
         let elsewhere = TempDir::new().expect("a temporary directory");
         let elsewhere = elsewhere.path().to_str().expect("a UTF-8 path");
 
-        let (_, plain, _) = run(&["spellotron", "config", "show", "--no-user-config", "--directory", elsewhere]);
-        let (_, from_template, _) = run(&["spellotron", "config", "show", "--no-user-config", "--config", text]);
+        let (plain_code, plain, plain_err) = run(&["spellotron", "config", "show", "--no-user-config", "--directory", elsewhere]);
+        let here = directory.path().to_str().expect("a UTF-8 path");
+        let (template_code, from_template, template_err) = run(&[
+            "spellotron",
+            "config",
+            "show",
+            "--no-user-config",
+            "--directory",
+            here,
+            "--config",
+            text,
+        ]);
 
+        assert_eq!(format!("{plain_code:?}"), format!("{:?}", success()), "{plain_err}");
+        assert_eq!(format!("{template_code:?}"), format!("{:?}", success()), "{template_err}");
         assert_eq!(plain, from_template);
     }
 

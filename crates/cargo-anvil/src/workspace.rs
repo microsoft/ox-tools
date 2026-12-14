@@ -567,13 +567,15 @@ members = ["cra*tes"]
 
     #[test]
     fn repository_root_zero_member_error_names_the_repository_root() {
-        let error = parse_workspace(Path::new(""), "[workspace]\n", |_| Ok(Vec::new())).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("workspace at the repository root resolved to zero members"),
-            "{error}"
-        );
+        for (root, description) in [("", "the repository root"), ("workspace", "workspace")] {
+            let error = parse_workspace(Path::new(root), "[workspace]\n", |_| Ok(Vec::new())).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("workspace at {description} resolved to zero members")),
+                "{error}"
+            );
+        }
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]

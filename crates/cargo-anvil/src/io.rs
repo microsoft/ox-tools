@@ -117,6 +117,8 @@ impl crate::UpdateIo for RepositoryIo<'_> {
                             entry.file_type(),
                             std::fs::FileType::is_dir,
                             std::fs::FileType::is_symlink,
+                            // The injected entry policy covers links without requiring symlink privileges.
+                            #[cfg_attr(coverage_nightly, coverage(off))]
                             || entry.path().is_dir(),
                         )
                     })

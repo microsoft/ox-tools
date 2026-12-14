@@ -239,6 +239,60 @@ fn full_catalog_workspace_discovery_and_case_resolution_use_memory() {
     ignore = "full-catalog generation and hashing are expensive to interpret; safe orchestration is covered by native tests and smaller Miri engine cases"
 )]
 #[test]
+fn upgrading_from_cargo_spellcheck_applies_the_spellotron_migration() {
+    // Local-backend output of the published cargo-anvil 0.30.0, trimmed to the files this
+    // migration touches; the manifest still records every other artifact, which is recreated.
+    const OLD_RECIPE: &str = "cargo spellcheck-helper prepare-dictionary";
+    let mut io = MemoryRepository::default();
+    io.insert("Cargo.toml", include_str!("fixtures/update-0.30.0/Cargo.toml.in"));
+    io.insert("crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n");
+    io.insert("Justfile", include_str!("fixtures/update-0.30.0/Justfile"));
+    io.insert("spellcheck.toml", include_str!("fixtures/update-0.30.0/spellcheck.toml"));
+    io.insert(".anvil/anvil.just", include_str!("fixtures/update-0.30.0/anvil.just"));
+    io.insert(".anvil/checks.just", include_str!("fixtures/update-0.30.0/checks.just"));
+    io.insert(".anvil/manifest.toml", include_str!("fixtures/update-0.30.0/manifest.toml"));
+    assert!(io.files[".anvil/checks.just"].contains(OLD_RECIPE));
+    let edited = io.files["spellcheck.toml"].replace("allow_concatenation = true", "allow_concatenation = false");
+    io.insert("spellcheck.toml", &edited);
+
+    let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(result.refusals.len(), 1, "{}", result.summary);
+    assert!(result.refusals[0].contains("anvil-spellcheck-quirks"), "{}", result.summary);
+    assert!(result.summary.contains("then delete spellcheck.toml"), "{}", result.summary);
+    let spellcheck = &io.files["spellcheck.toml"];
+    assert!(
+        !spellcheck.contains("anvil-spellcheck-root") && !spellcheck.contains("anvil-spellcheck-hunspell"),
+        "{spellcheck}"
+    );
+    assert!(spellcheck.contains("allow_concatenation = false"), "{spellcheck}");
+    let manifest = &io.files[".anvil/manifest.toml"];
+    assert!(
+        !manifest.contains("anvil-spellcheck-root") && !manifest.contains("anvil-spellcheck-hunspell"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("anvil-spellcheck-quirks"), "{manifest}");
+    assert!(manifest.contains("anvil-workspace-spellotron"), "{manifest}");
+    let cargo = &io.files["Cargo.toml"];
+    assert!(cargo.contains("[workspace.metadata.spellotron.vocabulary]"), "{cargo}");
+    let justfile = &io.files["Justfile"];
+    assert!(justfile.starts_with("default:\n    @just --list\n"), "{justfile}");
+    assert!(justfile.contains("import '.anvil/anvil.just'"), "{justfile}");
+    assert!(io.files[".anvil/anvil.just"].contains("import 'checks.just'"));
+    let checks = &io.files[".anvil/checks.just"];
+    assert!(
+        checks.contains("\nanvil-spellcheck:") && checks.contains("cargo spellotron"),
+        "{checks}"
+    );
+    assert!(!checks.contains(OLD_RECIPE), "{checks}");
+    assert!(manifest.contains(".anvil/checks.just"), "{manifest}");
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "full-catalog generation and hashing are expensive to interpret; safe orchestration is covered by native tests and smaller Miri engine cases"
+)]
+#[test]
 fn equivalent_workspace_paths_resolve_to_the_same_memory_files() {
     for member in ["crates/alpha", "./crates/alpha", "crates/*", "./crates/*"] {
         let mut io = repository();

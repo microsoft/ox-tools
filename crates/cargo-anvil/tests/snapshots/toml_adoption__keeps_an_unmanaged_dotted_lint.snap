@@ -20,6 +20,7 @@ incremental = false
 anvil-workspace-clippy-lints: Write
 anvil-workspace-rust-lints: Write
 anvil-workspace-rustdoc-lints: Write
+anvil-workspace-spellotron: Write
 
 --- refusals ---
 (none)
@@ -120,6 +121,14 @@ significant_drop_tightening = "allow"
 # Blocked by Clippy bug: https://github.com/rust-lang/rust-clippy/issues/15036
 wildcard_imports = "allow"
 # <<< anvil-managed: anvil-workspace-clippy-lints
+
+# >>> anvil-managed: anvil-workspace-spellotron
+[workspace.metadata.spellotron.vocabulary]
+# Technical vocabularies built into Spellotron, so common programming and Rust
+# terms are not reported. Spellotron adds these to the word lists configured in
+# the repository's spellotron.toml.
+domain-vocabularies = ["code", "rust"]
+# <<< anvil-managed: anvil-workspace-spellotron
 
 [profile.release]
 lto = "thin"

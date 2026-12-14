@@ -55,6 +55,20 @@ fn standard_map_does_not_confuse_a_local_generic_record_with_a_standard_cache() 
 }
 
 #[test]
+fn cache_field_resolution_requires_a_reference_to_the_declared_record() {
+    let file: File = parse_str(SOURCE).unwrap();
+    let scope = Scope::new(&file).unwrap();
+    let path = ["proofs".to_owned(), "local".to_owned()];
+    for ty in [syn::parse_quote!(Proofs), syn::parse_quote!(&(u32,))] {
+        let parameters = HashMap::from_iter([("proofs".to_owned(), &ty)]);
+        assert!(scope.field_type(&parameters, &path).is_none());
+    }
+    let ty = syn::parse_quote!(&mut Proofs);
+    let parameters = HashMap::from_iter([("proofs".to_owned(), &ty)]);
+    assert_eq!(scope.field_type(&parameters, &path).unwrap(), &syn::parse_quote!(u32));
+}
+
+#[test]
 fn nominal_arguments_do_not_resolve_other_owners_aliases_or_associated_collections() {
     let standard: Type = parse_str("std::vec::Vec<u32>").unwrap();
     assert_eq!(arguments(&standard, "Vec", "std::vec::Vec"), Some(vec![&syn::parse_quote!(u32)]));
@@ -134,8 +148,8 @@ fn key_projection_does_not_resolve_receivers_or_unit_returning_helpers() {
 fn resolved_population_hit_preserves_verdicts_and_repeats_without_using_the_miss_suffix() {
     let prefix = resolve(SOURCE).unwrap();
     assert_eq!(prefix.population(), ("active", "ordinal"));
-    assert_eq!(prefix.cache(), ["proofs", "results"]);
-    assert_eq!(prefix.empty_guard().unwrap(), ["proofs", "attributed"]);
+    assert_eq!(prefix.cache().as_slice(), ["proofs", "results"]);
+    assert_eq!(prefix.empty_guard().unwrap().as_slice(), ["proofs", "attributed"]);
     let entries = vec![(vec![2, 5], Some(true)), (vec![1, 3], Some(false)), (vec![4, 4], None)];
     let mut budget = 256;
     for (population, verdict) in [
@@ -177,6 +191,10 @@ fn neither_fresh_proof_progress_nor_errors_are_summarized_as_pure_cache_hits() {
         SOURCE.replace("return Ok(*cached)", "return Err(7)"),
         SOURCE.replace("return Ok(*cached)", "return Ok(Some(true))"),
         SOURCE.replace("proofs.results.get", "proofs.results.remove"),
+        SOURCE.replace(
+            "if let Some(cached) = proofs.results.get(&key) { return Ok(*cached); }",
+            "inspect(&key);",
+        ),
         SOURCE.replace("Proofs::key(active)", "unresolved(active)"),
         SOURCE.replace("candidate.ordinal", "candidate.ordinal + 1"),
         SOURCE.replace("candidate.ordinal", "unknown(candidate)"),
@@ -320,6 +338,15 @@ fn retry_proof(body: &str, cache: Vec<(Vec<u32>, Option<bool>)>) -> bool {
 }
 
 #[test]
+fn oversized_entry_snapshots_and_non_boolean_option_payloads_withhold_retry_proofs() {
+    assert!(!retry_proof("continue;", vec![(vec![1, 3], Some(false)); 33]));
+    assert!(!retry_proof(
+        "if Some(1) == Some(true) { continue; }",
+        vec![(vec![1, 3], Some(false))]
+    ));
+}
+
+#[test]
 fn warm_population_hits_prove_a_repeat_state_but_not_fresh_proofs_or_changed_populations() {
     let stalled = "
         let mut reduced = true;
@@ -425,6 +452,30 @@ fn machine<'a>(effects: Option<&'a Effects<'a>>) -> super::super::Machine<'a> {
         retry: effects,
         breaks: false,
     }
+}
+
+#[test]
+fn resolved_option_constructors_require_boolean_payloads_even_for_known_counts() {
+    let mut effects = empty_effects();
+    effects.some_constructor = Some("Some".into());
+    let mut machine = machine(Some(&effects));
+    let _old = machine.values.insert("count".into(), super::super::Value::Count(1));
+    assert_eq!(machine.eval(&syn::parse_quote!(Some(count)), None), None);
+    assert_eq!(
+        machine.eval(&syn::parse_quote!(Some(true)), None),
+        Some(super::super::Value::MaybeBool(Some(true)))
+    );
+}
+
+#[test]
+fn population_collection_rejects_non_path_collection_types() {
+    let effects = empty_effects();
+    let mut machine = machine(Some(&effects));
+    let _old = machine.values.insert("active".into(), super::super::Value::Population(vec![1, 2]));
+    assert_eq!(
+        super::population::eval(&mut machine, &syn::parse_quote!(active.iter().collect::<&Vec<_>>())),
+        None
+    );
 }
 
 #[test]
@@ -821,6 +872,7 @@ fn scalar_helpers_preserve_argument_types_globals_results_and_shared_work() {
     for (function, call, expected) in [
         ("fn scalar() -> usize { 0 }", "Proofs::scalar()", Some(Value::Count(0))),
         ("fn scalar() -> usize { 7 }", "Proofs::scalar()", Some(Value::Count(7))),
+        ("fn scalar() -> usize { true }", "Proofs::scalar()", None),
         ("fn scalar(n: usize) -> usize { n }", "Proofs::scalar(count)", Some(Value::Count(9))),
         (
             "fn scalar(n: usize) -> usize { n.max(LIMIT) }",

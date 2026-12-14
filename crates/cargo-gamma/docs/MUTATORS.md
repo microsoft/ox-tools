@@ -1192,5 +1192,4 @@ a form a reviewer can read.
 
 **There is deliberately no cargo-mutants parity preset.** The families that tool also mutates cut
 across several presets, and a single name for them would suggest an equivalence the two catalogs
-do not have. [Comparing the numbers](../README.md#comparing-the-numbers) gives the explicit
-selector list and says where the populations still diverge.
+do not have.

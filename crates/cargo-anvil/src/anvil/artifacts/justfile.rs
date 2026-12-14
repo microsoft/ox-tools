@@ -124,6 +124,7 @@ macro_rules! group_functions {
                 (pr_fuzzing, "pr-fuzzing"),
                 (pr_mutants, "pr-mutants"),
                 (pr_miri, "pr-miri"),
+                (pr_release, "pr-release"),
                 (scheduled_test, "scheduled-test"),
                 (scheduled_advisories, "scheduled-advisories"),
                 (scheduled_runtime_analysis, "scheduled-runtime-analysis"),
@@ -214,6 +215,8 @@ const CHECK_FILES: &[(&str, &str)] = split_recipe_files!(
         "mutants-full",
         "pr-title",
         "readme-check",
+        "release-candidates",
+        "release-dependencies",
         "spellcheck",
         "udeps",
         "unused-deps",
@@ -277,6 +280,7 @@ paired_recipe_files!(
         "pr-fuzzing",
         "pr-mutants",
         "pr-miri",
+        "pr-release",
         "scheduled-test",
         "scheduled-advisories",
         "scheduled-runtime-analysis",
@@ -379,6 +383,13 @@ pub mod checks {
     use super::{Artifact, check_artifact};
 
     check_functions!(check_artifact);
+    artifact_functions!(
+        check_artifact,
+        [
+            (release_candidates, "release-candidates"),
+            (release_dependencies, "release-dependencies")
+        ]
+    );
 
     /// The public impact-computation section.
     #[must_use]
@@ -557,6 +568,22 @@ pub(crate) fn group_files() -> Vec<Artifact> {
 mod tests {
     use super::*;
     use crate::Catalog;
+
+    #[test]
+    fn release_accessors_select_their_own_catalog_sections() {
+        for (artifact, path, source) in [
+            (checks::release_candidates(), CHECKS_JUST_PATH, "checks/release-candidates"),
+            (checks::release_dependencies(), CHECKS_JUST_PATH, "checks/release-dependencies"),
+            (groups::pr_release(), GROUPS_JUST_PATH, "groups/pr-release"),
+            (setup::groups::pr_release(), SETUP_JUST_PATH, "setup/groups/pr-release"),
+        ] {
+            let Artifact::OwnedFileSection(section) = artifact else {
+                panic!("{source} must be an owned-file section");
+            };
+            assert_eq!(section.path, path);
+            assert_eq!(section.id, format!("source:justfiles/anvil/{source}.just"));
+        }
+    }
 
     #[test]
     fn source_templates_are_independently_addressable_catalog_sections() {

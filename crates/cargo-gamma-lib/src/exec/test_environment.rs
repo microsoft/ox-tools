@@ -313,6 +313,7 @@ impl TestEnvironment {
                 cfg!(windows),
                 native_environment,
                 quiet,
+                #[cfg_attr(coverage_nightly, coverage(off))]
                 || env::current_dir().ok(),
                 Path::is_file,
             )

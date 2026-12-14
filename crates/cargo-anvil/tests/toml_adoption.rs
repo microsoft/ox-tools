@@ -180,22 +180,6 @@ yanked = \"warn\"
     insta::assert_snapshot!("refuses_a_key_both_sides_declare", report(before, &tmp, "deny.toml", &outcome));
 }
 
-/// Separate shipped regions keep Hunspell extras outside the quirks table.
-#[test]
-fn preserves_hunspell_extras_in_their_table() {
-    let before = "\
-[Hunspell]
-transform_regex = [\"^[0-9]+$\"]
-";
-    let tmp = workspace_with("spellcheck.toml", before);
-    let outcome = run(&tmp);
-
-    insta::assert_snapshot!(
-        "preserves_hunspell_extras_in_their_table",
-        report(before, &tmp, "spellcheck.toml", &outcome)
-    );
-}
-
 /// Dotted assignments that share a prefix are one dotted sub-table to the
 /// parser, not several independent keys. Locating each leaf by the prefix key
 /// gave every leaf but the last an empty slice, so `rust.a_custom_lint` was
