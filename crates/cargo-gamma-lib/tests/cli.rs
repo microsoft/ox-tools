@@ -403,7 +403,7 @@ fn removed_experimental_sweep_option_is_rejected_and_absent_from_help() {
 #[test]
 fn a_default_measured_run_reports_its_active_phases() {
     let dir = workspace(SUBJECT);
-    let (code, host) = invoke(&dir, &["run", "--jobs", "1"]);
+    let (code, host) = invoke(&dir, &["run", "--mutators", "fn_value.bool_false", "--jobs", "1"]);
 
     assert_eq!(code, EXIT_OK, "{}", host.err());
 
@@ -455,7 +455,17 @@ fn a_measured_run_journals_every_testing_verdict_in_the_cache_directory() {
         "the fixture started with a production-cache entry at `{production}`"
     );
 
-    let (code, host) = invoke(&dir, &["run", "--whole-test-binaries", "--jobs", "1"]);
+    let (code, host) = invoke(
+        &dir,
+        &[
+            "run",
+            "--mutators",
+            "fn_value.bool_false,fn_value.zero",
+            "--whole-test-binaries",
+            "--jobs",
+            "1",
+        ],
+    );
 
     assert_eq!(code, EXIT_OK, "{}", host.err());
 
@@ -483,6 +493,8 @@ fn cache_and_artifact_directories_are_independent() {
         &dir,
         &[
             "run",
+            "--mutators",
+            "fn_value.bool_false",
             "--whole-test-binaries",
             "--jobs",
             "1",

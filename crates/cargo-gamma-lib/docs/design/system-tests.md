@@ -153,6 +153,12 @@ marker are the observations. Deterministic scheduler invariants continue to
 have separate in-process coverage rather than treating one observed schedule
 as exhaustive proof.
 
+CLI publication checks select only the mutants their assertions require.
+Phase and artifact-directory checks use one killed Boolean replacement; the
+progress-journal check also includes an uncalled integer-return replacement
+to observe a survivor. These remain real compiled campaigns, not registry-wide
+mutation-operator acceptance matrices.
+
 Spawn/build/artifact/copy failures remain explicit. Negative macro cases
 require their expected public diagnostic fragments, and a positive consumer
 prevents an unrelated compiler failure from being counted as correct

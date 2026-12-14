@@ -1007,15 +1007,29 @@ mod tests {
 
     #[test]
     fn recovered_target_identity_never_crosses_a_package_boundary_even_for_the_same_target() {
-        let binary = TestBinary {
-            package: "expected-package".into(),
-            target: "same-name".into(),
-            target_kind: "test".into(),
-            ..crate::testing::test_binary("unused")
-        };
-        for target in ["same-name", "test:same-name"] {
-            assert!(binary.matches_target("expected-package", target));
-            assert!(!binary.matches_target("other-package", target));
+        for (kind, persisted_target) in [("", "same-name"), ("test", "test:same-name")] {
+            let binary = TestBinary {
+                package: "expected-package".into(),
+                target: "same-name".into(),
+                target_kind: kind.into(),
+                ..crate::testing::test_binary("unused")
+            };
+            assert_eq!(binary.killer_target(), persisted_target);
+            for (package, target, expected) in [
+                ("expected-package", "same-name", true),
+                ("expected-package", "test:same-name", kind == "test"),
+                ("other-package", "same-name", false),
+                ("other-package", "test:same-name", false),
+                ("expected-package", "lib:same-name", false),
+            ] {
+                let killer = Killer {
+                    package: package.into(),
+                    target: target.into(),
+                    test: "rejects_invalid_input".into(),
+                };
+                assert_eq!(binary.matches_target(package, target), expected, "{kind}: {killer:?}");
+                assert_eq!(binary.matches_killer(&killer), expected, "{kind}: {killer:?}");
+            }
         }
     }
 
@@ -1780,6 +1794,32 @@ mod tests {
         };
 
         assert!(!reaches(&empty, "subject", &plan_reaching(&[]), &scope));
+    }
+
+    #[test]
+    fn source_linkage_never_overrides_package_scope_or_empty_harness_admission() {
+        let plan = plan_mutating(&[("harness", &["subject"])], &["subject"]);
+        let mutant = &plan.mutants[0];
+        let mut harness = TestBinary {
+            tests: Some(1),
+            linked_sources: Some(crate::HashSet::from_iter([Utf8PathBuf::from("src/lib.rs")])),
+            ..binary("harness")
+        };
+        assert!(reaches_mutant(&harness, mutant, &plan, &ANY));
+
+        harness.tests = Some(0);
+        assert!(!reaches_mutant(&harness, mutant, &plan, &ANY));
+        harness.tests = Some(1);
+        let excluded = TestScope {
+            packages: &["other".into()],
+            ..ANY
+        };
+        assert!(!reaches_mutant(&harness, mutant, &plan, &excluded));
+
+        harness.linked_sources = Some(crate::HashSet::from_iter([Utf8PathBuf::from("src/other.rs")]));
+        assert!(!reaches_mutant(&harness, mutant, &plan, &ANY));
+        harness.linked_sources = None;
+        assert!(reaches_mutant(&harness, mutant, &plan, &ANY));
     }
 
     /// A binary nobody counted the tests of still reaches what it links.
