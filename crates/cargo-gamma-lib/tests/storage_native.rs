@@ -63,7 +63,7 @@ fn frozen_testing_snapshot() -> Value {
         phases: Phases::default(),
     };
     json!({
-        "version": 3, "tool": env!("CARGO_PKG_VERSION"),
+        "version": 4, "tool": env!("CARGO_PKG_VERSION"),
         "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         "confidences": {},
         "plan": {

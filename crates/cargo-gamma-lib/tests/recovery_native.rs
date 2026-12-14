@@ -126,7 +126,7 @@ fn survivor_resume_snapshot(
     artifacts: &[serde_json::Value],
 ) -> serde_json::Value {
     serde_json::json!({
-        "version": 3, "tool": env!("CARGO_PKG_VERSION"),
+        "version": 4, "tool": env!("CARGO_PKG_VERSION"),
         "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         "plan": plan, "confidences": {}, "session": measured,
         "oracle": { "packages": ["subject"], "package_local": true, "whole_workspace": false },

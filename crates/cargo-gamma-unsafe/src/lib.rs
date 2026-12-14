@@ -8,10 +8,11 @@
 //! are concentrated behind an interface that is safe to call. This crate is an implementation
 //! detail of the tool; you should never need to depend on it directly.
 //!
-//! Two things the tool does have no safe expression in `std`: killing a whole process subtree (a
+//! Platform operations here have no safe expression in `std`: killing a whole process subtree (a
 //! process group on Unix, a job object on Windows) and bounding what that subtree allocates (a
 //! cgroup leaf on Linux, the same job object on Windows, physical-footprint readings on macOS).
-//! Neither is a case of reaching for `unsafe` to go faster — there is no safe version to prefer.
+//! Native user-home fallback also needs an environment-independent lookup when a child's home
+//! variables differ from its parent's. These are capabilities, not unsafe performance shortcuts.
 //!
 //! Concentrating those calls here is what lets every other crate in the workspace carry
 //! `#![forbid(unsafe_code)]`, which turns "we reviewed the unsafe code" into a property the
@@ -30,6 +31,7 @@ pub mod cgroup;
 pub mod footprint;
 #[cfg(unix)]
 pub mod group;
+pub mod home;
 #[cfg(unix)]
 pub mod identity;
 #[cfg(unix)]

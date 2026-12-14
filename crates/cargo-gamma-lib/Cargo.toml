@@ -32,7 +32,7 @@ disable = true
 # fixtures. It is not a supported feature for downstream applications.
 internals = ["dep:tempfile"]
 # Opts into real-toolchain generator checks and existing native link-provisioning smoke tests.
-system-tests = ["internals"]
+system-tests = ["internals", "cargo-gamma-unsafe/system-tests"]
 # Selects the dedicated Loom integration target. The scheduler itself is still activated by
 # `RUSTFLAGS="--cfg loom"` in the repository check.
 loom = []

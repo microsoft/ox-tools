@@ -345,7 +345,7 @@ impl TestEnvironment {
 
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn configure(&self, command: &mut Command, binary: &TestBinary) {
-        let _ = command.envs(&self.common);
+        command.envs(&self.common);
 
         let Some(package) = self.packages.get(&binary.package_id) else {
             return;
@@ -355,6 +355,10 @@ impl TestEnvironment {
         if self.integration_tests.contains(&binary.path) {
             let _ = command.envs(&package.binary_executables);
         }
+    }
+
+    pub(super) fn common_variables(&self) -> impl Iterator<Item = (&OsStr, Option<&OsStr>)> {
+        self.common.iter().map(|(name, value)| (name.as_os_str(), Some(value.as_os_str())))
     }
 }
 

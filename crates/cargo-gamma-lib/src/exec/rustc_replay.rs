@@ -1084,6 +1084,7 @@ fn execute(
 /// Uses the wrapper's existing, Cargo-contained child-process boundary.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn compiler_status(command: &mut Command) -> io::Result<Option<i32>> {
+    super::workspace::clear_git_storage_overrides_from(command, capture_env::vars_os().map(|(name, _)| name));
     #[cfg(test)]
     let command = &mut tests::process_io::CommandRef(command);
     let environment: BTreeMap<String, String> = match capture_env::vars_os()

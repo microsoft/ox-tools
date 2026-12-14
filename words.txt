@@ -847,6 +847,7 @@ reflinks
 reflow
 reflowed
 reflows
+reftable
 regenerable
 reimplemented
 reimplementing

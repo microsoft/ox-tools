@@ -84,8 +84,11 @@ Target-linkage capture is part of preparation, not a substitute for baseline or
 runtime reach evidence. An empty selection still publishes empty reports rather
 than leaving an earlier campaign's reports in place.
 
-Workspace preparation preserves shared version-control context: Git uses a
-`gitdir:` pointer, while other supported metadata directories (including `.jj`
+Workspace preparation preserves version-control inputs: Git uses a `gitdir:`
+pointer to a private cache-owned mirror with the selected source HEAD, index,
+configuration and attributes. Scratch index/ref writes cannot target source
+metadata. The mirror is refreshed on preparation and retained with a settled
+workspace for resume. Other supported metadata directories (including `.jj`
 and `.hg`) are exposed through links at the prepared workspace root. Artifact
 capture retains those links' identities without traversing their targets and
 permits their external metadata locations. Other directory links still require
