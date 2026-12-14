@@ -21,7 +21,7 @@ use crate::edges::{Applicability, Declaration, Exclusion, Kind, Phase, Resolutio
 use crate::plan::{self, CheckEvidence, Packages};
 use crate::{Check, PackageSelection, Result, Workspace};
 
-const RECIPE: &str = "native-all-features-dev-profile-v1";
+const RECIPE: &str = "native-all-features-dev-profile-v2";
 const MAX_LEG_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -364,22 +364,34 @@ impl SourceInventory {
         evidence: Option<&crate::attest::DepInfo>,
         cwd: &Path,
         primary: Option<&Path>,
-        external_package: Option<&Path>,
+        package: &cargo_metadata::Package,
     ) -> Result<()> {
         let evidence = evidence.ok_or_else(|| ohno::app_err!("missing rustc dep-info evidence"))?;
+        let external_package = package
+            .source
+            .as_ref()
+            .and_then(|_| package.manifest_path.parent())
+            .map(cargo_metadata::camino::Utf8Path::as_std_path);
+        if evidence.verify_environment(package)? {
+            self.audit_path(package.manifest_path.as_std_path(), external_package)?;
+        }
         for path in evidence.prerequisites(cwd, primary)? {
-            let lexical = lexical_absolute(&path)?;
-            let canonical = dunce::canonicalize(&path).into_app_err(format!("cannot resolve rustc source {}", path.display()))?;
-            if lexical != canonical {
-                ohno::bail!("rustc source uses a symlink or cannot be represented exactly: {}", path.display());
-            }
-            if let Ok(relative) = plan::portable_path(&self.root, &lexical) {
-                if self.files.contains(&relative) {
-                    continue;
-                }
-            } else if external_package.is_some_and(|root| lexical.starts_with(root)) {
-                continue;
-            }
+            self.audit_path(&path, external_package)?;
+        }
+        Ok(())
+    }
+
+    fn audit_path(&self, path: &Path, external_package: Option<&Path>) -> Result<()> {
+        let lexical = lexical_absolute(path)?;
+        let canonical = dunce::canonicalize(path).into_app_err(format!("cannot resolve rustc source {}", path.display()))?;
+        if lexical != canonical {
+            ohno::bail!("rustc source uses a symlink or cannot be represented exactly: {}", path.display());
+        }
+        let included = match plan::portable_path(&self.root, &lexical) {
+            Ok(relative) => self.files.contains(&relative),
+            Err(_) => external_package.is_some_and(|root| lexical.starts_with(root)),
+        };
+        if !included {
             ohno::bail!(
                 "rustc source {} is not in the Git input inventory; include it in Git's inventory or use ordinary checking",
                 path.display()
@@ -421,9 +433,7 @@ fn checkout(root: &Path) -> Result<Checkout> {
         match fs::symlink_metadata(&file) {
             Ok(info) if info.is_file() => {
                 digest.update(b"file");
-                digest.update(Sha256::digest(canonical_bytes(
-                    fs::read(&file).into_app_err("cannot fingerprint input file")?,
-                )));
+                digest.update(Sha256::digest(fs::read(&file).into_app_err("cannot fingerprint input file")?));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => digest.update(b"missing"),
             _ => ohno::bail!("matrix input is not a regular file: {path}"),
@@ -460,9 +470,7 @@ fn checkout_inputs(
         source,
         inventory,
     } = checkout(root)?;
-    let lock = sha(&canonical_bytes(
-        fs::read(root.join("Cargo.lock")).into_app_err("matrix mode requires a readable Cargo.lock")?,
-    ));
+    let lock = sha(&fs::read(root.join("Cargo.lock")).into_app_err("matrix mode requires a readable Cargo.lock")?);
     let mut excluded = selection.exclude.clone();
     excluded.sort();
     excluded.dedup();
@@ -730,6 +738,7 @@ fn capture_leg(context: &Context<'_>, recipe: &plan::Recipe<'_>, packages: &Pack
         catalog,
     } = prepared;
     let native = native()?;
+    let recipe = recipe.for_strict_target(&native.triple)?;
     let cfg = parse_cfg(&native.cfg)?;
     let app = Applicability {
         declarations: &declarations,
@@ -741,17 +750,9 @@ fn capture_leg(context: &Context<'_>, recipe: &plan::Recipe<'_>, packages: &Pack
     let mut checks = Vec::new();
     for (phase, directory) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
         let target = context.workspace.evidence_target_dir.path().join(directory);
-        checks.push(plan::check(recipe, &target, packages, &inputs.selected, &app, phase, Some(&sources))?.0);
+        checks.push(plan::check(&recipe, &target, packages, &inputs.selected, &app, phase, Some(&sources))?.0);
     }
-    let (doctests, _) = crate::doctests::collect(
-        recipe.manifest,
-        context.workspace,
-        packages,
-        &inputs.selected,
-        &app,
-        None,
-        Some(&sources),
-    )?;
+    let (doctests, _) = crate::doctests::collect(&recipe, context.workspace, packages, &inputs.selected, &app, None, Some(&sources))?;
     let availability = availability(&app, &checks, &doctests)?;
     Ok(Leg {
         schema: 1,
@@ -996,6 +997,7 @@ pub(super) fn run_native(
         manifest,
         selectors: flags,
         locked: false,
+        split_debuginfo: None,
     };
     for (phase, directory) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
         let target = workspace.evidence_target_dir.path().join(directory);
@@ -1005,7 +1007,7 @@ pub(super) fn run_native(
     }
     let pending = crate::verdict::native_doctest_candidates(&app, &phases, checks);
     let doc_candidates = pending.iter().map(|index| declarations[*index].owner.clone()).collect();
-    let (docs, active) = crate::doctests::collect(manifest, workspace, &packages, &doc_candidates, &app, Some(&pending), None)?;
+    let (docs, active) = crate::doctests::collect(&recipe, workspace, &packages, &doc_candidates, &app, Some(&pending), None)?;
     let failed = crate::verdict::judge_ordinary(&app, &phases, &docs, active, checks)?;
     if !failed {
         println!(
@@ -1120,6 +1122,7 @@ fn verify_plan(recipe: &plan::Recipe<'_>, packages: &Packages<'_>, inputs: &Inpu
         cfg: &parse_cfg(&leg.native.cfg)?,
         platforms: None,
     };
+    let recipe = recipe.for_strict_target(published.native)?;
     for check in &leg.checks {
         recipe.verify(check, packages, &inputs.selected, &host, &published)?;
     }

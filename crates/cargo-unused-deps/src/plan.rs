@@ -653,13 +653,8 @@ fn compiler_records<'a>(
         if let Some(sources) = sources {
             verify_compiler_input(&capture, artifact)?;
             let package = packages.package(&artifact.package_id)?;
-            let external = package
-                .source
-                .as_ref()
-                .and_then(|_| package.manifest_path.parent())
-                .map(cargo_metadata::camino::Utf8Path::as_std_path);
             sources
-                .audit(capture.dep_info.as_ref(), &capture.cwd, Some(&artifact.target.src_path), external)
+                .audit(capture.dep_info.as_ref(), &capture.cwd, Some(&artifact.target.src_path), package)
                 .into_app_err(format!("source evidence for compiler target {}", artifact.target.name))?;
         }
         records.push((entry.file_name(), capture, artifact));
@@ -813,9 +808,38 @@ pub(super) struct Recipe<'a> {
     pub manifest: &'a Path,
     pub selectors: &'a [OsString],
     pub locked: bool,
+    pub split_debuginfo: Option<&'static str>,
 }
 
 impl Recipe<'_> {
+    pub(super) fn for_strict_target(&self, target: &str) -> Result<Self> {
+        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        command
+            .args(["rustc", "-Z", "unstable-options", "--locked", "--manifest-path"])
+            .arg(dunce::simplified(self.manifest));
+        // Cargo's print-only command delegates to its selected rustc without compiling or requiring a target stdlib.
+        let output = run(
+            command.args(["--target", target, "--print", "split-debuginfo"]),
+            "Cargo split debuginfo probe",
+        )?;
+        Ok(Self {
+            split_debuginfo: Some(select_split_debuginfo(&output)?),
+            ..*self
+        })
+    }
+
+    pub(super) fn pin_profile(&self, command: &mut Command) {
+        if let Some(mode) = self.split_debuginfo {
+            for profile in ["dev", "test"] {
+                for scope in ["", "build-override."] {
+                    command
+                        .arg("--config")
+                        .arg(format!("profile.{profile}.{scope}split-debuginfo=\"{mode}\""));
+                }
+            }
+        }
+    }
+
     fn command(&self, phase: Phase) -> Command {
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
@@ -830,6 +854,7 @@ impl Recipe<'_> {
             command.arg("--locked");
         }
         command.arg("--all-features");
+        self.pin_profile(&mut command);
         command
     }
 
@@ -875,6 +900,7 @@ impl Recipe<'_> {
         if host.native != leg.native {
             command.args(["--target", leg.native]);
         }
+        self.pin_profile(&mut command);
         let mut graph = unit_graph(&mut command)?;
         project_native(&mut graph, packages, host, leg)?;
         if project_doctest(graph, packages, package)? != *job {
@@ -886,6 +912,14 @@ impl Recipe<'_> {
         }
         Ok(())
     }
+}
+
+fn select_split_debuginfo(output: &[u8]) -> Result<&'static str> {
+    let response = std::str::from_utf8(output).into_app_err("rustc split debuginfo capabilities are not UTF-8")?;
+    ["off", "packed", "unpacked"]
+        .into_iter()
+        .find(|mode| response.lines().any(|line| line == *mode))
+        .ok_or_else(|| ohno::app_err!("rustc did not report a usable split debuginfo mode for the leg target"))
 }
 
 fn project_native(graph: &mut Graph, packages: &Packages<'_>, host: &Applicability<'_>, leg: &Applicability<'_>) -> Result<()> {
@@ -1078,8 +1112,17 @@ pub(super) fn artifacts(messages: &[u8]) -> Result<Vec<Artifact>> {
 }
 
 pub(super) fn run(command: &mut Command, name: &str) -> Result<Vec<u8>> {
+    let strict = command
+        .get_envs()
+        .any(|(key, value)| key == attest::SOURCE_PROBE_VAR && value.is_some());
     let output = command.output().into_app_err(format!("could not run {name}"))?;
     if !output.status.success() {
+        if strict
+            && (String::from_utf8_lossy(&output.stderr).contains(attest::ENVIRONMENT_REJECTED)
+                || String::from_utf8_lossy(&output.stdout).contains(attest::ENVIRONMENT_REJECTED))
+        {
+            ohno::bail!("{name} failed: {}", attest::ENVIRONMENT_REJECTED);
+        }
         ohno::bail!(
             "{name} failed: {}",
             crate::evidence::failure_diagnostics(&output.stdout, &output.stderr)
@@ -1251,6 +1294,111 @@ mod tests {
             )),
             "{error}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "queries Cargo metadata, compiler target capabilities, and unit graphs")]
+    fn foreign_plan_pins_leg_target_capability_and_checks_complete_build_profile() {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let version = run(Command::new(&cargo).arg("--version"), "Cargo version").unwrap();
+        if !String::from_utf8(version).unwrap().contains("-nightly") {
+            eprintln!("skipping foreign profile fixture: strict recipe requires nightly Cargo");
+            return;
+        }
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path();
+        let manifest = root.join("Cargo.toml");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("helper/src")).unwrap();
+        fs::write(
+            &manifest,
+            "[workspace]\n[package]\nname = \"profile-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nhelper = { path = \"helper\" }\n\
+             [profile.dev.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n\
+             [profile.dev.package.helper]\nsplit-debuginfo = \"packed\"\n\
+             [profile.test.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("helper/src/lib.rs"), "pub fn example() {}\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn example() { helper::example(); }\n").unwrap();
+        fs::write(root.join("build.rs"), "fn main() {}\n").unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new().manifest_path(&manifest).exec().unwrap();
+        let packages = Packages::new(&metadata, true).unwrap();
+        let package = &packages.ids[&metadata.root_package().unwrap().id.repr];
+        let selected = BTreeSet::from([package.clone()]);
+        // Simulate an MSVC verifier of an Apple leg using a planning-only cross-target graph.
+        let host = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: NATIVE,
+            cfg: &[],
+            platforms: None,
+        };
+        let leg = Applicability {
+            native: "x86_64-apple-darwin",
+            ..host
+        };
+        let recipe = Recipe {
+            manifest: &manifest,
+            selectors: &[],
+            locked: true,
+            split_debuginfo: None,
+        };
+        let host_recipe = recipe.for_strict_target(host.native).unwrap();
+        assert_eq!(host_recipe.split_debuginfo, Some("packed"));
+        let recipe = recipe.for_strict_target(leg.native).unwrap();
+        let mut graph = unit_graph(recipe.command(Phase::Plain).args(["--target", leg.native])).unwrap();
+        let helper = graph.units.iter().find(|unit| unit.target.name == "helper").unwrap();
+        assert_eq!(helper.profile["split_debuginfo"], "packed");
+        project_native(&mut graph, &packages, &host, &leg).unwrap();
+        let plan = Plan::parse(graph, &packages, &selected, Phase::Plain).unwrap();
+        let mut check = CheckEvidence {
+            phase: Phase::Plain,
+            expected: plan.expected,
+            harnesses: plan.harnesses,
+            observed: vec![],
+        };
+        recipe.verify(&check, &packages, &selected, &host, &leg).unwrap();
+        let build = check
+            .expected
+            .iter_mut()
+            .find(|bucket| bucket.job.consumer.mode == "build" && bucket.job.consumer.target.kind == ["custom-build"])
+            .unwrap();
+        let mut profile: Value = serde_json::from_str(&build.job.consumer.plan_profile).unwrap();
+        assert_eq!(profile["debuginfo"], 2);
+        assert_eq!(profile["split_debuginfo"], "off");
+        profile["split_debuginfo"] = host_recipe.split_debuginfo.unwrap().into();
+        build.job.consumer.plan_profile = serde_json::to_string(&profile).unwrap();
+        let error = recipe.verify(&check, &packages, &selected, &host, &leg).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("plan differs from independent Cargo target/job coverage")
+        );
+
+        let mut command = Command::new(cargo);
+        command.args([
+            "test",
+            "--doc",
+            "--all-features",
+            "--locked",
+            "--target",
+            leg.native,
+            "--manifest-path",
+        ]);
+        command.arg(&manifest);
+        recipe.pin_profile(&mut command);
+        let mut graph = unit_graph(&mut command).unwrap();
+        project_native(&mut graph, &packages, &host, &leg).unwrap();
+        let docs = project_doctest(graph, &packages, package).unwrap();
+        let profile: Value = serde_json::from_str(&docs.consumer.plan_profile).unwrap();
+        assert_eq!(profile["split_debuginfo"], "off");
+        recipe.verify_doctest(&docs, &packages, &host, &leg).unwrap();
     }
 
     #[test]

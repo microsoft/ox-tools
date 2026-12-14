@@ -57,14 +57,23 @@ obligations, and doctest targets and jobs. An explicit-target graph still uses
 the verifier's host for host jobs; only build-dependencies affect build-script
 host units, while normal dependencies affect host-built libraries and proc macros.
 If platform-dependent host edges make that projection ambiguous, reconciliation
-fails operationally. Cargo plans the
+fails operationally. Collection and each independent verification select the
+first supported `split-debuginfo` mode (`off`, `packed`, then `unpacked`) using
+the selected Cargo's rustc for the leg's target, not the verifier's host.
+Both compile and planning commands pin that mode in `dev` and `test` and their
+build overrides, including for doctests. The pin replaces explicit root profile
+and build-override values; more specific package overrides and all other
+profile fields are retained. The complete planned profile must still match.
+Ordinary checking does not query or pin the mode. Cargo plans the
 rustdoc jobs, not their individual compiler launches. Launch and completion
 coverage comes from the successful publisher's compile-only rustdoc suite.
 A checksum detects a mismatch with the trusted publisher's artifact; it does
 not authenticate an untrusted compiler or job. See the crate usage
 documentation for the commands.
 
-The matrix fingerprints Git-inventoried files and checks local source prerequisites reported by the audited compiler invocations.
+The matrix fingerprints the actual bytes of Git-inventoried files and
+`Cargo.lock`. All legs and the verifier need identical inventoried bytes, not
+just equivalent Git text (such as LF and CRLF variants).
 It does not attest ignored files read only during doctest extraction.
 Track those files in Git before relying on cross-host reconciliation.
 Collection checks rustc dep-info from both Cargo phases and from compilation
@@ -72,6 +81,15 @@ of each successful doctest snippet. Files generated in `OUT_DIR` and ignored
 files included by those invocations are not eligible as matrix inputs; use
 ordinary checking for those builds. This check is not a trace of arbitrary
 filesystem reads by build scripts or procedural macros.
+Rustc's dep-info environment records are checked separately from file
+prerequisites. Every record other than `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`,
+and `CARGO_PKG_VERSION` is rejected, including unset or empty values. If an
+allowed key is recorded, it must be present and match the owning package's
+locked Cargo metadata, and the manifest must be in the Git inventory or belong
+to a bound external package. A recorded manifest directory must match the local
+Cargo spelling exactly. Unsupported or mismatched records fail before publishing
+evidence; no environment records enter a portable leg. Use ordinary checking
+for compilations that depend on other environment variables.
 
 Collection rejects evidence larger than the reader's 128 MiB limit (including
 the final newline) before publication.

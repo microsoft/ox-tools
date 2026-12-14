@@ -18,6 +18,8 @@ pub(super) const CAPTURE_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_RECORDS";
 pub(super) const PLATFORM_PROBE_VAR: &str = "CARGO_UNUSED_DEPS_PLATFORM_PROBES";
 pub(super) const SOURCE_PROBE_VAR: &str = "CARGO_UNUSED_DEPS_SOURCE_PROBES";
 pub(super) const LINT: &str = "unused_crate_dependencies";
+pub(super) const ENVIRONMENT_REJECTED: &str =
+    "strict source evidence rejects unsupported, malformed, or conflicting rustc environment dependencies";
 
 #[derive(Deserialize, Serialize)]
 pub(super) enum PlatformProbe {
@@ -96,6 +98,7 @@ impl DepInfo {
         };
         let path = cwd.join(output);
         let text = std::fs::read_to_string(&path).into_app_err(format!("cannot read rustc dep-info {}", path.display()))?;
+        environment_dependencies(&text)?;
         Ok(Self {
             output: output.clone(),
             text,
@@ -122,13 +125,98 @@ impl DepInfo {
         }
         Ok(rules.into_iter().flat_map(|(_, paths)| paths).map(|path| cwd.join(path)).collect())
     }
+
+    pub(super) fn verify_environment(&self, package: &cargo_metadata::Package) -> Result<bool> {
+        let dependencies = environment_dependencies(&self.text)?;
+        let uses_environment = !dependencies.is_empty();
+        let version = package.version.to_string();
+        for (key, value) in dependencies {
+            let expected = match key {
+                "CARGO_PKG_NAME" => Some(package.name.as_str()),
+                "CARGO_PKG_VERSION" => Some(version.as_str()),
+                "CARGO_MANIFEST_DIR" => package.manifest_path.parent().map(cargo_metadata::camino::Utf8Path::as_str),
+                _ => ohno::bail!("{ENVIRONMENT_REJECTED}"),
+            };
+            if expected.is_none() || value.as_deref() != expected {
+                ohno::bail!("rustc environment dependency {key} does not match locked Cargo package metadata");
+            }
+        }
+        Ok(uses_environment)
+    }
+}
+
+fn environment_dependencies(text: &str) -> Result<BTreeMap<&str, Option<String>>> {
+    let mut dependencies = BTreeMap::new();
+    let mut continued = false;
+    for line in text.lines() {
+        let Some(record) = line.strip_prefix("# env-dep") else {
+            continued = line.ends_with('\\');
+            continue;
+        };
+        if continued {
+            ohno::bail!("{ENVIRONMENT_REJECTED}");
+        }
+        let record = record.strip_prefix(':').ok_or_else(|| ohno::app_err!("{ENVIRONMENT_REJECTED}"))?;
+        let mut chars = record.char_indices();
+        let mut assignment = None;
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    chars.next();
+                }
+                '=' => {
+                    assignment = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let key = assignment.map_or(record, |index| &record[..index]);
+        if !matches!(key, "CARGO_MANIFEST_DIR" | "CARGO_PKG_NAME" | "CARGO_PKG_VERSION") {
+            ohno::bail!("{ENVIRONMENT_REJECTED}");
+        }
+        let value = assignment.map(|index| decode_environment_value(&record[index + 1..])).transpose()?;
+        if let Some(prior) = dependencies.get(key) {
+            if *prior != value {
+                ohno::bail!("{ENVIRONMENT_REJECTED}");
+            }
+        } else {
+            dependencies.insert(key, value);
+        }
+    }
+    Ok(dependencies)
+}
+
+fn decode_environment_value(encoded: &str) -> Result<String> {
+    let mut decoded = String::new();
+    let mut chars = encoded.chars();
+    while let Some(ch) = chars.next() {
+        decoded.push(match ch {
+            // rustc escapes only backslash, LF and CR; '=' in a value is literal.
+            '\\' => match chars.next() {
+                Some('\\') => '\\',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                _ => ohno::bail!("{ENVIRONMENT_REJECTED}"),
+            },
+            '\0' | '\r' => ohno::bail!("{ENVIRONMENT_REJECTED}"),
+            ch => ch,
+        });
+    }
+    Ok(decoded)
 }
 
 fn dep_info_rules(text: &str) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
     let mut rules = Vec::new();
     let mut logical = String::new();
     for line in text.lines() {
-        if logical.is_empty() && (line.trim().is_empty() || line.starts_with("# env-dep:")) {
+        if line.starts_with("# env-dep:") {
+            if !logical.is_empty() {
+                ohno::bail!("{ENVIRONMENT_REJECTED}");
+            }
+            continue;
+        }
+        if logical.is_empty() && line.trim().is_empty() {
             continue;
         }
         if let Some(line) = line.strip_suffix('\\') {
@@ -142,10 +230,10 @@ fn dep_info_rules(text: &str) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
             .find_map(|(index, ch)| {
                 (ch == ':' && logical[index + 1..].chars().next().is_none_or(|next| next == ' ' || next == '\t')).then_some(index)
             })
-            .ok_or_else(|| ohno::app_err!("malformed rustc dep-info rule: {logical:?}"))?;
+            .ok_or_else(|| ohno::app_err!("malformed rustc dep-info rule"))?;
         let targets = dep_info_paths(&logical[..separator])?;
         let [target] = targets.as_slice() else {
-            ohno::bail!("rustc dep-info rule must identify one output: {logical:?}");
+            ohno::bail!("rustc dep-info rule must identify one output");
         };
         rules.push((target.clone(), dep_info_paths(&logical[separator + 1..])?));
         logical.clear();
@@ -315,13 +403,16 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
 
 pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture: &Path) -> Result<ExitCode> {
     let output = command.output().into_app_err("failed to run rustc for compiler attestation")?;
-    std::io::stdout()
-        .write_all(&output.stdout)
-        .into_app_err("failed to forward rustc stdout")?;
-    std::io::stderr()
-        .write_all(&output.stderr)
-        .into_app_err("failed to forward rustc stderr")?;
+    let forward = || {
+        std::io::stdout()
+            .write_all(&output.stdout)
+            .into_app_err("failed to forward rustc stdout")?;
+        std::io::stderr()
+            .write_all(&output.stderr)
+            .into_app_err("failed to forward rustc stderr")
+    };
     if !output.status.success() {
+        forward()?;
         return Ok(output
             .status
             .code()
@@ -339,9 +430,11 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
         .collect::<Result<_>>()?;
     if let Some(probes) = std::env::var_os(PLATFORM_PROBE_VAR) {
         record_probe(&args, &output.stdout, Path::new(&probes))?;
+        forward()?;
         return Ok(ExitCode::SUCCESS);
     }
     if args.iter().any(|arg| arg == "--print" || arg.starts_with("--print=")) || values(&args, "--crate-name")?.is_empty() {
+        forward()?;
         return Ok(ExitCode::SUCCESS);
     }
     if args.iter().any(|arg| arg.starts_with('@')) {
@@ -352,6 +445,13 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
         unused,
         dep_info,
     } = diagnostic_stream(&output.stderr)?;
+    let cwd = std::env::current_dir().into_app_err("cannot resolve compiler working directory")?;
+    let dep_info = if std::env::var_os(SOURCE_PROBE_VAR).is_some() {
+        Some(DepInfo::read(&dep_info, &cwd)?)
+    } else {
+        None
+    };
+    forward()?;
     let externs = externs(&args)?;
     if outputs.is_empty() || unused.iter().any(|alias| !externs.contains_key(alias)) {
         ohno::bail!("rustc compilation lacks an output attestation or reported an unbound extern");
@@ -359,12 +459,6 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| ohno::app_err!("rustc compilation is missing CARGO_MANIFEST_DIR"))?;
-    let cwd = std::env::current_dir().into_app_err("cannot resolve compiler working directory")?;
-    let dep_info = if std::env::var_os(SOURCE_PROBE_VAR).is_some() {
-        Some(DepInfo::read(&dep_info, &cwd).into_app_err(format!("source evidence for compiler invocation {args:?}"))?)
-    } else {
-        None
-    };
     let record = Invocation {
         manifest_dir,
         cwd,
@@ -409,6 +503,30 @@ mod tests {
                 .contains("incomplete")
         );
         assert!(dep_info_rules("foo.d lib.rs").unwrap_err().to_string().contains("malformed"));
+    }
+
+    #[test]
+    fn environment_records_distinguish_unset_empty_and_escaped_values() {
+        let records = environment_dependencies(
+            "# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_VERSION=\n\
+             # env-dep:CARGO_MANIFEST_DIR=C:\\\\pkg=a\\nnext\\rreturn\n",
+        )
+        .unwrap();
+        assert_eq!(records["CARGO_PKG_NAME"], None);
+        assert_eq!(records["CARGO_PKG_VERSION"].as_deref(), Some(""));
+        assert_eq!(records["CARGO_MANIFEST_DIR"].as_deref(), Some("C:\\pkg=a\nnext\rreturn"));
+
+        for malformed in [
+            "# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_NAME=",
+            "# env-dep:CARGO_PKG_NAME=\\=secret",
+            "# env-dep:CARGO_PKG_NAME\\=secret",
+            "# env-dep:CARGO_PKG_NAME=secret\\",
+            "# env-dep CARGO_PKG_NAME=secret",
+            "probe.d: source.rs \\\n# env-dep:CARGO_PKG_NAME=secret",
+        ] {
+            let error = environment_dependencies(malformed).unwrap_err().to_string();
+            assert!(error.contains(ENVIRONMENT_REJECTED) && !error.contains("secret"), "{error}");
+        }
     }
 
     #[test]

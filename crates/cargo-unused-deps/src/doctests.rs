@@ -248,10 +248,17 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         .stdin(Stdio::inherit())
         .output()
         .into_app_err("cannot run doctest compiler")?;
+    let cwd = std::env::current_dir().into_app_err("cannot resolve doctest compiler directory")?;
+    let success = output.status.success();
+    let diagnostics = crate::attest::diagnostic_stream(&output.stderr)?;
+    let dep_info = if strict && success {
+        Some(crate::attest::DepInfo::read(&diagnostics.dep_info, &cwd)?)
+    } else {
+        None
+    };
     std::io::stdout()
         .write_all(&output.stdout)
         .into_app_err("cannot forward doctest compiler stdout")?;
-    let diagnostics = crate::attest::diagnostic_stream(&output.stderr)?;
     let mut stderr = std::io::stderr().lock();
     for line in std::str::from_utf8(&output.stderr)
         .into_app_err("doctest compiler output is not UTF-8")?
@@ -264,8 +271,6 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
                 .into_app_err("cannot forward doctest compiler diagnostics")?;
         }
     }
-    let cwd = std::env::current_dir().into_app_err("cannot resolve doctest compiler directory")?;
-    let success = output.status.success();
     if output.status.code().is_none_or(|code| !matches!(code, 0 | 1)) {
         ohno::bail!("doctest compiler terminated without a normal compile result");
     }
@@ -273,14 +278,7 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         id: id.into(),
         args,
         unused: diagnostics.unused,
-        dep_info: if strict && success {
-            Some(
-                crate::attest::DepInfo::read(&diagnostics.dep_info, &cwd)
-                    .into_app_err(format!("source evidence for doctest compiler {id}"))?,
-            )
-        } else {
-            None
-        },
+        dep_info,
         cwd,
         success,
     };
@@ -440,7 +438,7 @@ fn compile_doctests(
 }
 
 pub(super) fn collect(
-    manifest: &Path,
+    recipe: &crate::plan::Recipe<'_>,
     workspace: &crate::Workspace,
     packages: &crate::plan::Packages<'_>,
     selected: &std::collections::BTreeSet<String>,
@@ -472,7 +470,7 @@ pub(super) fn collect(
         std::fs::create_dir_all(&capture).into_app_err("cannot create doctest capture directory")?;
         let command = || {
             let mut command = doctest_command(
-                manifest,
+                recipe.manifest,
                 &owner.cargo_spec(),
                 &target,
                 &shim,
@@ -483,6 +481,7 @@ pub(super) fn collect(
             if pending.is_none() {
                 command.arg("--locked");
             }
+            recipe.pin_profile(&mut command);
             command
         };
         let (job, platforms) = if pending.is_some() {
@@ -529,7 +528,7 @@ pub(super) fn collect(
             if record.success {
                 if let Some(sources) = sources {
                     sources
-                        .audit(record.dep_info.as_ref(), &record.cwd, None, None)
+                        .audit(record.dep_info.as_ref(), &record.cwd, None, package)
                         .into_app_err(format!("source evidence for doctest {} of {}", record.id, package.name))?;
                 }
                 observed.push(crate::plan::bind_doctest(&job, record, &artifacts, packages, &app)?);

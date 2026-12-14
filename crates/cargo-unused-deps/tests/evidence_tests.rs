@@ -113,6 +113,17 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     fs::create_dir(&fixture).unwrap();
     fs::create_dir(&artifacts).unwrap();
     strict_fixture(&fixture, triple);
+    fs::write(fixture.join("build.rs"), "fn main() {}\n").unwrap();
+    let manifest = fixture.join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!(
+            "{contents}\n[profile.dev.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n\
+             [profile.test.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n",
+        ),
+    )
+    .unwrap();
     let artifact = artifacts.join("leg.json");
     let collected = strict_command(&fixture)
         .arg("--collect")
@@ -125,6 +136,7 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     reconcile_fixture(&fixture, triple, &artifact, &original, 0, "No selected dependency problems");
 
     let evidence: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_native_build_script_profile(&evidence, triple);
     let harnesses = evidence["checks"][1]["harnesses"].as_array().unwrap();
     assert!(
         harnesses
@@ -165,6 +177,76 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     eprintln!("strict reconciliation fixture completed all assertions");
 }
 
+fn assert_native_build_script_profile(evidence: &serde_json::Value, triple: &str) {
+    let split = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--target", triple, "--print", "split-debuginfo"])
+        .output()
+        .unwrap();
+    assert!(split.status.success());
+    let split = String::from_utf8(split.stdout).unwrap();
+    let expected_split = ["off", "packed", "unpacked"]
+        .into_iter()
+        .find(|mode| split.lines().any(|line| line == *mode))
+        .unwrap();
+    let profile = evidence["checks"][0]["expected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bucket| &bucket["job"]["consumer"])
+        .find(|consumer| consumer["mode"] == "build" && has_target(&consumer["target"], "custom-build"))
+        .unwrap();
+    let profile: serde_json::Value = serde_json::from_str(profile["plan_profile"].as_str().unwrap()).unwrap();
+    assert_eq!(profile["debuginfo"], 2, "{profile}");
+    assert_eq!(profile["split_debuginfo"], expected_split, "{profile}");
+}
+
+#[test]
+fn rustc_reports_compile_time_environment_and_target_split_debuginfo() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let source = dir.path().join("probe.rs");
+    let dep_info = dir.path().join("probe.d");
+    fs::write(
+        &source,
+        "const _: &str = env!(\"AUDIT_PROBE_VALUE\");\n\
+         const _: Option<&str> = option_env!(\"AUDIT_PROBE_EMPTY\");\n\
+         const _: Option<&str> = option_env!(\"AUDIT_PROBE_UNSET\");\n",
+    )
+    .unwrap();
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = Command::new(&compiler).arg("-vV").output().unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8(version.stdout).unwrap();
+    eprintln!("{version}");
+    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let output = Command::new(&compiler)
+        .current_dir(dir.path())
+        .args(["--crate-type=lib", "--emit=dep-info=probe.d", "probe.rs"])
+        .env("AUDIT_PROBE_VALUE", "a=b\\c\nnext\rreturn")
+        .env("AUDIT_PROBE_EMPTY", "")
+        .env_remove("AUDIT_PROBE_UNSET")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = fs::read_to_string(dep_info).unwrap();
+    for record in [
+        "# env-dep:AUDIT_PROBE_VALUE=a=b\\\\c\\nnext\\rreturn",
+        "# env-dep:AUDIT_PROBE_EMPTY=",
+        "# env-dep:AUDIT_PROBE_UNSET",
+    ] {
+        assert!(text.lines().any(|line| line == record), "{text:?}");
+    }
+    for target in [host, "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
+        let output = Command::new(&compiler)
+            .args(["--target", target, "--print", "split-debuginfo"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let modes = String::from_utf8(output.stdout).unwrap();
+        assert!(modes.lines().any(|line| matches!(line, "off" | "packed" | "unpacked")));
+        eprintln!("{target}: {:?}", modes.lines().collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn strict_sources_must_belong_to_the_git_inventory() {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
@@ -201,7 +283,7 @@ fn strict_sources_must_belong_to_the_git_inventory() {
     let root = fixture.join("src/lib.rs");
     let original = fs::read_to_string(&root).unwrap();
     let tracked = fixture.join("src/with spaces.txt");
-    fs::write(&tracked, "initial content").unwrap();
+    fs::write(&tracked, "initial content\n").unwrap();
     let added = Command::new("git")
         .current_dir(&fixture)
         .args(["add", "--", "src/with spaces.txt"])
@@ -210,14 +292,28 @@ fn strict_sources_must_belong_to_the_git_inventory() {
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     fs::write(fixture.join(".gitignore"), "/src/ignored-*\n").unwrap();
     fs::write(fixture.join("src/ignored-input.txt"), "not inventoried").unwrap();
-    let includes = format!("{original}\nconst _: &str = include_str!(\"with spaces.txt\");\n");
+    let includes = format!("{original}\nconst _: &[u8] = include_bytes!(\"with spaces.txt\");\n");
     fs::write(&root, &includes).unwrap();
     let collected = collect();
     assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
     let bytes = fs::read(&artifact).unwrap();
     reconcile_fixture(&fixture, triple, &artifact, &bytes, 0, "No selected dependency problems");
-    fs::write(&tracked, "different content").unwrap();
+    fs::write(&tracked, "initial content\r\n").unwrap();
     reconcile_fixture(&fixture, triple, &artifact, &bytes, 2, "incompatible dependency audit evidence");
+    fs::remove_file(&artifact).unwrap();
+    let recollected = collect();
+    assert_eq!(
+        recollected.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&recollected.stderr)
+    );
+    let before: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&artifact).unwrap()).unwrap();
+    assert_eq!(before["inputs"]["commit"], after["inputs"]["commit"]);
+    assert_eq!(before["inputs"]["dirty"], true);
+    assert_eq!(before["inputs"]["dirty"], after["inputs"]["dirty"]);
+    assert_ne!(before["inputs"]["tree"], after["inputs"]["tree"]);
     fs::remove_file(&artifact).unwrap();
 
     let rejects = |path: &str, phase: &str| {
@@ -253,6 +349,83 @@ fn strict_sources_must_belong_to_the_git_inventory() {
     )
     .unwrap();
     rejects("ignored-input.txt", "source evidence for doctest start-");
+}
+
+#[test]
+fn strict_sources_reject_environment_selectors_without_publishing() {
+    let compiler = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-vV")
+        .output()
+        .unwrap();
+    assert!(compiler.status.success());
+    let version = String::from_utf8(compiler.stdout).unwrap();
+    if !version
+        .lines()
+        .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
+    {
+        eprintln!("skipping strict environment fixture: matrix mode requires nightly rustc");
+        return;
+    }
+    let triple = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let fixture = parent.path().join("fixture");
+    fs::create_dir(&fixture).unwrap();
+    strict_fixture(&fixture, triple);
+    fs::write(fixture.join("src/selector-used.rs"), "alias::use_me()").unwrap();
+    fs::write(fixture.join("src/selector-unused.rs"), "()").unwrap();
+    let added = Command::new("git")
+        .current_dir(&fixture)
+        .args(["add", "--", "src/selector-used.rs", "src/selector-unused.rs"])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let root = fixture.join("src/lib.rs");
+    let artifact = parent.path().join("leg.json");
+    let rejects = |value: Option<&str>, expected: &str| {
+        let mut command = strict_command(&fixture);
+        command.arg("--collect").arg(&artifact).args(["--publisher-job", "native"]);
+        if let Some(value) = value {
+            command.env("AUDIT_SOURCE", value);
+        } else {
+            command.env_remove("AUDIT_SOURCE");
+        }
+        let output = command.output().unwrap();
+        let messages = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert_eq!(output.status.code(), Some(2), "{messages}");
+        assert!(messages.contains(expected), "{messages}");
+        for secret in ["selector-used.rs", "selector-unused.rs", "wrong-locked-package", "snippet-secret"] {
+            assert!(!messages.contains(secret), "{messages}");
+        }
+        assert!(!messages.contains("process didn't exit successfully"), "{messages}");
+        assert!(!artifact.exists());
+    };
+    let unsupported = "rejects unsupported, malformed, or conflicting rustc environment dependencies";
+    fs::write(&root, "pub fn use_me() { include!(env!(\"AUDIT_SOURCE\")); }\n").unwrap();
+    for selected in ["selector-used.rs", "selector-unused.rs"] {
+        rejects(Some(selected), unsupported);
+    }
+    fs::write(&root, "const _: Option<&str> = option_env!(\"AUDIT_SOURCE\");\n").unwrap();
+    rejects(None, unsupported);
+    rejects(Some(""), unsupported);
+
+    fs::write(
+        &root,
+        "/// ```rust\n/// let _ = env!(\"AUDIT_SOURCE\");\n/// ```\npub fn use_me() { alias::use_me(); }\n",
+    )
+    .unwrap();
+    rejects(Some("snippet-secret"), unsupported);
+
+    fs::write(&root, "const _: &str = env!(\"CARGO_PKG_NAME\");\n").unwrap();
+    fs::write(
+        fixture.join("build.rs"),
+        "fn main() { println!(\"cargo:rustc-env=CARGO_PKG_NAME=wrong-locked-package\"); }\n",
+    )
+    .unwrap();
+    rejects(None, "CARGO_PKG_NAME does not match locked Cargo package metadata");
 }
 
 #[test]
@@ -1122,6 +1295,23 @@ fn ordinary_check_leaves_outer_wrappers_under_cargo_control() {
     let fixture = Fixture::new(&["dead"], &format!("[dependencies]\n{}", dep("dead")), "pub fn go() {}\n");
     let root = fixture.dir.path();
     let wrapper = compile_wrapper(root, FORWARDING_WRAPPER);
+    let split = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--print", "split-debuginfo"])
+        .output()
+        .unwrap();
+    assert!(split.status.success());
+    let modes = String::from_utf8(split.stdout).unwrap();
+    let chosen_mode = ["unpacked", "packed", "off"]
+        .into_iter()
+        .find(|mode| modes.lines().any(|line| line == *mode))
+        .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{contents}\n[profile.dev]\nsplit-debuginfo = \"{chosen_mode}\"\n"),
+    )
+    .unwrap();
     for source in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "config.toml"] {
         let log = root.join(format!("{source}.log"));
         let mut check = command();
@@ -1144,6 +1334,10 @@ fn ordinary_check_leaves_outer_wrappers_under_cargo_control() {
         assert!(stderr.contains("dead: no compiled unit loaded it"), "{source}: {stderr}");
         let forwarded = fs::read_to_string(log).unwrap();
         assert!(forwarded.contains("\"--crate-name\", \"main\""), "{source}: {forwarded}");
+        assert!(
+            forwarded.contains(&format!("\"split-debuginfo={chosen_mode}\"")),
+            "{source}: {forwarded}"
+        );
     }
 }
 

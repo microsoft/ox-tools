@@ -102,9 +102,18 @@ inputs. Use an ignored output location so published files do not become inputs.
 Collection succeeds when it writes an evidence file, even if it observes
 unused externs.
 
-The matrix fingerprints Git-inventoried files and checks local source prerequisites reported by the audited compiler invocations.
+The matrix requires identical actual bytes for Git-inventoried files and
+`Cargo.lock`, not just equivalent Git text. It checks local source
+prerequisites and compile-time environment dependencies reported by rustc.
+Only `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`, and `CARGO_PKG_VERSION` are
+allowed, and any reported values must match the local locked Cargo package.
 It does not attest ignored files read only during doctest extraction.
 Track those files in Git before relying on cross-host reconciliation.
+Matrix commands pin `split-debuginfo` for the `dev` and `test` profiles and
+their build overrides to the first mode the leg’s rustc target supports:
+`off`, `packed`, then `unpacked`. This replaces explicit root profile and
+build-override values, but retains more specific package overrides and all
+other profile settings. Regular source checks do not apply this pin.
 
 For a regular source check, an environment-selected workspace compiler wrapper
 must invoke the supplied compiler with its arguments unchanged. Unset
