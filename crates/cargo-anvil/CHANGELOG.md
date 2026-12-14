@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: run generated checks in the discovered workspace
   - cargo-anvil: discover nested workspaces from the repository root
 
 ## [0.34.0] - 2026-12-11

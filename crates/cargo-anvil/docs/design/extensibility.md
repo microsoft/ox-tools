@@ -107,6 +107,8 @@ also suitable for Just and YAML) or `@ANVIL_WORKSPACE_DIR_XML@` (escaped XML
 text). The engine substitutes the discovered repository-relative workspace
 directory, or `.` for a root workspace, before planning. Artifact paths and
 ownership identities stay repository-relative.
+`@ANVIL_WORKSPACE_DIR_ADO_JSON@` instead prefixes the quoted directory with
+`$(Build.SourcesDirectory)/` for absolute Azure Pipelines working directories.
 
 The fully composed catalog determines the catalog checksum, including
 artifact identities and bodies. CLI identity determines `tool` and

@@ -51,6 +51,10 @@ impl Workspace {
             &serde_json::Value::String(directory.to_owned()).to_string(),
         )
         .replace(
+            "@ANVIL_WORKSPACE_DIR_ADO_JSON@",
+            &serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string(),
+        )
+        .replace(
             "@ANVIL_WORKSPACE_DIR_XML@",
             &directory
                 .replace('&', "&amp;")
