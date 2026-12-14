@@ -355,6 +355,12 @@
 //! Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and Loom keep their
 //! normal compiler environments.
 //!
+//! Generated `Cargo.toml` lint configuration also lists
+//! `cfg(anvil_miri_exhaustive)` in
+//! `[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+//! therefore accept the cfg without an `unexpected_cfgs` warning. An adopter
+//! that takes ownership of this lint assignment must keep the entry.
+//!
 //! ```text
 //! #[cfg(any(not(miri), anvil_miri_exhaustive))]
 //! let inputs = exhaustive_inputs();

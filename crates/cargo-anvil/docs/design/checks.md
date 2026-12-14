@@ -228,6 +228,12 @@ including an empty value. It also adds each specialized Miri profile cfg to
 those encoded flags. Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and
 Loom keep their normal compiler environments.
 
+Generated `Cargo.toml` lint configuration also lists
+`cfg(anvil_miri_exhaustive)` in
+`[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+therefore accept the cfg without an `unexpected_cfgs` warning. An adopter that
+takes ownership of this lint assignment must keep the entry.
+
 | Check | Contract | Per-test exclusion cfg |
 |-------|----------|------------------------|
 | `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. | `miri` |

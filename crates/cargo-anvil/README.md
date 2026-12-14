@@ -355,6 +355,12 @@ also adds each specialized Miri profile cfg to those encoded flags.
 Otherwise, Anvil preserves `RUSTFLAGS`. Cargo Careful and Loom keep their
 normal compiler environments.
 
+Generated `Cargo.toml` lint configuration also lists
+`cfg(anvil_miri_exhaustive)` in
+`[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+therefore accept the cfg without an `unexpected_cfgs` warning. An adopter
+that takes ownership of this lint assignment must keep the entry.
+
 ```text
 #[cfg(any(not(miri), anvil_miri_exhaustive))]
 let inputs = exhaustive_inputs();
@@ -514,7 +520,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbzEoFimhRo58byw9ZLyAsqBYbez7ZNWp-wcIbcntYYv1nvphhZIGDa2NhcmdvLWFudmlsZjAuMzUuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbzepJROmM9XEbiKs7IlAaf-obGLVNpkjQhZ4bsuwHcMbMyC1hZIGDa2NhcmdvLWFudmlsZjAuMzUuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
