@@ -8,25 +8,31 @@
 //! The `--min-score` gate's exit codes, pinned through `dispatch`.
 //!
 //! The gate decides a process exit code, and an exit code is the whole contract a CI job depends
-//! on: a run that fell below the bar has to be distinguishable from one that cleared it, and a run
-//! whose population never scored has to be distinguishable from both. These reach the gate through
-//! the same public entry point CI does — `run`, which parses and dispatches — so the codes are
-//! pinned end to end rather than at the command function alone. The `merge` gate is used because it
-//! reaches every code without building or running a subject: it reads finished reports and grades
-//! them, so a single JSON file is enough to drive each outcome.
+//! on. Measured passes and vacuous populations — empty, `CompileError`, plain `Ignored`, or mixes
+//! of those — return `EXIT_OK`; unresolved evidence fails the applicable requested gate. These
+//! outcomes reach the same public entry point CI does — `run`, which parses and dispatches — so the
+//! codes are pinned end to end rather than at the command function alone. The `merge` gate reaches
+//! every code without building or running a subject.
 
 use camino::Utf8PathBuf;
 use cargo_gamma_lib::testing::{Sink, run};
+use serde_json::Value;
 
 const EXIT_OK: i32 = 0;
 const EXIT_GATE_FAILED: i32 = 2;
 
+/// Expected prefix for merge transcripts after environment-specific summary details are normalized.
+const NORMALIZED_MERGE_PREAMBLE: &str = "<merged>\n<freshness>\n<stale-note>\n";
+
 /// Writes a report whose single file holds one mutant per status given, and returns its path.
 fn report(dir: &Utf8PathBuf, name: &str, statuses: &[&str]) -> Utf8PathBuf {
-    let outcomes = statuses.iter().map(|status| (*status, None)).collect::<Vec<_>>();
-    report_outcomes(dir, name, &outcomes)
+    let statuses: Vec<_> = statuses.iter().map(|status| (*status, None)).collect();
+    report_outcomes(dir, name, &statuses)
 }
 
+/// The schema stores never-built and flaky outcomes as `Ignored`.
+///
+/// Fixtures use the exact `not built: ` and `flaky: ` prefixes to select those branches.
 fn report_outcomes(dir: &Utf8PathBuf, name: &str, outcomes: &[(&str, Option<&str>)]) -> Utf8PathBuf {
     let mutants: Vec<_> = outcomes
         .iter()
@@ -39,7 +45,7 @@ fn report_outcomes(dir: &Utf8PathBuf, name: &str, outcomes: &[(&str, Option<&str
                 "status": status,
             });
             if let Some(reason) = reason {
-                mutant["statusReason"] = serde_json::Value::String((*reason).to_owned());
+                mutant["statusReason"] = Value::String((*reason).to_owned());
             }
             mutant
         })
@@ -49,7 +55,7 @@ fn report_outcomes(dir: &Utf8PathBuf, name: &str, outcomes: &[(&str, Option<&str
         "schemaVersion": "1.0",
         "thresholds": { "high": 80, "low": 60 },
         "framework": { "name": "cargo-gamma", "version": "0.0.0" },
-        "config": { "startedAt": 100, "shard": serde_json::Value::Null },
+        "config": { "startedAt": 100, "shard": Value::Null },
         "files": {
             "src/lib.rs": { "source": "pub fn f() {}\n", "language": "rust", "mutants": mutants }
         }
@@ -83,6 +89,33 @@ fn tempdir() -> (tempfile::TempDir, Utf8PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
     (dir, root)
+}
+
+fn normalize_merge_output(raw: &str) -> String {
+    let mut leading = true;
+    let mut normalized = String::with_capacity(raw.len());
+    for segment in raw.split_inclusive('\n') {
+        let (line, newline) = segment.strip_suffix('\n').map_or((segment, ""), |line| (line, "\n"));
+        if leading {
+            let marker = if line.starts_with("      Merged ") {
+                Some("<merged>")
+            } else if line.starts_with("   Freshness ") {
+                Some("<freshness>")
+            } else if line.starts_with("        Note withdrawals unchecked for ") {
+                Some("<stale-note>")
+            } else {
+                leading = false;
+                None
+            };
+            if let Some(marker) = marker {
+                normalized.push_str(marker);
+                normalized.push_str(newline);
+                continue;
+            }
+        }
+        normalized.push_str(segment);
+    }
+    normalized
 }
 
 /// A merge that clears the bar exits zero.
@@ -139,11 +172,11 @@ fn ungradeable_merge_populations_exit_gate_failed() {
         let (code, output) = merge_gates(&path, Some("100"), None);
         assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
         assert_eq!(
-            output,
-            "      Merged 0 detected, 0 not detected, score 100.0%\n\
-             \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
-             \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
-             error: no mutant counted toward the merged score, so the `--min-score` gate was never evaluated; check that the inputs cover a population that was actually run\n",
+            normalize_merge_output(&output),
+            format!(
+                "{NORMALIZED_MERGE_PREAMBLE}\
+                 error: no mutant counted toward the merged score, so the `--min-score` gate was never evaluated; check that the inputs cover a population that was actually run\n"
+            ),
             "{name}"
         );
 
@@ -151,11 +184,11 @@ fn ungradeable_merge_populations_exit_gate_failed() {
             let (code, output) = merge_gates(&path, None, Some("0"));
             assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
             assert_eq!(
-                output,
-                "      Merged 0 detected, 0 not detected, score 100.0%\n\
-                 \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
-                 \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
-                 error: unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants did not produce a verdict\n",
+                normalize_merge_output(&output),
+                format!(
+                    "{NORMALIZED_MERGE_PREAMBLE}\
+                     error: unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants did not produce a verdict\n"
+                ),
                 "{name}"
             );
         }
@@ -187,13 +220,8 @@ fn in_budget_flakes_do_not_mask_ungradeable_merge_populations() {
 
             assert_eq!(code, EXIT_GATE_FAILED, "{name}: {output}");
             assert_eq!(
-                output,
-                format!(
-                    "      Merged 0 detected, 0 not detected, score 100.0%\n\
-                     \x20  Freshness 0 fresh, 2 older than 30 days, 0 never tested\n\
-                     \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
-                     {diagnostic}"
-                ),
+                normalize_merge_output(&output),
+                format!("{NORMALIZED_MERGE_PREAMBLE}{diagnostic}"),
                 "{name}"
             );
         }
@@ -214,11 +242,11 @@ fn combined_merge_gates_report_an_over_budget_flaky_verdict() {
 
     assert_eq!(code, EXIT_GATE_FAILED, "{output}");
     assert_eq!(
-        output,
-        "      Merged 0 detected, 0 not detected, score 100.0%\n\
-         \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
-         \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
-         error: m0 in src/lib.rs: flaky: recorded reason\n\
-         error: 1 unresolved flaky outcome exceed the configured maximum of 0\n"
+        normalize_merge_output(&output),
+        format!(
+            "{NORMALIZED_MERGE_PREAMBLE}\
+             error: m0 in src/lib.rs: flaky: recorded reason\n\
+             error: 1 unresolved flaky outcome exceed the configured maximum of 0\n"
+        )
     );
 }

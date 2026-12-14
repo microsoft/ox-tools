@@ -92,6 +92,11 @@ fn merge_reports_at<H: Host>(
         writeln!(host.error(), "{} {}", styler.verb("Wrote"), encode_controls(path.as_str()))?;
     }
 
+    evaluate_merge_gates(host, args, &merged, styler)
+}
+
+/// Evaluates the requested completeness and score gates in diagnostic order.
+fn evaluate_merge_gates<H: Host>(host: &mut H, args: &MergeArgs, merged: &crate::merge::Merged, styler: Styler) -> crate::Result<i32> {
     let completeness_gate = if args.min_score.is_some() && args.max_flaky.is_some() {
         Some("`--min-score` and `--max-flaky` gates")
     } else if args.min_score.is_some() {
@@ -102,7 +107,7 @@ fn merge_reports_at<H: Host>(
         None
     };
     if let Some(gate) = completeness_gate
-        && report_incomplete_gate(host, &merged, gate, styler)?
+        && report_incomplete_gate(host, merged, gate, styler)?
     {
         return Ok(EXIT_GATE_FAILED);
     }
@@ -146,7 +151,7 @@ fn merge_reports_at<H: Host>(
         return Ok(EXIT_GATE_FAILED);
     }
 
-    if args.min_score.is_some() && merged.scored().is_none() && !merged.gates_vacuously_satisfied() {
+    if args.min_score.is_some() && merged.scored().is_none() && !merged.has_vacuous_gate_population() {
         writeln!(
             host.error(),
             "{} no mutant counted toward the merged score, so the `--min-score` gate was never evaluated; \
@@ -923,6 +928,19 @@ mod tests {
     #[test]
     fn survivor_merge_gate_matrix_checks_only_requested_gates_and_returns_each_output_failure() {
         let input = Utf8PathBuf::from("synthetic/input.json");
+        for (minimum, flaky) in [(Some(50.0), None), (None, Some(0))] {
+            let inputs = [(input.to_string(), population(&["Ignored", "Ignored"]))];
+            let mut args = survivor_args(input.clone());
+            args.min_score = minimum;
+            args.max_flaky = flaky;
+            let mut host = Sink::default();
+
+            assert_eq!(
+                merge_reports_at(&mut host, &args, Styler::new(false), Some(110), &inputs).unwrap(),
+                EXIT_OK
+            );
+        }
+
         for (status, minimum, flaky, code, message) in [
             ("Pending", None, None, EXIT_OK, None),
             (
@@ -1014,17 +1032,12 @@ mod tests {
             ("not built", not_built),
             ("runtime error", mutant("runtime-error", 1, "RuntimeError")),
         ] {
-            let inputs = [(
-                input.to_string(),
-                unsharded_report(10, outcome.id.as_str(), outcome.location.start.line, outcome.status.as_str()),
-            )];
-            let mut inputs = inputs;
-            inputs[0].1.files.get_mut("src/lib.rs").unwrap().mutants[0] = outcome;
+            let inputs = [(input.to_string(), population_result(vec![outcome]))];
             let args = survivor_args(input.clone());
             let mut host = Sink::default();
 
             assert_eq!(
-                merge_reports_at(&mut host, &args, Styler::new(false), Some(20), &inputs).unwrap(),
+                merge_reports_at(&mut host, &args, Styler::new(false), Some(110), &inputs).unwrap(),
                 EXIT_OK,
                 "{description}"
             );
@@ -1557,51 +1570,6 @@ mod tests {
             }),
             ..fixtures::report()
         }
-    }
-
-    /// An all-ignored merge satisfies the requested minimum vacuously.
-    #[test]
-    fn an_all_ignored_merge_satisfies_the_min_score_gate() {
-        let dir = workdir("merge-ungraded-");
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
-        let input = root.join("a.json");
-        write_report(&input, &population(&["Ignored", "Ignored"]));
-
-        let args = MergeArgs {
-            inputs: vec![input],
-            json_report: None,
-            html_report: None,
-            window: 30,
-            min_score: Some(100.0),
-            max_flaky: None,
-        };
-        let mut host = Sink::default();
-
-        let code = merge(&mut host, &args, Styler::new(false)).expect("merge");
-
-        assert_eq!(code, EXIT_OK, "{}", host.err());
-    }
-
-    #[test]
-    fn an_all_ignored_merge_satisfies_the_flaky_gate() {
-        let dir = workdir("merge-ungraded-flaky-");
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
-        let input = root.join("a.json");
-        write_report(&input, &population(&["Ignored", "Ignored"]));
-
-        let args = MergeArgs {
-            inputs: vec![input],
-            json_report: None,
-            html_report: None,
-            window: 30,
-            min_score: None,
-            max_flaky: Some(0),
-        };
-        let mut host = Sink::default();
-
-        let code = merge(&mut host, &args, Styler::new(false)).expect("merge");
-
-        assert_eq!(code, EXIT_OK, "{}", host.err());
     }
 
     #[test]

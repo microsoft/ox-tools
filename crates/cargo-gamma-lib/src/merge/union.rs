@@ -9,11 +9,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ptr::from_ref;
 
 use super::merged::Merged;
-use super::status::{NEVER_RUN, scoring};
+use super::status::{NEVER_RUN, RetainedRole, classify_retained};
 use super::verdict::Verdict;
-use crate::elements::{FileResult, MergeProvenance, MutantResult, Report, RunInfo, SourceProvenance, VerdictProvenance};
+use crate::elements::{
+    FileResult, MergeProvenance, MutantResult, Report, RunInfo, SourceProvenance, VerdictProvenance, is_not_built_status,
+};
 use crate::merge::lineage::Lineage;
-use crate::model::{MUTANT_ID_VERSION, Scoring};
+use crate::model::MUTANT_ID_VERSION;
 
 fn population_is_authoritative(source: (u64, &str, &str), population: (u64, &str, &str)) -> bool {
     // Equal rank means both sightings describe the same generation, so the selected population is
@@ -175,7 +177,8 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
             continue;
         }
 
-        if verdict.mutant.status == NEVER_RUN {
+        let role = classify_retained(&verdict.mutant.status, verdict.mutant.status_reason.as_deref());
+        if matches!(role, RetainedRole::Pending) {
             out.never_tested += 1;
         } else if window.is_some_and(|window| now.saturating_sub(verdict.tested_at) > window) {
             out.stale += 1;
@@ -183,8 +186,7 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
             out.fresh += 1;
         }
 
-        let is_flaky = crate::elements::is_flaky_status(&verdict.mutant.status, verdict.mutant.status_reason.as_deref());
-        if is_flaky {
+        if matches!(role, RetainedRole::Flaky) {
             out.flaky.push(format!(
                 "{} in {}: {}",
                 crate::report::encode_controls(&verdict.mutant.id),
@@ -193,24 +195,14 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
             ));
         }
 
-        // A status the schema does not define is left out of the fraction rather than counted
-        // against it. `read` refuses such a document, so this is reachable only from a `Report`
-        // assembled in memory — and a merge that guessed at a word it cannot interpret would be
-        // guessing with the score.
-        match scoring(&verdict.mutant.status) {
-            Some(Scoring::Detected) => {
+        match role {
+            RetainedRole::Detected => {
                 out.valid += 1;
                 out.detected += 1;
             }
-            Some(Scoring::Undetected) => out.valid += 1,
-            Some(Scoring::Excluded) | None => {
-                let is_not_built = crate::elements::is_not_built_status(&verdict.mutant.status, verdict.mutant.status_reason.as_deref());
-                if verdict.mutant.status != NEVER_RUN
-                    && (is_not_built || (verdict.mutant.status != "CompileError" && verdict.mutant.status != "Ignored"))
-                {
-                    out.ungradeable += 1;
-                }
-            }
+            RetainedRole::Undetected => out.valid += 1,
+            RetainedRole::Ungradeable => out.ungradeable += 1,
+            RetainedRole::BenignExclusion | RetainedRole::Pending | RetainedRole::Flaky => {}
         }
 
         files.entry(verdict.file).or_default().push(verdict);
@@ -699,7 +691,7 @@ fn merged_not_built(files: &std::collections::BTreeMap<String, FileResult>) -> O
     let count = files
         .values()
         .flat_map(|file| &file.mutants)
-        .filter(|mutant| crate::elements::is_not_built_status(&mutant.status, mutant.status_reason.as_deref()))
+        .filter(|mutant| is_not_built_status(&mutant.status, mutant.status_reason.as_deref()))
         .count();
 
     (count > 0).then_some(count)
@@ -1328,12 +1320,12 @@ mod tests {
             entry.status_reason = reason.map(str::to_owned);
             let merged = merge(&[("input".into(), report(None, 1, vec![entry]))], 1, None);
             assert_eq!(merged.ungradeable, ungradeable, "{status} {reason:?}");
-            assert_eq!(merged.gates_vacuously_satisfied(), vacuous, "{status} {reason:?}");
+            assert_eq!(merged.has_vacuous_gate_population(), vacuous, "{status} {reason:?}");
         }
 
         let merged = merge(&[("input".into(), report(None, 1, Vec::new()))], 1, None);
         assert_eq!(merged.ungradeable, 0);
-        assert!(merged.gates_vacuously_satisfied());
+        assert!(merged.has_vacuous_gate_population());
     }
 
     #[test]
@@ -2151,7 +2143,7 @@ mod tests {
             assert_eq!(merged.incompatible(), usize::from(!complete));
             assert_eq!(merged.ungradeable, 0);
             if complete {
-                assert!(merged.gates_vacuously_satisfied());
+                assert!(merged.has_vacuous_gate_population());
             }
         }
     }
@@ -2423,42 +2415,50 @@ mod tests {
 
     #[test]
     fn a_new_filtered_mutant_requires_a_complete_presentation_before_staging() {
-        let previous = report_with_source(None, 100, "old source\n", vec![mutant("bbb", 2, "Ignored")]);
-        let mut filtered = report_with_source(None, 200, "new source\n", vec![mutant("aaa", 1, "Killed")]);
-        filtered.config.as_mut().expect("the fixture includes run metadata").name_filtered = true;
+        for previous_status in ["Ignored", "Survived"] {
+            // The Ignored verdict deliberately contributes no score, so incomplete presentation—not
+            // a score from the older report—must prevent a vacuous pass.
+            let previous = report_with_source(None, 100, "old source\n", vec![mutant("bbb", 2, previous_status)]);
+            let mut filtered = report_with_source(None, 200, "new source\n", vec![mutant("aaa", 1, "Killed")]);
+            filtered.config.as_mut().expect("the fixture includes run metadata").name_filtered = true;
 
-        let incomplete = merge(
-            &[("previous".to_owned(), previous.clone()), ("filtered".to_owned(), filtered.clone())],
-            300,
-            None,
-        );
-        assert_eq!(incomplete.valid, 0);
-        assert_eq!(incomplete.unpresentable_filtered, 1);
-        assert_eq!(incomplete.incompatible(), 1);
-        assert!(incomplete.report.is_none());
-        assert_eq!(incomplete.scored(), None);
-        assert!(!incomplete.gates_vacuously_satisfied());
+            let incomplete = merge(
+                &[("previous".to_owned(), previous.clone()), ("filtered".to_owned(), filtered.clone())],
+                300,
+                None,
+            );
+            if previous_status == "Survived" {
+                assert!(incomplete.valid > 0);
+            } else {
+                assert_eq!(incomplete.valid, 0);
+            }
+            assert!(incomplete.unpresentable_filtered > 0);
+            assert!(incomplete.incompatible() > 0);
+            assert!(incomplete.report.is_none());
+            assert_eq!(incomplete.scored(), None);
+            assert!(!incomplete.has_vacuous_gate_population());
 
-        let complete = report_with_source(None, 300, "new source\n", vec![mutant("aaa", 1, "Pending")]);
-        let merged = merge(
-            &[
-                ("previous".to_owned(), previous),
-                ("filtered".to_owned(), filtered),
-                ("complete".to_owned(), complete),
-            ],
-            400,
-            None,
-        );
-        let file = &merged.report.as_ref().expect("the complete source makes a report stageable").files["src/lib.rs"];
+            let complete = report_with_source(None, 300, "new source\n", vec![mutant("aaa", 1, "Pending")]);
+            let merged = merge(
+                &[
+                    ("previous".to_owned(), previous),
+                    ("filtered".to_owned(), filtered),
+                    ("complete".to_owned(), complete),
+                ],
+                400,
+                None,
+            );
+            let file = &merged.report.as_ref().expect("the complete source makes a report stageable").files["src/lib.rs"];
 
-        assert_eq!(merged.valid, 1);
-        assert_eq!(merged.unpresentable_filtered, 0);
-        assert_eq!(merged.incompatible(), 0);
-        assert!(!merged.gates_vacuously_satisfied());
-        assert_eq!(file.source, "new source\n");
-        assert_eq!(file.mutants.len(), 1);
-        assert_eq!(file.mutants[0].id, "aaa");
-        assert_eq!(file.mutants[0].status, "Killed");
+            assert_eq!(merged.valid, 1);
+            assert_eq!(merged.unpresentable_filtered, 0);
+            assert_eq!(merged.incompatible(), 0);
+            assert!(!merged.has_vacuous_gate_population());
+            assert_eq!(file.source, "new source\n");
+            assert_eq!(file.mutants.len(), 1);
+            assert_eq!(file.mutants[0].id, "aaa");
+            assert_eq!(file.mutants[0].status, "Killed");
+        }
     }
 
     #[test]

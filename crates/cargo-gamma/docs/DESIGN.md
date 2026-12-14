@@ -418,20 +418,19 @@ kills merely to complete the table.
 
 Populations containing only `unviable` and explicit `ignored` verdicts satisfy
 `--min-score` and `--max-flaky` vacuously. When a population has no score-bearing
-outcomes, `notbuilt` and `RuntimeError` leave a requested score or flaky gate
+outcomes, `notbuilt` leaves a requested score or flaky gate
 ungraded and fail it. `pending` fails completeness whenever either gate is
 requested, even when other mutants scored. `flaky` also fails `--min-score` when
-nothing was scored and remains subject to the `--max-flaky` budget. A flaky
-verdict does not let `notbuilt` or `RuntimeError` pass an in-budget `--max-flaky`
-gate.
+nothing was scored and remains subject to the `--max-flaky` budget.
 
 An empty final selection succeeds even with gates, including `--in-diff`.
 An empty merge after completeness checks exits 0 with the normal summary in
-the same way. A merge with no score-bearing outcomes also fails both gates on
-schema-valid `RuntimeError` and on unrecognized in-memory statuses; report
-files containing unknown statuses remain invalid usage. A run with no
-score-bearing verdict still fails when it carries an
-unverified `#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive.
+the same way. Imported never-built work appears as `Ignored` with a `not built:`
+reason. A merge with no score-bearing outcomes also fails both gates on that
+representation, schema-valid `RuntimeError`, and unrecognized in-memory statuses;
+report files containing unknown statuses remain invalid usage. A `run` with no
+score-bearing verdict still fails when it carries an unverified
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive.
 `--max-flaky` independently limits inconclusive flaky outcomes; it is not
 general intermittent-test detection.
 

@@ -7,9 +7,8 @@ use std::borrow::Cow;
 
 use serde::Deserialize;
 
-use super::report::{
-    FRAMEWORK_NAME, NOT_BUILT_PREFIX, OUT_OF_MEMORY_PREFIX, Report, SUPPORTED_SCHEMA_MAJOR, TIMEOUT_PREFIX, supported_schema_version,
-};
+use super::report::{FRAMEWORK_NAME, OUT_OF_MEMORY_PREFIX, Report, SUPPORTED_SCHEMA_MAJOR, TIMEOUT_PREFIX, supported_schema_version};
+use crate::elements::is_not_built_status;
 use crate::model::{MUTANT_ID_VERSION, MutantId, Outcome};
 use crate::{HashMap, HashSet};
 
@@ -155,7 +154,9 @@ pub(super) fn settled_verdict(status: &str, reason: Option<&str>) -> Option<Outc
         reason_is(OUT_OF_MEMORY_PREFIX) => None,
         "Survived" if reason_is(TIMEOUT_PREFIX) => Some(Outcome::Timeout),
         "Timeout" if reason.is_none() || reason_is(OUT_OF_MEMORY_PREFIX) => None,
-        "Ignored" if reason.is_none() || reason_is(NOT_BUILT_PREFIX) || super::report::is_flaky_status(status, reason) => None,
+        "Ignored" if reason.is_none() || is_not_built_status(status, reason) || super::report::is_flaky_status(status, reason) => {
+            None
+        }
         "Killed" => Some(Outcome::Killed),
         "Timeout" => Some(Outcome::Timeout),
         "CompileError" => Some(Outcome::CompileError),

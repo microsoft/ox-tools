@@ -64,7 +64,8 @@ pub struct Merged {
     /// Valid mutants, the denominator of the score.
     pub valid: usize,
 
-    /// Presentable verdicts that neither contribute a score nor establish a vacuous pass.
+    /// Presentable verdicts the merge cannot grade, such as not-built mutants and runtime errors.
+    /// Pending and flaky verdicts are tracked separately.
     pub ungradeable: usize,
 
     /// Verdicts dropped because the code they were formed against no longer exists.
@@ -150,9 +151,11 @@ impl Merged {
         (self.valid > 0 && self.unpresentable_filtered == 0).then(|| self.score())
     }
 
-    /// Whether score and flaky gates have no applicable failure evidence.
+    /// Identifies an empty or deliberately excluded-only retained population with no unresolved evidence.
+    ///
+    /// This does not certify shard completeness or apply any configured thresholds.
     #[must_use]
-    pub fn gates_vacuously_satisfied(&self) -> bool {
+    pub fn has_vacuous_gate_population(&self) -> bool {
         self.valid == 0 && self.unpresentable_filtered == 0 && self.never_tested == 0 && self.flaky.is_empty() && self.ungradeable == 0
     }
 

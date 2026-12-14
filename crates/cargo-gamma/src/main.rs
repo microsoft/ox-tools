@@ -628,15 +628,17 @@
 //! Only a failing assertion increases the numerator. Timeout, out-of-memory, survivor, and
 //! uncovered verdicts increase only the denominator. An excluded verdict changes neither. If
 //! there are no scored mutants at all, the displayed ratio is 100%. Populations containing only
-//! unviable and ignored verdicts satisfy `--min-score` and `--max-flaky` vacuously. When the
-//! population has no score-bearing outcomes, never-built and `RuntimeError` verdicts leave a
-//! requested score or flaky gate ungraded and fail it. Pending verdicts fail gate completeness
-//! even when other mutants scored. Flaky verdicts fail `--min-score` when nothing was scored and
-//! remain subject to the `--max-flaky` budget. Unverified `#[gamma::expect_killed]` or
-//! `#[gamma::expect_survived]` evidence can also fail. A run or merge that selects no mutants is a
-//! successful no-op with these gates, including a run that uses `--in-diff`. Ordinary test failures
-//! are not rerun without the mutant, so the flaky gate does not detect intermittent assertion
-//! failures after baseline.
+//! unviable and ignored verdicts satisfy `--min-score` and `--max-flaky` vacuously. During `run`,
+//! a population with no score-bearing outcomes fails a requested gate when it contains never-built
+//! or pending work. Flaky verdicts fail `--min-score` when nothing was scored and remain subject to
+//! the `--max-flaky` budget. A score-bearing verdict that contradicts
+//! `#[gamma::expect_killed]` or `#[gamma::expect_survived]` fails the run. Such an expectation is
+//! unverified on a run with no score-bearing verdicts, which also fails the run. Imported merge
+//! reports retain `RuntimeError` as a no-score status and represent never-built work as `Ignored`
+//! with a `not built:` reason. A run that selects no mutants succeeds with these gates; a compatible
+//! merge does the same after completeness checks pass. See [the full gate
+//! rules](docs/CMDLINE.md#exit-status). Ordinary test failures are not rerun without the mutant, so
+//! the flaky gate does not detect intermittent assertion failures after baseline.
 //!
 //! Uncovered mutants are in the denominator and never in the numerator, so they cost you exactly what
 //! a survivor costs you. That is deliberate. *Which* mutants went undetected is a diagnosis, and "no
