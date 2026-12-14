@@ -637,11 +637,18 @@ make.
 
 Only a failing assertion increases the numerator. Timeout, out-of-memory, survivor, and
 uncovered verdicts increase only the denominator. An excluded verdict changes neither. If
-there are no scored mutants at all, the displayed ratio is 100%, but `--min-score` treats a
-nonempty population of only excluded outcomes as ungraded. A run that selects no mutants is a
-successful no-op, even with score and flaky gates, whether it is full or uses `--in-diff`.
-`--max-flaky` separately gates recorded flaky outcomes. Ordinary test failures are not rerun
-without the mutant, so this gate does not detect intermittent assertion failures after baseline.
+there are no scored mutants at all, the displayed ratio is 100%. Populations containing only
+unviable and ignored verdicts satisfy `--min-score` and `--max-flaky` vacuously. During `run`,
+a population with no score-bearing outcomes fails a requested gate when it contains never-built
+or pending work. Flaky verdicts fail `--min-score` when nothing was scored and remain subject to
+the `--max-flaky` budget. A score-bearing verdict that contradicts
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` fails the run. Such an expectation is
+unverified on a run with no score-bearing verdicts, which also fails the run. Imported merge
+reports retain `RuntimeError` as a no-score status and represent never-built work as `Ignored`
+with a `not built:` reason. A run that selects no mutants succeeds with these gates; a compatible
+merge does the same after completeness checks pass. See [the full gate
+rules][__link14]. Ordinary test failures are not rerun without the mutant, so
+the flaky gate does not detect intermittent assertion failures after baseline.
 
 Uncovered mutants are in the denominator and never in the numerator, so they cost you exactly what
 a survivor costs you. That is deliberate. *Which* mutants went undetected is a diagnosis, and “no
@@ -649,7 +656,7 @@ test reaches this code” is a different problem from “the tests that ran it d
 report never merges them. But *how much* of the code is defended is one number, and code no test
 reaches is undefended.
 
-The [mutation-testing-elements][__link14]
+The [mutation-testing-elements][__link15]
 schema treats its `Timeout` status as detected. Gamma exports timeout and out-of-memory
 verdicts as schema `Survived` with a reason that preserves the actual outcome, so the standard
 report UI computes this same fail-closed score.
@@ -1115,7 +1122,7 @@ exclude-trait-impls = ["Debug", "Display"]
 count = 30
 ```
 
-**[docs/CONFIG.md][__link15] documents every key.** [docs/gamma.toml][__link16] is a
+**[docs/CONFIG.md][__link16] documents every key.** [docs/gamma.toml][__link17] is a
 file listing all of them with their defaults, commented out — copy it and delete what you do not
 need:
 
@@ -1163,7 +1170,7 @@ Doctests are not built or run, so a mutant whose only coverage is a doctest is r
 Types are analyzed from source rather than fully resolved by the compiler. A generated
 `Default::default()` requires positive evidence that the type supports it; unresolved aliases
 and dependency types receive no guessed default. Independent alternatives such as `None` and
-empty collections remain available. Use [`#[gamma::value(...)]`][__link17]
+empty collections remain available. Use [`#[gamma::value(...)]`][__link18]
 to supply a known replacement when source analysis cannot establish one. The absence of full
 type resolution also means `expr` occasionally perturbs an expression that turns out not to be numeric.
 
@@ -1182,7 +1189,7 @@ Every run writes all three reports without being asked. Normally they are
 original workspace. [`--artifact-dir`](#controlling-a-run) moves the complete set to another
 directory and creates it when necessary. `--cache-dir` only relocates internal reusable state.
 
-The JSON is the [`mutation-testing-elements`][__link18]
+The JSON is the [`mutation-testing-elements`][__link19]
 interchange format, which is what the Azure DevOps and GitHub mutation report extensions consume, so
 no translation step is needed.
 
@@ -1402,7 +1409,7 @@ context and inputs. The separate compiler-exclusion inventory remains authoritat
 modes, until its exact mutant entry is removed. Every other killed, survived, timed-out,
 out-of-memory, flaky, ignored, or uncovered mutant is evaluated again. A previous killer is
 tried first, but its result is checked and the ordinary suite follows when it no longer kills
-the mutant. See [Compiler exclusions][__link19] before retrying a
+the mutant. See [Compiler exclusions][__link20] before retrying a
 repaired identity.
 
 #### Resuming interrupted testing
@@ -1732,13 +1739,14 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
  [__link11]: docs/CMDLINE.md#compiler-exclusions
  [__link12]: docs/CONFIG.md
  [__link13]: docs/CMDLINE.md#full-option-reference
- [__link14]: https://github.com/stryker-mutator/mutation-testing-elements
- [__link15]: docs/CONFIG.md
- [__link16]: docs/gamma.toml
- [__link17]: docs/MUTATORS.md#stating-the-value-yourself
- [__link18]: https://github.com/stryker-mutator/mutation-testing-elements
- [__link19]: docs/CMDLINE.md#compiler-exclusions
+ [__link14]: docs/CMDLINE.md#exit-status
+ [__link15]: https://github.com/stryker-mutator/mutation-testing-elements
+ [__link16]: docs/CONFIG.md
+ [__link17]: docs/gamma.toml
+ [__link18]: docs/MUTATORS.md#stating-the-value-yourself
+ [__link19]: https://github.com/stryker-mutator/mutation-testing-elements
  [__link2]: docs/MIGRATION.md
+ [__link20]: docs/CMDLINE.md#compiler-exclusions
  [__link3]: docs/MUTATORS.md
  [__link4]: docs/DESIGN.md
  [__link5]: docs/gamma.toml

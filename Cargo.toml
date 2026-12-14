@@ -37,12 +37,12 @@ cargo-aprz-lib = { path = "crates/cargo-aprz-lib", default-features = false, ver
 cargo-gamma-attrs = { path = "crates/cargo-gamma-attrs", default-features = false, version = "0.9.1" }
 # Internal Gamma crates form one versioned unit: exact pins prevent mixed implementation releases.
 # The public cargo-gamma-attrs crate remains compatible within its release line.
-cargo-gamma-attrs-impl = { path = "crates/cargo-gamma-attrs-impl", default-features = false, version = "=0.9.1" }
-cargo-gamma-engine = { path = "crates/cargo-gamma-engine", default-features = false, version = "=0.9.1" }
-cargo-gamma-lib = { path = "crates/cargo-gamma-lib", default-features = false, version = "=0.9.1" }
-cargo-gamma-process = { path = "crates/cargo-gamma-process", default-features = false, version = "=0.9.1" }
-cargo-gamma-rt = { path = "crates/cargo-gamma-rt", default-features = false, version = "=0.9.1" }
-cargo-gamma-unsafe = { path = "crates/cargo-gamma-unsafe", default-features = false, version = "=0.9.1" }
+cargo-gamma-attrs-impl = { path = "crates/cargo-gamma-attrs-impl", default-features = false, version = "=0.9.2" }
+cargo-gamma-engine = { path = "crates/cargo-gamma-engine", default-features = false, version = "=0.9.2" }
+cargo-gamma-lib = { path = "crates/cargo-gamma-lib", default-features = false, version = "=0.9.2" }
+cargo-gamma-process = { path = "crates/cargo-gamma-process", default-features = false, version = "=0.9.2" }
+cargo-gamma-rt = { path = "crates/cargo-gamma-rt", default-features = false, version = "=0.9.2" }
+cargo-gamma-unsafe = { path = "crates/cargo-gamma-unsafe", default-features = false, version = "=0.9.2" }
 cargo-platform = { version = "0.3.3", default-features = false }
 # Internal Spellotron crates form one versioned unit: exact pins prevent mixed implementation releases.
 cargo-spellotron-engine = { path = "crates/cargo-spellotron-engine", default-features = false, version = "=0.1.2" }
