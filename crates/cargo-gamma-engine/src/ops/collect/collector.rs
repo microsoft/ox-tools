@@ -3610,7 +3610,7 @@ impl<'a> Collector<'a> {
             return;
         }
 
-        // Parenthesised because the expression may bind more loosely than the addition, and
+        // Parenthesized because the expression may bind more loosely than the addition, and
         // because the result is spliced into whatever position the original held.
         let unit = if floating { "1.0" } else { "1" };
         let inferred_reduction = needs_expected_numeric_type(self.cfg, expression);

@@ -8,7 +8,8 @@
 [group("anvil")]
 anvil-pr: anvil-pr-validate-prereqs \
     anvil-pr-fast \
-    anvil-pr-slow
+    anvil-pr-slow \
+    anvil-pr-release
 # Run every scheduled check group across the full workspace.
 [group("anvil")]
 anvil-scheduled: (_anvil-unscoped "scheduled")

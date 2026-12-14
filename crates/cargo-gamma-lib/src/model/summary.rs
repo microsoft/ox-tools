@@ -78,6 +78,12 @@ impl Summary {
         self.killed + self.survived + self.timeout + self.out_of_memory + self.uncovered
     }
 
+    /// Whether the population contains only unviable or ignored mutants.
+    #[must_use]
+    pub const fn has_only_unviable_or_ignored(self) -> bool {
+        self.valid() == 0 && self.not_built == 0 && self.flaky == 0 && self.pending == 0
+    }
+
     /// Number of mutants a failing test assertion detected.
     #[must_use]
     pub const fn detected(self) -> u32 {

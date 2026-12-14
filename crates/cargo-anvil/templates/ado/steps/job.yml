@@ -32,7 +32,13 @@ parameters:
 jobs:
   - job: ${{ parameters.name }}
     pool: ${{ parameters.pool }}
+    ${{ if eq(parameters.stage, 'pr_release') }}:
+      continueOnError: true
     steps:
+      - ${{ if eq(parameters.stage, 'pr_release') }}:
+          - checkout: self
+            fetchDepth: 0
+            lfs: true
       - ${{ each artifact in parameters.inputArtifacts }}:
           # Compliance wrappers can translate this contract to their own
           # artifact-download mechanism.

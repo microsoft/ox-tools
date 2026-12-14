@@ -7,9 +7,9 @@
 # Install prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellcheck-install installer) (anvil-tool-cargo-each-install installer)
+anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellotron-install installer)
 
 # Validate prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellcheck-helper-validate-prereqs anvil-tool-cargo-spellcheck-validate-prereqs anvil-tool-cargo-each-validate-prereqs
+anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs

@@ -18,7 +18,7 @@ thread_local! {
 }
 
 /// Stands in for Cargo: `package` writes one archive per selected package, and `test` checks the
-/// extracted manifest and its crates-io patch, then records `<stem> <feature mode>`.
+/// extracted manifest and the shared registry patch, then records `<stem> <feature mode>`.
 ///
 /// The `SIMULATED_CARGO_FAILURE` child variable names the operation that exits unsuccessfully:
 /// `package`, a test's feature flag, or `default` for the test without one.
@@ -34,8 +34,9 @@ fn simulated_cargo(command: &mut Command) -> io::Result<ExitStatus> {
         .and_then(|(_, value)| value?.to_str());
     let operation = if args[0] == "package" {
         let archives = Path::new(args[3]).join("package");
+        assert_eq!(&args[4..6], ["--registry", "Common"]);
         fs::create_dir_all(&archives)?;
-        for selected in args[4..].iter().filter(|arg| **arg != "--package") {
+        for selected in args[6..].iter().filter(|arg| **arg != "--package") {
             let stem = selected.replace('@', "-");
             write_crate_archive(&archives.join(format!("{stem}.crate")), &stem)?;
         }
@@ -46,16 +47,26 @@ fn simulated_cargo(command: &mut Command) -> io::Result<ExitStatus> {
         assert!(manifest.is_file(), "{args:?}");
         let source = manifest.parent().expect("the manifest was checked to be a file in a directory");
         let patch: DocumentMut = fs::read_to_string(args[1])?.parse().expect("the check writes its patch as TOML");
-        let patched = patch
+        let registries = patch
             .get("patch")
-            .and_then(|patch| patch.get("crates-io"))
             .and_then(Item::as_table_like)
-            .is_some_and(|crates| {
-                crates
-                    .iter()
-                    .any(|(_, entry)| entry.get("path").and_then(Item::as_str) == source.to_str())
-            });
-        assert!(patched, "{patch}");
+            .expect("the named registry has a patch table");
+        assert_eq!(registries.iter().map(|(name, _)| name).collect::<Vec<_>>(), ["Common"]);
+        let crates = registries
+            .get("Common")
+            .and_then(Item::as_table_like)
+            .expect("the shared patch targets Common");
+        assert_eq!(crates.len(), 2);
+        for (name, stem) in [("consumer", "consumer-0.3.0"), ("peer", "peer-1.2.0")] {
+            let extracted = crates
+                .get(name)
+                .and_then(|entry| entry.get("path"))
+                .and_then(Item::as_str)
+                .map(Path::new)
+                .expect("both candidates have extracted archive paths");
+            assert_eq!(extracted.file_name(), Some(OsStr::new(stem)));
+            assert!(extracted.join("Cargo.toml").is_file(), "{}", extracted.display());
+        }
         let mode = if args[3] == "--manifest-path" { "default" } else { args[3] };
         let stem = source.file_name().and_then(OsStr::to_str).expect("archive stems are UTF-8");
         SIMULATED_TEST_RUNS.with_borrow_mut(|runs| runs.push(format!("{stem} {mode}")));
@@ -100,7 +111,7 @@ fn simulated_check(failure: Option<&str>) -> Result<()> {
         scratch: tempfile::tempdir()?,
         run_status: simulated_cargo,
     };
-    check(Candidates::from_report(report)?, cargo)
+    check(Candidates::from_report(report)?, "Common", cargo)
 }
 
 #[cfg(any(unix, windows))]
@@ -215,7 +226,7 @@ fn an_empty_report_needs_no_workspace_and_releases_scratch() -> Result<()> {
         scratch,
         run_status: unlaunched,
     };
-    check(Candidates::from_report("[]")?, cargo)?;
+    check(Candidates::from_report("[]")?, "unconfigured-test-registry", cargo)?;
     assert!(!path.try_exists()?);
     Ok(())
 }
@@ -263,8 +274,8 @@ fn validate_packages_reports_the_missing_candidate_archive() -> Result<()> {
         scratch,
         run_status: unlaunched,
     };
-    let error =
-        validate_packages(&cargo, archives.path(), candidates).expect_err("peer was reported as packaged, but its archive is missing");
+    let error = validate_packages(&cargo, "crates-io", archives.path(), candidates)
+        .expect_err("peer was reported as packaged, but its archive is missing");
     let missing = archives.path().join("peer-1.2.0.crate");
     assert!(
         error.to_string().starts_with(&format!("extracting {}:", missing.display())),
@@ -333,7 +344,7 @@ fn reports_when_the_candidate_patch_cannot_be_written() -> Result<()> {
         scratch,
         run_status: unlaunched,
     };
-    let error = test_archives(&cargo, &BTreeMap::new()).unwrap_err();
+    let error = test_archives(&cargo, "crates-io", &BTreeMap::new()).unwrap_err();
     assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotFound);
     Ok(())
 }
@@ -361,7 +372,7 @@ fn reports_paths_cargo_cannot_represent_in_patch_toml() {
         run_status: unlaunched,
     };
     assert_eq!(
-        test_archives(&cargo, &sources).unwrap_err().to_string(),
+        test_archives(&cargo, "crates-io", &sources).unwrap_err().to_string(),
         "candidate archive path must be UTF-8"
     );
 }
@@ -424,7 +435,7 @@ fn package_command_selects_only_the_candidates() -> Result<()> {
     let cargo = CargoInvoker::new(root.path(), BTreeMap::new(), Some(scratch.path()))?;
     assert_eq!(cargo.scratch.path().parent(), Some(scratch.path().canonicalize()?.as_path()));
     let candidates = BTreeMap::from([("consumer".to_owned(), "1.2.0".to_owned()), ("peer".to_owned(), "3.4.0".to_owned())]);
-    let command = cargo.package_command(&candidates);
+    let command = cargo.package_command("crates-io", &candidates);
     let artifacts = cargo.scratch.path().join("artifacts");
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
@@ -433,6 +444,8 @@ fn package_command_selects_only_the_candidates() -> Result<()> {
             "--allow-dirty".as_ref(),
             "--target-dir".as_ref(),
             artifacts.as_os_str(),
+            "--registry".as_ref(),
+            "crates-io".as_ref(),
             "--package".as_ref(),
             "consumer@1.2.0".as_ref(),
             "--package".as_ref(),

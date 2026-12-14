@@ -37,7 +37,7 @@ pub(crate) fn run(host: &mut dyn Host, _args: &SyntaxesArgs) -> Result<Outcome, 
             "Syntax".len(),
         )
         .max(
-            // #[gamma::skip(expr.decrement, expr.increment, literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "The longest syntax name (javascript, typescript, dockerfile) is ten bytes, so a header floor of at most seven bytes never binds.")]
+            // #[gamma::skip(expr.decrement, expr.increment, literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "The longest syntax name (`javascript`, `typescript`, `dockerfile`) is ten bytes, so a header floor of at most seven bytes never binds.")]
             "Syntax".len(),
         );
 

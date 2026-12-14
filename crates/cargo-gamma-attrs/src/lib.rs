@@ -27,10 +27,10 @@
 //! }
 //! ```
 //!
-//! Mutation-control macros such as [`macro@skip`] and [`macro@test_timeout_multiplier`] expand to
+//! Mutation-control macros such as [`skip`] and [`test_timeout_multiplier`] expand to
 //! the annotated item unchanged. Those attributes exist so that `cargo-gamma` can see them, and so
 //! that a typo in a selector list or invalid argument is a compile error in your crate rather than
-//! a silently ineffective directive. [`macro@resource`] preserves the annotated test or module and
+//! a silently ineffective directive. [`resource`] preserves the annotated test or module and
 //! also emits a hidden ignored test that lets `cargo-gamma` discover its resource declaration from
 //! the compiled test harness.
 //!
@@ -58,7 +58,7 @@
 //! fn scaled(a: i64, b: i64) -> i64 { a * b / 1000 }
 //! ```
 //!
-//! If the crate uses only [`macro@resource`] on tests, a dev-dependency is enough:
+//! If the crate uses only [`resource`] on tests, a dev-dependency is enough:
 //!
 //! ```toml
 //! [dev-dependencies]
@@ -192,7 +192,7 @@
 //!
 //! # The suppression macros
 //!
-//! [`macro@skip`] withdraws mutants. [`macro@expect_survived`] and [`macro@expect_killed`] assert
+//! [`skip`] withdraws mutants. [`expect_survived`] and [`expect_killed`] assert
 //! the opposite things about them and fail the run when the assertion breaks: the first is a
 //! ratchet for a known gap, so that closing it is deliberate and visible rather than accidental,
 //! and the second pins a test whose value someone wants protected from erosion.
@@ -223,7 +223,7 @@
 //!
 //! # Stating a value
 //!
-//! [`macro@value`] states the expression
+//! [`value`] states the expression
 //! `cargo-gamma` substitutes for a function's body when it mutates the value that function
 //! returns, in place of the one it would otherwise guess from the return type:
 //!
@@ -294,7 +294,7 @@
 //! }
 //! ```
 //!
-//! [`macro@value`] is the exception, and deliberately so: it goes on a function or a method and
+//! [`value`] is the exception, and deliberately so: it goes on a function or a method and
 //! nowhere else, because the expression it states has to type-check as that one signature's body.
 //!
 //! # Relationship to the comment form
@@ -392,7 +392,7 @@ pub fn skip(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Asserts that the selected mutants *survive*, and fails the run if any is killed.
 ///
 /// This is a ratchet for known gaps: it records the gap so that closing it is a deliberate,
-/// visible act rather than an accident. Unlike [`macro@skip`], the mutants are still generated and
+/// visible act rather than an accident. Unlike [`skip`], the mutants are still generated and
 /// still tested — what changes is which outcome is treated as a failure.
 ///
 /// # Examples
@@ -676,7 +676,7 @@ pub fn test_timeout_multiplier(attr: TokenStream, item: TokenStream) -> TokenStr
     inert_timeout("test_timeout_multiplier", attr, item)
 }
 
-/// Alias for [`macro@test_timeout_multiplier`].
+/// Alias for [`test_timeout_multiplier`].
 #[proc_macro_attribute]
 pub fn timeout_multiplier(attr: TokenStream, item: TokenStream) -> TokenStream {
     inert_timeout("timeout_multiplier", attr, item)

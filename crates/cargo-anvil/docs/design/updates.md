@@ -117,9 +117,9 @@ assignments retain their source text and remain under the same table.
 Conflicting values are refused rather than overwritten or merged.
 
 Each independently extensible namespace has its own region: the deny
-sections, spelling sections, and Rust/rustdoc/Clippy lint tables. Append
-repository lint keys after the matching closing marker without opening the
-table again.
+sections, Rust/rustdoc/Clippy lint tables, and the Spellotron vocabulary table
+in Cargo metadata. Append repository keys after the matching closing marker
+without opening the table again.
 
 Equivalent-looking dotted-key and header layouts are not always automatically
 reconciled. Custom multi-table regions refuse adoption when repository-only

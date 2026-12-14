@@ -13,14 +13,12 @@ credentials, runner pools, and additional checks.
 - **Building this checkout of cargo-anvil requires Rust 1.97 or newer**, as
   declared in the workspace `Cargo.toml`. This is separate from the minimum
   supported toolchain in an adopting repository.
-- Generated recipes require **Just 1.51.0 or newer**, Git, rustup, and the
+- Generated recipes require **Just 1.53.0 or newer**, Git, rustup, and the
   prerequisites of the selected checks. PowerShell Core (`pwsh`) is required
   for container orchestration and as the recipe interpreter on Windows.
   Impact analysis uses cargo-delta's managed snapshots and portable Just logic.
-  Spellcheck uses `cargo-spellcheck-helper` for portable dictionary
-  preparation and source-build prerequisite checks. `just anvil-setup`
-  installs catalog tools and pinned public
-  toolchains; it does not provision private toolchains, credentials,
+  `just anvil-setup` installs catalog tools and pinned public toolchains; it
+  does not provision private toolchains, credentials,
   compliance infrastructure, or arbitrary native libraries.
 - The generated recipes target one Cargo workspace or single-crate package at
   the repository root. They do not orchestrate multiple independent workspaces.

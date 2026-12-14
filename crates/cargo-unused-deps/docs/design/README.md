@@ -57,10 +57,27 @@ its nightly requirement.
 
 The evidence is sound for what was compiled, which is also its limit — one platform,
 one feature selection, and only the target kinds the invocation asked for. Two
-consequences shape the check that replaces it: doctests are never analysed, and this
+consequences shape the check that replaces it: doctests are never analyzed, and this
 repository must run udeps **twice**, because the default-targets run is the only one
 that reveals a `[dependencies]` entry used solely by tests while the `--all-targets`
 run is the only one that compiles dev-dependencies at all.
+
+In the pinned implementation, `cargo udeps` [adds names from each compiled unit's
+dep-info to package-level used sets](https://github.com/est31/cargo-udeps/blob/354ce235b6a527cdb72cf6aefb1fcb4b5dbad07c/src/lib.rs#L325-L425),
+with a shared set for normal and dev use, then [reports in-scope declarations missing
+from the corresponding set](https://github.com/est31/cargo-udeps/blob/354ce235b6a527cdb72cf6aefb1fcb4b5dbad07c/src/lib.rs#L442-L489).
+This records positive evidence across compiled units, but does not itself give a
+placement verdict separating production from development use.
+
+### `cargo machete` — source-name matching
+
+The pinned implementation [collects Rust source paths](https://github.com/bnjbvr/cargo-machete/blob/7d7573b38639377975862d2a1460b9fcb8055199/src/search_unused.rs#L160-L205),
+[maps declaration keys to crate names and searches the paths](https://github.com/bnjbvr/cargo-machete/blob/7d7573b38639377975862d2a1460b9fcb8055199/src/search_unused.rs#L457-L588),
+and [treats the absence of a name match as unused unless ignored](https://github.com/bnjbvr/cargo-machete/blob/7d7573b38639377975862d2a1460b9fcb8055199/src/search_unused.rs#L377-L419).
+A source match does not distinguish whether a re-export was compiled in the
+feature-enabled member or absent from a featureless build-dependency unit. These
+comparisons describe the evidence each tool uses, not the result of running either
+on this resolver split.
 
 ### `unused_crate_dependencies` — what rustc says on stable
 
@@ -246,7 +263,7 @@ Measured against the same fixtures (`cargo +nightly check --all-targets -Z cargo
 | Normal dependency used only from `tests/` | flagged, **suggesting the move to `dev-dependencies`** — question 3, answered natively |
 | Dependency used by the lib, or only by a test | correctly silent: it aggregates across units |
 | Doctest-only dev-dependency | silent — no false positive |
-| **Dev-dependency used by nothing at all** | **also silent** — dev-dependencies are not analysed |
+| **Dev-dependency used by nothing at all** | **also silent** — dev-dependencies are not analyzed |
 
 The last two rows go together: cargo avoids the doctest false positive by not looking
 at dev-dependencies at all. That is the right conservative default for a compiler
@@ -254,7 +271,7 @@ warning and a real gap for a gate, because unused dev-dependencies are exactly w
 this repository's second udeps pass exists to catch.
 
 So the honest position is: cargo is going where this design is going, and will
-eventually own the middle layer. Until `-Z cargo-lints` stabilises and grows
+eventually own the middle layer. Until `-Z cargo-lints` stabilizes and grows
 dev-dependency coverage, this tool takes evidence from the rustc lint and aggregates it
 itself — which works on stable and does cover dev-dependencies. When cargo's lint
 covers them, this layer should shrink to consuming cargo's diagnostics instead, and the
@@ -513,13 +530,15 @@ library or binary twice under `--all-targets` — plainly and with `cfg(test)` �
 saying nothing in the message about which of the two spoke. Attribution is therefore by
 counting, **per target**:
 
+- Identify a target by its package manifest, exact Cargo target kind, name,
+  and source path. The path distinguishes a same-named library and binary
+  even when Cargo reports both as `bin` because the library sets
+  `crate-type = ["bin"]`.
 - Count the units cargo compiled for each target, from its artifact messages.
 - Count how many of them reported each dependency unused.
 - A target *used* a dependency when fewer of its units reported it than had it in
-  scope. The test-profile unit compiles a superset of the plain unit's code, so when
-  only one of the two reports, it can only be the plain one — which is exactly the
-  signal that a dependency is used from `#[cfg(test)]` code and belongs in
-  `[dev-dependencies]`.
+  scope. The all-targets count does not tell us whether the plain unit or the
+  `cfg(test)` unit used it.
 
 The rule is the same for every target, because "compiled twice" is not a property of
 libraries. A test, bench or example declared `test = true` is also built plainly and
@@ -528,31 +547,38 @@ dependency the target's own `cfg(test)` code uses. The one distinction that does
 is scope: a dev-dependency is in scope only for the `cfg(test)` unit of a library or
 binary, so there a lone report is that unit's and means unused.
 
-A third number comes from the manifest rather than the build: `scope(T, D)`, the units
-of `T` that had `D` in scope at all. It equals `units(T)` everywhere except one case —
-a dev-dependency is in scope only for the `cfg(test)` unit of a library or binary, so
-there it is 1.
+A third number estimates the units of `T` that had `D` in scope: `scope(T, D)`.
+The tool uses `units(T)` except for a dev-dependency of a library or binary,
+where only the `cfg(test)` unit has it in scope and the count is 1.
 
 Two questions follow, and they are not the same question — nor answerable from the same
 run.
 
-**Did any unit use `D`?** — `reports(T, D) < scope(T, D)`. This needs no assumption: a
-unit reports exactly when `D` was in scope and went unused, so fewer reports than
-in-scope units means some in-scope unit used it. It restates the lint's own semantics.
+**Did any unit use `D`?** — `reports(T, D) < scope(T, D)`. A unit reports
+exactly when `D` was in scope and went unused, so fewer reports than
+in-scope units means some in-scope unit used it. This inference requires an accurate
+scope count. The all-targets pass still counts units where an optional normal
+dependency is disabled; their silence can make a wholly unused optional dependency
+appear **misplaced** rather than **unused**.
 
-**Did the *plain* unit use `D`?** — `reports(T, D) == 0`, read from a **second run that
-builds default targets only**. There each code target has exactly one unit, so a report
-can only be that unit's.
+**Did any *plain* unit use `D`?** — For a normal dependency that is unconditional
+and not optional, `units(T) > 0` and `reports(T, D) < units(T)`, read from a **second run
+that builds default targets only**. Cargo may compile the same code target with
+separate feature sets, for example as a workspace member and as a build dependency.
+If either unit loads the extern, it belongs in `[dependencies]`. For optional and
+target-qualified declarations, a silent unit may not have received the extern, so
+the plain rule still requires an artifact and zero reports for the target.
 
 That second run is not a convenience. In an `--all-targets` run the plain and
-`cfg(test)` units are indistinguishable, and the tempting inference — one report out of
-two units must be the plain one, because `cfg(test)` compiles a superset — is **false**.
+`cfg(test)` units are indistinguishable, and the tempting inference — if one of a plain
+and a test unit reports, it must be the plain one, because `cfg(test)` compiles a
+superset — is **false**.
 `#[cfg(not(test))]` code is excluded from the test unit, so a dependency used only there
 is used by the library and reported by the `cfg(test)` unit. Inferring would move a
 production dependency into `[dev-dependencies]`. The tool runs the extra pass instead,
 and a regression test pins the case.
 
-Library use is the second question, asked of every code target. Development use is the
+Production use is the second question, asked of every code target. Use anywhere is the
 first, asked of code targets and of test, bench and example targets alike — those are
 compiled twice as well when declared `test = true`, so the shape of the rule cannot
 depend on the kind of target. A dependency is used if any target says so: the union,

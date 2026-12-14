@@ -279,7 +279,7 @@ pub fn blame(stdout: &str, root: &Utf8Path, guards: &Guards) -> HashMap<u32, Com
 
     // Exact generated-text evidence wins for the whole compiler batch. rustc commonly emits a
     // root diagnostic followed by consequences whose broad spans cover neighboring guards. Taking
-    // deletion containment from those follow-ons in the same round would falsely withdraw siblings.
+    // deletion containment from those follow-on diagnostics in the same round would falsely withdraw siblings.
     // If an independent deletion also fails, the next rollback round exposes it for proof builds.
     if exact_blame.is_empty() { deletion_blame } else { exact_blame }
 }

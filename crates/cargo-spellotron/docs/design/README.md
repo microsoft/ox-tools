@@ -156,6 +156,15 @@ fields retain the source that selected them; accumulating collections combine co
 according to their merge semantics. Provenance is attached to the resolved field rather than to
 every collection element.
 
+The project configuration file is the nearest `spellotron.toml` at or above the starting
+directory, and the Cargo manifest metadata layers come from the `Cargo.toml` files on the same
+walk. Both walks stop at the nearest repository root, a directory containing `.git` (a directory,
+or a file in a worktree or submodule), inclusive: configuration above a checkout belongs to
+whatever directory it sits in, not to the project. Outside any repository the walk continues to
+the file-system root.
+Errors inspecting `.git` markers fail configuration discovery instead of allowing the search
+to continue into a parent directory.
+
 Path overrides are resolved into profiles. A profile couples effective policy with reusable
 checking resources, so files with the same effective configuration share dictionaries and checker
 state. Configuration is not consulted opportunistically during checking; this keeps behavior

@@ -17,16 +17,17 @@ that floor universally.
 | `pr-fuzzing` | bolero |
 | `pr-mutants` | mutants-diff |
 | `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
+| `pr-release` | release-dependencies (observation only) |
 | `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
 | `scheduled-advisories` | deny, aprz, clippy |
 | `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
 | `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
-`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs every
-PR group except `pr-fast`. `anvil-scheduled` runs the scheduled groups, and
-`anvil-full` runs both tiers. Local groups run sequentially; CI runs independent
-groups in parallel. Checks within a group run sequentially and a failure stops
-the group.
+`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs the
+test, MSRV, fuzzing, mutation, and conditional Miri groups. `anvil-scheduled`
+runs the scheduled groups, and `anvil-full` runs both tiers. Local groups run
+sequentially; CI runs independent groups in parallel. Checks within a required
+group run sequentially and a failure stops the group.
 
 ### Default CI platforms
 
@@ -57,7 +58,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `deny-test-features` | Rejects denied feature requests on production dependencies and in the default features of publishable packages. |
 | `doc-build` | Builds all-features documentation for selected packages without dependency documentation; rustdoc warnings fail. Local `--open` opens the result. |
 | `readme-check` | Checks generated READMEs for publishable crates except `[package.metadata.ox-gen-readme]` opt-outs. Library/proc-macro rustdoc takes precedence over binary rustdoc. |
-| `spellcheck` | Checks spelling with cargo-spellcheck and repository configuration. |
+| `spellcheck` | Checks spelling across the repository root with cargo-spellotron, ignoring per-user configuration. Anvil manages the built-in technical vocabularies in `Cargo.toml` metadata; the repository owns `spellotron.toml` and its word lists. Planning notes report a leftover cargo-spellcheck `spellcheck.toml`, and a `.spelling` word list that no `vocabulary.word-files` setting Spellotron reads names (in `spellotron.toml` or the root `Cargo.toml`'s `[workspace.metadata.spellotron]` and `[package.metadata.spellotron]` tables, at the top level or in an override), as migration work. |
 | `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
 | `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
 | `audit` | Explicit-only alternative for checking the lockfile against security advisories; not included in default groups. |
@@ -66,9 +67,8 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
 `unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
-`cargo-unused-deps 0.3.0` pin. Workspaces that keep uninherited paths to their own
-members can allow-list those entries with 0.3.0, or install 0.3.1 or later,
-which preserves them without an allow-list. The recipe passes the required impact tier directly
+`cargo-unused-deps 0.3.3` pin. Uninherited paths to workspace members are
+preserved without an allow-list. The recipe passes the required impact tier directly
 with `--package-file`, or `--workspace` when impact is disabled, without a
 PowerShell wrapper. An empty package file still runs the workspace inheritance
 check; malformed or unreadable files fail before checks or fixes. The checker
@@ -165,7 +165,8 @@ See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-
 forward from scheduled builds into pull-request validation when a change appears
 relevant to `unsafe` Rust code. It makes no guarantee of catching every
 unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
-backstop.
+backstop. Pull-request runs do not set `cfg(anvil_miri_exhaustive)`, so tests
+can select reduced inputs.
 
 During `anvil-impact`, Anvil inspects `git diff --find-renames=100% -U99999` against
 the merge base for `*.rs` files, strips diff headers and `//...` line comments,
@@ -219,6 +220,22 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 All runtime analysis checks cover the full workspace. Checks run sequentially
 within each platform job; executables within a Miri profile run concurrently.
+The group enables `cfg(anvil_miri_exhaustive)` for adopter tests to use in its
+four Miri profiles. Cargo includes the mode in its fingerprint.
+
+If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+selects it and retains its existing arguments. Otherwise, Anvil selects
+`RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+environment source with `build.rustflags` or `target.*.rustflags`. Adopters
+must put any required extra flags in the selected environment variable. Cargo
+Careful and Loom keep their normal compiler environments. See
+[Cargo's Rust flags precedence](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags).
+
+Generated `Cargo.toml` lint configuration also lists
+`cfg(anvil_miri_exhaustive)` in
+`[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+therefore accept the cfg without an `unexpected_cfgs` warning. An adopter that
+takes ownership of this lint assignment must keep the entry.
 
 | Check | Contract | Per-test exclusion cfg |
 |-------|----------|------------------------|
@@ -233,6 +250,16 @@ For example:
 
 ```rust
 #[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
+```
+
+Adopter tests can keep pull-request Miri inputs representative while restoring
+the full input set for every scheduled Miri profile:
+
+```rust
+#[cfg(any(not(miri), anvil_miri_exhaustive))]
+let inputs = exhaustive_inputs();
+#[cfg(all(miri, not(anvil_miri_exhaustive)))]
+let inputs = representative_inputs();
 ```
 
 See [Miri configuration](./local.md#5-miri-execution-customization) for supported
@@ -340,3 +367,15 @@ Dirty local trees snapshot the files on disk and produce the same package
 selections as that content committed to a clean tree. `ANVIL_IMPACT=off`
 disables scoping; `consume` reads an existing CI artifact. See
 [impact controls and failures](./local.md#4-impact-scoping-via-the-anvil-impact-recipe).
+
+## 6. Release validation
+
+`just anvil-release-candidates` compares full-workspace versions and emits a
+candidate report. Discovery is separate from code-impact analysis and does
+not replace the advisory SemVer check.
+
+`just anvil-release-dependencies` consumes that report and builds and tests
+the packaged candidate archives. Both standalone recipes fail on errors.
+`anvil-pr-release` observes archive validation without affecting the PR
+verdict. Candidate discovery is a prerequisite, not a check.
+See [release observations](./local.md#release-observations).

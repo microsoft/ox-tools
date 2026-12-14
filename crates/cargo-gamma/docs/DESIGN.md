@@ -419,12 +419,23 @@ Resource exhaustion changes behavior but is not assertion-based detection.
 Unviable, never-built, unknown, and never-run work must not become survivors or
 kills merely to complete the table.
 
-Requested score and flaky gates fail on pending work or when a nonempty
-population provides no outcomes to grade. `--max-flaky` independently limits
-inconclusive flaky outcomes; it is not general intermittent-test detection.
-An empty final selection is a successful no-op, even with gates, whether the
-run is full or uses `--in-diff`. Nonempty populations containing only excluded
-outcomes still fail the applicable gates.
+Populations containing only `unviable` and explicit `ignored` verdicts satisfy
+`--min-score` and `--max-flaky` vacuously. When a population has no score-bearing
+outcomes, `notbuilt` leaves a requested score or flaky gate
+ungraded and fail it. `pending` fails completeness whenever either gate is
+requested, even when other mutants scored. `flaky` also fails `--min-score` when
+nothing was scored and remains subject to the `--max-flaky` budget.
+
+An empty final selection succeeds even with gates, including `--in-diff`.
+An empty merge after completeness checks exits 0 with the normal summary in
+the same way. Imported never-built work appears as `Ignored` with a `not built:`
+reason. A merge with no score-bearing outcomes also fails both gates on that
+representation, schema-valid `RuntimeError`, and unrecognized in-memory statuses;
+report files containing unknown statuses remain invalid usage. A `run` with no
+score-bearing verdict still fails when it carries an unverified
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive.
+`--max-flaky` independently limits inconclusive flaky outcomes; it is not
+general intermittent-test detection.
 
 | Exit | Meaning |
 | ---: | --- |
@@ -578,7 +589,7 @@ limits. Oversized stdout is rejected rather than parsed as complete metadata;
 stderr diagnostics retain a bounded tail. Error chains are encoded as terminal
 data, including embedded line breaks, with gamma's own error label styled
 separately. An advisory systemd scope launch is accepted only after the child
-acknowledges startup; refusal before acknowledgement leaves the original
+acknowledges startup; refusal before acknowledgment leaves the original
 process's explicit-or-inherited memory policy in force.
 The child acknowledges once, before command execution. A connection or write
 failure stops the child before campaign work so that parent fallback cannot

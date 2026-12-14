@@ -79,9 +79,9 @@ impl Package {
 /// Judge every declaration of every package against the evidence.
 ///
 /// Two runs are needed, and they answer different questions. `plain` built
-/// default targets only, so a report there can only have come from a target's
-/// single, non-`cfg(test)` unit -- which is what "the library itself uses it"
-/// means. `all` built everything, and answers "did anything use it".
+/// default targets only, so it can show production use even when Cargo compiled
+/// one target with different feature sets. `all` built everything, and answers
+/// "did anything use it".
 ///
 /// `allowed` names are dropped before judging, so an allow-listed dependency
 /// produces no finding of any kind.
@@ -145,7 +145,8 @@ fn judge_one(package: &Package, declared: &Declared, plain: &Evidence, all: &Evi
 
     match declared.section {
         Section::Normal => {
-            if plain.used_by_plain_unit(manifest, &name) {
+            let always_in_scope = !declared.optional && declared.target.is_none();
+            if plain.used_by_plain_unit(manifest, &name, always_in_scope) {
                 None
             } else if used_by_doctest || all.used_by_any_unit(manifest, &name, Scope::Always) {
                 Some(Verdict::Misplaced)
@@ -175,6 +176,7 @@ mod tests {
             name: name.to_owned(),
             section,
             target: None,
+            optional: false,
             feature_referenced: false,
         }
     }

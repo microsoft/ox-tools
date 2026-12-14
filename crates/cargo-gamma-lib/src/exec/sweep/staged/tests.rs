@@ -336,6 +336,7 @@ fn individual_probe_feedback_requires_a_conclusive_result_for_the_selected_test(
         (Verdict::Failed(Some("unrelated".into())), (0, 0, 0, 0)),
         (Verdict::Failed(None), (0, 0, 0, 0)),
         (Verdict::TimedOut, (0, 0, 0, 0)),
+        (Verdict::Unjudged("stale named hint".into()), (0, 0, 0, 0)),
     ] {
         let learning = FileLearning::new();
         learning.publish("function", &killed_by(killer_for(binary, "candidate")));
@@ -588,6 +589,54 @@ fn staged_inconclusive_exact_case_can_be_retried_but_inferred_kills_settle_immed
     );
     assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, Some(found), None)) if found == hint));
     assert_eq!(tally.launches.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn stale_hint_probes_leave_no_pass_or_kill_evidence_but_runner_failures_still_abandon() {
+    for phase in [Stage::Exact, Stage::Inferred] {
+        for runner_failure in [false, true] {
+            let binaries = binaries(1);
+            let hint = killer_for(&binaries[0], "deleted");
+            let candidates = [Candidate::Exact(hint.clone())];
+            let tally = Tally::default();
+            let mut state = ProbeState::default();
+            let judged = with_binary_runner(
+                move |_, attempt| {
+                    let verdict = match attempt.only {
+                        Only::One("deleted") if runner_failure => Verdict::Unmetered("runner could not start".into()),
+                        Only::One("deleted") => Verdict::Unjudged("the named hint matched no tests".into()),
+                        Only::All => Verdict::Failed(Some("retained".into())),
+                        Only::One(other) => panic!("unexpected stale hint selection: {other:?}"),
+                    };
+                    BinaryRun {
+                        verdict,
+                        reach: ReachObservation::NotReached,
+                    }
+                },
+                || {
+                    let probe = step(&workspace(), &binaries, Some(&hint), &candidates, phase, &mut state, &tally);
+                    assert!(state.passed_tests.is_empty());
+                    assert!(state.binary_runs.iter().all(Option::is_none));
+                    assert_eq!(tally.exact_hits.load(Ordering::Relaxed), 0);
+                    assert_eq!(tally.item_hits.load(Ordering::Relaxed), 0);
+                    assert_eq!(tally.launches.load(Ordering::Relaxed), 1);
+                    if runner_failure {
+                        probe
+                    } else {
+                        assert!(probe.is_none(), "a stale hint establishes no judgement");
+                        step(&workspace(), &binaries, None, &[], Stage::Fallback, &mut state, &tally)
+                    }
+                },
+            );
+            if runner_failure {
+                assert!(matches!(judged, Some(Judgement::Abandoned(reason)) if reason == "runner could not start"));
+                assert_eq!(tally.launches.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, Some(found), None)) if found.test == "retained"));
+                assert_eq!(tally.launches.load(Ordering::Relaxed), 2);
+            }
+        }
+    }
 }
 
 #[test]

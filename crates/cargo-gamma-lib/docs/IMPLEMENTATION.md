@@ -28,10 +28,14 @@ incomplete incremental sweep writes a separate
 without altering the completed outcome ledger consumed by postprocessing
 commands; `--incremental no` never reads or writes that learning. A completed
 campaign clears the incomplete cache before publishing its atomic record.
-That resolver walks the selected directory's ancestors for persisted locators,
-accepts a located cache only when its owner marker names the selected
-workspace, and uses Cargo metadata only as a final fallback, retaining both its
-resolved workspace root and target directory. Completed-record construction
+State-consuming commands first ask Cargo for the selected directory's owning
+workspace and target directory. They accept only campaign state that belongs to
+that workspace. An explicit `--cache-dir` bypasses persisted-locator lookup, but
+Gamma still resolves the workspace and validates the selected cache's ownership
+against it. Without `--cache-dir`, a qualifying persisted locator selects the
+cache location. When no locator qualifies, Gamma uses a workspace-specific
+cache directory under Cargo's resolved target directory.
+Completed-record construction
 also verifies that the pre-execution input snapshot contains the normalized
 source generations discovery used, so an edit between snapshot capture and
 scanning cannot acquire completed evidence. The same pre-execution survey

@@ -351,7 +351,48 @@ fn utf8(value: &OsStr) -> Option<Utf8PathBuf> {
     value.to_str().map(Utf8PathBuf::from)
 }
 
+/// Thread-local override for the executable path observed by [`wrapper_path`] in unit tests.
+#[cfg(test)]
+#[derive(Clone, Default)]
+enum CurrentExeOverride {
+    /// Read the real running executable path via `std::env::current_exe`.
+    #[default]
+    Ambient,
+    /// Pass a test-supplied executable path through [`wrapper_path_with`].
+    Fixed(std::path::PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CURRENT_EXE: std::cell::RefCell<CurrentExeOverride> = const { std::cell::RefCell::new(CurrentExeOverride::Ambient) };
+}
+
+/// Overrides the executable path observed by [`wrapper_path`] on the current thread for deterministic unit tests.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn with_current_exe<T>(executable: std::path::PathBuf, body: impl FnOnce() -> T) -> T {
+    struct Reset(CurrentExeOverride);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CURRENT_EXE.with_borrow_mut(|slot| {
+                *slot = std::mem::take(&mut self.0);
+            });
+        }
+    }
+
+    let previous = TEST_CURRENT_EXE.with_borrow_mut(|slot| std::mem::replace(slot, CurrentExeOverride::Fixed(executable)));
+    let _reset = Reset(previous);
+    body()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn wrapper_path() -> Option<Utf8PathBuf> {
+    #[cfg(test)]
+    if let CurrentExeOverride::Fixed(executable) = TEST_CURRENT_EXE.with_borrow(Clone::clone) {
+        return wrapper_path_with(|| Ok(executable));
+    }
+
     wrapper_path_with(std::env::current_exe)
 }
 

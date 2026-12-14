@@ -294,7 +294,7 @@ fn copy_tracked_with(
 /// ignore walk's answer stands on its own.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn tracked_files(root: &Utf8Path) -> Result<Option<Vec<Utf8PathBuf>>> {
-    #[cfg(feature = "internals")]
+    #[cfg(any(test, feature = "internals"))]
     if let Some(output) =
         super::sync::native_test_util::SCRIPTED_TRACKED.with_borrow_mut(|reader| reader.as_mut().map(|reader| reader(root)))
     {

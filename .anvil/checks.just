@@ -165,10 +165,26 @@ anvil-readme fix="false": (_anvil-readme if fix == "true" { "generate" } else { 
 # Verify generated crate READMEs are current.
 anvil-readme-check: (_anvil-readme "check")
 
+anvil_release_candidates_file := "target/anvil/release-candidates-" + just_pid() + ".json"
+
+# Print the publishable new or version-changed workspace packages as JSON.
+[group("anvil")]
+anvil-release-candidates:
+    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates
+
+# All release checks in this Just process share one complete candidate report.
+[private]
+_anvil-release-candidates-file:
+    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates --output {{ anvil_release_candidates_file }}
+
+# Build and test the packaged release candidates for crates.io.
+[group("anvil")]
+anvil-release-dependencies: _anvil-release-candidates-file
+    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ anvil_release_candidates_file }} --registry crates-io
+
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
-    cargo spellcheck-helper prepare-dictionary --input .spelling --output target/spelling.dic
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} spellcheck --cfg spellcheck.toml check --code 1
+    cargo spellotron --no-user-config check .
 
 # Check required packages for unused normal and development dependencies.
 anvil-udeps: anvil-udeps-validate-prereqs anvil-impact

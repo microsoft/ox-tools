@@ -248,7 +248,7 @@ with its computed metrics and risk, but it does not cause the command to fail.
 Issue activity is reported in two families. The `issue` metrics count every issue
 in the repository. The `bug` metrics count the subset whose labels match the
 configured `bug_labels` patterns, so bug counts are always bounded by the
-corresponding issue counts. Modelling bugs as a subset rather than partitioning
+corresponding issue counts. Modeling bugs as a subset rather than partitioning
 issues into bug and non-bug families preserves the established meaning of the
 existing issue metrics, so expressions written against them keep measuring what
 they measured before bug metrics existed.
@@ -256,7 +256,7 @@ they measured before bug metrics existed.
 Label matching uses case-insensitive regular expressions matched anywhere within
 the label, so conventional prefixed labels such as `C-bug` and `type: bug` match
 the default patterns without per-repository configuration, while a repository
-with an unusual labelling scheme can be described precisely with an anchored
+with an unusual labeling scheme can be described precisely with an anchored
 pattern such as `^(c|kind)[-/]bug$`. The patterns are compiled once per run into
 a single regex set: a repository can carry thousands of issues, each with several
 labels, so compiling per comparison would be wasteful. Invalid patterns are
@@ -265,7 +265,7 @@ Issues with no labels are not treated as bugs: inferring defects
 from unlabeled issues would overcount discussion-heavy repositories. The cost of
 that choice is that repositories which do not label issues report no bugs at all,
 which a bug-based check would read as healthy. The `labeled_issue_ratio` metric
-exposes labelling coverage so expressions can distinguish an absence of bugs from
+exposes labeling coverage so expressions can distinguish an absence of bugs from
 an absence of labels.
 
 The hosting cache stores raw issue records rather than computed statistics.

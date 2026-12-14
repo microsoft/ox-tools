@@ -799,8 +799,8 @@ mod tests {
         ];
         arguments.extend_from_slice(paths);
         let parsed = Check::try_parse_from(arguments).expect("check arguments");
-        let (root, layers) =
-            crate::commands::layers::layers_with(&parsed.common, || None, working).expect("the fixture configuration loads");
+        let (root, layers) = crate::commands::layers::layers_with(&parsed.common, || None, |_| Ok(Vec::new()), working)
+            .expect("the fixture configuration loads");
         let mut host = BufferHost::new();
         let outcome = super::run_with(&mut host, &parsed.args, &root, working, layers, || Ok(None)).expect("the check runs");
 
@@ -831,10 +831,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repository_discovery_checks_files_despite_a_restrictive_outer_configuration() {
+        #[derive(clap::Parser)]
+        struct Check {
+            #[command(flatten)]
+            common: crate::commands::cli::CommonArgs,
+            #[command(flatten)]
+            args: super::CheckArgs,
+        }
+
+        let repository = crate::path::normalize(
+            &Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cargo-spellotron/tests/fixtures/discovery/repository"),
+        )
+        .expect("the fixture path stays inside its file system");
+        let parsed = Check::try_parse_from([
+            "check",
+            "--directory",
+            repository.as_str(),
+            "--no-user-config",
+            "--no-ignore",
+            "--github",
+        ])
+        .expect("check arguments");
+
+        for bounded in [true, false] {
+            let (root, layers) = crate::commands::layers::layers_with_project_lookup(
+                &parsed.common,
+                || panic!("--no-user-config must skip user configuration"),
+                |_| Ok(Vec::new()),
+                &repository,
+                |start| {
+                    crate::config::find_project_file_with(
+                        start,
+                        |marker| Ok(bounded && marker == repository.join(".git")),
+                        Utf8Path::is_file,
+                    )
+                },
+            )
+            .expect("the immutable fixture configuration loads");
+            let mut host = BufferHost::new();
+            let outcome = super::run_with(&mut host, &parsed.args, &root, &repository, layers, || Ok(None)).expect("the check runs");
+            if bounded {
+                assert_eq!(root, repository);
+                assert_eq!(outcome, Outcome::Findings);
+                assert_eq!(
+                    host.output(),
+                    "::warning file=src.rs,line=1,col=8,endColumn=13,title=typo::`wrold` is a known misspelling of `world`\n"
+                );
+            } else {
+                assert_eq!(root, repository.parent().expect("the fixture has an outer directory"));
+                assert_eq!(outcome, Outcome::Success);
+                assert_eq!(host.output(), "");
+            }
+        }
+    }
+
     use std::fs;
     use std::io::ErrorKind;
 
-    use camino::Utf8PathBuf;
+    use camino::{Utf8Path, Utf8PathBuf};
     use clap::Parser as _;
     use tempfile::TempDir;
 

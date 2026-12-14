@@ -10,7 +10,7 @@
   "dictionaryDefinitions": [
     {
       "name": "oxidizer-words",
-      "path": "./.spelling",
+      "path": "./words.txt",
       "addWords": true
     }
   ]

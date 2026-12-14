@@ -4,7 +4,9 @@ Code in this repository should follow the guidelines specified in the [Microsoft
 
 ## Spelling
 
-The spell checker dictionary is in the `.spelling` file, one word per line in arbitrary order.
+The spell checker is `cargo-spellotron`, configured by `spellotron.toml`. Project-specific words are in
+`words.txt`, one word per line, kept sorted. A lowercase entry matches any casing; an entry containing a
+capital must match exactly.
 
 ## Changelogs
 
