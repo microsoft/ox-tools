@@ -31,7 +31,8 @@ disable = true
 # enable it explicitly. The cargo-gamma binary's dev-dependency also enables it for child-process
 # fixtures. It is not a supported feature for downstream applications.
 internals = ["dep:tempfile"]
-# Opts into real-toolchain generator checks and existing native link-provisioning smoke tests.
+# Opts into real-toolchain generator checks and native acceptance, including link provisioning,
+# summary contention, cleanup and second-handle checks, and direct helper parity.
 system-tests = ["internals"]
 # Selects the dedicated Loom integration target. The scheduler itself is still activated by
 # `RUSTFLAGS="--cfg loom"` in the repository check.
