@@ -9,16 +9,11 @@ anvil_miri_exhaustive_encoded_rustflags := "--cfg\u{1f}anvil_miri_exhaustive" + 
 [private]
 [no-exit-message]
 _anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-scheduled-miri
+    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-scheduled-miri-encoded-rustflags" } else { "_anvil-scheduled-miri-rustflags" } }}
     {{ just_executable() }} --justfile {{ quote(justfile()) }} anvil-careful
     {{ just_executable() }} --justfile {{ quote(justfile()) }} anvil-loom
 
 # Run all scheduled Miri profiles with exhaustive adopter inputs.
-[private]
-[no-exit-message]
-_anvil-scheduled-miri:
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-scheduled-miri-encoded-rustflags" } else { "_anvil-scheduled-miri-rustflags" } }}
-
 [private]
 [no-exit-message]
 [env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]
