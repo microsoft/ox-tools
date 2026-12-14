@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-14
+
+- ✨ Features
+
+  - cargo-anvil: add exhaustive scheduled Miri cfg
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve encoded Miri profile cfgs
+  - cargo-anvil: handle empty encoded Rust flags
+  - cargo-anvil: preserve encoded Rust flags
+  - cargo-anvil: validate scheduled tools before Miri
+  - cargo-anvil: preserve Loom flags in scheduled analysis
+
+- 📚 Documentation
+
+  - cargo-anvil: regenerate README
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.34.0 release
+  - cargo-anvil: prepare 0.34.0 release
+  - cargo-anvil: refresh 0.33.0 release
+  - cargo-anvil: prepare 0.29.14 release
+
+- 🧩 Miscellaneous
+
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
+  - Merge origin/main into scheduled exhaustive Miri
+
 ## [0.34.0] - 2026-12-11
 
 - ⚠️ Breaking
