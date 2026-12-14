@@ -23,26 +23,14 @@
 
 - 📚 Documentation
 
+  - cargo-anvil: clarify scheduled Miri cfg behavior
   - cargo-anvil: document exhaustive cfg allowlist
   - cargo-anvil: keep native test inputs exhaustive
   - cargo-anvil: regenerate README
 
-- ✔️ Tasks
+- ♻️ Code Refactoring
 
-  - cargo-anvil: prepare 0.35.0 release
-  - cargo-anvil: refresh 0.34.0 release
-  - cargo-anvil: prepare 0.34.0 release
-  - cargo-anvil: refresh 0.33.0 release
-  - cargo-anvil: prepare 0.29.14 release
-
-- 🧩 Miscellaneous
-
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge remote-tracking branch 'origin/main' into mhavelka-microsoft-scheduled-exhaustive-miri
-  - Merge origin/main into scheduled exhaustive Miri
+  - cargo-anvil: select scheduled Miri wrapper directly
 
 ## [0.34.0] - 2026-12-11
 
