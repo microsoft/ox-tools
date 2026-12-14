@@ -2318,6 +2318,7 @@ trait GitMetadataOperations {
     fn has_git(&mut self, source: &Utf8Path) -> Result<bool>;
     fn resolve_path(&mut self, path: &Utf8Path) -> Result<Utf8PathBuf>;
     fn run_git(&mut self, command: &mut Command, operation: &str, source: &Utf8Path) -> Result<Vec<u8>>;
+    fn append_config(&mut self, repository: &Utf8Path, configuration: &str) -> Result<()>;
     fn path_exists(&mut self, path: &Utf8Path, description: &str) -> Result<bool>;
     fn create_stage(&mut self, scratch: &Utf8Path) -> Result<Utf8PathBuf>;
     fn remove_tree(&mut self, path: &Utf8Path) -> Result<()>;
@@ -2346,6 +2347,17 @@ impl GitMetadataOperations for NativeGitMetadataOperations {
 
     fn run_git(&mut self, command: &mut Command, operation: &str, source: &Utf8Path) -> Result<Vec<u8>> {
         run_git_command(command, operation, source)
+    }
+
+    fn append_config(&mut self, repository: &Utf8Path, configuration: &str) -> Result<()> {
+        use std::io::Write as _;
+
+        let path = repository.join("config");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(configuration.as_bytes()))
+            .map_err(|cause| error!("could not preserve version-input configuration at `{path}`").caused_by(cause))
     }
 
     fn resolve_path(&mut self, path: &Utf8Path) -> Result<Utf8PathBuf> {
@@ -2572,6 +2584,7 @@ fn preserve_git_version_configuration(
         .map_err(|cause| error!("Git configuration for `{source}` is not UTF-8; use UTF-8 version-input settings").caused_by(cause))?;
     let mut records = text.split_terminator('\0');
     let mut checked_promisors = crate::HashSet::default();
+    let mut configuration = String::new();
     while let Some(_scope) = records.next() {
         let record = records
             .next()
@@ -2631,14 +2644,25 @@ fn preserve_git_version_configuration(
         } else {
             value
         };
-        let mut command = clean_git_command();
-        command
-            .args(["config", "--file"])
-            .arg(repository.join("config"))
-            .args(["--add", key, value]);
-        operations.run_git(&mut command, "preserve version-input configuration", source)?;
+        let (section, name) = key
+            .rsplit_once('.')
+            .ok_or_else(|| error!("Git returned an invalid configuration key `{key}` for `{source}`"))?;
+        let section = section.split_once('.').map_or_else(
+            || section.to_owned(),
+            |(section, subsection)| format!("{section} \"{}\"", subsection.replace('\\', "\\\\").replace('"', "\\\"")),
+        );
+        configuration.push_str(&format!("\n[{section}]\n\t{name} = \"{}\"\n", escape_git_config_value(value)));
     }
-    Ok(())
+    operations.append_config(repository, &configuration)
+}
+
+fn escape_git_config_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\u{8}', "\\b")
 }
 
 fn ensure_git_reference_format(source: &Utf8Path, operations: &mut impl GitMetadataOperations) -> Result<()> {
@@ -5412,6 +5436,7 @@ pub(super) mod tests {
         fail_cleanup: bool,
         steps: Vec<String>,
         commands: Vec<Vec<String>>,
+        configurations: Vec<String>,
         copied_files: Vec<(Utf8PathBuf, Utf8PathBuf)>,
         copied_file_options: Vec<(Utf8PathBuf, Utf8PathBuf, bool)>,
         removed_paths: Vec<Utf8PathBuf>,
@@ -5445,6 +5470,12 @@ pub(super) mod tests {
         fn resolve_path(&mut self, path: &Utf8Path) -> Result<Utf8PathBuf> {
             self.record(format!("resolve:{path}"))?;
             Ok(path.to_owned())
+        }
+
+        fn append_config(&mut self, _repository: &Utf8Path, configuration: &str) -> Result<()> {
+            self.record("append_config")?;
+            self.configurations.push(configuration.to_owned());
+            Ok(())
         }
 
         fn run_git(&mut self, command: &mut Command, operation: &str, _source: &Utf8Path) -> Result<Vec<u8>> {
@@ -5626,11 +5657,9 @@ pub(super) mod tests {
             "git:configure its private metadata",
             "git:remove source remotes from its private metadata",
             "git:read version-input configuration",
-            "git:preserve version-input configuration",
-            "git:preserve version-input configuration",
             "git:resolve core.attributesfile",
             "copy:configured-attributes",
-            "git:preserve version-input configuration",
+            "append_config",
             "git:resolve repository metadata",
             "copy:version inputs",
             "git:resolve repository metadata",
@@ -5882,30 +5911,25 @@ pub(super) mod tests {
             ..ScriptedGitMetadataOperations::default()
         };
         preserve_git_version_configuration(source, private, private, &mut operations).unwrap();
-        let added: Vec<_> = operations
-            .commands
-            .iter()
-            .filter_map(|args| args.iter().position(|arg| arg == "--add").map(|index| args[index + 1..].to_vec()))
-            .collect();
         assert_eq!(
-            added,
+            operations.configurations,
             [
-                vec!["core.abbrev", "5"],
-                vec!["core.abbrev", "7"],
-                vec!["core.abbrev", "12"],
-                vec!["core.filemode", "true"],
-                vec!["custom.promisor", "true"],
-                vec!["core.abbrev", "16"],
-                vec!["core.autocrlf", "false"],
+                "\n[core]\n\tabbrev = \"5\"\n\n[core]\n\tabbrev = \"7\"\n\n[core]\n\tabbrev = \"12\"\n\
+              \n[core]\n\tfilemode = \"true\"\n\n[custom]\n\tpromisor = \"true\"\n\
+              \n[core]\n\tabbrev = \"16\"\n\n[core]\n\tautocrlf = \"false\"\n"
             ]
         );
         operations.configuration = b"local\0".to_vec();
         assert!(preserve_git_version_configuration(source, private, private, &mut operations).is_err());
+        operations.configuration = b"local\0invalid\nvalue\0".to_vec();
+        let failure = preserve_git_version_configuration(source, private, private, &mut operations).unwrap_err();
+        assert!(failure.message().contains("invalid configuration key"), "{failure}");
         operations.configuration = b"local\0extensions.partialclone\norigin\0".to_vec();
         let failure = preserve_git_version_configuration(source, private, private, &mut operations).unwrap_err();
         assert!(failure.message().contains("self-contained checkout"), "{failure}");
 
         operations.commands.clear();
+        operations.configurations.clear();
         operations.configured_bool_output = b"false\n".to_vec();
         operations.configuration = b"worktree\0remote.origin.promisor\nfalse\0\
             global\0includeif.gitdir:source/.git.path\nsource.ini\0\
@@ -5914,10 +5938,7 @@ pub(super) mod tests {
             .to_vec();
         preserve_git_version_configuration(source, private, private, &mut operations).unwrap();
         assert!(
-            operations
-                .commands
-                .iter()
-                .all(|arguments| !arguments.iter().any(|argument| argument == "--add")),
+            operations.configurations == [""],
             "remote and source-routed configuration is not copied into the private mirror"
         );
 
@@ -5994,8 +6015,12 @@ pub(super) mod tests {
                 [(source.join(".git/info/custom-attributes"), staged.join("info").join(name))]
             );
             assert_eq!(
-                operations.commands.last().unwrap().last().unwrap(),
-                published.join("info").join(name).as_str(),
+                operations.configurations,
+                [format!(
+                    "\n[core]\n\t{} = \"{}\"\n",
+                    key.strip_prefix("core.").unwrap(),
+                    escape_git_config_value(published.join("info").join(name).as_str())
+                )],
                 "configuration must remain usable after the staged repository is renamed"
             );
             operations.configured_path_output = vec![0xff];
@@ -6020,6 +6045,18 @@ pub(super) mod tests {
         assert_eq!(
             fs::read_to_string(root.join(".git")).unwrap(),
             format!("gitdir: {}\n", root.join("private"))
+        );
+        let failure = operations.append_config(&root.join("missing-parent"), "").unwrap_err();
+        assert_eq!(
+            failure.message(),
+            format!(
+                "could not preserve version-input configuration at `{}`",
+                root.join("missing-parent").join("config")
+            )
+        );
+        assert_eq!(
+            failure.source().unwrap().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
         );
     }
 
@@ -8465,6 +8502,11 @@ pub(super) mod tests {
             Workspace::prepare(&survey.root, &survey.target, &config, &mut events).expect("the production preparation path prepares");
 
         assert_eq!(
+            git_output(&work.root, &["config", "--null", "--get-regexp", "^fixture\\."]).stdout,
+            git_output(source, &["config", "--null", "--get-regexp", "^fixture\\."]).stdout,
+            "Git must consume preserved repeated, empty and escaped configuration without changing subsection case or values"
+        );
+        assert_eq!(
             git_output(&work.root, &["check-attr", "text", "--", "version-input"]).stdout,
             git_output(source, &["check-attr", "text", "--", "version-input"]).stdout,
             "configured attributes retain their source meaning"
@@ -8541,6 +8583,10 @@ pub(super) mod tests {
         let repository = root.join("r");
         let target = root.join("t");
         let current_head = initialize_git_build_fixture(&repository, &target);
+        let key = "fixture.Mixed.case\t\"and\\slashes.value";
+        for value in ["", "  quoted \"value\"\\with\nlines\tand\u{8}controls\r  "] {
+            git_output(&repository, &["config", "--add", key, value]);
+        }
         assert_private_git_metadata_preserves_inputs(&repository, &target, None, &current_head);
         assert_private_git_metadata_preserves_inputs(&repository, &target, Some(&root.join("c")), &current_head);
 

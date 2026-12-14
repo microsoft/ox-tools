@@ -109,15 +109,11 @@ fn profile_home(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Pat
     use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
     profile_home_with(|buffer, size| {
-        let output = if buffer.is_empty() {
-            core::ptr::null_mut()
-        } else {
-            buffer.as_mut_ptr()
-        };
         // SAFETY: token is only passed to Windows, which validates it. The buffer
-        // owns the supplied number of UTF-16 elements; an empty buffer queries
-        // the required length, and size is writable for the returned length.
-        if unsafe { GetUserProfileDirectoryW(token, output, core::ptr::from_mut(size)) } != 0 {
+        // owns the supplied number of UTF-16 elements. With a zero length the API
+        // reports the required size without writing through the buffer pointer.
+        // size is writable for that returned length.
+        if unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), core::ptr::from_mut(size)) } != 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())

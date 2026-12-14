@@ -46,6 +46,9 @@ The boundary comprises:
   leave the source index and refs unchanged. Default, external explicit and
   in-repository explicit caches retain usable metadata after settled teardown and repeat the write
   isolation check after synchronizing with refreshed source inputs.
+  The same fixture round-trips repeated and empty Git settings, mixed-case
+  subsections, quotes, backslashes and control characters through native Git,
+  exercising the batched configuration writer rather than only its text.
 - A supplied reference-backend case rejects reftable before metadata publication.
   An ignored global `refStorage` entry must not reject a files-backed checkout;
   the conditional-global native fixture proves its version-aware builds remain valid.

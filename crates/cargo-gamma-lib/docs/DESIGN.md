@@ -162,6 +162,9 @@ source repository. Effective source version/dirtiness configuration from every
 scope, including conditional includes, is flattened into private configuration
 without source storage routing, include directives or remotes;
 Git attributes, exclusions and sparse-index inputs are copied into owned files.
+The flattened entries are appended in one write to the unpublished mirror,
+retaining repeated values and Git's section/value escaping without a Git process
+for every setting.
 Effective `core.attributesFile` and `core.excludesFile` paths are resolved in the
 source context, including path expansion, and copied with private configuration rewritten to the
 published mirror so `.git`-relative inputs remain available after relocation.
