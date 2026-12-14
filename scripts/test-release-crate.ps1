@@ -96,8 +96,10 @@ try {
     Invoke-FixtureGit add .
     Invoke-FixtureGit commit --quiet -m 'feat(single): initial release'
     Invoke-FixtureGit tag single-v0.1.0
-    Invoke-FixtureGit commit --quiet --allow-empty -m 'chore(single): prepare 0.1.1 release'
-    Invoke-FixtureGit commit --quiet --allow-empty -m 'Merge remote-tracking branch origin/main into feature'
+    'release preparation marker' | Add-Content (Join-Path $singleSrc 'lib.rs')
+    Invoke-FixtureGit commit --quiet -am 'chore(single): prepare 0.1.1 release'
+    'branch merge marker' | Add-Content (Join-Path $singleSrc 'lib.rs')
+    Invoke-FixtureGit commit --quiet -am 'Merge remote-tracking branch origin/main into feature'
     'pub fn value() -> u8 { 2 }' | Set-Content (Join-Path $singleSrc 'lib.rs')
     Invoke-FixtureGit add .
     Invoke-FixtureGit commit --quiet -m 'fix(single): sole unreleased change'
