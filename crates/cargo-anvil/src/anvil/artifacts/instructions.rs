@@ -14,7 +14,11 @@ const GENERATED_MARKER: &str =
 fn generated_markdown(path: &'static str, body: &str) -> Artifact {
     let frontmatter_end = body
         .strip_prefix("---\n")
-        .and_then(|rest| rest.find("\n---\n").map(|offset| offset + "---\n".len() + "\n---\n".len()))
+        .and_then(|rest| {
+            rest.match_indices("\n---\n")
+                .next()
+                .map(|(offset, delimiter)| offset + "---\n".len() + delimiter.len())
+        })
         .expect("generated Markdown templates must start with YAML frontmatter");
     let (frontmatter, content) = body.split_at(frontmatter_end);
     Artifact::owned_file(path, format!("{frontmatter}\n{GENERATED_MARKER}\n{content}"))
