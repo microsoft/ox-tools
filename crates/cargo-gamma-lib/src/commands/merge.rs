@@ -160,8 +160,8 @@ fn merge_reports_at<H: Host>(
     if args.max_flaky.is_some() && merged.scored().is_none() && merged.ungradeable > 0 {
         writeln!(
             host.error(),
-            "{} no mutant counted toward the `--max-flaky` gate, so it was never evaluated; \
-             check that the inputs cover a population that was actually run",
+            "{} unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; \
+             check why those mutants did not produce a verdict",
             styler.error("error:")
         )?;
 
@@ -954,7 +954,7 @@ mod tests {
                 None,
                 Some(0),
                 EXIT_GATE_FAILED,
-                Some("no mutant counted toward the `--max-flaky` gate"),
+                Some("unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population"),
             ),
             ("Ignored", Some(50.0), Some(0), EXIT_OK, None),
             ("Killed", None, Some(0), EXIT_OK, None),
@@ -1628,7 +1628,7 @@ mod tests {
 
     #[test]
     fn not_built_and_runtime_errors_keep_merge_gates_ungraded() {
-        for (status, reason) in [("Ignored", Some("not built: script")), ("RuntimeError", None)] {
+        for (status, reason) in [("Ignored", Some("not built: script")), ("RuntimeError", None), ("Undefined", None)] {
             let mut entry = mutant("ungradeable", 1, status);
             entry.status_reason = reason.map(str::to_owned);
             let inputs = [("in-memory-input".into(), population_result(vec![entry]))];
@@ -1641,7 +1641,7 @@ mod tests {
                 (
                     None,
                     Some(0),
-                    "error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the inputs cover a population that was actually run\n",
+                    "error: unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants did not produce a verdict\n",
                 ),
             ] {
                 let mut args = survivor_args("in-memory-input".into());
@@ -1682,7 +1682,7 @@ mod tests {
                 ),
                 (
                     1,
-                    "error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the inputs cover a population that was actually run\n",
+                    "error: unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants did not produce a verdict\n",
                 ),
             ] {
                 let mut args = survivor_args("in-memory-input".into());

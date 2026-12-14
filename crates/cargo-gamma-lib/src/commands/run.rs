@@ -386,15 +386,32 @@ fn broken_expectations(mutants: &[Mutant]) -> Vec<(&Mutant, &'static str)> {
 /// Fails a nonempty run whose gate never got a population to judge.
 ///
 /// Empty selections succeed before reaching this check. This check receives which configured
-/// gates actually lacked the evidence required to evaluate them.
+/// gates actually lacked the evidence required to evaluate them and identifies unresolved
+/// `notbuilt` outcomes when they account for the missing flaky-gate population.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn ungraded<H: Host>(host: &mut H, styler: Styler, score_unevaluated: bool, flaky_unevaluated: bool, expectations: bool) -> i32 {
-    let gate = if score_unevaluated && flaky_unevaluated {
-        "the `--min-score` and `--max-flaky` gates"
-    } else if score_unevaluated {
+    if flaky_unevaluated {
+        let _ = if score_unevaluated {
+            writeln!(
+                host.error(),
+                "{} unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; \
+                 check why those mutants were not built",
+                styler.error("error:")
+            )
+        } else {
+            writeln!(
+                host.error(),
+                "{} unresolved `notbuilt` outcomes left no scored population to verify the `--max-flaky` gate; \
+                 check why those mutants were not built",
+                styler.error("error:")
+            )
+        };
+
+        return EXIT_GATE_FAILED;
+    }
+
+    let gate = if score_unevaluated {
         "the `--min-score` gate"
-    } else if flaky_unevaluated {
-        "the `--max-flaky` gate"
     } else if expectations {
         "the expectations this run carried"
     } else {
@@ -2918,22 +2935,40 @@ mod tests {
 
     #[test]
     fn survivor_ungraded_gate_matrix_names_only_the_gates_that_were_not_evaluated() {
-        for (score, flaky, expectations, expected) in [
-            (false, false, false, None),
-            (true, false, false, Some("the `--min-score` gate")),
-            (false, true, false, Some("the `--max-flaky` gate")),
-            (true, true, false, Some("the `--min-score` and `--max-flaky` gates")),
-            (false, false, true, Some("the expectations this run carried")),
+        for (score, flaky, expectations, diagnostic) in [
+            (false, false, false, ""),
+            (
+                true,
+                false,
+                false,
+                "error: no mutant counted toward the `--min-score` gate, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n",
+            ),
+            (
+                false,
+                true,
+                false,
+                "error: unresolved `notbuilt` outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants were not built\n",
+            ),
+            (
+                true,
+                true,
+                false,
+                "error: unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; check why those mutants were not built\n",
+            ),
+            (
+                false,
+                false,
+                true,
+                "error: no mutant counted toward the expectations this run carried, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n",
+            ),
         ] {
             let mut host = Sink::default();
             assert_eq!(
                 ungraded(&mut host, Styler::new(false), score, flaky, expectations),
-                if expected.is_some() { EXIT_GATE_FAILED } else { EXIT_OK }
+                if diagnostic.is_empty() { EXIT_OK } else { EXIT_GATE_FAILED }
             );
             assert_eq!(host.out(), "");
-            assert_eq!(host.err(), expected.map_or_else(String::new, |gate| format!(
-                "error: no mutant counted toward {gate}, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
-            )));
+            assert_eq!(host.err(), diagnostic);
         }
     }
 
@@ -2987,7 +3022,7 @@ mod tests {
 
     #[test]
     fn nonempty_diff_selections_still_enforce_gates_and_expectations() {
-        const UNGRADED: &str = "error: no mutant counted toward the `--min-score` and `--max-flaky` gates, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n";
+        const UNGRADED: &str = "error: unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; check why those mutants were not built\n";
         let mut args = RunArgs {
             min_score: Some(100.0),
             max_flaky: Some(0),
@@ -3093,7 +3128,7 @@ mod tests {
         assert_eq!(code, EXIT_GATE_FAILED);
         assert_eq!(
             host.err(),
-            "error: no mutant counted toward the `--min-score` and `--max-flaky` gates, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
+            "error: unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; check why those mutants were not built\n"
         );
         assert_eq!(host.out(), "");
     }
@@ -3127,7 +3162,7 @@ mod tests {
             if expected == EXIT_GATE_FAILED {
                 assert_eq!(
                     host.err(),
-                    "error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
+                    "error: unresolved `notbuilt` outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants were not built\n"
                 );
             } else {
                 assert_eq!(host.err(), "");

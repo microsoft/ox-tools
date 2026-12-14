@@ -155,7 +155,7 @@ fn ungradeable_merge_populations_exit_gate_failed() {
                 "      Merged 0 detected, 0 not detected, score 100.0%\n\
                  \x20  Freshness 0 fresh, 1 older than 30 days, 0 never tested\n\
                  \x20       Note withdrawals unchecked for 1 file: no input supplied a complete population\n\
-                 error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the inputs cover a population that was actually run\n",
+                 error: unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants did not produce a verdict\n",
                 "{name}"
             );
         }
@@ -180,7 +180,7 @@ fn in_budget_flakes_do_not_mask_ungradeable_merge_populations() {
             ),
             (
                 "1",
-                "error: no mutant counted toward the `--max-flaky` gate, so it was never evaluated; check that the inputs cover a population that was actually run\n",
+                "error: unresolved `NotBuilt`, `RuntimeError`, or unrecognized outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants did not produce a verdict\n",
             ),
         ] {
             let (code, output) = merge_gates(&path, None, Some(maximum));

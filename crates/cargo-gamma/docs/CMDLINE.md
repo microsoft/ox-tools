@@ -321,13 +321,14 @@ When the population has no score-bearing outcomes, `notbuilt` and `RuntimeError`
 leave `--min-score` or `--max-flaky` ungraded and fail the applicable gate.
 `pending` fails gate completeness even when other mutants scored. A flaky
 population also fails `--min-score` when nothing was scored. An in-budget flaky
-verdict does not hide `notbuilt` or `RuntimeError` from `--max-flaky`. A
-`#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive also fails
-when no verdict verifies it, even if every selected mutant is `unviable` or
-`ignored`.
+verdict does not hide `notbuilt` or `RuntimeError` from `--max-flaky`.
+A run with no score-bearing verdict also fails when it carries an unverified
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` directive, even if
+every selected mutant is `unviable` or `ignored`.
 
-An empty merge succeeds silently, and a merge containing only `CompileError` or
-plain `Ignored` verdicts satisfies both gates vacuously. `Pending` fails
+A compatible merge with no retained mutants exits 0 with the normal summary after completeness checks pass,
+and a merge containing only `CompileError` or plain `Ignored` verdicts
+satisfies both gates vacuously. `Pending` fails
 completeness checks even when another mutant scored. When no outcome contributes
 to a score, `NotBuilt`, `RuntimeError`, and unrecognized in-memory statuses leave
 a gate ungraded; a flaky verdict also leaves `--min-score` ungraded. An in-budget
