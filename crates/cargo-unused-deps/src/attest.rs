@@ -28,7 +28,7 @@ pub(super) enum PlatformProbe {
     Cfg { target: Option<String>, lines: Vec<String> },
 }
 
-fn record_probe(args: &[String], stdout: &[u8], path: &Path) -> Result<()> {
+fn record_probe(args: &[String], stdout: &[u8], stderr: &[u8], path: &Path) -> Result<()> {
     let output = || std::str::from_utf8(stdout).into_app_err("Cargo compiler probe response is not UTF-8");
     let record = if args == ["-vV"] {
         let output = output()?;
@@ -52,14 +52,7 @@ fn record_probe(args: &[String], stdout: &[u8], path: &Path) -> Result<()> {
             [target] => crate::edges::platform_key(Some(target))?,
             _ => ohno::bail!("Cargo target-info probe supplied multiple --target options"),
         };
-        let output = output()?;
-        let mut lines = output.lines();
-        if !lines.by_ref().any(|line| line == "___") {
-            ohno::bail!("Cargo target-info probe response is missing its crate-name delimiter");
-        }
-        // Cargo 0.97 excludes the probe's own proc-macro crate type from platform cfg.
-        let lines: Vec<_> = lines.filter(|line| *line != "proc_macro").map(str::to_owned).collect();
-        crate::audit::parse_probe_cfg(&lines)?;
+        let lines = target_probe_cfg(&values(args, "--crate-type")?, output()?, stderr)?;
         PlatformProbe::Cfg { target, lines }
     } else {
         return Ok(());
@@ -72,6 +65,32 @@ fn record_probe(args: &[String], stdout: &[u8], path: &Path) -> Result<()> {
         .open(path)
         .and_then(|mut file| file.write_all(&bytes))
         .into_app_err("cannot retain Cargo compiler platform probe")
+}
+
+fn target_probe_cfg(crate_types: &[&str], stdout: &str, stderr: &[u8]) -> Result<Vec<String>> {
+    let stderr = std::str::from_utf8(stderr).into_app_err("Cargo target-info probe diagnostics are not UTF-8")?;
+    let mut lines = stdout.lines();
+    // Cargo consumes a filename for each supported crate type before the sysroot. On Unix
+    // the bin filename can itself be `___`, so it is not the delimiter after the split debug info.
+    for crate_type in crate_types {
+        let diagnostic = format!("crate type `{crate_type}`");
+        let unsupported = stderr
+            .lines()
+            .any(|line| (line.contains("unsupported crate type") || line.contains("unknown crate type")) && line.contains(&diagnostic));
+        if !unsupported && !lines.next().is_some_and(|line| line.contains("___")) {
+            ohno::bail!("Cargo target-info probe response is missing a filename for crate type {crate_type}");
+        }
+    }
+    if lines.next().is_none_or(str::is_empty) {
+        ohno::bail!("Cargo target-info probe response is missing its sysroot");
+    }
+    if !lines.by_ref().any(|line| line == "___") {
+        ohno::bail!("Cargo target-info probe response is missing its crate-name delimiter");
+    }
+    // Cargo 0.97 excludes the probe's own proc-macro crate type from platform cfg.
+    let cfg: Vec<_> = lines.filter(|line| *line != "proc_macro").map(str::to_owned).collect();
+    crate::audit::parse_probe_cfg(&cfg)?;
+    Ok(cfg)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -449,7 +468,7 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
         })
         .collect::<Result<_>>()?;
     if let Some(probes) = std::env::var_os(PLATFORM_PROBE_VAR) {
-        record_probe(&args, &output.stdout, Path::new(&probes))?;
+        record_probe(&args, &output.stdout, &output.stderr, Path::new(&probes))?;
         forward()?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -499,6 +518,35 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_probe_cfg_excludes_the_preamble_but_keeps_cfg_after_the_delimiter() {
+        for (bin, sysroot) in [("___", "/toolchain"), ("___.exe", r"C:\toolchain")] {
+            let stdout = format!("{bin}\nlib___.rlib\n{sysroot}\noff\npacked\n___\nunix\nproc_macro\n___\ntarget_os=\"linux\"\n");
+            let cfg = target_probe_cfg(&["bin", "rlib"], &stdout, b"").unwrap();
+            assert_eq!(cfg, ["unix", "___", "target_os=\"linux\""]);
+        }
+    }
+
+    #[test]
+    fn target_probe_cfg_consumes_no_filename_for_unsupported_or_unknown_crate_types() {
+        let stdout = "___.wasm\nlib___.rlib\n/toolchain\noff\n___\ntarget_arch=\"wasm32\"\n";
+        let stderr = b"warning: dropping unsupported crate type `dylib` for target `wasm32-unknown-unknown`\n\
+                       warning: unknown crate type `custom`\n";
+        let cfg = target_probe_cfg(&["bin", "dylib", "rlib", "custom"], stdout, stderr).unwrap();
+        assert_eq!(cfg, ["target_arch=\"wasm32\""]);
+    }
+
+    #[test]
+    fn target_probe_cfg_rejects_missing_delimiters_and_malformed_cfg() {
+        for (stdout, diagnostic) in [
+            ("___\nlib___.rlib\n/toolchain\noff\nunix\n", "missing its crate-name delimiter"),
+            ("___\nlib___.rlib\n/toolchain\noff\n___\ninvalid cfg\n", "unsupported rustc cfg"),
+        ] {
+            let err = target_probe_cfg(&["bin", "rlib"], stdout, b"").unwrap_err();
+            assert!(err.to_string().contains(diagnostic), "{err}");
+        }
+    }
 
     #[test]
     fn reads_rustc_dep_info_without_treating_drive_colons_or_targets_as_sources() {

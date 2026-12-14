@@ -1059,9 +1059,129 @@ fn host_rustflags_command(fixture: &Path, cargo_home: &Path, rustc: &Path, flags
         .env("RUSTFLAGS", flags)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_TARGET_APPLIES_TO_HOST")
+        .env_remove("CARGO_UNSTABLE_HOST_CONFIG")
+        .env_remove("CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST")
         .env_remove("CARGO_HOST_RUSTFLAGS")
         .env_remove(triple_env);
     command
+}
+
+#[test]
+fn matrix_requires_the_selected_host_flags_in_host_only_mode() {
+    let Some(host) = nightly_host() else {
+        eprintln!("skipping host-only fixture: matrix mode requires nightly rustc");
+        return;
+    };
+    let rustc = host_rustflags_rustc();
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let fixture = dir.path().join("fixture");
+    let cargo_home = dir.path().join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    host_rustflags_fixture(&fixture);
+
+    let triple_env = format!("CARGO_HOST_{}_RUSTFLAGS", host.replace('-', "_").to_ascii_uppercase());
+    let cpu = "-C target-cpu=generic";
+    let command = || host_rustflags_command(&fixture, &cargo_home, &rustc, cpu, &triple_env);
+    let config_file = cargo_home.join("config.toml");
+    let generic = format!("[host]\nrustflags = \"{cpu}\"\n");
+    let gated = "[unstable]\ntarget-applies-to-host = true\nhost-config = true\n";
+    let target_gate_only = "[unstable]\ntarget-applies-to-host = true\n";
+    let host_config_env = "CARGO_UNSTABLE_HOST_CONFIG";
+    let target_gate_env = "CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST";
+    let target_applies_env = "CARGO_TARGET_APPLIES_TO_HOST";
+    let masked = format!("{gated}{generic}[host.{host}]\n");
+    let artifact = dir.path().join("leg.json");
+    let rejected = dir.path().join("rejected.json");
+
+    fs::write(&config_file, "").unwrap();
+    assert_host_cpu_routing(&command(), "default-native", true);
+    let default_native = collect_fixture(command(), &artifact);
+    assert!(default_native.status.success(), "{default_native:?}");
+    let original = fs::read(&artifact).unwrap();
+
+    for (case, settings, env) in [
+        ("host-only-no-flags", gated, None),
+        ("matching-empty-host-table", masked.as_str(), None),
+        ("triple-env-without-table", gated, Some((triple_env.as_str(), cpu))),
+        (
+            "host-config-disabled",
+            &format!("target-applies-to-host = false\n{target_gate_only}{generic}"),
+            None,
+        ),
+        ("target-applies-env-false", target_gate_only, Some((target_applies_env, "false"))),
+        ("host-config-env-true", target_gate_only, Some((host_config_env, "true"))),
+        (
+            "target-gate-env-true",
+            "target-applies-to-host = false\n",
+            Some((target_gate_env, "true")),
+        ),
+    ] {
+        fs::write(&config_file, settings).unwrap();
+        let host_only = || {
+            let mut invocation = command();
+            invocation.envs(env);
+            invocation
+        };
+        assert_host_cpu_routing(&host_only(), case, false);
+        assert_unattested_host_flags(&collect_fixture(host_only(), &rejected));
+        assert!(!rejected.exists(), "rejected settings published an evidence artifact");
+        let result = reconcile_command(host_only(), &host, &artifact, &original).output().unwrap();
+        assert_unattested_host_flags(&result);
+        assert_eq!(fs::read(&artifact).unwrap(), original);
+    }
+
+    for (case, settings, env) in [
+        ("generic-matching-host-flags", format!("{gated}{generic}").as_str(), None),
+        ("target-applies-env-true", masked.as_str(), Some((target_applies_env, "true"))),
+        ("host-config-env-false", gated, Some((host_config_env, "false"))),
+        (
+            "target-gate-env-false",
+            &format!("target-applies-to-host = false\n{target_gate_only}"),
+            Some((target_gate_env, "false")),
+        ),
+    ] {
+        fs::write(&config_file, settings).unwrap();
+        let mut target_applies = command();
+        target_applies.envs(env);
+        assert_host_cpu_routing(&target_applies, case, true);
+        let output = collect_fixture(target_applies, &dir.path().join(format!("{case}.json")));
+        assert!(output.status.success(), "{case}: {output:?}");
+    }
+}
+
+fn assert_host_cpu_routing(fixture: &Command, case: &str, host_cpu: bool) {
+    let root = fixture.get_current_dir().unwrap();
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo.current_dir(root).args(["check", "--locked", "--package", "app", "-vv"]);
+    for (key, value) in fixture.get_envs() {
+        if let Some(value) = value {
+            cargo.env(key, value);
+        } else {
+            cargo.env_remove(key);
+        }
+    }
+    cargo.env("CARGO_TARGET_DIR", root.with_file_name(case));
+    let output = cargo.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{case}: {log}");
+    for (name, expected_cpu) in [("helper", host_cpu), ("build_script_build", host_cpu), ("app", true)] {
+        let invocations: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("Running `"))
+            .map(|line| line.trim_end_matches('`').split_ascii_whitespace().collect::<Vec<_>>())
+            .filter(|args| args.windows(2).any(|pair| pair == ["--crate-name", name]))
+            .collect();
+        let [args] = invocations.as_slice() else {
+            panic!("{case}: expected one actual rustc command for {name}: {log}");
+        };
+        let cpu_flags: Vec<_> = args
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "-C" && pair[1].starts_with("target-cpu=")).then_some(pair[1]))
+            .collect();
+        let expected = if expected_cpu { &["target-cpu=generic"][..] } else { &[] };
+        assert_eq!(cpu_flags, expected, "{case} ({name}): {args:?}");
+    }
 }
 
 fn collect_fixture(mut command: Command, path: &Path) -> std::process::Output {
@@ -1153,7 +1273,6 @@ fn matrix_rejects_unattested_native_cargo_config() {
     assert_eq!(restored.stdout, original_verdict.stdout);
     assert_eq!(restored.stderr, original_verdict.stderr);
     assert_eq!(fs::read(&artifact).unwrap(), original);
-
     assert_native_config_routing_and_controls(command, config, dir.path(), &host, &original);
 
     // The override replaces build-script output in ordinary Cargo checking.
@@ -1174,6 +1293,63 @@ fn matrix_rejects_unattested_native_cargo_config() {
         assert_eq!(output.status.code(), Some(i32::from(enabled)), "{stderr}");
         assert_eq!(stderr.contains("helper: no compiled unit loaded it"), enabled, "{stderr}");
     }
+}
+
+#[test]
+fn matrix_rejects_cargo_build_rustc_without_changing_ordinary_checking() {
+    let Some(host) = nightly_host() else {
+        eprintln!("skipping compiler-selector fixture: matrix mode requires nightly rustc");
+        return;
+    };
+    let rustc = host_rustflags_rustc();
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let fixture = dir.path().join("fixture");
+    let cargo_home = dir.path().join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    native_config_fixture(&fixture);
+    let command = || native_config_command(strict_command(&fixture), &cargo_home, &rustc, &host);
+    let artifact = dir.path().join("leg.json");
+    let clean = collect_fixture(command(), &artifact);
+    assert!(clean.status.success(), "{clean:?}");
+    let original = fs::read(&artifact).unwrap();
+
+    let key = "CARGO_BUILD_RUSTC";
+    let error = "cannot attest the native recipe with CARGO_BUILD_RUSTC set";
+    let strict_override = || {
+        let mut invocation = command();
+        invocation.env(key, &rustc);
+        invocation
+    };
+    let rejected = dir.path().join("rejected.json");
+    assert_native_config_rejected(&collect_fixture(strict_override(), &rejected), error);
+    assert!(!rejected.exists(), "rejected selector published an evidence artifact");
+    let result = reconcile_command(strict_override(), &host, &artifact, &original).output().unwrap();
+    assert_native_config_rejected(&result, error);
+    assert_eq!(fs::read(&artifact).unwrap(), original);
+
+    let mut empty = command();
+    empty.env(key, "");
+    let empty = reconcile_command(empty, &host, &artifact, &original).output().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&empty.stderr).contains(error),
+        "the guard must ignore an empty selector"
+    );
+
+    let mut ordinary = Command::new(binary());
+    ordinary
+        .current_dir(&fixture)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", dir.path().join("build"))
+        .args(["unused-deps", "--workspace", "--exclude", "helper"]);
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(rustc.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&path))).unwrap();
+    let override_compiler = native_config_command(ordinary, &cargo_home, &rustc, &host)
+        .env_remove("RUSTC")
+        .env(key, &rustc)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(override_compiler.status.success(), "{override_compiler:?}");
 }
 
 const LINKS_OVERRIDE_ERROR: &str = "cannot attest Cargo target build-script overrides for the native recipe";
@@ -1290,6 +1466,7 @@ fn native_config_command(mut command: Command, cargo_home: &Path, rustc: &Path, 
         "CARGO_ENCODED_RUSTDOCFLAGS",
         "CARGO_BUILD_RUSTDOCFLAGS",
         &target_flag_env(host, "RUSTDOCFLAGS"),
+        "CARGO_BUILD_RUSTC",
         "CARGO_BUILD_TARGET",
     ] {
         command.env_remove(key);

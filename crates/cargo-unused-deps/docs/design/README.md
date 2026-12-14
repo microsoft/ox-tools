@@ -58,7 +58,10 @@ Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
 
 Ordinary checking uses Cargo's own target-info probes from the unit-graph
 planning invocation, rather than assembling rustflags or fingerprinting the
-checker. Cargo resolves included configuration, environment settings,
+checker. The probe reader consumes the supported crate types' filenames and
+sysroot before looking for the delimiter after the split debug info, so a Unix binary
+filename equal to the delimiter cannot be mistaken for the start of cfg.
+Cargo resolves included configuration, environment settings,
 target-specific flags and outer wrappers. With one explicit build target,
 declarations are evaluated using the consumer job's host or target cfg, even
 when the explicit target triple equals the host triple. Missing platform
@@ -94,9 +97,16 @@ leg is foreign to the verifier. Generic and matching-triple Cargo host
 rustflags declarations, including environment settings Cargo consumes,
 must each match the attested vector and satisfy the same flag allowlist.
 The guard also rejects incompatible declarations that Cargo would shadow
-and combinations it cannot attest, rather than replaying Cargo's host flag
-precedence. Rejection is an operational error before publication or a matrix
-verdict. The recipe rejects build-script override tables for the native
+and combinations it cannot attest. When Cargo's effective native mode takes
+host flags only from host configuration, the selected vector must match even
+when it is empty: an existing matching-triple table replaces the generic
+table, and a table with no flags does not inherit them. With host
+configuration disabled that mode supplies no host flags. Native invocations
+that share target flags with host units do not require a separate host flag
+declaration. Rejection is an operational error before publication or a matrix
+verdict. The recipe also rejects nonempty `CARGO_BUILD_RUSTC` selectors,
+even when they name the same compiler, and retains `RUSTC` for selecting the
+attested compiler. The recipe rejects build-script override tables for the native
 target, even if a table is empty. If the selected rustflags source is the
 native target or `build`, the recipe rejects simultaneous file and environment
 settings for that key: Cargo combines them. Higher-priority sources still take
