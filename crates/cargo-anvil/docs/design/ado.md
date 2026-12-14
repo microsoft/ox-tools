@@ -64,6 +64,34 @@ explicit `dependsOn` when they need to wait for several Anvil stages or run
 independently. The first custom PR stage follows `pr_mutants` by default, not
 the advisory `pr_release` stage.
 
+### Automated Anvil updates
+
+`.anvil/ado/update.yml` is an opt-in stage template. Include it from
+`.anvil/ado/custom/scheduled-stages.yml` to enable automated update pull
+requests for the managing Anvil-family tool recorded in `.anvil/manifest.toml`
+(or legacy `.anvil.lock`).
+
+The template accepts:
+
+- `linuxPool`: runner pool for update jobs (default `{ vmImage: ubuntu-latest }`).
+- `registry`: Cargo registry name (default `crates-io`).
+- `prepareSteps`: optional Cargo authentication or setup steps in `generate`.
+- `acquireWriterTokenSteps`: steps in `publish` that set the secret
+  `ANVIL_UPDATE_TOKEN` variable.
+- `publishSteps`: optional replacement for the built-in Git/REST publisher.
+- `agentSteps`: optional steps run after a new draft PR is created.
+
+The stage contains two jobs. `generate` has no persisted Git credential; it
+checks the registry, runs the exact newer generator, and uploads a binary Git
+patch. `publish` downloads and applies the patch without running repository
+code, then uses `ANVIL_UPDATE_TOKEN` to push a branch and open a draft pull
+request. It exposes `ANVIL_UPDATE_PR_ID`, `ANVIL_UPDATE_PR_URL`, branch, tool,
+package, current and target versions, and the generated skill path before
+running `agentSteps`. Public Anvil does not choose an ADO agent; downstream
+catalogs can provide an internal agent adapter without changing update logic.
+Custom `publishSteps` must set the PR ID and URL variables before `agentSteps`.
+If an agent step fails, the draft PR remains open and the publish job fails.
+
 ### Compliance templates and job wrapper
 
 Anvil emits plain Azure Pipelines YAML. A repository requiring 1ESPT,

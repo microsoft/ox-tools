@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-14
+
+- ✨ Features
+
+  - cargo-anvil: add standalone extensible update automation
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: allow validation of baseline manifest repairs ([#456](https://github.com/microsoft/ox-tools/pull/456))
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.30.1 and regenerate artifacts
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: simplify update automation
+
+- 🧩 Miscellaneous
+
+  - Merge main into Anvil update automation
+
 ## [0.34.0] - 2026-12-11
 
 - ⚠️ Breaking
