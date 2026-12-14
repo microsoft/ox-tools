@@ -7,14 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.2] - 2026-12-13
+## [0.9.2] - 2026-12-14
 
 - 🐛 Bug Fixes
 
+  - cargo-gamma: clarify ungraded max-flaky diagnostics and gate docs
   - cargo-gamma: report over-budget flaky merge gates before ungraded score
 
 - ✔️ Tasks
 
+  - cargo-gamma: refresh v0.9.2 changelogs
   - cargo-gamma: regenerate v0.9.2 changelogs from v0.9.1 boundary
   - cargo-gamma: release v0.9.2
 
