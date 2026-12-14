@@ -46,11 +46,11 @@ mod test_child;
 
 /// The Win32 operations used to release a suspended child.
 trait ReleaseCalls {
-    /// Returns a failure sentinel or transfers one live, exclusively owned, closeable handle.
+    /// Returns a failure sentinel or transfers one live, exclusively owned handle that can be closed.
     fn thread_snapshot(&self) -> HANDLE;
     fn first_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
     fn next_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
-    /// Returns null on failure or transfers one live, exclusively owned, closeable handle.
+    /// Returns null on failure or transfers one live, exclusively owned handle that can be closed.
     fn open_thread(&self, thread: u32) -> HANDLE;
     fn resume_thread(&self, thread: HANDLE) -> u32;
 }
