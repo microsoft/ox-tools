@@ -145,6 +145,66 @@ fn apply_writes_files_then_dry_run_is_clean() {
 }
 
 #[test]
+fn nested_workspace_keeps_generation_at_git_root_from_either_directory() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git_init_with_origin(root, "https://github.com/example/nested.git");
+    write(
+        &root.join("sources/Rust/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n",
+    );
+    write(
+        &root.join("sources/Rust/crates/alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(&root.join("sources/Rust/crates/alpha/src/lib.rs"), "");
+    write(&root.join(".gitignore"), "target/\n");
+    write(&root.join("target/broken/Cargo.toml"), "not valid toml");
+
+    anvil(root, &["--no-backends", "--dry-run"]).assert().failure().code(1);
+    assert!(!root.join(".anvil").exists());
+    anvil(&root.join("sources/Rust/crates/alpha"), &["--no-backends"])
+        .assert()
+        .success();
+
+    assert!(root.join(".anvil/manifest.toml").is_file());
+    assert!(root.join("Justfile").is_file());
+    assert!(!root.join("Cargo.toml").exists());
+    assert!(!root.join("sources/Rust/.anvil").exists());
+    assert!(
+        std::fs::read_to_string(root.join("sources/Rust/Cargo.toml"))
+            .unwrap()
+            .contains("[workspace.lints.rust]")
+    );
+    assert!(
+        std::fs::read_to_string(root.join("sources/Rust/crates/alpha/Cargo.toml"))
+            .unwrap()
+            .contains("workspace = true")
+    );
+    for directory in [root.to_path_buf(), root.join("sources/Rust")] {
+        anvil(&directory, &["--no-backends", "--dry-run"]).assert().success();
+    }
+}
+
+#[test]
+fn independent_nested_workspaces_fail_without_writes() {
+    let tmp = TempDir::new().unwrap();
+    git_init_with_origin(tmp.path(), "https://github.com/example/ambiguous.git");
+    for directory in ["first", "second"] {
+        write(
+            &tmp.path().join(directory).join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n",
+        );
+    }
+    anvil(tmp.path(), &["--no-backends"])
+        .assert()
+        .failure()
+        .stderr(contains("multiple Cargo workspaces").and(contains("first")).and(contains("second")));
+    assert!(!tmp.path().join(".anvil").exists());
+    assert!(!tmp.path().join("Justfile").exists());
+}
+
+#[test]
 fn dry_run_fails_when_only_the_lockfile_is_stale() {
     let ws = workspace();
     anvil(ws.path(), &["--no-backends"]).assert().success();

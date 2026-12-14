@@ -20,8 +20,14 @@ credentials, runner pools, and additional checks.
   `just anvil-setup` installs catalog tools and pinned public toolchains; it
   does not provision private toolchains, credentials,
   compliance infrastructure, or arbitrary native libraries.
-- The generated recipes target one Cargo workspace or single-crate package at
-  the repository root. They do not orchestrate multiple independent workspaces.
+- Generation is anchored at the Git repository root, including when invoked
+  inside a nested Cargo workspace. Cargo lint regions target the discovered
+  workspace manifest and its members, not a synthesized root manifest.
+  A root `Cargo.toml` takes precedence. Otherwise discovery uses Git's tracked
+  and non-ignored untracked manifest inventory and requires one workspace.
+  Multiple independent workspaces are rejected rather than selected arbitrarily.
+  This discovery does not change recipe working directories: the default check
+  and CI templates still require a root Cargo workspace.
 - Supported CI backends are GitHub Actions and Azure DevOps Pipelines.
   macOS is not part of the default CI matrix. See the backend documents for
   runner and group restrictions.

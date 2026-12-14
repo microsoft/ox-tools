@@ -102,6 +102,38 @@ pub(crate) struct RepositoryIo<'a> {
 }
 
 impl crate::UpdateIo for RepositoryIo<'_> {
+    fn cargo_manifests(&self) -> Result<Vec<PathBuf>, AppError> {
+        let output = std::process::Command::new("git")
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                "Cargo.toml",
+                ":(glob)**/Cargo.toml",
+            ])
+            .current_dir(self.root)
+            .output()
+            .into_app_err("failed to inventory Cargo manifests with Git")?;
+        if !output.status.success() {
+            return Err(app_err!(
+                "failed to inventory Cargo manifests with Git: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let paths = String::from_utf8(output.stdout).into_app_err("Cargo manifest paths are not UTF-8")?;
+        paths
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                crate::plan::contained_path(self.root, path)?;
+                Ok(PathBuf::from(path))
+            })
+            .collect()
+    }
+
     fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
         read_file_if_present(&self.root.join(path))
     }

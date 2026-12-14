@@ -42,6 +42,19 @@ impl RepositoryEntry {
 /// symlinks) before writing or deleting, and replace files atomically. The CLI
 /// supplies such an implementation; an in-memory implementation needs no host I/O.
 pub trait UpdateIo {
+    /// List candidate Cargo manifests relative to the repository root.
+    ///
+    /// The default supports a root manifest. Implementations supporting nested
+    /// workspaces should supply their file inventory without traversing build
+    /// outputs or ignored directories. The CLI uses Git's file inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns inventory failures rather than silently selecting another workspace.
+    fn cargo_manifests(&self) -> Result<Vec<std::path::PathBuf>, AppError> {
+        Ok(vec![std::path::PathBuf::from("Cargo.toml")])
+    }
+
     /// Read a file, returning `None` only when it does not exist.
     ///
     /// # Errors

@@ -3,11 +3,8 @@
 
 //! Repo discovery and Cargo workspace introspection.
 //!
-//! `cargo-anvil` operates from the *workspace root*: the directory whose
-//! `Cargo.toml` contains a `[workspace]` table (or a single-crate `[package]`
-//! that is implicitly its own workspace of one). This module locates that
-//! directory by walking up from a starting path, then enumerates the
-//! workspace members so emitters can write per-crate managed regions.
+//! Generation stays at the repository root. Cargo manifest discovery separately
+//! locates the workspace whose root and member manifests receive managed regions.
 //!
 //! See the [design doc](../../docs/design/README.md) for the file layout.
 
@@ -20,6 +17,8 @@ use toml_edit::DocumentMut;
 /// A discovered Cargo workspace.
 #[derive(Debug, Clone)]
 pub struct Workspace {
+    /// Workspace manifest relative to the repository root, with forward slashes.
+    pub manifest_relpath: String,
     /// The `[workspace]` members. A multi-crate workspace has one entry per
     /// member crate; a single-crate repo (no `[workspace]` table) has **no**
     /// workspace members — its lint catalog goes into the root `Cargo.toml`
@@ -39,9 +38,29 @@ pub struct Workspace {
 /// One workspace member.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceMember {
-    /// Path to the member's `Cargo.toml`, relative to the workspace root,
+    /// Path to the member's `Cargo.toml`, relative to the repository root,
     /// with forward slashes.
     pub manifest_relpath: String,
+}
+
+/// Find the Git root without walking the repository contents.
+///
+/// Unversioned fixtures retain the existing Cargo-root behavior.
+///
+/// # Errors
+///
+/// Returns path access failures, or an error when neither a Git root nor an
+/// enclosing Cargo manifest can be found.
+pub fn find_repository_root(start: &Path) -> Result<PathBuf, AppError> {
+    let start = start
+        .canonicalize()
+        .into_app_err_with(|| format!("cannot canonicalize start path '{}'", start.display()))?;
+    for ancestor in start.ancestors() {
+        if ancestor.join(".git").try_exists()? {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    find_workspace_root(&start)
 }
 
 /// Find the workspace root by walking up from `start`.
@@ -96,11 +115,9 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
 }
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
-    let root = Path::new("");
-    let text = io
-        .read_file(Path::new("Cargo.toml"))?
-        .ok_or_else(|| app_err!("no Cargo.toml at the repository root; provide a Cargo workspace"))?;
-    parse_workspace(root, &text, |doc| {
+    let (manifest, text) = discover_manifest(io)?;
+    let root = manifest.parent().unwrap_or_else(|| Path::new(""));
+    let mut workspace = parse_workspace(root, &text, |doc| {
         resolve_workspace_members_with(doc, |pattern, out| {
             expand_member_pattern_using(
                 root,
@@ -121,7 +138,55 @@ pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspa
                 |path| Ok(io.read_file(path)?.is_some()),
             )
         })
-    })
+    })?;
+    for member in &mut workspace.members {
+        member.manifest_relpath = root.join(&member.manifest_relpath).to_string_lossy().replace('\\', "/");
+    }
+    Ok(workspace)
+}
+
+fn discover_manifest(io: &dyn crate::UpdateIo) -> Result<(PathBuf, String), AppError> {
+    if let Some(text) = io.read_file(Path::new("Cargo.toml"))? {
+        return Ok((PathBuf::from("Cargo.toml"), text));
+    }
+    let mut manifests = io.cargo_manifests()?;
+    manifests.sort();
+    manifests.dedup();
+    let mut workspaces = Vec::new();
+    let mut packages = Vec::new();
+    for path in manifests {
+        if path.file_name() != Some(OsStr::new("Cargo.toml"))
+            || path.components().any(|component| !matches!(component, Component::Normal(_)))
+        {
+            bail!("invalid repository-relative Cargo manifest path: {}", path.display());
+        }
+        let Some(text) = io.read_file(&path)? else {
+            continue; // Git also lists tracked files deleted in the working tree.
+        };
+        let doc = text
+            .parse::<DocumentMut>()
+            .into_app_err_with(|| format!("failed to parse {} as TOML", path.display()))?;
+        if doc.get("workspace").is_some() {
+            workspaces.push((path, text));
+        } else if doc.get("package").is_some() {
+            packages.push((path, text));
+        }
+    }
+    let mut candidates = if workspaces.is_empty() { packages } else { workspaces };
+    if candidates.len() == 1 {
+        return Ok(candidates.remove(0));
+    }
+    if candidates.is_empty() {
+        bail!("no Cargo.toml at the repository root or in the repository's Cargo manifest inventory");
+    }
+    bail!(
+        "multiple Cargo workspaces found; refusing to choose between: {}",
+        candidates
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn parse_workspace(
@@ -162,6 +227,7 @@ fn parse_workspace(
     };
 
     Ok(Workspace {
+        manifest_relpath: manifest_path.to_string_lossy().replace('\\', "/"),
         members,
         has_workspace_table,
     })

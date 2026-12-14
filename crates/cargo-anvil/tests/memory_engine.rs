@@ -83,6 +83,29 @@ fn fresh_generation_selects_only_explicit_backends_and_deduplicates() {
 }
 
 #[test]
+fn nested_single_package_uses_inventory_without_changing_generation_root() {
+    let mut io = MemoryRepository::default();
+    io.insert("sources/rust/Cargo.toml", CARGO);
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .with_artifact(Artifact::region(RegionSpec {
+            host: HostSelector::SingleCrateCargoToml,
+            id: RegionId::new("test-lints"),
+            body: "[lints.rust]\nunsafe_code = \"forbid\"\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        }))
+        .with_artifact(Artifact::owned_file("owned.just", "root recipe\n"))
+        .build()
+        .unwrap();
+    let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files["sources/rust/Cargo.toml"].contains("unsafe_code = \"forbid\""));
+    assert!(io.files.contains_key("owned.just"));
+    assert!(io.files.contains_key(".anvil/manifest.toml"));
+    assert!(!io.files.contains_key("Cargo.toml"));
+    assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
+}
+
+#[test]
 fn unchanged_historical_region_upgrades_and_preserves_surrounding_content() {
     for newline in ["\n", "\r\n"] {
         let mut io = historical();
