@@ -44,6 +44,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_markdown_preserves_frontmatter() {
+        let artifact = generated_markdown("test.md", "---\nname: test\n---\n# Test\n");
+        assert_eq!(artifact.body(), format!("---\nname: test\n---\n\n{GENERATED_MARKER}\n# Test\n"));
+    }
+
+    #[test]
     fn generated_marker_follows_frontmatter_once() {
         for artifact in [cargo_anvil(), adoption_skill(), update_skill()] {
             let body = artifact.body();
