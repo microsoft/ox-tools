@@ -326,8 +326,17 @@ mod tests {
         let (generate, publish) = jobs.split_once("\n      - job: publish\n").unwrap();
         assert!(generate.contains("persistCredentials: false"));
         assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("python3 - \"$current\" \"$latest\""));
+        assert!(!generate.contains("sort -V"));
+        assert!(generate.contains("backend_args+=(--backend github)"));
+        assert!(generate.contains("backend_args+=(--backend ado)"));
+        assert!(generate.contains("backend_args+=(--no-backends)"));
         assert!(generate.contains("git diff --binary"));
         assert!(!generate.contains("ANVIL_UPDATE_TOKEN"));
+        let token = generate.find("SYSTEM_ACCESSTOKEN").unwrap();
+        let install = generate.find("cargo install").unwrap();
+        assert!(token < install);
+        assert!(!generate[install..].contains("SYSTEM_ACCESSTOKEN"));
         assert!(publish.contains("acquireWriterTokenSteps"));
         assert!(publish.contains("git apply --index"));
         assert!(publish.contains("ANVIL_UPDATE_PR_ID"));

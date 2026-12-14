@@ -43,45 +43,95 @@ stages:
               current="$(sed -nE 's/^tool_version *= *"([^"]+)".*/\1/p' "$manifest")"
               package="cargo-$tool"
 
+              search="$(cargo search "$package" --registry "$ANVIL_REGISTRY" --limit 100 --color never)"
+              latest="$(sed -nE "s/^$package = \"([^\"]+)\".*/\1/p" <<<"$search")"
+              [[ -n "$latest" ]] || { echo "Package $package not found." >&2; exit 1; }
+              if [[ "$latest" == "$current" ]]; then
+                echo "##vso[task.setvariable variable=ANVIL_UPDATE_SKIP]true"
+                exit 0
+              fi
+              python3 - "$current" "$latest" <<'PY'
+              import sys
+
+              def semver_key(version):
+                  release = version.split("+", 1)[0]
+                  core, separator, prerelease = release.partition("-")
+                  major, minor, patch = (int(part) for part in core.split("."))
+                  identifiers = (
+                      tuple((0, int(part)) if part.isdigit() else (1, part) for part in prerelease.split("."))
+                      if separator
+                      else ()
+                  )
+                  return major, minor, patch, 0 if separator else 1, identifiers
+
+              if semver_key(sys.argv[2]) <= semver_key(sys.argv[1]):
+                  raise SystemExit(f"Refusing downgrade {sys.argv[1]} -> {sys.argv[2]}.")
+              PY
+              title="chore(anvil): update $package to $latest"
+              echo "##vso[task.setvariable variable=ANVIL_UPDATE_TOOL]$tool"
+              echo "##vso[task.setvariable variable=ANVIL_UPDATE_PACKAGE]$package"
+              echo "##vso[task.setvariable variable=ANVIL_UPDATE_CURRENT_VERSION]$current"
+              echo "##vso[task.setvariable variable=ANVIL_UPDATE_TARGET_VERSION]$latest"
+              echo "##vso[task.setvariable variable=ANVIL_UPDATE_BRANCH]anvil/update-$package-$latest"
+              echo "##vso[task.setvariable variable=ANVIL_UPDATE_TITLE]$title"
+            displayName: Detect Anvil update
+            env:
+              ANVIL_REGISTRY: ${{ parameters.registry }}
+          - bash: |
+              set -euo pipefail
               repo_api="$SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECTID/_apis/git/repositories/$BUILD_REPOSITORY_ID"
               default_branch="$(curl -fsS -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
                 "$repo_api?api-version=7.1" | jq -r .defaultBranch)"
               [[ "$BUILD_SOURCEBRANCH" == "$default_branch" ]] ||
                 { echo "Run this stage from $default_branch." >&2; exit 1; }
-
-              search="$(cargo search "$package" --registry "$ANVIL_REGISTRY" --limit 100 --color never)"
-              latest="$(sed -nE "s/^$package = \"([^\"]+)\".*/\1/p" <<<"$search")"
-              [[ -n "$latest" ]] || { echo "Package $package not found." >&2; exit 1; }
-              [[ "$latest" != "$current" ]] || exit 0
-              [[ "$(printf '%s\n' "$current" "$latest" | sort -V | tail -1)" == "$latest" ]] ||
-                { echo "Refusing downgrade $current -> $latest." >&2; exit 1; }
-
-              title="chore(anvil): update $package to $latest"
               target="$(jq -rn --arg value "$default_branch" '$value|@uri')"
               existing="$(curl -fsS -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
                 "$repo_api/pullrequests?searchCriteria.status=active&searchCriteria.targetRefName=$target&api-version=7.1" |
-                jq --arg title "$title" '[.value[] | select(.title == $title)] | length')"
-              [[ "$existing" == 0 ]] || exit 0
-
-              cargo install --locked --version "=$latest" --registry "$ANVIL_REGISTRY" "$package"
-              cargo "$tool"
+                jq --arg title "$ANVIL_UPDATE_TITLE" '[.value[] | select(.title == $title)] | length')"
+              if [[ "$existing" != 0 ]]; then
+                echo "##vso[task.setvariable variable=ANVIL_UPDATE_SKIP]true"
+              fi
+            displayName: Check repository update state
+            condition: ne(variables['ANVIL_UPDATE_SKIP'], 'true')
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              ANVIL_UPDATE_TITLE: $(ANVIL_UPDATE_TITLE)
+          - bash: |
+              set -euo pipefail
+              manifest=.anvil/manifest.toml
+              [[ -f "$manifest" ]] || manifest=.anvil.lock
+              cargo install --locked --version "=$ANVIL_UPDATE_TARGET_VERSION" \
+                --registry "$ANVIL_REGISTRY" "$ANVIL_UPDATE_PACKAGE"
+              backend_args=()
+              grep -Fq 'path = ".github/workflows/anvil-pr.yml"' "$manifest" &&
+                backend_args+=(--backend github)
+              grep -Fq 'path = ".pipelines/anvil-pr.yml"' "$manifest" &&
+                backend_args+=(--backend ado)
+              ((${#backend_args[@]})) || backend_args+=(--no-backends)
+              cargo "$ANVIL_UPDATE_TOOL" "${backend_args[@]}"
               [[ -n "$(git status --porcelain)" ]] || exit 0
 
               mkdir -p "$PIPELINE_WORKSPACE/anvil-update"
               git add -N .
               git diff --binary > "$PIPELINE_WORKSPACE/anvil-update/update.patch"
               echo "##vso[task.setvariable variable=hasChanges;isOutput=true]true"
-              echo "##vso[task.setvariable variable=branch;isOutput=true]anvil/update-$package-$latest"
-              echo "##vso[task.setvariable variable=title;isOutput=true]$title"
-              echo "##vso[task.setvariable variable=tool;isOutput=true]$tool"
-              echo "##vso[task.setvariable variable=package;isOutput=true]$package"
-              echo "##vso[task.setvariable variable=currentVersion;isOutput=true]$current"
-              echo "##vso[task.setvariable variable=targetVersion;isOutput=true]$latest"
+              echo "##vso[task.setvariable variable=branch;isOutput=true]$ANVIL_UPDATE_BRANCH"
+              echo "##vso[task.setvariable variable=title;isOutput=true]$ANVIL_UPDATE_TITLE"
+              echo "##vso[task.setvariable variable=tool;isOutput=true]$ANVIL_UPDATE_TOOL"
+              echo "##vso[task.setvariable variable=package;isOutput=true]$ANVIL_UPDATE_PACKAGE"
+              echo "##vso[task.setvariable variable=currentVersion;isOutput=true]$ANVIL_UPDATE_CURRENT_VERSION"
+              echo "##vso[task.setvariable variable=targetVersion;isOutput=true]$ANVIL_UPDATE_TARGET_VERSION"
             name: update
             displayName: Generate Anvil update
+            condition: ne(variables['ANVIL_UPDATE_SKIP'], 'true')
             env:
-              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
               ANVIL_REGISTRY: ${{ parameters.registry }}
+              ANVIL_UPDATE_BRANCH: $(ANVIL_UPDATE_BRANCH)
+              ANVIL_UPDATE_TITLE: $(ANVIL_UPDATE_TITLE)
+              ANVIL_UPDATE_TOOL: $(ANVIL_UPDATE_TOOL)
+              ANVIL_UPDATE_PACKAGE: $(ANVIL_UPDATE_PACKAGE)
+              ANVIL_UPDATE_CURRENT_VERSION: $(ANVIL_UPDATE_CURRENT_VERSION)
+              ANVIL_UPDATE_TARGET_VERSION: $(ANVIL_UPDATE_TARGET_VERSION)
           - task: PublishPipelineArtifact@1
             displayName: Publish generated patch
             condition: eq(variables['update.hasChanges'], 'true')

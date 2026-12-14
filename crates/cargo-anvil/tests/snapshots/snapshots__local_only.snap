@@ -3131,9 +3131,13 @@ Remaining blockers: <none or exact blockers>
    proposals into the customized files
    when needed, then remove resolved `.anvil-proposed` siblings.
 3. Keep generated output and manual compatibility fixes in separate commits.
-4. Run `cargo <tool> --dry-run` and the repository's required Anvil validation
-   recipes. Fix failures caused by this update and re-run the affected checks.
-5. Update the draft pull request body with validation results and blockers.
+4. Preserve every adopted backend from the existing manifest when invoking the
+   generator: pass each applicable `--backend` value, or `--no-backends` for a
+   local-only adoption. Do not rely on remote autodetection.
+5. Run `cargo <tool> --dry-run` with the same backend arguments and the
+   repository's required Anvil validation recipes. Fix failures caused by this
+   update and re-run the affected checks.
+6. Update the draft pull request body with validation results and blockers.
 
 === Cargo.toml ===
 [workspace]

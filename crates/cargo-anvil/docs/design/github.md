@@ -84,7 +84,11 @@ branch.
 The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
 Repositories using another registry customize the root workflow to authenticate
 and change that value. The jobs use standard GitHub-hosted tools: Cargo, Bash,
-Git, `jq`, and GitHub CLI.
+Python 3, Git, `jq`, and GitHub CLI.
+
+Without an agent, configure `ANVIL_PUBLISH_TOKEN` with a publication-only
+writer token that can push generated workflow changes and open pull requests.
+The token is available only in `publish`; generator commands never receive it.
 
 Set repository variable `ANVIL_UPDATE_AGENT` to `copilot` and configure secret
 `ANVIL_AGENT_TOKEN` to let GitHub Copilot create and finish the draft update PR.

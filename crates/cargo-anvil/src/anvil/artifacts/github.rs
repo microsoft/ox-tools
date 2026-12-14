@@ -227,11 +227,21 @@ mod tests {
         let (generate, publish) = jobs.split_once("\n  publish:\n").unwrap();
         assert!(generate.contains("persist-credentials: false"));
         assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("python3 - \"$current\" \"$latest\""));
+        assert!(!generate.contains("sort -V"));
+        assert!(generate.contains("--limit 1000 --json title,headRefName"));
+        assert!(generate.contains("backend_args+=(--backend github)"));
+        assert!(generate.contains("backend_args+=(--backend ado)"));
+        assert!(generate.contains("backend_args+=(--no-backends)"));
         assert!(generate.contains("git diff --binary"));
         assert!(!generate.contains("contents: write"));
         assert!(publish.contains("contents: write"));
         assert!(!publish.contains("issues: write"));
+        assert!(publish.contains("secrets.ANVIL_PUBLISH_TOKEN"));
+        assert!(publish.contains("token: ${{ secrets.ANVIL_PUBLISH_TOKEN }}"));
+        assert!(publish.contains("GH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}"));
         assert!(publish.contains("git apply --index"));
+        assert!(publish.contains("printf -v body"));
         assert!(publish.contains("vars.ANVIL_UPDATE_AGENT != 'copilot'"));
         assert!(publish.contains("ANVIL_UPDATE_AGENT == 'copilot'"));
         assert!(publish.contains("secrets.ANVIL_AGENT_TOKEN"));
@@ -244,6 +254,43 @@ mod tests {
         assert!(spec.body.contains("gh pr create --draft"));
         assert!(!spec.body.contains(".ps1"));
         assert!(!spec.body.contains("pulls.merge"));
+    }
+
+    #[test]
+    fn update_workflow_uses_semver_ordering() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+
+        let script = UPDATE_ROOT_WORKFLOW
+            .split_once("          python3 - \"$current\" \"$latest\" <<'PY'\n")
+            .expect("update workflow must contain the SemVer check")
+            .1
+            .split_once("\n          PY")
+            .expect("SemVer check must close its Python heredoc")
+            .0
+            .lines()
+            .map(|line| line.strip_prefix("          ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dir = tempdir().expect("create temporary test directory");
+        let path = dir.path().join("semver.py");
+        fs::write(&path, script).expect("write generated SemVer check");
+
+        for (current, latest, accepted) in [
+            ("1.0.0-rc.1", "1.0.0", true),
+            ("1.0.0-alpha.2", "1.0.0-alpha.10", true),
+            ("1.0.0", "1.0.0-rc.1", false),
+            ("1.0.0-alpha.10", "1.0.0-alpha.2", false),
+        ] {
+            let status = Command::new("python3")
+                .arg(&path)
+                .arg(current)
+                .arg(latest)
+                .status()
+                .expect("execute generated SemVer check");
+            assert_eq!(status.success(), accepted, "{current} -> {latest}");
+        }
     }
 
     #[test]
