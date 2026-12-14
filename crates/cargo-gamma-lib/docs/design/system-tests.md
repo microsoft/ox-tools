@@ -109,22 +109,28 @@ build:
 ```powershell
 cargo test --locked -p cargo-gamma-lib --features system-tests --lib ci::summary::tests
 cargo test --locked -p cargo-gamma-lib --features system-tests --lib testing::tests::build_bound_helper_matches_the_runtime_fallback_as_a_direct_executable -- --exact --nocapture
+cargo test --locked -p cargo-gamma-lib --features system-tests --lib testing::tests::older_build_bound_helper_runs_during_a_new_publication -- --exact --nocapture
 ```
 
 The existing Anvil native tests/coverage and runtime-analysis jobs provision
 the compiler and run all features. Ordinary builds also compile the helper
 body as part of the package build script. When host and target match, the
-script publishes a path hint only after copying its executable into `OUT_DIR`
-under the helper name or verifying that the existing image is identical.
-A publication read or copy failure warns without failing the build and
-omits the hint until a later build-script run publishes successfully.
+script exclusively reserves a fresh generation directory under `OUT_DIR`,
+copies its executable under the unchanged `gamma-helper-7` basename (plus the
+platform executable suffix), and publishes a path hint only after the copy
+succeeds. A reservation or copy failure warns without failing the build and
+publishes no hint. A later build neither reuses failed generations nor
+rewrites or removes previous copies, including the former flat helper path:
+older test runners can still launch their advertised helper during a new copy.
+Each successful eligible build-script run retains one executable until Cargo's
+output directory is cleaned, not one executable per test invocation.
 Cross-target builds neither attempt publication nor emit a hint.
 Only testing code uses the hint: an explicit override must be an absolute
 UTF-8 path to a file or it fails without fallback. With no override, helper
 consumers use a usable hint or fall back to runtime compilation. The native
-parity test instead skips only when the hint is absent and fails when the
-configured path does not name a file. Normal library runtime does not
-resolve or launch the helper.
+parity and paused-copy tests instead skip only when the hint is absent and
+fail when the configured path does not name a file. Normal library runtime
+does not resolve or launch the helper.
 
 ## Immutable inputs and owned outputs
 

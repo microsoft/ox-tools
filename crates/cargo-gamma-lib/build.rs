@@ -25,11 +25,11 @@ fn main() -> io::Result<()> {
     let host = env::var_os("HOST").expect("Cargo provides the build-script host");
     let target = env::var_os("TARGET").expect("Cargo provides the build-script target");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides the build-script output directory"));
-    if let Some(destination) = helper_target::bound_helper_path(&host, &target, &out) {
+    if let Some(out) = helper_target::helper_output_dir(&host, &target, &out) {
         helper_target::publish_bound_helper(
             &executable,
-            &destination,
-            |path| fs::read(path),
+            out,
+            |path| fs::create_dir(path),
             |source, destination| fs::copy(source, destination),
             |line| println!("{line}"),
         );

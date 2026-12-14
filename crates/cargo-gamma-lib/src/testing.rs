@@ -1148,11 +1148,11 @@ mod resolver_tests {
         let host = OsStr::new("aarch64-pc-windows-msvc");
         let target = OsStr::new("x86_64-pc-windows-msvc");
 
-        let cross = helper_target::bound_helper_path(host, target, out);
+        let cross = helper_target::helper_output_dir(host, target, out);
         assert!(cross.is_none(), "must not bind a host executable for a different target");
         let resolved = resolve_helper_binary_path(
             None,
-            cross.as_ref().and_then(|path| path.to_str()),
+            cross.and_then(Path::to_str),
             |path| panic!("must not probe a host executable: {}", path.display()),
             || Utf8PathBuf::from("runtime-helper"),
         );
@@ -1256,6 +1256,77 @@ mod tests {
             );
             fs::remove_file(work.join("done")).expect("the recursive helper acknowledged completion");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn older_build_bound_helper_runs_during_a_new_publication() {
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        let Some(bound) = parity_helper_path(BUILT_HELPER, Utf8Path::is_file) else {
+            eprintln!("no same-host build helper is available for the paused-copy regression");
+            return;
+        };
+        let directory = workdir("gamma-paused-copy-");
+        let out = directory.path();
+        let invoke = |binary: &Path, print: &str, expected: &[u8]| {
+            let mut child = Command::new(binary)
+                .current_dir(out)
+                .args([print, "--gamma-step=exit:23"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("launch the published helper by path");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let output = loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break child.wait_with_output().expect("collect the helper output"),
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    result => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("helper {} did not exit within the deadline: {result:?}", binary.display());
+                    }
+                }
+            };
+            assert_eq!(output.status.code(), Some(23), "{}", binary.display());
+            assert_eq!(output.stdout, expected, "{}", binary.display());
+            assert!(output.stderr.is_empty(), "{}: {:?}", binary.display(), output.stderr);
+        };
+
+        let mut first = Vec::new();
+        helper_target::publish_bound_helper(
+            bound.as_std_path(),
+            out,
+            |path| fs::create_dir(path),
+            |from, to| fs::copy(from, to),
+            |line| first.push(line),
+        );
+        let old = helper_target::published_helper_path(&first);
+        let original = fs::read(old).expect("snapshot the first published image");
+        let second = RefCell::new(Vec::new());
+        helper_target::publish_bound_helper(
+            bound.as_std_path(),
+            out,
+            |path| fs::create_dir(path),
+            |from, to| {
+                fs::write(to, b"incomplete")?;
+                assert!(second.borrow().is_empty(), "the second copy is not complete");
+                assert_eq!(fs::read(old)?, original);
+                invoke(old, "--gamma-step=print:old", b"old\n");
+                fs::copy(from, to)
+            },
+            |line| second.borrow_mut().push(line),
+        );
+
+        let second = second.into_inner();
+        let new = helper_target::published_helper_path(&second);
+        assert_ne!(old, new);
+        assert_eq!(fs::read(new).expect("read the completed second image"), original);
+        invoke(old, "--gamma-step=print:old", b"old\n");
+        invoke(new, "--gamma-step=print:new", b"new\n");
+        eprintln!("launched the old helper during the paused copy and both helpers after publication");
     }
 
     #[test]
