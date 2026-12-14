@@ -10,13 +10,20 @@
 //! the real rustc with the lint enabled and keeps a copy of the diagnostics
 //! rustdoc would have thrown away.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
+#[cfg(test)]
+use std::process::ExitStatus;
+use std::process::{Command, ExitCode, Output, Stdio};
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ohno::{AppError, IntoAppError};
+use serde::{Deserialize, Serialize};
+
+use crate::edges::{Applicability, Job, Observation, Phase};
 
 type Result<T> = std::result::Result<T, AppError>;
 
@@ -33,10 +40,12 @@ pub const RUSTDOC_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_RUSTDOC_WRAPPER";
 const INNER_RUSTDOC_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTDOC";
 
 /// Distinguishes several shim invocations in one process.
+#[cfg(test)]
 static CAPTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 /// What one package's doctests did and did not use.
 #[derive(Debug, Default, Clone)]
+#[cfg(test)]
 pub struct PackageDoctests {
     /// How many doctests rustdoc compiled.
     compiled: usize,
@@ -47,11 +56,13 @@ pub struct PackageDoctests {
 
 /// Doctest evidence for a whole run, keyed by package manifest.
 #[derive(Debug, Default)]
+#[cfg(test)]
 pub struct DoctestEvidence {
     /// Per-package findings.
     packages: BTreeMap<std::path::PathBuf, PackageDoctests>,
 }
 
+#[cfg(test)]
 impl DoctestEvidence {
     /// Record one package's findings.
     pub fn insert(&mut self, package: std::path::PathBuf, doctests: PackageDoctests) {
@@ -85,22 +96,10 @@ impl DoctestEvidence {
 /// Returns an error when rustc cannot be launched or the capture file cannot be
 /// written.
 pub fn shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
-    let rustc = selected_rustc(|key| std::env::var_os(key));
-    let args = stable_diagnostic_args(args);
-    let output = Command::new(&rustc)
-        .args(&args)
-        .arg("--force-warn")
-        .arg("unused_crate_dependencies")
-        // #[gamma::skip(collection.reverse_array, reason = "these two independent rustc diagnostic flags set different options; their order has no effect")]
-        .args(["--error-format=human", "--color=never"])
-        // rustdoc feeds the doctest source on stdin; without this the shim
-        // would hand rustc an empty program and every doctest would fail.
-        .stdin(Stdio::inherit())
-        .output();
-
-    capture_compiler_output(capture, output, &mut std::io::stderr())
+    attest_shim(args, capture)
 }
 
+#[cfg(test)]
 fn capture_compiler_output(capture: &Path, output: std::io::Result<Output>, diagnostics: &mut dyn std::io::Write) -> Result<ExitCode> {
     let output = output.into_app_err("failed to run rustc from the doctest shim")?;
 
@@ -145,11 +144,327 @@ fn stable_diagnostic_args(args: &[OsString]) -> Vec<OsString> {
 
 /// Run as Cargo's rustdoc executable and install the doctest compiler shim.
 pub fn rustdoc_wrapper(args: &[OsString]) -> Result<ExitCode> {
-    rustdoc_wrapper_with(args, std::env::var_os(INNER_RUSTDOC_VAR), std::env::current_exe(), |mut command| {
-        command.status()
-    })
+    attest_rustdoc(args)
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Compilation {
+    pub id: String,
+    pub cwd: std::path::PathBuf,
+    pub args: Vec<String>,
+    pub unused: std::collections::BTreeSet<String>,
+    success: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Coverage {
+    pub job: Job,
+    listed: usize,
+    ignored: usize,
+    completed: usize,
+    expected_failures: Vec<String>,
+    pub observed: Vec<Observation>,
+}
+
+impl Coverage {
+    pub(super) fn validate(&self, app: &Applicability<'_>) -> Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        if self.job.consumer.mode != "doctest"
+            || self.ignored.checked_add(self.completed) != Some(self.listed)
+            || self.observed.len().checked_add(self.expected_failures.len()) != Some(self.completed)
+            || self
+                .expected_failures
+                .iter()
+                .enumerate()
+                .any(|(index, id)| *id != format!("failure-{index}"))
+        {
+            ohno::bail!("incomplete rustdoc coverage for {}", self.job.consumer.target.name);
+        }
+        for (index, observed) in self.observed.iter().enumerate() {
+            if observed.phase != Phase::Doctests
+                || observed.job != self.job
+                || observed.id != format!("{index}")
+                || !ids.insert(&observed.id)
+            {
+                ohno::bail!("invalid rustdoc compiler record {}", observed.id);
+            }
+            app.validate(observed)?;
+        }
+        Ok(())
+    }
+}
+
+fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
+    use std::io::Write as _;
+
+    let start = tempfile::Builder::new()
+        .prefix("start-")
+        .tempfile_in(capture)
+        .into_app_err("cannot start doctest compiler attestation")?;
+    let (_, start) = start.keep().into_app_err("cannot persist doctest compiler start")?;
+    let id = start
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| ohno::app_err!("invalid doctest compiler token"))?;
+    // Rustdoc writes shared cfg, extern and search options to a newline-delimited response file.
+    let mut expanded = Vec::new();
+    for arg in args {
+        let arg = arg.to_str().ok_or_else(|| ohno::app_err!("non-Unicode doctest compiler option"))?;
+        if let Some(path) = arg.strip_prefix('@') {
+            let contents = std::fs::read_to_string(path).into_app_err("cannot read rustdoc compiler response file")?;
+            if contents.lines().any(|option| option.starts_with('@')) {
+                ohno::bail!("nested rustdoc compiler response file");
+            }
+            expanded.extend(contents.lines().map(OsString::from));
+        } else {
+            expanded.push(OsString::from(arg));
+        }
+    }
+    let expanded = stable_diagnostic_args(&expanded);
+    let output = Command::new(selected_rustc(|key| std::env::var_os(key)))
+        .args(&expanded)
+        .args(["--force-warn", crate::attest::LINT, "--error-format=json"])
+        .stdin(Stdio::inherit())
+        .output()
+        .into_app_err("cannot run doctest compiler")?;
+    std::io::stdout()
+        .write_all(&output.stdout)
+        .into_app_err("cannot forward doctest compiler stdout")?;
+    let (_, unused) = crate::attest::diagnostic_stream(&output.stderr)?;
+    let mut stderr = std::io::stderr().lock();
+    for line in std::str::from_utf8(&output.stderr)
+        .into_app_err("doctest compiler output is not UTF-8")?
+        .lines()
+    {
+        let diagnostic: serde_json::Value = serde_json::from_str(line).into_app_err("malformed doctest compiler diagnostic")?;
+        if let Some(rendered) = diagnostic["rendered"].as_str() {
+            stderr
+                .write_all(rendered.as_bytes())
+                .into_app_err("cannot forward doctest compiler diagnostics")?;
+        }
+    }
+    let args = expanded.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let cwd = std::env::current_dir().into_app_err("cannot resolve doctest compiler directory")?;
+    let success = output.status.success();
+    if output.status.code().is_none_or(|code| !matches!(code, 0 | 1)) {
+        ohno::bail!("doctest compiler terminated without a normal compile result");
+    }
+    let completion = Compilation {
+        id: id.into(),
+        args,
+        cwd,
+        unused,
+        success,
+    };
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(capture.join(format!("done-{id}")))
+        .into_app_err("cannot complete doctest compiler attestation")?;
+    serde_json::to_writer(file, &completion).into_app_err("cannot write doctest compiler record")?;
+    Ok(if success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn attest_rustdoc(args: &[OsString]) -> Result<ExitCode> {
+    use std::io::Write as _;
+
+    let capture = std::env::var_os(CAPTURE_VAR)
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| ohno::app_err!("missing rustdoc capture directory"))?;
+    let shim = std::env::current_exe().into_app_err("cannot resolve rustdoc test builder")?;
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(capture.join("rustdoc-start"))
+        .into_app_err("cannot record rustdoc start")?;
+    let output = Command::new(tool_or_default(std::env::var_os(INNER_RUSTDOC_VAR), "rustdoc"))
+        .args(args)
+        .args([
+            "-Z",
+            "unstable-options",
+            "--no-run",
+            "--merge-doctests=no",
+            "--test-args=-Z unstable-options --format=json",
+        ])
+        .arg("--test-builder")
+        .arg(shim)
+        .env_remove(RUSTDOC_WRAPPER_VAR)
+        .output()
+        .into_app_err("cannot run rustdoc for compile-only evidence")?;
+    std::io::stderr()
+        .write_all(&output.stderr)
+        .into_app_err("cannot forward rustdoc diagnostics")?;
+    if !output.status.success() {
+        std::io::stderr()
+            .write_all(&output.stdout)
+            .into_app_err("cannot forward rustdoc failure details")?;
+        return Ok(ExitCode::FAILURE);
+    }
+    std::fs::write(capture.join("rustdoc-completed"), output.stdout).into_app_err("cannot record completed rustdoc results")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Deserialize)]
+struct Suite {
+    passed: usize,
+    failed: usize,
+    ignored: usize,
+    measured: usize,
+    filtered_out: usize,
+}
+
+fn suite_counts(results: &[u8]) -> Result<(usize, Suite)> {
+    let mut listed = None;
+    let mut suite = None;
+    let mut finished = std::collections::BTreeMap::new();
+    for line in std::str::from_utf8(results)
+        .into_app_err("invalid rustdoc test results encoding")?
+        .lines()
+    {
+        let event: serde_json::Value = serde_json::from_str(line).into_app_err("invalid rustdoc test event")?;
+        match (event["type"].as_str(), event["event"].as_str()) {
+            (Some("suite"), Some("started")) if listed.is_none() => {
+                listed = event["test_count"].as_u64().and_then(|count| usize::try_from(count).ok());
+            }
+            (Some("suite"), Some("ok")) if suite.is_none() => {
+                suite = Some(serde_json::from_value::<Suite>(event).into_app_err("invalid rustdoc test counts")?);
+            }
+            (Some("test"), Some("started" | "ok" | "ignored")) if listed.is_some() && suite.is_none() => {
+                let name = event["name"]
+                    .as_str()
+                    .ok_or_else(|| ohno::app_err!("rustdoc test event is missing its name"))?;
+                let state = event["event"].as_str();
+                let prior = finished.insert(name.to_owned(), state == Some("started"));
+                if (state == Some("started") && prior.is_some()) || (state != Some("started") && prior != Some(true)) {
+                    ohno::bail!("incomplete or duplicated rustdoc test result");
+                }
+            }
+            _ => ohno::bail!("unexpected rustdoc test event"),
+        }
+    }
+    let (Some(listed), Some(suite)) = (listed, suite) else {
+        ohno::bail!("rustdoc did not report complete compile-only test results");
+    };
+    if listed != finished.len()
+        || finished.values().any(|pending| *pending)
+        || suite.passed.checked_add(suite.ignored) != Some(listed)
+        || suite.failed != 0
+        || suite.filtered_out != 0
+        || suite.measured != 0
+    {
+        ohno::bail!("inconsistent rustdoc test coverage");
+    }
+    Ok((listed, suite))
+}
+
+pub(super) fn collect(
+    manifest: &Path,
+    workspace: &crate::Workspace,
+    packages: &crate::plan::Packages<'_>,
+    selected: &std::collections::BTreeSet<String>,
+    app: &Applicability<'_>,
+    locked: bool,
+) -> Result<Vec<Coverage>> {
+    let mut coverage = Vec::new();
+    let rustdoc = selected_rustdoc()?;
+    let shim = std::env::current_exe().into_app_err("cannot resolve rustdoc wrapper")?;
+    let cargo = selected_cargo(|key| std::env::var_os(key));
+    for package in packages.metadata.workspace_packages() {
+        let package_id = &packages.ids[&package.id.repr];
+        if !selected.contains(package_id) || !package.targets.iter().any(|target| target.doctest) {
+            continue;
+        }
+        let owner = workspace
+            .packages
+            .iter()
+            .find(|owner| owner.manifest_path == package.manifest_path.as_std_path())
+            .ok_or_else(|| ohno::app_err!("missing doctest package selector"))?;
+        let target = workspace
+            .evidence_target_dir
+            .path()
+            .join("doctests")
+            .join(owner.cargo_spec().replace(['[', ']'], "_"));
+        let capture = target.join("captures");
+        std::fs::create_dir_all(&capture).into_app_err("cannot create doctest capture directory")?;
+        let command = || {
+            let mut command = doctest_command(
+                manifest,
+                &owner.cargo_spec(),
+                &target,
+                &shim,
+                cargo.clone(),
+                rustdoc.clone(),
+                &capture,
+            );
+            if locked {
+                command.arg("--locked");
+            }
+            command
+        };
+        let graph = crate::plan::run(
+            command().args(["-Z", "unstable-options", "--unit-graph"]),
+            "Cargo doctest unit graph",
+        )?;
+        let job = crate::plan::doctest_job(&graph, packages, package_id)?;
+        let messages = crate::plan::run(command().arg("--message-format=json"), "`cargo test --doc`")
+            .into_app_err(format!("failed while collecting doctest evidence for {}", package.name))?;
+        let artifacts = crate::plan::artifacts(&messages)?;
+        let (listed, suite) = suite_counts(&std::fs::read(capture.join("rustdoc-completed")).into_app_err("missing rustdoc completion")?)?;
+        if !capture.join("rustdoc-start").is_file() {
+            ohno::bail!("missing rustdoc start");
+        }
+        let mut started = std::collections::BTreeSet::new();
+        let mut completed = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&capture).into_app_err("cannot enumerate doctest captures")? {
+            let entry = entry.into_app_err("cannot read doctest capture entry")?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|name| ohno::app_err!("invalid doctest capture name: {name:?}"))?;
+            if name.starts_with("start-") {
+                started.insert(name);
+            } else if let Some(id) = name.strip_prefix("done-") {
+                let record: Compilation = serde_json::from_slice(&std::fs::read(entry.path()).into_app_err("cannot read doctest capture")?)
+                    .into_app_err("invalid doctest compiler completion")?;
+                if record.id != id || completed.insert(record.id.clone(), record).is_some() {
+                    ohno::bail!("duplicate or mislabeled doctest compiler completion");
+                }
+            } else if !matches!(name.as_str(), "rustdoc-start" | "rustdoc-completed") {
+                ohno::bail!("unexpected doctest record {name}");
+            }
+        }
+        if !started.iter().eq(completed.keys()) || completed.len() != suite.passed {
+            ohno::bail!("incomplete doctest compiler capture for {}", package.name);
+        }
+        let mut observed = Vec::new();
+        let mut expected_failures = Vec::new();
+        // Because the enclosing rustdoc suite passed, a failed compiler process
+        // here was expected by that test. The complete start/result join above
+        // ensures a shim error cannot impersonate such a result.
+        for record in completed.into_values() {
+            if record.success {
+                observed.push(crate::plan::bind_doctest(&job, record, &artifacts, packages, app)?);
+            } else {
+                expected_failures.push(format!("failure-{}", expected_failures.len()));
+            }
+        }
+        crate::plan::canonicalize_observations(&mut observed);
+        coverage.push(Coverage {
+            job,
+            listed,
+            ignored: suite.ignored,
+            completed: suite.passed,
+            expected_failures,
+            observed,
+        });
+    }
+    coverage.sort_by(|left, right| left.job.cmp(&right.job));
+    Ok(coverage)
+}
+
+#[cfg(test)]
 fn rustdoc_wrapper_with(
     args: &[OsString],
     selected: Option<OsString>,
@@ -177,6 +492,7 @@ fn rustdoc_wrapper_with(
 /// The format is deliberately trivial -- a bare line to record that a doctest
 /// compiled, and a `\tname` line per unused dependency -- because both writer
 /// and reader live in this crate.
+#[cfg(test)]
 fn record(capture: &Path, stderr: &str) -> Result<()> {
     use std::io::Write as _;
 
@@ -199,11 +515,13 @@ fn record(capture: &Path, stderr: &str) -> Result<()> {
         .into_app_err(format!("failed to write the doctest capture record {}", record.display()))
 }
 
+#[cfg(test)]
 fn next_capture_sequence(sequence: &AtomicUsize) -> usize {
     sequence.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The dependency named by one output line from rustc, if it is the lint.
+#[cfg(test)]
 fn unused_name(line: &str) -> Option<String> {
     let text = line.trim();
     if !text.starts_with("warning: extern crate ") && !text.starts_with("error: extern crate ") {
@@ -216,36 +534,7 @@ fn unused_name(line: &str) -> Option<String> {
     Some(name.replace('-', "_"))
 }
 
-/// Compile one package's doctests and read back what they used.
-///
-/// The gather runs per package because rustdoc feeds each doctest to the test
-/// builder on stdin, so the shim cannot tell which crate a snippet came from.
-/// Cargo can: one invocation per package attributes the captures for us.
-///
-/// # Errors
-///
-/// Returns an error when cargo cannot be launched, the doctest build fails, or
-/// the capture file cannot be read.
-pub fn gather_package(
-    manifest_path: &Path,
-    package_spec: &str,
-    capture_name: &str,
-    target_dir: &Path,
-    shim_path: &Path,
-) -> Result<PackageDoctests> {
-    gather_package_with(
-        manifest_path,
-        package_spec,
-        capture_name,
-        target_dir,
-        shim_path,
-        selected_cargo(|key| std::env::var_os(key)),
-        |path| std::fs::create_dir(path),
-        selected_rustdoc,
-        |mut command| command.output(),
-    )
-}
-
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "capture creation and tool execution are independently injectable I/O boundaries"
@@ -314,7 +603,7 @@ fn doctest_command(
 /// The sysroot is asked of rustc rather than of rustup because not every
 /// toolchain is managed by rustup, and it keeps rustdoc from the same toolchain
 /// as the compiler the shim runs.
-fn selected_rustdoc() -> Result<OsString> {
+pub(super) fn selected_rustdoc() -> Result<OsString> {
     selected_rustdoc_with(|key| std::env::var_os(key), |mut command| command.output())
 }
 
@@ -360,6 +649,7 @@ fn selected_cargo(lookup: impl FnOnce(&str) -> Option<OsString>) -> OsString {
 }
 
 /// Remove stale captures from an earlier run.
+#[cfg(test)]
 fn clear_capture(capture: &Path) -> Result<()> {
     if capture.exists() {
         std::fs::remove_dir_all(capture).into_app_err(format!("failed to clear {}", capture.display()))?;
@@ -367,12 +657,14 @@ fn clear_capture(capture: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn create_capture(capture: &Path, create: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
     create(capture).into_app_err(format!("failed to create {}", capture.display()))?;
     Ok(())
 }
 
 /// Read the capture file the shim wrote for one package.
+#[cfg(test)]
 fn read_captures(capture: &Path) -> Result<PackageDoctests> {
     if !capture.exists() {
         return Ok(PackageDoctests::default());
@@ -382,6 +674,7 @@ fn read_captures(capture: &Path) -> Result<PackageDoctests> {
     read_capture_entries(capture, entries.map(|entry| entry.map(|entry| entry.path())))
 }
 
+#[cfg(test)]
 fn read_capture_entries(capture: &Path, entries: impl IntoIterator<Item = std::io::Result<std::path::PathBuf>>) -> Result<PackageDoctests> {
     let mut doctests = PackageDoctests::default();
     for entry in entries {

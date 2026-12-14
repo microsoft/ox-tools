@@ -7,8 +7,177 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::detect::{Declared, Section};
+#[cfg(test)]
 use crate::doctests::DoctestEvidence;
+#[cfg(test)]
 use crate::evidence::{Evidence, Scope};
+
+pub(super) fn native_doctest_candidates(
+    app: &crate::edges::Applicability<'_>,
+    phases: &[crate::plan::CheckEvidence],
+    checks: &[crate::Check],
+) -> crate::Result<BTreeSet<String>> {
+    use crate::edges::Kind;
+    let mut positive = BTreeSet::new();
+    for job in phases.iter().flat_map(|phase| &phase.observed) {
+        for slot in &job.slots {
+            if !slot.unused {
+                positive.extend(slot.members.iter().map(|member| (*member, &slot.edge.producer.target.package)));
+            }
+        }
+    }
+    let mut owners = BTreeSet::new();
+    for (index, declaration) in app.declarations.iter().enumerate() {
+        if declaration.exclusion.is_some()
+            || !app.active(declaration)?
+            || declaration.kind == Kind::Build
+            || declaration.kind == Kind::Dev && !crate::Check::Unused.wanted(checks)
+        {
+            continue;
+        }
+        if app
+            .resolve
+            .iter()
+            .any(|resolved| resolved.declaration == index && !positive.contains(&(index, &resolved.producer)))
+        {
+            owners.insert(declaration.owner.clone());
+        }
+    }
+    Ok(owners)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Use {
+    Plain,
+    OrdinaryDevConfig,
+    Development,
+    Build,
+}
+
+pub(super) fn judge_matrix<'a>(
+    declarations: &[crate::edges::Declaration],
+    legs: impl IntoIterator<Item = (&'a str, &'a [String], impl Iterator<Item = &'a crate::edges::Observation>)>,
+    checks: &[crate::Check],
+) -> crate::Result<bool> {
+    use crate::edges::{Applicability, Phase, Role};
+
+    let mut active = BTreeSet::new();
+    let mut used: BTreeMap<(usize, String), BTreeSet<Use>> = BTreeMap::new();
+    for (native, cfg, observations) in legs {
+        let cfg = crate::audit::parse_cfg(cfg)?;
+        let app = Applicability {
+            declarations,
+            resolve: &[],
+            native,
+            cfg: &cfg,
+        };
+        for (index, declaration) in declarations.iter().enumerate() {
+            if !declaration.optional && app.active(declaration)? {
+                active.insert(index);
+            }
+        }
+        for observation in observations {
+            let role = observation.role()?;
+            for slot in &observation.slots {
+                for &index in &slot.members {
+                    active.insert(index);
+                    let evidence = used.entry((index, slot.edge.producer.target.package.clone())).or_default();
+                    if slot.unused {
+                        continue;
+                    }
+                    evidence.insert(match (observation.phase, role) {
+                        (Phase::Plain, Role::Ordinary) => Use::Plain,
+                        (_, Role::Ordinary) => Use::OrdinaryDevConfig,
+                        (_, Role::Development | Role::Doctest) => Use::Development,
+                        (_, Role::Build) => Use::Build,
+                    });
+                }
+            }
+        }
+    }
+
+    let findings = matrix_findings(declarations, checks, &active, &used);
+    if !findings.is_empty() {
+        eprintln!(
+            "Found {} dependency {}:",
+            findings.len(),
+            if findings.len() == 1 { "problem" } else { "problems" }
+        );
+        for finding in &findings {
+            eprintln!("{finding}");
+        }
+    }
+    Ok(!findings.is_empty())
+}
+
+fn matrix_findings(
+    declarations: &[crate::edges::Declaration],
+    checks: &[crate::Check],
+    active: &BTreeSet<usize>,
+    used: &BTreeMap<(usize, String), BTreeSet<Use>>,
+) -> Vec<String> {
+    use crate::edges::Kind;
+    let mut findings = Vec::new();
+    for (index, declaration) in declarations.iter().enumerate() {
+        let table = crate::dependency_table(
+            declaration.target.as_deref(),
+            crate::dependency_section(match declaration.kind {
+                Kind::Normal => Section::Normal,
+                Kind::Dev => Section::Development,
+                Kind::Build => Section::Build,
+            }),
+        );
+        let owner = declaration
+            .owner
+            .rsplit_once('#')
+            .and_then(|(_, id)| id.rsplit_once('@'))
+            .map_or(declaration.owner.as_str(), |(name, _)| name);
+        let label = format!("{owner} {table} {}", declaration.name);
+        if declaration.exclusion.is_some() {
+            continue;
+        }
+        if !active.contains(&index) {
+            println!("{label}: outside the audited matrix.");
+            continue;
+        }
+        let mut covered = used.iter().filter(|((member, _), _)| *member == index).peekable();
+        if covered.peek().is_none() && crate::Check::Unused.wanted(checks) {
+            findings.push(format!(
+                "{label}: no applicable compiled consumer loaded it ({}).",
+                declaration.manifest
+            ));
+        }
+        for ((_, producer), use_) in covered {
+            let verdict = match declaration.kind {
+                Kind::Normal if use_.contains(&Use::Plain) => None,
+                Kind::Normal if use_.contains(&Use::OrdinaryDevConfig) => {
+                    println!("{label} ({producer}): used only in the all-targets ordinary configuration; no plain production witness.");
+                    None
+                }
+                Kind::Normal if use_.contains(&Use::Development) => Some(Verdict::Misplaced),
+                Kind::Dev if use_.contains(&Use::Development) => None,
+                Kind::Build if use_.contains(&Use::Build) => None,
+                _ => Some(Verdict::Unused),
+            };
+            match verdict {
+                Some(Verdict::Unused) if crate::Check::Unused.wanted(checks) => {
+                    findings.push(format!(
+                        "{label}: no compiled unit loaded it ({}; {producer}); review whether to remove it from {table}.",
+                        declaration.manifest
+                    ));
+                }
+                Some(Verdict::Misplaced) if crate::Check::Misplaced.wanted(checks) => {
+                    findings.push(format!(
+                        "{label}: only development units load it; review the normal scope ({}; {producer}).",
+                        declaration.manifest
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    findings
+}
 
 /// What the evidence says about one declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +191,7 @@ pub enum Verdict {
 
 /// One thing worth telling the user about.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct Finding {
     /// Package that declares it.
     pub package: String,
@@ -60,6 +230,7 @@ pub struct Package {
     pub allowed: BTreeSet<String>,
 
     /// Whether it has a library or proc-macro target, and so can have doctests.
+    #[cfg(test)]
     pub has_doctests: bool,
 }
 
@@ -85,6 +256,7 @@ impl Package {
 ///
 /// `allowed` names are dropped before judging, so an allow-listed dependency
 /// produces no finding of any kind.
+#[cfg(test)]
 pub fn judge(
     packages: &[Package],
     selected: &BTreeSet<PathBuf>,
@@ -138,6 +310,7 @@ pub fn judge(
 }
 
 /// Judge one declaration.
+#[cfg(test)]
 fn judge_one(package: &Package, declared: &Declared, plain: &Evidence, all: &Evidence, doctests: &DoctestEvidence) -> Option<Verdict> {
     let name = declared.extern_name();
     let manifest = package.manifest_path.as_path();
@@ -253,6 +426,85 @@ mod tests {
             );
             assert_eq!(findings.len(), 1, "{exemption}");
             assert_eq!(findings[0].name, "last", "{exemption}");
+        }
+    }
+
+    #[test]
+    fn linux_development_usage_cannot_cover_a_windows_only_member() {
+        use crate::edges::{Declaration, Edge, Job, Kind, Observation, Phase, Slot, Target, Variant};
+
+        let variant = |package: &str| Variant {
+            target: Target {
+                package: package.into(),
+                kind: vec!["lib".into()],
+                name: package.into(),
+                source: "src/lib.rs".into(),
+            },
+            platform: None,
+            profile: String::new(),
+            plan_profile: String::new(),
+            mode: "check".into(),
+            features: BTreeSet::new(),
+        };
+        let edge = Edge {
+            alias: "shared".into(),
+            producer: variant("dep"),
+            public: false,
+            no_prelude: false,
+            no_unused: false,
+        };
+        let observation = |phase, test_harness, members, unused| Observation {
+            id: "0".into(),
+            phase,
+            test_harness,
+            job: Job {
+                consumer: variant("owner"),
+                edges: vec![edge.clone()],
+            },
+            lint_unused: if unused {
+                BTreeSet::from(["shared".into()])
+            } else {
+                BTreeSet::new()
+            },
+            slots: vec![Slot {
+                edge: edge.clone(),
+                members,
+                unused,
+            }],
+        };
+        let common = Declaration {
+            owner: "owner".into(),
+            manifest: "Cargo.toml".into(),
+            name: "shared".into(),
+            kind: Kind::Normal,
+            target: None,
+            package: "dep".into(),
+            optional: false,
+            default_features: true,
+            activators: BTreeSet::new(),
+            features: BTreeSet::new(),
+            requirement: "*".into(),
+            exclusion: None,
+        };
+        let scoped = Declaration {
+            target: Some("cfg(windows)".into()),
+            ..common.clone()
+        };
+        let windows = ["windows".into()];
+        let linux = ["unix".into()];
+        let linux_jobs = [observation(Phase::AllTargets, true, vec![0], false)];
+        for (plain_unused, expected_failure) in [(false, false), (true, true)] {
+            let windows_jobs = [observation(Phase::Plain, false, vec![0, 1], plain_unused)];
+            let failed = super::judge_matrix(
+                &[common.clone(), scoped.clone()],
+                [
+                    ("aarch64-pc-windows-msvc", windows.as_slice(), windows_jobs.iter()),
+                    ("x86_64-unknown-linux-gnu", linux.as_slice(), linux_jobs.iter()),
+                ],
+                &[crate::Check::Unused],
+            )
+            .unwrap();
+            assert_eq!(failed, expected_failure);
         }
     }
 }

@@ -8,12 +8,15 @@
 //! diagnostics cargo forwards as JSON.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::{env, fs};
 
+#[cfg(test)]
 use cargo_metadata::TargetKind;
 use ohno::{AppError, IntoAppError};
 use toml_edit::DocumentMut;
@@ -21,16 +24,19 @@ use toml_edit::DocumentMut;
 type Result<T> = std::result::Result<T, AppError>;
 
 /// The diagnostic this tool listens for.
-const LINT: &str = "unused_crate_dependencies";
+use crate::attest::LINT;
 
 /// Marks an invocation of this binary as Cargo's workspace rustc wrapper.
 pub const WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_WRAPPER";
 
 /// Preserves a caller-provided workspace wrapper behind this tool's wrapper.
-const INNER_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTC_WRAPPER";
+pub(super) const INNER_WRAPPER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTC_WRAPPER";
+const INNER_COMPILER_VAR: &str = "CARGO_UNUSED_DEPS_INNER_COMPILER";
+const INNER_ARGUMENTS_VAR: &str = "CARGO_UNUSED_DEPS_INNER_ARGUMENTS";
 
 /// One cargo target, which may be compiled as more than one unit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg(test)]
 struct Target {
     /// Manifest of the package the target belongs to.
     manifest_path: PathBuf,
@@ -45,6 +51,7 @@ struct Target {
     src_path: PathBuf,
 }
 
+#[cfg(test)]
 impl Target {
     fn is_code(&self) -> bool {
         matches!(
@@ -66,6 +73,7 @@ impl Target {
 
 /// Which units of a target a dependency was in scope for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub enum Scope {
     /// Available to every unit: a normal dependency.
     Always,
@@ -76,6 +84,7 @@ pub enum Scope {
 
 /// Everything the compiler told us about one selection of packages.
 #[derive(Debug, Default)]
+#[cfg(test)]
 pub struct Evidence {
     /// How many units cargo compiled for each target.
     units: BTreeMap<Target, usize>,
@@ -84,6 +93,7 @@ pub struct Evidence {
     reports: BTreeMap<(Target, String), usize>,
 }
 
+#[cfg(test)]
 impl Evidence {
     /// Whether any default-target code unit loaded `name`.
     ///
@@ -162,34 +172,14 @@ impl Evidence {
     }
 }
 
-/// Run `cargo check` over `selection` with the lint enabled and collect what it says.
-///
-/// The lint level is set for this invocation only, never in the workspace's own
-/// lint configuration: the raw lint fires per unit, so a correct workspace would
-/// warn on every ordinary build, and under `-D warnings` it would fail.
-///
-/// # Errors
-///
-/// Returns an error when cargo cannot be launched, exits unsuccessfully, or
-/// emits a malformed JSON message line. Non-message output is ignored.
-pub fn gather(manifest_path: &Path, selection: &[OsString], target_dir: &Path, all_targets: bool) -> Result<Evidence> {
-    gather_with(
-        manifest_path,
-        selection,
-        target_dir,
-        all_targets,
-        |key| env::var_os(key),
-        || wrapper_executable(std::env::current_exe(), ensure_no_configured_workspace_wrapper),
-        |mut command| command.output(),
-    )
-}
-
+#[cfg(test)]
 fn wrapper_executable(executable: std::io::Result<PathBuf>, check_config: impl FnOnce() -> Result<()>) -> Result<PathBuf> {
     let wrapper = executable.into_app_err("failed to locate this executable to use as the rustc wrapper")?;
     check_config()?;
     Ok(wrapper)
 }
 
+#[cfg(test)]
 fn gather_with(
     manifest_path: &Path,
     selection: &[OsString],
@@ -238,7 +228,7 @@ fn gather_with(
 }
 
 /// Refuse to replace a file-configured workspace wrapper we cannot chain safely.
-fn ensure_no_configured_workspace_wrapper() -> Result<()> {
+pub(super) fn ensure_no_configured_workspace_wrapper() -> Result<()> {
     ensure_no_configured_workspace_wrapper_with(env::current_dir(), cargo_config_paths)
 }
 
@@ -329,6 +319,49 @@ fn has_workspace_wrapper_config(config: &str) -> Result<bool> {
 /// outer `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` remains outside this
 /// workspace wrapper, while an existing workspace wrapper is chained inside it.
 pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
+    if let Some(capture) = env::var_os(crate::attest::CAPTURE_VAR) {
+        if let Some(rustc) = env::var_os(INNER_COMPILER_VAR) {
+            let expected: Vec<OsString> =
+                serde_json::from_str(&env::var(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?)
+                    .into_app_err("invalid wrapper argv attestation")?;
+            if expected != args {
+                ohno::bail!("workspace wrapper changed compiler arguments");
+            }
+            let mut command = Command::new(rustc);
+            command
+                .args(args)
+                .env_remove(WRAPPER_VAR)
+                .env_remove(INNER_COMPILER_VAR)
+                .env_remove(INNER_ARGUMENTS_VAR)
+                .stdin(Stdio::inherit());
+            return crate::attest::run_compiler(command, args, Path::new(&capture));
+        }
+        let (rustc, arguments) = args
+            .split_first()
+            .into_app_err("rustc wrapper was invoked without a compiler path")?;
+        if let Some(inner) = env::var_os(INNER_WRAPPER_VAR) {
+            let executable = env::current_exe().into_app_err("cannot resolve compiler attestation executable")?;
+            let mut effective = evidence_rustc_args(arguments).into_iter().map(Cow::into_owned).collect::<Vec<_>>();
+            effective.extend([OsString::from("--force-warn"), OsString::from(LINT)]);
+            let expected = serde_json::to_string(&effective).into_app_err("cannot attest workspace wrapper arguments")?;
+            let status = Command::new(inner)
+                .arg(executable)
+                .args(effective)
+                .env_remove(INNER_WRAPPER_VAR)
+                .env(INNER_COMPILER_VAR, rustc)
+                .env(INNER_ARGUMENTS_VAR, expected)
+                .status()
+                .into_app_err("cannot run chained workspace wrapper")?;
+            return Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
+        let mut command = Command::new(rustc);
+        command
+            .args(evidence_rustc_args(arguments))
+            .args(["--force-warn", LINT])
+            .env_remove(WRAPPER_VAR)
+            .stdin(Stdio::inherit());
+        return crate::attest::run_compiler(command, arguments, Path::new(&capture));
+    }
     wrapper_with(args, std::env::var_os(INNER_WRAPPER_VAR), Command::status)
 }
 
@@ -413,7 +446,7 @@ fn wrapper_command(inner: Option<OsString>, rustc: &OsString) -> Command {
 }
 
 /// Render compiler diagnostics from Cargo's JSON stream alongside Cargo errors.
-fn failure_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
+pub(super) fn failure_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
     let rendered = String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -435,11 +468,13 @@ fn failure_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 /// Use Cargo selected by the environment or its conventional executable name.
+#[cfg(test)]
 fn cargo_or_default(selected: Option<OsString>) -> OsString {
     selected.unwrap_or_else(|| OsString::from("cargo"))
 }
 
 /// Read cargo's JSON stream into evidence.
+#[cfg(test)]
 fn parse(stdout: &str) -> Result<Evidence> {
     let mut evidence = Evidence::default();
 
@@ -464,6 +499,7 @@ fn parse(stdout: &str) -> Result<Evidence> {
 }
 
 /// The target a cargo message came from, when it identifies one.
+#[cfg(test)]
 fn target_of(message: &serde_json::Value) -> Option<Target> {
     let manifest_path = message.get("manifest_path").and_then(serde_json::Value::as_str)?;
     let target = message.get("target")?;
@@ -483,6 +519,7 @@ fn target_of(message: &serde_json::Value) -> Option<Target> {
 }
 
 /// Whether a compiler message is the lint this tool listens for.
+#[cfg(test)]
 fn is_lint(message: &serde_json::Value) -> bool {
     message
         .get("message")
@@ -497,6 +534,7 @@ fn is_lint(message: &serde_json::Value) -> bool {
 /// rustc states the name in prose rather than in a structured field, so it is
 /// read back from between the first pair of backticks. The alternative,
 /// `--json unused-externs`, collides with the `--message-format` cargo needs.
+#[cfg(test)]
 fn reported_name(message: &serde_json::Value) -> Option<String> {
     let text = message.get("message")?.get("message")?.as_str()?;
     let (_, after) = text.split_once('`')?;

@@ -15,20 +15,20 @@
 //!   stay in the catalog without a consumer or an allow-list entry.
 //! - **Unused.** Which declared dependencies did no compiled unit load?
 //! - **Misplaced.** Which `[dependencies]` entries only development units load,
-//!   and therefore belong in `[dev-dependencies]`?
+//!   and therefore deserve a review of their normal scope?
 //!
 //! The last two are answered by rustc itself, through the
-//! `unused_crate_dependencies` lint, aggregated across every unit of a package:
-//! a dependency is unused only when every unit that had it in scope said so.
-//! Doctests are included, which no other tool manages -- rustdoc discards the
-//! compiler's output for them, so this binary stands in for the compiler rustdoc uses
-//! and keeps a copy.
+//! `unused_crate_dependencies` lint. The checker joins each successful compiler
+//! job and its effective externs to Cargo's plan. A shared extern can cover more
+//! than one applicable manifest row, but cannot prove those rows are individually
+//! needed. The plain build is the only production witness. Doctests are compiled,
+//! not run, and ignored or expected-failure snippets do not establish use.
 //!
 //! # Requirements
 //!
-//! Package-level checks require a nightly toolchain because compiling doctests
-//! without running them is unstable. The catalog-only invocation with no package
-//! selector is manifest-only and runs on stable.
+//! Package-level checks require nightly Cargo's unit graph and nightly rustdoc's
+//! compile-only test support. With no package selector, the catalog check remains
+//! manifest-only and runs on stable.
 //!
 //! # Usage
 //!
@@ -81,6 +81,23 @@
 //! reads every member, because "no member inherits this entry" is only true if
 //! every member was consulted. With no package specs or `--workspace`, no
 //! package is compiled and only that catalog check runs.
+//!
+//! ## Native evidence
+//!
+//! A regular source check judges only the native host. For a matrix, run
+//! `--workspace --collect target/native.json --evidence-run <run> --publisher-job <job>`
+//! on each required native host with the same pinned toolchain and checked-out
+//! inputs. Use an ignored output location so published files do not become inputs.
+//! Collection succeeds when it writes a complete artifact, even if it observes
+//! unused externs.
+//!
+//! On the reconciliation job, pass `--workspace --evidence-run <run>` and, for each
+//! required job, one `--reconcile <path>`, `--require-native <triple>`,
+//! `--require-job <job>` and `--require-checksum <sha256>` in matching order. Obtain
+//! these identities and checksums from the current successful publishers, not from
+//! the evidence files. Reconciliation checks the checkout and does not compile.
+//! Exit codes are 0 for no selected findings, 1 for findings, and 2 for incomplete
+//! or incompatible evidence. Neither matrix mode accepts `--fix`.
 //!
 //! # Configuration
 //!
@@ -140,10 +157,14 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod attest;
+mod audit;
 mod detect;
 mod doctests;
+mod edges;
 mod evidence;
 mod fix;
+mod plan;
 mod verdict;
 
 use std::collections::BTreeSet;
@@ -162,6 +183,7 @@ use tempfile::NamedTempFile;
 
 use crate::detect::{Catalog, ManifestInput, Section, WorkspaceCatalog};
 use crate::fix::Carry;
+#[cfg(test)]
 use crate::verdict::Verdict;
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -224,6 +246,34 @@ enum Commands {
         /// Treat a manifest with no [workspace] table as an error
         #[arg(long)]
         require_workspace: bool,
+
+        /// Write one complete native evidence file, without judging it
+        #[arg(long, requires_all = ["workspace", "evidence_run", "publisher_job"], conflicts_with_all = ["fix", "reconcile"])]
+        collect: Option<PathBuf>,
+
+        /// Read one evidence file from a required native publisher
+        #[arg(long, requires_all = ["workspace", "evidence_run", "require_native", "require_job", "require_checksum"], conflicts_with = "fix")]
+        reconcile: Vec<PathBuf>,
+
+        /// Trusted native triple for the evidence file in the corresponding position
+        #[arg(long, requires = "reconcile")]
+        require_native: Vec<String>,
+
+        /// Current run or local experiment identity
+        #[arg(long)]
+        evidence_run: Option<String>,
+
+        /// Identity of the successful native publisher job
+        #[arg(long, requires = "collect")]
+        publisher_job: Option<String>,
+
+        /// Trusted publisher job identity for the corresponding evidence file
+        #[arg(long, requires = "reconcile")]
+        require_job: Vec<String>,
+
+        /// Trusted publisher SHA-256 for the corresponding evidence file
+        #[arg(long, requires = "reconcile")]
+        require_checksum: Vec<String>,
     },
 }
 
@@ -313,6 +363,70 @@ const SUBCOMMAND: &str = "unused-deps";
 /// cannot be enumerated, compiler or doctest evidence collection fails, package
 /// selectors are invalid, or a fixed manifest cannot be written back.
 fn run(cli: Cli) -> Result<ExitCode> {
+    let Commands::UnusedDeps {
+        manifest_path,
+        workspace,
+        exclude,
+        checks,
+        require_workspace,
+        collect,
+        reconcile,
+        require_native,
+        evidence_run,
+        publisher_job,
+        require_job,
+        require_checksum,
+        ..
+    } = &cli.command;
+    if collect.is_some() || !reconcile.is_empty() || evidence_run.is_some() {
+        let result = (|| {
+            let mode = if let Some(path) = collect {
+                audit::Mode::Collect(path.clone(), publisher_job.clone().unwrap_or_default())
+            } else if !reconcile.is_empty() {
+                audit::Mode::Reconcile(
+                    reconcile.clone(),
+                    require_native.clone(),
+                    require_job.clone(),
+                    require_checksum.clone(),
+                )
+            } else {
+                ohno::bail!("--evidence-run requires --collect or --reconcile");
+            };
+            let manifest = workspace_manifest_of(manifest_path)?;
+            let selection = PackageSelection {
+                packages: Vec::new(),
+                workspace: *workspace,
+                exclude: exclude.clone(),
+            };
+            let workspace = workspace_of(&manifest)?;
+            let selected = selection.resolve(&workspace.packages)?;
+            let flags = selection.flags(&workspace.packages, &selected);
+            audit::run(
+                &plan::Recipe {
+                    manifest: &manifest,
+                    selectors: &flags,
+                    locked: true,
+                },
+                &audit::Context {
+                    workspace: &workspace,
+                    selected_paths: &selected,
+                    selection: &selection,
+                    checks,
+                    require_workspace: *require_workspace,
+                    run: evidence_run.as_deref().unwrap_or_default(),
+                },
+                mode,
+            )
+        })();
+        return Ok(match result {
+            Ok(false) => ExitCode::SUCCESS,
+            Ok(true) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("Dependency audit incomplete: {error}");
+                ExitCode::from(2)
+            }
+        });
+    }
     run_with(
         cli,
         |path| fs::read(path),
@@ -340,6 +454,7 @@ fn run_with(
         checks,
         fix,
         require_workspace,
+        ..
     } = cli.command;
     let packages = package_specs(packages, &package_files, read_package_file)?;
     let manifest_path = resolve_manifest(&manifest_path)?;
@@ -557,17 +672,10 @@ fn source_checks(
     selected: &BTreeSet<PathBuf>,
     checks: &[Check],
 ) -> Result<bool> {
-    source_checks_with(
-        manifest_path,
-        selection_flags,
-        workspace,
-        selected,
-        checks,
-        evidence::gather,
-        doctest_evidence,
-    )
+    audit::run_native(manifest_path, selection_flags, workspace, selected, checks)
 }
 
+#[cfg(test)]
 fn source_checks_with(
     manifest_path: &Path,
     selection_flags: &[OsString],
@@ -631,20 +739,7 @@ fn source_checks_with(
     Ok(true)
 }
 
-/// Compile the doctests of the packages a finding was raised against.
-///
-/// Nothing else needs them: a doctest can only reveal that a dependency *is*
-/// used, so a package with no findings has nothing a doctest could change.
-fn doctest_evidence(manifest_path: &Path, workspace: &Workspace, candidates: &[verdict::Finding]) -> Result<doctests::DoctestEvidence> {
-    doctest_evidence_with(
-        manifest_path,
-        workspace,
-        candidates,
-        std::env::current_exe,
-        doctests::gather_package,
-    )
-}
-
+#[cfg(test)]
 fn doctest_evidence_with(
     manifest_path: &Path,
     workspace: &Workspace,
@@ -680,6 +775,7 @@ fn doctest_evidence_with(
 }
 
 /// Report every source-level finding, grouped the way a reader fixes them.
+#[cfg(test)]
 fn report_findings(findings: &[&verdict::Finding]) {
     eprintln!(
         "❌ Found {} dependency {}:\n",
@@ -1011,6 +1107,7 @@ fn workspace_from(
             version: package.version.to_string(),
             declared: detect::declared_dependencies(&document),
             allowed: detect::package_allowed(&document)?,
+            #[cfg(test)]
             has_doctests: package.targets.iter().any(|target| {
                 target.kind.iter().any(|kind| {
                     matches!(

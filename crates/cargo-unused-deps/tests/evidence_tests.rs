@@ -88,6 +88,275 @@ fn command() -> Command {
     command
 }
 
+#[test]
+fn reconciliation_rejects_self_consistent_target_omissions() {
+    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-vV")
+        .output()
+        .unwrap();
+    assert!(rustc.status.success());
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    if !version
+        .lines()
+        .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
+    {
+        return;
+    }
+    let triple = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let fixture = strict_fixture(&repository, triple);
+    let output_root = repository.join("target");
+    fs::create_dir_all(&output_root).unwrap();
+    let output = TempDir::new_in(output_root).unwrap();
+    let artifact = output.path().join("leg.json");
+    let collected = strict_command(fixture.path())
+        .arg("--collect")
+        .arg(&artifact)
+        .args(["--publisher-job", "native"])
+        .output()
+        .unwrap();
+    assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
+    let original = fs::read(&artifact).unwrap();
+    reconcile_fixture(fixture.path(), triple, &artifact, &original, 0, "No selected dependency problems");
+
+    let evidence: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let harnesses = evidence["checks"][1]["harnesses"].as_array().unwrap();
+    assert!(
+        harnesses
+            .iter()
+            .any(|row| row["target"]["name"] == "app" && has_target(&row["target"], "bin"))
+    );
+    assert!(!harnesses.iter().any(|row| row["target"]["name"] == "no-harness"));
+    for (phase, kind, expected) in [
+        (0, "lib", "Plain"),
+        (0, "bin", "Plain"),
+        (1, "test", "AllTargets"),
+        (1, "example", "AllTargets"),
+        (1, "bench", "AllTargets"),
+    ] {
+        let mut omitted = evidence.clone();
+        omit_target(&mut omitted["checks"][phase], kind);
+        reconcile_fixture(
+            fixture.path(),
+            triple,
+            &artifact,
+            &serde_json::to_vec(&omitted).unwrap(),
+            2,
+            &format!("published {expected} plan differs from independent Cargo target/job coverage"),
+        );
+    }
+    let mut omitted = evidence.clone();
+    omit_library_harness(&mut omitted["checks"][1]);
+    reconcile_fixture(
+        fixture.path(),
+        triple,
+        &artifact,
+        &serde_json::to_vec(&omitted).unwrap(),
+        2,
+        "published AllTargets plan differs from independent Cargo target/job coverage",
+    );
+
+    reject_missing_phases(fixture.path(), triple, &artifact, evidence);
+}
+
+fn omit_library_harness(phase: &mut serde_json::Value) {
+    // Both otherwise indistinguishable lib compilations share one bucket.
+    let job = phase["observed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["test_harness"] == true && has_target(&job["job"]["consumer"]["target"], "lib"))
+        .unwrap()["job"]
+        .clone();
+    let bucket = phase["expected"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|bucket| bucket["job"] == job)
+        .unwrap();
+    assert_eq!(bucket["count"], 2);
+    bucket["count"] = 1.into();
+    phase["observed"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["job"] != job || row["test_harness"] != true);
+    phase["harnesses"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| !has_target(&row["target"], "lib"));
+    renumber_jobs(phase);
+}
+
+fn reject_missing_phases(fixture: &Path, triple: &str, artifact: &Path, mut evidence: serde_json::Value) {
+    let mut omitted = evidence.clone();
+    omitted["checks"].as_array_mut().unwrap().pop().unwrap();
+    reconcile_fixture(
+        fixture,
+        triple,
+        artifact,
+        &serde_json::to_vec(&omitted).unwrap(),
+        2,
+        "compiler phase",
+    );
+
+    assert_eq!(evidence["doctests"][0]["completed"], 1);
+    evidence["doctests"][0]["observed"] = serde_json::json!([]);
+    reconcile_fixture(
+        fixture,
+        triple,
+        artifact,
+        &serde_json::to_vec(&evidence).unwrap(),
+        2,
+        "incomplete rustdoc coverage",
+    );
+    evidence["doctests"] = serde_json::json!([]);
+    reconcile_fixture(
+        fixture,
+        triple,
+        artifact,
+        &serde_json::to_vec(&evidence).unwrap(),
+        2,
+        "doctest coverage differs",
+    );
+}
+
+fn strict_fixture(repository: &Path, triple: &str) -> TempDir {
+    let fixture = tempfile::Builder::new().prefix("strict-audit-").tempdir_in(repository).unwrap();
+    let root = fixture.path();
+    let manifest = format!(
+        r#"
+[workspace]
+members = ["helper"]
+resolver = "2"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[features]
+extra = []
+[dependencies]
+alias = {{ package = "helper", path = "helper" }}
+[target.{triple}.dev-dependencies]
+alias = {{ package = "helper", path = "helper", features = ["dev"] }}
+[[bin]]
+name = "app"
+test = false
+[[bin]]
+name = "no-harness"
+test = false
+bench = false
+[[example]]
+name = "example"
+required-features = ["extra"]
+[[example]]
+name = "inactive"
+required-features = ["alias/never"]
+[[bench]]
+name = "bench"
+harness = false
+"#
+    );
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    for (path, source) in [
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\ndev = []\nnever = []\n",
+        ),
+        ("helper/src/lib.rs", "pub fn use_me() {}\n"),
+        (
+            "src/lib.rs",
+            "/// ```rust\n/// app::use_me();\n/// ```\npub fn use_me() { alias::use_me(); }\n",
+        ),
+        ("src/main.rs", "fn main() { alias::use_me(); }\n"),
+        ("src/bin/no-harness.rs", "fn main() { alias::use_me(); }\n"),
+        ("examples/example.rs", "fn main() { alias::use_me(); }\n"),
+        ("examples/inactive.rs", "compile_error!(\"inactive target was selected\");\n"),
+        ("tests/integration.rs", "#[test] fn integration() { alias::use_me(); }\n"),
+        ("benches/bench.rs", "fn main() { alias::use_me(); }\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let locked = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{}", String::from_utf8_lossy(&locked.stderr));
+    fixture
+}
+
+fn strict_command(fixture: &Path) -> Command {
+    let mut command = Command::new(binary());
+    command
+        .current_dir(fixture)
+        .args(["unused-deps", "--workspace", "--exclude", "helper", "--evidence-run", "coverage"]);
+    command
+}
+
+fn reconcile_fixture(fixture: &Path, triple: &str, artifact: &Path, bytes: &[u8], code: i32, expected: &str) {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest as _, Sha256};
+    fs::write(artifact, bytes).unwrap();
+    let mut checksum = String::new();
+    for byte in Sha256::digest(bytes) {
+        write!(checksum, "{byte:02x}").unwrap();
+    }
+    let result = strict_command(fixture)
+        .arg("--reconcile")
+        .arg(artifact)
+        .args([
+            "--require-native",
+            triple,
+            "--require-job",
+            "native",
+            "--require-checksum",
+            &checksum,
+        ])
+        .output()
+        .unwrap();
+    let messages = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.status.code(), Some(code), "{messages}");
+    assert!(messages.contains(expected), "{messages}");
+}
+
+fn has_target(target: &serde_json::Value, kind: &str) -> bool {
+    target["kind"].as_array().unwrap().iter().any(|value| value == kind)
+}
+
+fn omit_target(phase: &mut serde_json::Value, kind: &str) {
+    let rows = phase["observed"].as_array_mut().unwrap();
+    let before = rows.len();
+    rows.retain(|row| !has_target(&row["job"]["consumer"]["target"], kind));
+    assert!(rows.len() < before, "fixture did not compile a {kind}");
+    phase["expected"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| !has_target(&row["job"]["consumer"]["target"], kind));
+    phase["harnesses"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| !has_target(&row["target"], kind));
+    renumber_jobs(phase);
+}
+
+fn renumber_jobs(phase: &mut serde_json::Value) {
+    let jobs = phase["observed"].as_array_mut().unwrap();
+    assert!(
+        jobs.iter()
+            .any(|job| job["slots"].as_array().unwrap().iter().any(|slot| slot["unused"] == false))
+    );
+    for (index, job) in jobs.iter_mut().enumerate() {
+        job["id"] = index.to_string().into();
+    }
+}
+
 fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::create_dir_all(destination)?;
     for entry in fs::read_dir(source)? {
@@ -449,7 +718,7 @@ fn target_specific_findings_name_the_manifest_table() {
 }
 
 #[test]
-fn target_specific_misplaced_remediation_preserves_the_predicate() {
+fn target_specific_misplaced_finding_preserves_the_predicate() {
     let fixture = Fixture::new(
         &["helper"],
         &format!("[target.'cfg(all())'.dependencies]\n{}", dep("helper")),
@@ -464,13 +733,13 @@ fn target_specific_misplaced_remediation_preserves_the_predicate() {
         "the finding must identify the source target table: {report}"
     );
     assert!(
-        report.contains("move it to [target.'cfg(all())'.dev-dependencies]"),
-        "the remediation must preserve the target predicate: {report}"
+        report.contains("review the normal scope"),
+        "the finding must explain the affected scope: {report}"
     );
 }
 
 #[test]
-fn duplicate_target_declarations_are_not_judged_from_shared_extern_evidence() {
+fn inactive_duplicate_does_not_hide_an_active_unused_declaration() {
     let fixture = Fixture::new(
         &["dead"],
         &format!(
@@ -489,11 +758,13 @@ fn duplicate_target_declarations_are_not_judged_from_shared_extern_evidence() {
         .output()
         .expect("failed to execute the binary");
 
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "rustc evidence cannot distinguish duplicate target declarations: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("[target.'cfg(all())'.dependencies] dead: no compiled unit loaded it"),
+        "{stderr}"
     );
+    assert!(!stderr.contains("cfg(any())"), "{stderr}");
 }
 
 #[test]
@@ -526,27 +797,53 @@ fn normal_and_build_duplicates_are_judged_from_independent_evidence() {
 }
 
 #[test]
-fn normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern() {
+fn shared_dev_edge_never_counts_as_plain_production_use() {
     let fixture = Fixture::new(
         &["helper"],
-        &format!("[dependencies]\n{}\n[dev-dependencies]\n{}", dep("helper"), dep("helper")),
-        "pub fn go() {}\n",
-    )
-    .with_file("tests/it.rs", "#[test]\nfn t() { helper::f(); }\n");
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
-
-    assert!(
-        output.status.success(),
-        "runtime evidence cannot distinguish normal and dev declarations sharing one extern: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "[dependencies]\nalias = { package = \"helper\", path = \"../helper\" }\n\
+         [target.'cfg(all())'.dev-dependencies]\nalias = { package = \"helper\", path = \"../helper\", features = [\"dev\"] }\n",
+        "#[cfg(test)]\n#[test]\nfn t() { alias::f(); }\n",
     );
+    let dependency = fixture.dir.path().join("helper").join("Cargo.toml");
+    let manifest = fs::read_to_string(&dependency).unwrap();
+    fs::write(dependency, format!("{manifest}\n[features]\ndev = []\n")).unwrap();
+
+    for (source, misplaced, normal_unused, dev_unused) in [
+        ("pub fn go() { alias::f(); }\n", false, false, false),
+        ("#[test]\nfn t() { alias::f(); }\n", true, false, false),
+        ("pub fn go() {}\n", false, true, true),
+        ("#[cfg(not(test))]\npub fn go() { alias::f(); }\n", false, false, true),
+    ] {
+        fs::write(fixture.dir.path().join("main").join("src").join("lib.rs"), source).unwrap();
+        let output = command()
+            .arg("unused-deps")
+            .arg("--manifest-path")
+            .arg(fixture.dir.path().join("Cargo.toml"))
+            .args(["--package", "main"])
+            .output()
+            .expect("failed to execute the binary");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(misplaced || normal_unused || dev_unused)),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("[dependencies] alias: only development units load it"),
+            misplaced,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("[dependencies] alias: no compiled unit loaded it"),
+            normal_unused,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("[target.'cfg(all())'.dev-dependencies] alias: no compiled unit loaded it"),
+            dev_unused,
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -641,7 +938,7 @@ fn several_development_targets_each_testify_separately() {
     let fixture = Fixture::new(
         &["bya", "byb", "bybench", "byexample", "dead"],
         &format!(
-            "[dev-dependencies]\n{}{}{}{}{}",
+            "[dev-dependencies]\n{}{}{}{}{}\n[[test]]\nname = \"b\"\nharness = false\n",
             dep("bya"),
             dep("byb"),
             dep("bybench"),
@@ -651,7 +948,7 @@ fn several_development_targets_each_testify_separately() {
         "pub fn go() {}\n",
     )
     .with_file("tests/a.rs", "#[test]\nfn t() { bya::f(); }\n")
-    .with_file("tests/b.rs", "#[test]\nfn t() { byb::f(); }\n")
+    .with_file("tests/b.rs", "fn main() { byb::f(); }\n")
     .with_file("benches/bench.rs", "fn main() { bybench::f(); }\n")
     .with_file("examples/ex.rs", "fn main() { byexample::f(); }\n");
 
@@ -772,7 +1069,13 @@ fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
     let fixture = Fixture::new(
         &["doconly", "deaddev"],
         &format!("[dev-dependencies]\n{}{}", dep("doconly"), dep("deaddev")),
-        "//! Lib.\n\n/// Example.\n///\n/// ```\n/// doconly::f();\n/// ```\npub fn go() {}\n",
+        concat!(
+            "//! Lib.\n\n",
+            "/// ```\n/// doconly::f();\n/// ```\n",
+            "/// ```ignore\n/// deaddev::f();\n/// ```\n",
+            "/// ```compile_fail\n/// deaddev::f();\n/// let _: bool = 1;\n/// ```\n",
+            "pub fn go() {}\n",
+        ),
     );
 
     let report = fixture.report();
@@ -783,7 +1086,7 @@ fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
     );
     assert!(
         report.contains("deaddev: no compiled unit loaded it"),
-        "a dev-dependency nothing uses is still reported: {report}"
+        "ignored and compile-fail snippets cannot establish use: {report}"
     );
 }
 
@@ -1209,7 +1512,7 @@ fn a_package_that_does_not_compile_fails_evidence_collection() {
 
     assert!(!output.status.success(), "an unbuildable package must fail the check");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("`cargo check` failed while collecting compile evidence"));
+    assert!(stderr.contains("`cargo check` failed"));
     assert!(
         stderr.contains("this is not rust"),
         "the compiler diagnostic must be rendered: {stderr}"

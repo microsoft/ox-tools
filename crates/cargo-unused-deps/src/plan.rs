@@ -1,0 +1,990 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Cargo's local plan and compiler artifact joins.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cargo_metadata::{Metadata, Package};
+use ohno::IntoAppError;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::Result;
+use crate::attest::{self, Invocation};
+use crate::edges::{Applicability, Edge, Job, Observation, Phase, Role, Slot, Target, Variant};
+
+#[derive(Deserialize)]
+struct Graph {
+    version: u8,
+    units: Vec<Unit>,
+    roots: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct Unit {
+    pkg_id: String,
+    target: CargoTarget,
+    profile: Value,
+    platform: Option<String>,
+    mode: String,
+    features: BTreeSet<String>,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    index: usize,
+    extern_crate_name: String,
+    public: bool,
+    noprelude: bool,
+    nounused: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoTarget {
+    kind: Vec<String>,
+    name: String,
+    src_path: PathBuf,
+    test: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Artifact {
+    package_id: String,
+    manifest_path: PathBuf,
+    target: CargoTarget,
+    profile: Value,
+    features: BTreeSet<String>,
+    filenames: Vec<PathBuf>,
+    fresh: bool,
+}
+
+pub(super) fn portable_path(root: &Path, path: &Path) -> Result<String> {
+    let path = dunce::simplified(path)
+        .strip_prefix(dunce::simplified(root))
+        .into_app_err("Cargo path escapes its declared source root")?;
+    let mut parts = Vec::new();
+    for component in path.components() {
+        let std::path::Component::Normal(part) = component else {
+            ohno::bail!("Cargo path cannot be represented relative to its source root");
+        };
+        let part = part.to_str().ok_or_else(|| ohno::app_err!("non-Unicode Cargo source path"))?;
+        if part.contains('\\') {
+            ohno::bail!("non-portable Cargo path component {part:?}");
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+pub(super) struct Packages<'a> {
+    pub metadata: &'a Metadata,
+    pub ids: BTreeMap<String, String>,
+}
+
+impl<'a> Packages<'a> {
+    pub(super) fn new(metadata: &'a Metadata, portable: bool) -> Result<Self> {
+        let mut ids = BTreeMap::new();
+        for package in &metadata.packages {
+            let id = if let Some(source) = &package.source {
+                if portable
+                    && !source.repr.starts_with("registry+https://")
+                    && !source.repr.starts_with("git+https://")
+                    && !source.repr.starts_with("sparse+https://")
+                {
+                    ohno::bail!("unsupported non-portable source for package {}", package.name);
+                }
+                let authority = source
+                    .repr
+                    .split_once("://")
+                    .map_or("", |(_, tail)| tail.split('/').next().unwrap_or(""));
+                if authority.contains('@')
+                    || portable
+                        && source.repr.split_once('?').is_some_and(|(_, query)| {
+                            !source.repr.starts_with("git+")
+                                || query.split('#').next().is_some_and(|query| {
+                                    query
+                                        .split('&')
+                                        .any(|parameter| !["rev=", "branch=", "tag="].iter().any(|key| parameter.starts_with(key)))
+                                })
+                        })
+                {
+                    ohno::bail!("package source URL contains non-portable user information or query parameters");
+                }
+                format!("{}#{}@{}", source.repr, package.name, package.version)
+            } else {
+                let path = match portable_path(metadata.workspace_root.as_std_path(), package.manifest_path.as_std_path()) {
+                    Ok(path) => path,
+                    Err(_) if !portable => package.manifest_path.to_string(),
+                    Err(error) => {
+                        return Err(error).into_app_err(format!("mutable path dependency {} is outside the workspace", package.name));
+                    }
+                };
+                format!("path:{path}#{}@{}", package.name, package.version)
+            };
+            ids.insert(package.id.repr.clone(), id);
+        }
+        Ok(Self { metadata, ids })
+    }
+
+    fn package(&self, id: &str) -> Result<&Package> {
+        self.metadata
+            .packages
+            .iter()
+            .find(|package| package.id.repr == id)
+            .ok_or_else(|| ohno::app_err!("Cargo reported a package absent from resolved metadata"))
+    }
+
+    fn target(&self, id: &str, target: &CargoTarget) -> Result<Target> {
+        let package = self.package(id)?;
+        let root = package
+            .manifest_path
+            .parent()
+            .ok_or_else(|| ohno::app_err!("package manifest has no parent"))?;
+        Ok(Target {
+            package: self.ids[id].clone(),
+            kind: target.kind.clone(),
+            name: target.name.clone(),
+            source: portable_path(root.as_std_path(), &target.src_path)?,
+        })
+    }
+
+    pub(super) fn doctest_targets(&self, selected: &BTreeSet<String>) -> Result<BTreeSet<Target>> {
+        let mut targets = BTreeSet::new();
+        for package in self.metadata.workspace_packages() {
+            let id = &package.id.repr;
+            if !selected.contains(&self.ids[id]) {
+                continue;
+            }
+            for target in package.targets.iter().filter(|target| target.doctest) {
+                targets.insert(self.target(
+                    id,
+                    &CargoTarget {
+                        name: target.name.clone(),
+                        kind: target.kind.iter().map(ToString::to_string).collect(),
+                        src_path: target.src_path.clone().into_std_path_buf(),
+                        test: target.test,
+                    },
+                )?);
+            }
+        }
+        Ok(targets)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Bucket {
+    pub job: Job,
+    pub count: usize,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Harnesses {
+    pub target: Target,
+    pub count: usize,
+}
+
+#[derive(Debug, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckEvidence {
+    pub phase: Phase,
+    pub expected: Vec<Bucket>,
+    pub harnesses: Vec<Harnesses>,
+    pub observed: Vec<Observation>,
+}
+
+impl CheckEvidence {
+    pub(super) fn validate(&self, app: &Applicability<'_>) -> Result<()> {
+        if self.phase == Phase::Doctests || self.expected.is_empty() {
+            ohno::bail!("missing or invalid check plan for {:?}", self.phase);
+        }
+        let mut counts = BTreeMap::new();
+        let mut harnesses = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for (index, observation) in self.observed.iter().enumerate() {
+            if observation.phase != self.phase
+                || observation.id != format!("{index}")
+                || !ids.insert(&observation.id)
+                || !matches!(observation.job.consumer.mode.as_str(), "check" | "build" | "test")
+            {
+                ohno::bail!("duplicate or wrong-phase compiler job {}", observation.id);
+            }
+            app.validate(observation)?;
+            *counts.entry(observation.job.clone()).or_default() += 1;
+            if observation.test_harness {
+                *harnesses.entry(observation.job.consumer.target.clone()).or_default() += 1;
+            }
+        }
+        if !self.expected.iter().map(|bucket| (&bucket.job, &bucket.count)).eq(counts.iter()) {
+            ohno::bail!("compiler jobs do not cover the {:?} Cargo plan multiset", self.phase);
+        }
+        if !self.harnesses.iter().map(|row| (&row.target, &row.count)).eq(harnesses.iter()) {
+            ohno::bail!(
+                "actual harnesses do not match requested target coverage for {:?}: expected {:?}, got {harnesses:?}",
+                self.phase,
+                self.harnesses
+            );
+        }
+        Ok(())
+    }
+}
+
+fn profile(info: &Value) -> Result<String> {
+    let mut fields = Vec::new();
+    for key in ["opt_level", "debuginfo", "debug_assertions", "overflow_checks"] {
+        let field = info
+            .get(key)
+            .ok_or_else(|| ohno::app_err!("Cargo compile profile is missing {key}"))?;
+        if !field.is_number()
+            && !field.is_boolean()
+            && !field.as_str().is_some_and(|value| {
+                matches!(
+                    value,
+                    "0" | "1" | "2" | "3" | "s" | "z" | "none" | "limited" | "full" | "line-tables-only" | "line-directives-only"
+                )
+            })
+        {
+            ohno::bail!("unsupported Cargo compile profile field {key}");
+        }
+        fields.push(field);
+    }
+    serde_json::to_string(&fields).into_app_err("cannot represent compile profile")
+}
+
+struct Plan {
+    jobs: Vec<Job>,
+    expected: Vec<Bucket>,
+    harnesses: Vec<Harnesses>,
+    harness_jobs: BTreeMap<Target, BTreeSet<Job>>,
+}
+
+impl Plan {
+    fn parse(graph: Graph, packages: &Packages<'_>, selected: &BTreeSet<String>, phase: Phase) -> Result<Self> {
+        if graph.version != 1 || graph.roots.is_empty() {
+            ohno::bail!("missing or unsupported Cargo unit graph");
+        }
+        let variants: Vec<_> = graph
+            .units
+            .iter()
+            .map(|unit| {
+                Ok(Variant {
+                    target: packages.target(&unit.pkg_id, &unit.target)?,
+                    mode: unit.mode.clone(),
+                    features: unit.features.clone(),
+                    profile: profile(&unit.profile)?,
+                    plan_profile: serde_json::to_string(&unit.profile).into_app_err("cannot represent complete planned profile")?,
+                    platform: unit.platform.clone(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut jobs = BTreeMap::new();
+        let mut buckets = BTreeMap::new();
+        for (index, (unit, variant)) in graph.units.iter().zip(&variants).enumerate() {
+            if !selected.contains(&variant.target.package)
+                || variant.mode == "run-custom-build"
+                || phase == Phase::Doctests && variant.mode != "doctest"
+            {
+                continue;
+            }
+            if !matches!(variant.mode.as_str(), "check" | "build" | "test" | "doctest") {
+                ohno::bail!("unsupported compiler mode {} for {}", variant.mode, variant.target.name);
+            }
+            let mut edges = Vec::new();
+            for dep in &unit.dependencies {
+                let producer = variants
+                    .get(dep.index)
+                    .ok_or_else(|| ohno::app_err!("unknown Cargo producer unit"))?;
+                if producer.mode == "run-custom-build" {
+                    continue;
+                }
+                edges.push(Edge {
+                    alias: dep.extern_crate_name.clone(),
+                    producer: producer.clone(),
+                    public: dep.public,
+                    no_prelude: dep.noprelude,
+                    no_unused: dep.nounused,
+                });
+            }
+            edges.sort();
+            let job = Job {
+                consumer: variant.clone(),
+                edges,
+            };
+            *buckets.entry(job.clone()).or_default() += 1;
+            jobs.insert(index, job);
+        }
+        let mut harnesses = BTreeMap::new();
+        let mut harness_jobs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        if phase == Phase::AllTargets {
+            for index in graph.roots {
+                let unit = graph.units.get(index).ok_or_else(|| ohno::app_err!("unknown Cargo root unit"))?;
+                let target = &variants[index].target;
+                if selected.contains(&target.package)
+                    && !target.kind.iter().any(|kind| kind == "custom-build")
+                    && requested_harness(packages.package(&unit.pkg_id)?, target, unit.target.test)?
+                {
+                    let job = jobs
+                        .get(&index)
+                        .ok_or_else(|| ohno::app_err!("no compiler job for requested target {}", target.name))?;
+                    harness_jobs.entry(target.clone()).or_default().insert(job.clone());
+                }
+            }
+            for target in harness_jobs.keys() {
+                harnesses.insert(target.clone(), 1);
+            }
+        }
+        Ok(Self {
+            jobs: jobs.into_values().collect(),
+            expected: buckets.into_iter().map(|(job, count)| Bucket { job, count }).collect(),
+            harnesses: harnesses.into_iter().map(|(target, count)| Harnesses { target, count }).collect(),
+            harness_jobs,
+        })
+    }
+
+    fn verify_harness_jobs(&self, observed: &[Observation]) -> Result<()> {
+        for job in observed.iter().filter(|job| job.test_harness) {
+            let target = &job.job.consumer.target;
+            if self.harness_jobs.get(target).is_none_or(|buckets| !buckets.contains(&job.job)) {
+                ohno::bail!("actual harness does not match the requested Cargo job bucket for {}", target.name);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_harness_roles(&self, app: &Applicability<'_>) -> Result<()> {
+        for (target, buckets) in &self.harness_jobs {
+            if buckets.len() < 2 {
+                continue;
+            }
+            let candidates: Vec<_> = buckets
+                .iter()
+                .filter(|job| app.membership(job, Role::Development).is_ok())
+                .collect();
+            if candidates.len() > 1 {
+                let ordinary = if target.kind.iter().any(|kind| matches!(kind.as_str(), "test" | "example" | "bench")) {
+                    Role::Development
+                } else {
+                    Role::Ordinary
+                };
+                if candidates.iter().all(|job| app.membership(job, ordinary).is_ok()) {
+                    ohno::bail!(
+                        "cannot assign requested harness to an unambiguous Cargo job bucket for {}",
+                        target.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn manifest_harness(package: &Package, target: &Target) -> Result<bool> {
+    let document = crate::detect::read_manifest(package.manifest_path.as_std_path())?;
+    Ok(target_option(&document, target, "harness") != Some(false))
+}
+
+fn requested_harness(package: &Package, target: &Target, tested: bool) -> Result<bool> {
+    let document = crate::detect::read_manifest(package.manifest_path.as_std_path())?;
+    let bench_default = !target.kind.iter().any(|kind| matches!(kind.as_str(), "example" | "test"));
+    // --all-targets also selects benchmarks, even for test=false targets.
+    let benched = target_option(&document, target, "bench").unwrap_or(bench_default);
+    Ok((tested || benched) && target_option(&document, target, "harness") != Some(false))
+}
+
+fn target_option(document: &toml_edit::DocumentMut, target: &Target, key: &str) -> Option<bool> {
+    for kind in ["bin", "example", "test", "bench"] {
+        if target.kind.iter().any(|value| value == kind) {
+            let explicit = document.get(kind)?.as_array_of_tables()?.iter().find(|table| {
+                table.get("name").and_then(toml_edit::Item::as_str) == Some(target.name.as_str())
+                    || table
+                        .get("path")
+                        .and_then(toml_edit::Item::as_str)
+                        .is_some_and(|path| Path::new(path) == Path::new(&target.source))
+            })?;
+            return explicit.get(key).and_then(toml_edit::Item::as_bool);
+        }
+    }
+    document.get("lib")?.get(key)?.as_bool()
+}
+
+fn artifact_matches(variant: &Variant, artifact: &Artifact, packages: &Packages<'_>) -> Result<bool> {
+    Ok(packages.target(&artifact.package_id, &artifact.target)? == variant.target
+        && artifact.features == variant.features
+        && profile(&artifact.profile)? == variant.profile)
+}
+
+fn normalized(path: &Path) -> Result<PathBuf> {
+    dunce::canonicalize(path).into_app_err("cannot resolve compiler artifact path")
+}
+
+fn job_matches(
+    job: &Job,
+    artifact: &Artifact,
+    observation: &Invocation,
+    packages: &Packages<'_>,
+    artifacts: &BTreeMap<PathBuf, &Artifact>,
+    app: &Applicability<'_>,
+) -> Result<bool> {
+    if !artifact_matches(&job.consumer, artifact, packages)? {
+        return Ok(false);
+    }
+    let targets = attest::values(&observation.args, "--target")?;
+    if targets.as_slice() != job.consumer.platform.as_deref().into_iter().collect::<Vec<_>>().as_slice()
+        || targets.iter().any(|target| *target != app.native)
+    {
+        return Ok(false);
+    }
+    extern_matches(job, &observation.args, &observation.cwd, packages, artifacts)
+}
+
+fn extern_matches(
+    job: &Job,
+    args: &[String],
+    cwd: &Path,
+    packages: &Packages<'_>,
+    artifacts: &BTreeMap<PathBuf, &Artifact>,
+) -> Result<bool> {
+    let slots = attest::externs(args)?;
+    for edge in &job.edges {
+        let Some(slot) = slots.get(&edge.alias) else {
+            return Ok(false);
+        };
+        if slot.modifiers.contains("nounused") != edge.no_unused
+            || slot.modifiers.contains("noprelude") != edge.no_prelude
+            || slot.modifiers.contains("priv") && edge.public
+            || slot.modifiers.contains("force")
+        {
+            return Ok(false);
+        }
+        let Some(path) = &slot.path else {
+            return Ok(false);
+        };
+        let path = normalized(&cwd.join(path))?;
+        let Some(producer) = artifacts.get(&path) else {
+            return Ok(false);
+        };
+        if !artifact_matches(&edge.producer, producer, packages)? {
+            return Ok(false);
+        }
+    }
+    let injected = slots.get("proc_macro").is_some_and(|slot| {
+        slot.path.is_none()
+            && slot.modifiers.is_empty()
+            && job.consumer.target.kind.iter().any(|kind| kind == "proc-macro")
+            && !job.edges.iter().any(|edge| edge.alias == "proc_macro")
+    });
+    if slots.len() != job.edges.len() + usize::from(injected) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn bind(
+    plan: Plan,
+    artifacts: &[Artifact],
+    captures: &Path,
+    packages: &Packages<'_>,
+    app: &Applicability<'_>,
+    selected: &BTreeSet<String>,
+    phase: Phase,
+) -> Result<CheckEvidence> {
+    let by_output = index_artifacts(artifacts)?;
+    let mut observed = Vec::new();
+    let mut bound = BTreeSet::new();
+    for entry in fs::read_dir(captures).into_app_err("cannot read compiler captures")? {
+        let entry = entry.into_app_err("cannot enumerate compiler captures")?;
+        let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
+            .into_app_err("cannot decode compiler capture")?;
+        let selected_package = packages.metadata.packages.iter().any(|package| {
+            selected.contains(&packages.ids[&package.id.repr])
+                && package
+                    .manifest_path
+                    .parent()
+                    .is_some_and(|dir| dunce::simplified(dir.as_std_path()) == dunce::simplified(&capture.manifest_dir))
+        });
+        if !selected_package {
+            continue;
+        }
+        let artifact = bind_output(&capture, artifacts, &by_output)?;
+        if artifact.fresh || !bound.insert(std::ptr::from_ref(artifact)) {
+            ohno::bail!("fresh or replayed compiler artifact for {}", artifact.target.name);
+        }
+        if artifact
+            .manifest_path
+            .parent()
+            .is_none_or(|parent| dunce::simplified(parent) != dunce::simplified(&capture.manifest_dir))
+            || !capture
+                .args
+                .iter()
+                .any(|arg| dunce::simplified(&capture.cwd.join(arg)) == dunce::simplified(&artifact.target.src_path))
+        {
+            ohno::bail!("compiler source does not match Cargo artifact for {}", artifact.target.name);
+        }
+        let mut choices = BTreeSet::new();
+        for job in &plan.jobs {
+            if job_matches(job, artifact, &capture, packages, &by_output, app)? {
+                choices.insert(job);
+            }
+        }
+        if choices.len() != 1 {
+            ohno::bail!(
+                "missing or ambiguous planned compiler job for {} (phase {phase:?}, {} matches, externs {:?})",
+                artifact.target.name,
+                choices.len(),
+                attest::externs(&capture.args)?.keys().collect::<Vec<_>>(),
+            );
+        }
+        let Some(job) = choices.pop_first() else {
+            ohno::bail!("missing planned compiler job for {}", artifact.target.name);
+        };
+        let test_harness = capture.args.iter().any(|arg| arg == "--test");
+        let configured_harness = manifest_harness(packages.package(&artifact.package_id)?, &job.consumer.target)?;
+        if artifact.profile["test"]
+            .as_bool()
+            .map(|test_profile| test_profile && configured_harness)
+            != Some(test_harness)
+        {
+            ohno::bail!("rustc --test disagrees with Cargo artifact profile for {}", artifact.target.name);
+        }
+        let mut observation = Observation {
+            id: entry
+                .file_name()
+                .into_string()
+                .map_err(|name| ohno::app_err!("invalid compiler invocation token: {name:?}"))?,
+            phase,
+            job: job.clone(),
+            test_harness,
+            lint_unused: capture.unused,
+            slots: Vec::new(),
+        };
+        observation.slots = slots_for(app, &observation)?;
+        observed.push(observation);
+    }
+    canonicalize_observations(&mut observed);
+    plan.verify_harness_jobs(&observed)?;
+    let evidence = CheckEvidence {
+        phase,
+        expected: plan.expected,
+        harnesses: plan.harnesses,
+        observed,
+    };
+    evidence.validate(app)?;
+    Ok(evidence)
+}
+
+fn bind_output<'a>(capture: &Invocation, artifacts: &'a [Artifact], by_output: &BTreeMap<PathBuf, &'a Artifact>) -> Result<&'a Artifact> {
+    let mut matching = BTreeSet::new();
+    for path in &capture.outputs {
+        let Ok(path) = normalized(&capture.cwd.join(path)) else {
+            continue;
+        };
+        if let Some(artifact) = by_output.get(&path) {
+            matching.insert(std::ptr::from_ref(*artifact));
+            continue;
+        }
+        // Cargo can copy or hardlink executables to a public name.
+        for (reported, artifact) in by_output {
+            if path.parent() == reported.parent()
+                && path.extension() == reported.extension()
+                && path
+                    .extension()
+                    .is_none_or(|extension| extension == std::env::consts::EXE_EXTENSION)
+                && fs::read(&path).into_app_err("cannot read rustc executable")?
+                    == fs::read(reported).into_app_err("cannot read Cargo executable")?
+            {
+                matching.insert(std::ptr::from_ref(*artifact));
+            }
+        }
+    }
+    let [artifact] = matching.into_iter().collect::<Vec<_>>()[..] else {
+        ohno::bail!(
+            "cannot bind distinct compiler output to a Cargo artifact for {:?}",
+            capture.manifest_dir
+        );
+    };
+    artifacts
+        .iter()
+        .find(|candidate| std::ptr::from_ref(*candidate) == artifact)
+        .ok_or_else(|| ohno::app_err!("invalid compiler artifact reference"))
+}
+
+pub(super) fn canonicalize_observations(observed: &mut [Observation]) {
+    observed.sort_by(|left, right| {
+        left.job
+            .cmp(&right.job)
+            .then(left.test_harness.cmp(&right.test_harness))
+            .then(left.lint_unused.cmp(&right.lint_unused))
+            .then(left.slots.cmp(&right.slots))
+    });
+    for (index, job) in observed.iter_mut().enumerate() {
+        job.id = index.to_string();
+    }
+}
+
+fn index_artifacts(artifacts: &[Artifact]) -> Result<BTreeMap<PathBuf, &Artifact>> {
+    let mut by_output = BTreeMap::new();
+    for artifact in artifacts {
+        for output in &artifact.filenames {
+            if by_output.insert(normalized(output)?, artifact).is_some() {
+                ohno::bail!("Cargo reported a compiler artifact more than once");
+            }
+        }
+    }
+    Ok(by_output)
+}
+
+fn slots_for(app: &Applicability<'_>, observation: &Observation) -> Result<Vec<Slot>> {
+    Ok(app
+        .membership(&observation.job, observation.role()?)?
+        .into_iter()
+        .map(|(edge, members)| Slot {
+            unused: observation.lint_unused.contains(&edge.alias),
+            edge,
+            members,
+        })
+        .collect())
+}
+
+pub(super) fn doctest_job(graph: &[u8], packages: &Packages<'_>, package: &str) -> Result<Job> {
+    let graph = serde_json::from_slice(graph).into_app_err("malformed Cargo doctest unit graph")?;
+    project_doctest(graph, packages, package)
+}
+
+fn project_doctest(graph: Graph, packages: &Packages<'_>, package: &str) -> Result<Job> {
+    let plan = Plan::parse(graph, packages, &BTreeSet::from([package.to_owned()]), Phase::Doctests)?;
+    let [job] = plan
+        .jobs
+        .try_into()
+        .map_err(|jobs: Vec<Job>| ohno::app_err!("Cargo must plan exactly one doctest target for {package}, got {}", jobs.len()))?;
+    Ok(job)
+}
+
+pub(super) fn bind_doctest(
+    job: &Job,
+    capture: crate::doctests::Compilation,
+    artifacts: &[Artifact],
+    packages: &Packages<'_>,
+    app: &Applicability<'_>,
+) -> Result<Observation> {
+    let by_output = index_artifacts(artifacts)?;
+    if attest::values(&capture.args, "--target")? != [app.native]
+        || !extern_matches(job, &capture.args, &capture.cwd, packages, &by_output)?
+    {
+        ohno::bail!(
+            "cannot bind doctest externs to the locked Cargo graph for {}",
+            job.consumer.target.name
+        );
+    }
+    let mut observed = Observation {
+        id: capture.id,
+        phase: Phase::Doctests,
+        job: job.clone(),
+        test_harness: capture.args.iter().any(|arg| arg == "--test"),
+        lint_unused: capture.unused,
+        slots: Vec::new(),
+    };
+    observed.slots = slots_for(app, &observed)?;
+    Ok(observed)
+}
+
+pub(super) struct Recipe<'a> {
+    pub manifest: &'a Path,
+    pub selectors: &'a [OsString],
+    pub locked: bool,
+}
+
+impl Recipe<'_> {
+    fn command(&self, phase: Phase) -> Command {
+        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        command
+            .arg("check")
+            .arg("--manifest-path")
+            .arg(dunce::simplified(self.manifest))
+            .args(self.selectors);
+        if phase == Phase::AllTargets {
+            command.arg("--all-targets");
+        }
+        if self.locked {
+            command.arg("--locked");
+        }
+        command.arg("--all-features");
+        command
+    }
+
+    pub(super) fn verify(
+        &self,
+        check: &CheckEvidence,
+        packages: &Packages<'_>,
+        selected: &BTreeSet<String>,
+        host: &Applicability<'_>,
+        leg: &Applicability<'_>,
+    ) -> Result<()> {
+        let mut command = self.command(check.phase);
+        if host.native != leg.native {
+            command.args(["--target", leg.native]);
+        }
+        let mut graph = unit_graph(&mut command)?;
+        project_native(&mut graph, packages, host, leg)?;
+        let plan = Plan::parse(graph, packages, selected, check.phase)?;
+        if plan.expected != check.expected || plan.harnesses != check.harnesses {
+            ohno::bail!(
+                "published {:?} plan differs from independent Cargo target/job coverage for {}",
+                check.phase,
+                leg.native
+            );
+        }
+        plan.verify_harness_roles(leg)?;
+        plan.verify_harness_jobs(&check.observed)
+    }
+
+    pub(super) fn verify_doctest(
+        &self,
+        job: &Job,
+        packages: &Packages<'_>,
+        host: &Applicability<'_>,
+        leg: &Applicability<'_>,
+    ) -> Result<()> {
+        let package = &job.consumer.target.package;
+        let (id, _) = packages
+            .ids
+            .iter()
+            .find(|(_, id)| *id == package)
+            .ok_or_else(|| ohno::app_err!("no resolved package for selected doctest job"))?;
+        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        command
+            .args(["test", "--doc", "--all-features", "--locked", "--manifest-path"])
+            .arg(dunce::simplified(self.manifest))
+            .arg("--package")
+            .arg(id);
+        if host.native != leg.native {
+            command.args(["--target", leg.native]);
+        }
+        let mut graph = unit_graph(&mut command)?;
+        project_native(&mut graph, packages, host, leg)?;
+        if project_doctest(graph, packages, package)? != *job {
+            ohno::bail!(
+                "published doctest job differs from independent Cargo plan for {} on {}",
+                job.consumer.target.name,
+                leg.native
+            );
+        }
+        Ok(())
+    }
+}
+
+fn project_native(graph: &mut Graph, packages: &Packages<'_>, host: &Applicability<'_>, leg: &Applicability<'_>) -> Result<()> {
+    if host.native == leg.native {
+        return Ok(());
+    }
+    // Cargo's explicit target lets the verifier plan a foreign leg without
+    // compiling. It still resolves host jobs on this machine, so don't treat
+    // that graph as native if changing hosts could change those edges.
+    for unit in &mut graph.units {
+        match unit.platform.take() {
+            Some(target) if target == leg.native => {}
+            Some(target) => ohno::bail!("unexpected Cargo platform {target} while planning {}", leg.native),
+            None => {
+                let package = packages.package(&unit.pkg_id)?;
+                for dep in &package.dependencies {
+                    if dep
+                        .target
+                        .as_ref()
+                        .is_some_and(|predicate| predicate.matches(host.native, host.cfg) != predicate.matches(leg.native, leg.cfg))
+                    {
+                        ohno::bail!(
+                            "cannot reconstruct native host jobs for {}: platform-dependent edge {} in {}",
+                            leg.native,
+                            dep.name,
+                            package.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unit_graph(command: &mut Command) -> Result<Graph> {
+    let graph = run(command.args(["-Z", "unstable-options", "--unit-graph"]), "Cargo check unit graph")?;
+    serde_json::from_slice(&graph).into_app_err("malformed Cargo unit graph")
+}
+
+pub(super) fn check(
+    recipe: &Recipe<'_>,
+    target: &Path,
+    packages: &Packages<'_>,
+    selected: &BTreeSet<String>,
+    app: &Applicability<'_>,
+    phase: Phase,
+) -> Result<CheckEvidence> {
+    let captures = target.join("captures");
+    fs::create_dir_all(&captures).into_app_err("cannot create compiler capture directory")?;
+    let executable = std::env::current_exe().into_app_err("cannot resolve checker executable")?;
+    let command = || {
+        let mut command = recipe.command(phase);
+        command.arg("--target-dir").arg(dunce::simplified(target));
+        command
+            .env("RUSTC_WORKSPACE_WRAPPER", &executable)
+            .env(crate::evidence::WRAPPER_VAR, "1")
+            .env(attest::CAPTURE_VAR, &captures);
+        if !recipe.locked {
+            let inner = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
+                .filter(|value| !value.is_empty())
+                .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER").filter(|value| !value.is_empty()));
+            if let Some(inner) = inner {
+                command.env(crate::evidence::INNER_WRAPPER_VAR, inner);
+            }
+        }
+        command
+    };
+    let graph = unit_graph(&mut command())?;
+    let plan = Plan::parse(graph, packages, selected, phase)?;
+    if recipe.locked {
+        plan.verify_harness_roles(app)?;
+    }
+    let messages = run(command().arg("--message-format=json"), "`cargo check`")?;
+    bind(plan, &artifacts(&messages)?, &captures, packages, app, selected, phase)
+}
+
+pub(super) fn artifacts(messages: &[u8]) -> Result<Vec<Artifact>> {
+    let mut artifacts = Vec::new();
+    for line in std::str::from_utf8(messages)
+        .into_app_err("Cargo JSON output is not UTF-8")?
+        .lines()
+    {
+        let message: Value = serde_json::from_str(line).into_app_err("malformed Cargo message")?;
+        if message["reason"] == "compiler-artifact" {
+            artifacts.push(serde_json::from_value(message).into_app_err("malformed Cargo artifact")?);
+        }
+    }
+    Ok(artifacts)
+}
+
+pub(super) fn run(command: &mut Command, name: &str) -> Result<Vec<u8>> {
+    let output = command.output().into_app_err(format!("could not run {name}"))?;
+    if !output.status.success() {
+        ohno::bail!(
+            "{name} failed: {}",
+            crate::evidence::failure_diagnostics(&output.stdout, &output.stderr)
+        );
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edges::{Declaration, Kind, Resolution};
+
+    #[test]
+    fn a_valid_positive_does_not_cover_incomplete_or_replayed_jobs() {
+        let variant = |package: &str| Variant {
+            target: Target {
+                package: package.into(),
+                kind: vec!["lib".into()],
+                name: package.into(),
+                source: "src/lib.rs".into(),
+            },
+            mode: "check".into(),
+            platform: None,
+            profile: String::new(),
+            plan_profile: String::new(),
+            features: BTreeSet::new(),
+        };
+        let edge = Edge {
+            alias: "dep".into(),
+            producer: variant("dep"),
+            public: false,
+            no_prelude: false,
+            no_unused: false,
+        };
+        let job = Job {
+            consumer: variant("root"),
+            edges: vec![edge.clone()],
+        };
+        let declaration = Declaration {
+            manifest: "Cargo.toml".into(),
+            owner: "root".into(),
+            name: "dep".into(),
+            package: "dep".into(),
+            target: None,
+            kind: Kind::Normal,
+            optional: false,
+            default_features: true,
+            activators: BTreeSet::new(),
+            features: BTreeSet::new(),
+            requirement: "*".into(),
+            exclusion: None,
+        };
+        let app = Applicability {
+            declarations: &[declaration],
+            resolve: &[Resolution {
+                declaration: 0,
+                producer: "dep".into(),
+                alias: "dep".into(),
+            }],
+            native: "aarch64-pc-windows-msvc",
+            cfg: &[],
+        };
+        let observation = |id: &str, test_harness| Observation {
+            id: id.into(),
+            phase: Phase::AllTargets,
+            job: job.clone(),
+            test_harness,
+            lint_unused: BTreeSet::new(),
+            slots: vec![Slot {
+                edge: edge.clone(),
+                members: vec![0],
+                unused: false,
+            }],
+        };
+        let positive = observation("0", false);
+        let harness = observation("1", true);
+        let evidence = |observed| CheckEvidence {
+            phase: Phase::AllTargets,
+            expected: vec![Bucket {
+                job: job.clone(),
+                count: 2,
+            }],
+            harnesses: vec![Harnesses {
+                target: job.consumer.target.clone(),
+                count: 1,
+            }],
+            observed,
+        };
+        evidence(vec![positive.clone(), harness.clone()]).validate(&app).unwrap();
+        assert!(evidence(vec![positive.clone()]).validate(&app).is_err());
+        for damaged in [
+            Observation {
+                id: "0".into(),
+                ..harness.clone()
+            },
+            Observation {
+                test_harness: false,
+                ..harness.clone()
+            },
+            Observation {
+                phase: Phase::Plain,
+                ..harness.clone()
+            },
+            Observation {
+                slots: Vec::new(),
+                ..harness.clone()
+            },
+            Observation {
+                lint_unused: BTreeSet::from(["unrelated".into()]),
+                ..harness
+            },
+        ] {
+            assert!(evidence(vec![positive.clone(), damaged]).validate(&app).is_err());
+        }
+    }
+}

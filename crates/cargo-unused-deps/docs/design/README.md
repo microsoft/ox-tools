@@ -1,12 +1,46 @@
 # cargo-unused-deps — Design
 
-> Status: **Implemented.**
 > Crate name: `cargo-unused-deps`.
 > Home: `github.com/microsoft/ox-tools`, published to crates.io.
 >
 > Built: the catalog check with `--fix`, the unused and misplaced checks from
 > compile evidence, doctest evidence through the shim, package selection, and the
 > allow-list. Removing or moving package declarations remains deliberately manual.
+
+## Compiler-edge evidence
+
+The source check joins successful rustc processes to the selected jobs in Cargo's
+unit graph and to the compiler artifacts that supply each extern. It compares
+the number of jobs in each equivalent plan bucket and identifies development
+compilations from actual `--test` arguments and Cargo target kinds. It does not
+deduce use by subtracting Cargo warning counts from artifact counts.
+
+A slot can cover multiple manifest declarations only where they are applicable
+to the same consumer and resolve to the same direct producer and extern alias.
+For example, a test may receive one extern for a normal declaration and a
+target-specific dev declaration that adds features. That test cannot establish
+which declaration was necessary. The independent plain build observes only the
+normal obligation in its own configuration; an ordinary build from the
+all-targets phase cannot substitute for it. Inactive declarations do not vote.
+Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
+
+Single-host checking and matrix reconciliation judge the same observations.
+Matrix collection records the source fingerprint, locked inputs, selected scope,
+native identity, plan, and observed slots. Reconciliation requires explicitly
+named current-run jobs, files, checksums and triples; it does not recompile or
+infer missing legs. Before judging, it independently queries locked Cargo unit
+graphs in the verifier's checkout and compares job multiplicities, harness
+obligations, and doctest targets and jobs. An explicit-target graph still uses
+the verifier's host for host jobs; if platform-dependent host edges make that
+projection ambiguous, reconciliation fails operationally. Cargo plans the
+rustdoc jobs, not their individual compiler launches. Launch and completion
+coverage comes from the successful publisher's compile-only rustdoc suite.
+A checksum detects a mismatch with the trusted publisher's artifact; it does
+not authenticate an untrusted compiler or job. See the crate usage
+documentation for the commands.
+
+The sections below retain the original investigation and design rationale.
+Descriptions of target-level counters and their decision rules are historical.
 
 ## 1. Problem
 

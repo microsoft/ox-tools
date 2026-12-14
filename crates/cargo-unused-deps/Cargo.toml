@@ -30,10 +30,13 @@ path = "src/main.rs"
 
 [dependencies]
 cargo_metadata = { workspace = true }
+cargo-platform = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "color", "help", "error-context", "usage"] }
 dunce = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
+serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 toml_edit = { workspace = true, features = ["parse", "display"] }
 

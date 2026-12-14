@@ -103,6 +103,7 @@ pub struct Declared {
 impl Declared {
     /// The name rustc uses for the crate, which is the key with hyphens
     /// replaced. Diagnostics are matched on this form.
+    #[cfg(test)]
     pub fn extern_name(&self) -> String {
         self.name.replace('-', "_")
     }
