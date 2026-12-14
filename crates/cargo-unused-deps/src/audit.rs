@@ -631,6 +631,15 @@ fn effective_config(native: &str) -> Result<Vec<String>> {
     {
         ohno::bail!("cannot attest target flags, Cargo environment, or included configuration in the native recipe");
     }
+    let target = &config["target"][native];
+    if target.as_object().is_some_and(|table| {
+        table.iter().any(|(key, value)| {
+            // Cargo reserves these keys in the same namespace as build-script overrides.
+            value.is_object() && !matches!(key.as_str(), "ar" | "linker" | "runner" | "rustflags" | "rustdocflags")
+        })
+    }) {
+        ohno::bail!("cannot attest Cargo target build-script overrides for the native recipe");
+    }
     let split = |flags: &str| flags.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let configured = |value: &serde_json::Value| -> Result<Vec<String>> {
         match value {
@@ -639,17 +648,27 @@ fn effective_config(native: &str) -> Result<Vec<String>> {
             _ => serde_json::from_value(value.clone()).into_app_err("invalid Cargo flags configuration"),
         }
     };
-    let env_name = format!("CARGO_TARGET_{}_RUSTFLAGS", native.replace('-', "_").to_ascii_uppercase());
+    let target_env = format!("CARGO_TARGET_{}", native.replace('-', "_").to_ascii_uppercase());
+    let target_flags = &target["rustflags"];
+    let build_flags = &config["build"]["rustflags"];
     let flags: Vec<String> = if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
         flags.split('\u{1f}').filter(|flag| !flag.is_empty()).map(str::to_owned).collect()
-    } else if let Ok(flags) = std::env::var("RUSTFLAGS").or_else(|_| std::env::var(&env_name)) {
-        flags.split_ascii_whitespace().map(str::to_owned).collect()
-    } else if !config["target"][native]["rustflags"].is_null() {
-        configured(&config["target"][native]["rustflags"])?
+    } else if let Ok(flags) = std::env::var("RUSTFLAGS") {
+        split(&flags)
+    } else if let Ok(flags) = std::env::var(format!("{target_env}_RUSTFLAGS")) {
+        if !target_flags.is_null() {
+            ohno::bail!("cannot attest combined Cargo target rustflags from files and environment for the native recipe");
+        }
+        split(&flags)
+    } else if !target_flags.is_null() {
+        configured(target_flags)?
     } else if let Ok(flags) = std::env::var("CARGO_BUILD_RUSTFLAGS") {
-        flags.split_ascii_whitespace().map(str::to_owned).collect()
+        if !build_flags.is_null() {
+            ohno::bail!("cannot attest combined Cargo build rustflags from files and environment for the native recipe");
+        }
+        split(&flags)
     } else {
-        configured(&config["build"]["rustflags"])?
+        configured(build_flags)?
     };
     validate_flags(&flags)?;
     let host = &config["host"];
@@ -676,12 +695,13 @@ fn effective_config(native: &str) -> Result<Vec<String>> {
         "RUSTDOCFLAGS",
         "CARGO_ENCODED_RUSTDOCFLAGS",
         "CARGO_BUILD_RUSTDOCFLAGS",
+        &format!("{target_env}_RUSTDOCFLAGS"),
     ] {
         if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
             ohno::bail!("cannot attest the native rustdoc recipe with {key} set");
         }
     }
-    if !config["build"]["rustdocflags"].is_null() || !config["target"][native]["rustdocflags"].is_null() {
+    if !config["build"]["rustdocflags"].is_null() || !target["rustdocflags"].is_null() {
         ohno::bail!("cannot attest overridden rustdoc flags");
     }
     Ok(flags)

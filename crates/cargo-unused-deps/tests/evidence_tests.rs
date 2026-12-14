@@ -950,6 +950,262 @@ fn collect_fixture(mut command: Command, path: &Path) -> std::process::Output {
         .unwrap()
 }
 
+#[test]
+fn matrix_rejects_unattested_native_cargo_config() {
+    let Some(host) = nightly_host() else {
+        eprintln!("skipping native config fixture: matrix mode requires nightly rustc");
+        return;
+    };
+    let rustc = host_rustflags_rustc();
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let fixture = dir.path().join("fixture");
+    let cargo_home = dir.path().join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    native_config_fixture(&fixture);
+    let config = |settings: &str| fs::write(cargo_home.join("config.toml"), settings).unwrap();
+    let command = || native_config_command(strict_command(&fixture), &cargo_home, &rustc, &host);
+    let target_env = target_flag_env(&host, "RUSTFLAGS");
+    let doc_env = target_flag_env(&host, "RUSTDOCFLAGS");
+    let cpu = "-C target-cpu=generic";
+    let cfg_string = "\"--cfg audit_use\"";
+    let cfg_array = "[\"--cfg\", \"audit_use\"]";
+    let build_error = "cannot attest combined Cargo build rustflags from files and environment for the native recipe";
+    let doc_error = |key: &str| format!("cannot attest the native rustdoc recipe with {key} set");
+
+    config("");
+    let artifact = dir.path().join("leg.json");
+    let absent = dir.path().join("rejected.json");
+    let output = collect_fixture(command(), &artifact);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let original = fs::read(&artifact).unwrap();
+    let reconcile = |invocation| reconcile_command(invocation, &host, &artifact, &original).output().unwrap();
+    let original_verdict = reconcile(command());
+    assert!(original_verdict.status.success(), "{original_verdict:?}");
+    assert!(String::from_utf8_lossy(&original_verdict.stdout).contains("No selected dependency problems in the native matrix"));
+
+    for (settings, env, error) in [
+        (links_override(&host), None, LINKS_OVERRIDE_ERROR),
+        (format!("[target.{host}.audit_native]\n"), None, LINKS_OVERRIDE_ERROR),
+        (
+            target_rustflags(&host, cfg_string),
+            Some((target_env.as_str(), cpu)),
+            TARGET_RUSTFLAGS_ERROR,
+        ),
+        (
+            target_rustflags(&host, cfg_array),
+            Some((target_env.as_str(), cpu)),
+            TARGET_RUSTFLAGS_ERROR,
+        ),
+        (
+            format!("[build]\nrustflags = {cfg_string}\n"),
+            Some(("CARGO_BUILD_RUSTFLAGS", cpu)),
+            build_error,
+        ),
+        (
+            format!("[build]\nrustflags = {cfg_array}\n"),
+            Some(("CARGO_BUILD_RUSTFLAGS", cpu)),
+            build_error,
+        ),
+        (String::new(), Some((doc_env.as_str(), "--cfg audit_doc")), &doc_error(&doc_env)),
+    ] {
+        config(&settings);
+        let changed = || {
+            let mut invocation = command();
+            if let Some((key, value)) = env {
+                invocation.env(key, value);
+            }
+            invocation
+        };
+        assert_native_config_rejected(&collect_fixture(changed(), &absent), error);
+        assert!(!absent.exists(), "rejected settings published an evidence artifact");
+        assert_native_config_rejected(&collect_fixture(changed(), &artifact), error);
+        assert_eq!(fs::read(&artifact).unwrap(), original);
+        assert_native_config_rejected(&reconcile(changed()), error);
+        assert_eq!(fs::read(&artifact).unwrap(), original);
+    }
+
+    config("");
+    let restored = reconcile(command());
+    assert_eq!(restored.status, original_verdict.status);
+    assert_eq!(restored.stdout, original_verdict.stdout);
+    assert_eq!(restored.stderr, original_verdict.stderr);
+    assert_eq!(fs::read(&artifact).unwrap(), original);
+
+    assert_native_config_routing_and_controls(command, config, dir.path(), &host, &original);
+
+    // The override replaces build-script output in ordinary Cargo checking.
+    for enabled in [false, true] {
+        let override_config = links_override(&host);
+        config(if enabled { &override_config } else { "" });
+        let mut ordinary = Command::new(binary());
+        ordinary
+            .current_dir(&fixture)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", dir.path().join("build"))
+            .args(["unused-deps", "--workspace", "--exclude", "helper"]);
+        let output = native_config_command(ordinary, &cargo_home, &rustc, &host)
+            .env("CARGO_BUILD_TARGET", &host)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(i32::from(enabled)), "{stderr}");
+        assert_eq!(stderr.contains("helper: no compiled unit loaded it"), enabled, "{stderr}");
+    }
+}
+
+const LINKS_OVERRIDE_ERROR: &str = "cannot attest Cargo target build-script overrides for the native recipe";
+const TARGET_RUSTFLAGS_ERROR: &str = "cannot attest combined Cargo target rustflags from files and environment for the native recipe";
+
+fn links_override(triple: &str) -> String {
+    format!("[target.{triple}.audit_native]\nrustc-cfg = [\"audit_override\"]\n")
+}
+
+fn target_rustflags(triple: &str, flags: &str) -> String {
+    format!("[target.{triple}]\nrustflags = {flags}\n")
+}
+
+fn assert_native_config_routing_and_controls(
+    command: impl Fn() -> Command,
+    config: impl Fn(&str),
+    dir: &Path,
+    host: &str,
+    original: &[u8],
+) {
+    let foreign = if host == "x86_64-apple-darwin" {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-apple-darwin"
+    };
+    let target_env = target_flag_env(host, "RUSTFLAGS");
+    let doc_env = target_flag_env(host, "RUSTDOCFLAGS");
+    let foreign_flags = target_flag_env(foreign, "RUSTFLAGS");
+    let foreign_doc = target_flag_env(foreign, "RUSTDOCFLAGS");
+    let cpu = "-C target-cpu=generic";
+    let cfg_string = "\"--cfg audit_use\"";
+    let cfg_array = "[\"--cfg\", \"audit_use\"]";
+    for (index, (settings, env)) in [
+        (links_override(foreign), vec![(&*doc_env, ""), (&*foreign_doc, "--cfg audit_doc")]),
+        (format!("[target.{host}]\nrunner = \"unused-runner\"\n"), vec![]),
+        (
+            target_rustflags(host, cfg_string),
+            vec![(&*target_env, cpu), ("CARGO_ENCODED_RUSTFLAGS", "")],
+        ),
+        (target_rustflags(host, cfg_array), vec![(&*target_env, cpu), ("RUSTFLAGS", "")]),
+        (
+            format!(
+                "[build]\nrustflags = {cfg_array}\n{}",
+                target_rustflags(host, &format!("\"{cpu}\""))
+            ),
+            vec![("CARGO_BUILD_RUSTFLAGS", cpu)],
+        ),
+        (target_rustflags(foreign, cfg_string), vec![(&*foreign_flags, cpu)]),
+        (String::new(), vec![(&*target_env, cpu)]),
+        (format!("[build]\nrustflags = \"{cpu}\"\n"), vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        config(&settings);
+        let mut invocation = command();
+        invocation.envs(env);
+        let output = collect_fixture(invocation, &dir.join(format!("accepted-{index}.json")));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    let foreign_artifact = dir.join("foreign.json");
+    let synthetic = synthetic_foreign_evidence(original, foreign);
+    fs::write(&foreign_artifact, &synthetic).unwrap();
+    for (triple, flags_env, rustdoc_env) in [
+        (host, target_env.as_str(), doc_env.as_str()),
+        (foreign, foreign_flags.as_str(), foreign_doc.as_str()),
+    ] {
+        for (settings, env, error) in [
+            (links_override(triple), None, LINKS_OVERRIDE_ERROR),
+            (target_rustflags(triple, cfg_array), Some((flags_env, cpu)), TARGET_RUSTFLAGS_ERROR),
+            (
+                String::new(),
+                Some((rustdoc_env, "--cfg audit_doc")),
+                &format!("cannot attest the native rustdoc recipe with {rustdoc_env} set"),
+            ),
+        ] {
+            config(&settings);
+            let mut invocation = command();
+            if let Some((key, value)) = env {
+                invocation.env(key, value);
+            }
+            let output = reconcile_command(invocation, foreign, &foreign_artifact, &synthetic)
+                .output()
+                .unwrap();
+            assert_native_config_rejected(&output, error);
+        }
+    }
+    assert_eq!(fs::read(&foreign_artifact).unwrap(), synthetic);
+}
+
+fn assert_native_config_rejected(output: &std::process::Output, error: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.trim(), format!("Dependency audit incomplete: {error}"));
+    assert!(
+        output.stdout.is_empty(),
+        "configuration rejection must not issue a dependency verdict"
+    );
+}
+
+fn target_flag_env(triple: &str, suffix: &str) -> String {
+    format!("CARGO_TARGET_{}_{suffix}", triple.replace('-', "_").to_ascii_uppercase())
+}
+
+fn native_config_command(mut command: Command, cargo_home: &Path, rustc: &Path, host: &str) -> Command {
+    command.env("CARGO_HOME", cargo_home).env("RUSTC", rustc);
+    for key in [
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        &target_flag_env(host, "RUSTFLAGS"),
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "CARGO_BUILD_RUSTDOCFLAGS",
+        &target_flag_env(host, "RUSTDOCFLAGS"),
+        "CARGO_BUILD_TARGET",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn native_config_fixture(fixture: &Path) {
+    for (path, contents) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"helper\"]\nresolver = \"2\"\n\
+             [package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"audit_native\"\n\
+             [dependencies]\nhelper = { path = \"helper\" }\n",
+        ),
+        (
+            "build.rs",
+            "fn main() { println!(\"cargo::rustc-check-cfg=cfg(audit_default, audit_doc, audit_use)\"); \
+             println!(\"cargo::rustc-cfg=audit_default\"); }\n",
+        ),
+        (
+            "src/lib.rs",
+            "/// ```rust\n/// app::use_me();\n/// ```\n\
+             pub fn use_me() { #[cfg(any(audit_default, audit_use))] helper::use_me(); }\n\
+             #[cfg(audit_doc)]\n/// ```rust\n/// helper::use_me();\n/// ```\npub fn documented() {}\n",
+        ),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("helper/src/lib.rs", "pub fn use_me() {}\n"),
+    ] {
+        let path = fixture.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    initialize_strict_fixture(fixture);
+}
+
 fn synthetic_foreign_evidence(original: &[u8], foreign: &str) -> Vec<u8> {
     // Rewrite the native labels only to exercise planning for a foreign-only matrix.
     // This is not evidence of a foreign compilation.

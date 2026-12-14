@@ -89,7 +89,13 @@ must each match the attested vector and satisfy the same flag allowlist.
 The guard also rejects incompatible declarations that Cargo would shadow
 and combinations it cannot attest, rather than replaying Cargo's host flag
 precedence. Rejection is an operational error before publication or a matrix
-verdict; ordinary checking still leaves host rustflags under Cargo's control.
+verdict. The recipe rejects build-script override tables for the native
+target, even if a table is empty. If the selected rustflags source is the
+native target or `build`, the recipe rejects simultaneous file and environment
+settings for that key: Cargo combines them. Higher-priority sources still take
+precedence. Nonempty target-specific rustdoc flags from the environment, like
+other rustdoc flag overrides, are not attested. Ordinary checking leaves
+these settings under Cargo's control.
 
 The matrix fingerprints the actual bytes of Git-inventoried files and
 `Cargo.lock`. All legs and the verifier need identical inventoried bytes, not
