@@ -120,6 +120,76 @@ fn json_each() -> Command {
     cmd
 }
 
+#[cfg_attr(miri, ignore = "spawns cargo-each and child processes")]
+#[test]
+fn remove_file_after_cleans_up_success_child_failure_launch_failure_and_invalid_input() {
+    let tmp = TempDir::new().expect("create cleanup fixture");
+    let file = tmp.path().join("O'Brien & $transient diff.patch");
+    for (records, command, success) in [
+        ("{}", vec!["cargo", "--version"], true),
+        ("{}", vec!["cargo", "this-subcommand-does-not-exist"], false),
+        ("{}", vec!["cargo-each-missing-cleanup-probe"], false),
+        ("invalid JSON", vec!["cargo", "--version"], false),
+        ("", vec!["cargo", "--version"], true),
+    ] {
+        fs::write(&file, "transient").expect("write transient diff");
+        let assertion = json_each()
+            .arg("--remove-file-after")
+            .arg(&file)
+            .args(["--json-lines", records, "--"])
+            .args(command)
+            .assert();
+        if success {
+            assertion.success();
+        } else {
+            assertion.failure();
+        }
+        assert!(!file.exists(), "cleanup must run after records {records:?}");
+    }
+}
+
+#[cfg_attr(miri, ignore = "spawns cargo-each and child processes")]
+#[test]
+fn remove_file_after_reports_cleanup_failure_and_retains_primary_diagnostics() {
+    let tmp = TempDir::new().expect("create cleanup fixture");
+    for command in [vec!["cargo", "--version"], vec!["cargo", "this-subcommand-does-not-exist"]] {
+        let assertion = json_each()
+            .arg("--remove-file-after")
+            .arg(tmp.path())
+            .args(["--json-lines", "{}", "--"])
+            .args(&command)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("failed to remove cleanup file"));
+        if command.len() > 1 && command[1] == "this-subcommand-does-not-exist" {
+            assertion.stderr(predicate::str::contains("this-subcommand-does-not-exist"));
+        }
+        assert!(tmp.path().is_dir(), "cleanup must never recursively remove directories");
+    }
+}
+
+#[cfg_attr(miri, ignore = "spawns cargo-each and child processes")]
+#[test]
+fn remove_file_after_dry_run_preserves_files_and_missing_file_is_already_clean() {
+    let tmp = TempDir::new().expect("create cleanup fixture");
+    let file = tmp.path().join("transient.diff");
+    fs::write(&file, "transient").expect("write transient diff");
+    json_each()
+        .arg("--remove-file-after")
+        .arg(&file)
+        .args(["--dry-run", "--json-lines", "{}", "--", "cargo", "--version"])
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&file).expect("dry run preserves diff"), "transient");
+    fs::remove_file(&file).expect("remove fixture diff");
+    json_each()
+        .arg("--remove-file-after")
+        .arg(&file)
+        .args(["--json-lines", "{}", "--", "cargo", "--version"])
+        .assert()
+        .success();
+}
+
 fn rust_version_fixture(root_floor: Option<&str>, members: &[(&str, Option<&str>)]) -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
@@ -1075,25 +1145,31 @@ fn executes_command_and_propagates_failure() {
 #[cfg(windows)]
 #[cfg_attr(miri, ignore = "spawns cargo-each and a child process; miri supports neither")]
 #[test]
-fn fail_fast_propagates_exact_child_status() {
-    let (_tmp, manifest) = fixture();
+fn fail_fast_propagates_exact_child_status_even_when_cleanup_fails() {
+    let (tmp, manifest) = fixture();
     each(&manifest)
+        .arg("--remove-file-after")
+        .arg(tmp.path())
         .args(["-p", "alpha", "--", "cmd", "/C", "exit", "37"])
         .assert()
         .failure()
-        .code(37);
+        .code(37)
+        .stderr(predicate::str::contains("failed to remove cleanup file"));
 }
 
 #[cfg(unix)]
 #[cfg_attr(miri, ignore = "spawns cargo-each and a child process; miri supports neither")]
 #[test]
-fn fail_fast_propagates_exact_child_status() {
-    let (_tmp, manifest) = fixture();
+fn fail_fast_propagates_exact_child_status_even_when_cleanup_fails() {
+    let (tmp, manifest) = fixture();
     each(&manifest)
+        .arg("--remove-file-after")
+        .arg(tmp.path())
         .args(["-p", "alpha", "--", "sh", "-c", "exit 37"])
         .assert()
         .failure()
-        .code(37);
+        .code(37)
+        .stderr(predicate::str::contains("failed to remove cleanup file"));
 }
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]

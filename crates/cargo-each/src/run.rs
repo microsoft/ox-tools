@@ -46,6 +46,22 @@ const WORKSPACE_RUST_VERSION_CONTEXT: &str = "failed to resolve workspace Rust v
 const PLAN_BUILD_CONTEXT: &str = "failed to build command plan";
 
 pub(crate) fn run(args: &EachArgs) -> Result<ExitCode, AppError> {
+    let result = run_inner(args);
+    if !args.dry_run
+        && let Some(path) = &args.remove_file_after
+        && let Err(error) = std::fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        let context = format!("failed to remove cleanup file `{}`", path.display());
+        if matches!(result, Ok(ExitCode::SUCCESS)) {
+            return Err(error).into_app_err(context);
+        }
+        eprintln!("cargo each: {context}: {error}");
+    }
+    result
+}
+
+fn run_inner(args: &EachArgs) -> Result<ExitCode, AppError> {
     if json_mode_requested(args) {
         return run_json(args);
     }

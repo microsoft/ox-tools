@@ -145,6 +145,12 @@ pub(crate) struct EachArgs {
     #[arg(long)]
     pub(crate) dry_run: bool,
 
+    /// Remove this file after the entire request, including execution and
+    /// setup failures. An absent file is already clean. Cleanup errors fail
+    /// the request without replacing an earlier failure. Dry runs never remove it.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) remove_file_after: Option<PathBuf>,
+
     /// Path to the workspace root Cargo.toml (default: auto-detect).
     #[arg(long, value_name = "PATH")]
     pub(crate) manifest_path: Option<PathBuf>,

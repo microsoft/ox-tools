@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::Command;
 
 use cargo_anvil::Catalog;
 use cargo_anvil::test_support::{Cli, run_update};
@@ -78,6 +79,139 @@ fn generated_with_catalog(catalog: &Catalog) -> Generated {
 
 fn generated() -> Generated {
     generated_with_catalog(&Catalog::anvil())
+}
+
+fn install_mutation_recipe_probes(root: &Path) {
+    let source = root.join("probe.rs");
+    let proxy = root.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    write(
+        &source,
+        r#"
+use std::{env, fs, process::{self, Command}};
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args[0] == "each" {
+        let status = Command::new(env::var_os("ANVIL_TEST_CARGO_EACH").unwrap())
+            .args(&args).status().unwrap();
+        process::exit(status.code().unwrap_or(1));
+    }
+    if args[0] == "diff" {
+        fs::write("git-args", args.join("\n")).unwrap();
+        let file = args.iter().find_map(|arg| arg.strip_prefix("--output=")).unwrap();
+        fs::write(file, "diff payload").unwrap();
+        process::exit(env::var("PROBE_GIT_EXIT").unwrap().parse().unwrap());
+    }
+    assert_eq!(args[0], "+stable");
+    assert_eq!(args[1], "gamma");
+    fs::write("gamma-args", args.join("\n")).unwrap();
+    let file = &args[args.iter().position(|arg| arg == "--in-diff").unwrap() + 1];
+    assert_eq!(fs::read_to_string(file).unwrap(), "diff payload");
+    if env::var("PROBE_CLEANUP_FAILURE").unwrap() == "true" {
+        fs::remove_file(file).unwrap();
+        fs::create_dir(file).unwrap();
+    }
+    eprintln!("gamma campaign diagnostic");
+    process::exit(env::var("PROBE_GAMMA_EXIT").unwrap().parse().unwrap());
+}
+"#,
+    );
+    let compiled = Command::new("rustc")
+        .arg("--crate-name=mutation_recipe_probe")
+        .arg(&source)
+        .arg("-o")
+        .arg(&proxy)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    std::fs::copy(&proxy, root.join(format!("git{}", std::env::consts::EXE_SUFFIX))).unwrap();
+}
+
+#[test]
+fn mutants_diff_finalizes_real_child_failures_and_preserves_arguments() {
+    let cargo_each = std::env::var_os("ANVIL_TEST_CARGO_EACH").unwrap_or_else(|| "cargo-each".into());
+    let available = Command::new(&cargo_each)
+        .args(["each", "--help"])
+        .output()
+        .is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).contains("--remove-file-after"));
+    if !available {
+        eprintln!("skipping mutation recipe execution: set ANVIL_TEST_CARGO_EACH to a built cargo-each with --remove-file-after");
+        return;
+    }
+
+    let temp = tempfile::Builder::new().prefix("anvil O'Brien & $diff ").tempdir().unwrap();
+    let root = temp.path();
+    install_mutation_recipe_probes(root);
+    let path =
+        std::env::join_paths(std::iter::once(root.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let diff = root.join("transient O'Brien & $diff.patch");
+    let recipes = format!(
+        "set windows-shell := [\"pwsh\", \"-NoProfile\", \"-NonInteractive\", \"-Command\"]\n\
+         anvil_impact_mode := \"off\"\n\
+         anvil_impact_input_dir := \"impact\"\n\
+         anvil_base_ref := \"base' & $ref\"\n\
+         anvil_stable_toolchain_arg := \"+stable\"\n\
+         {}\n{}\n\
+         anvil-mutants-diff-validate-prereqs:\n\
+         anvil-impact:\n",
+        include_str!("../templates/justfiles/anvil/checks/mutants-diff.just"),
+        include_str!("../templates/justfiles/anvil/helpers/checks/mutants-diff.just"),
+    );
+    write(&root.join("Justfile"), &recipes);
+    write(&root.join("impact/affected.packages"), "");
+    for (git_exit, gamma_exit, cleanup_failure, skip, success) in [
+        ("0", "0", false, false, true),
+        ("0", "37", false, false, false),
+        ("23", "0", false, false, false),
+        ("0", "0", true, false, false),
+        ("0", "0", false, true, true),
+    ] {
+        let output = Command::new("just")
+            .current_dir(root)
+            .args(["--color", "never", "--set", "anvil_mutants_diff_file"])
+            .arg(&diff)
+            .args([
+                "--set",
+                "anvil_impact_mode",
+                if skip { "consume" } else { "off" },
+                "anvil-mutants-diff",
+            ])
+            .env("PATH", &path)
+            .env("ANVIL_TEST_CARGO_EACH", &cargo_each)
+            .env("PROBE_GIT_EXIT", git_exit)
+            .env("PROBE_GAMMA_EXIT", gamma_exit)
+            .env("PROBE_CLEANUP_FAILURE", cleanup_failure.to_string())
+            .env_remove("GITHUB_ACTIONS")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{stderr}");
+        if cleanup_failure {
+            assert!(diff.is_dir());
+            assert!(stderr.contains("failed to remove cleanup file"), "{stderr}");
+            std::fs::remove_dir(&diff).unwrap();
+        } else {
+            assert!(!diff.exists(), "{stderr}");
+        }
+        if skip {
+            assert!(!root.join("git-args").exists());
+        } else {
+            let git_args = std::fs::read_to_string(root.join("git-args")).unwrap();
+            assert!(git_args.contains("base' & $ref\n"), "{git_args}");
+            assert!(git_args.contains(":(exclude)scripts/publish-gh-release.rs"), "{git_args}");
+            std::fs::remove_file(root.join("git-args")).unwrap();
+            if git_exit == "0" {
+                let gamma_args = std::fs::read_to_string(root.join("gamma-args")).unwrap();
+                for flag in ["--workspace\n", "--min-score\n100\n", "--max-flaky\n0\n", "--update-hints"] {
+                    assert!(gamma_args.contains(flag), "{gamma_args}");
+                }
+                assert!(stderr.contains("gamma campaign diagnostic"), "{stderr}");
+                assert!(!stderr.contains("NativeCommandExitException"), "{stderr}");
+                std::fs::remove_file(root.join("gamma-args")).unwrap();
+            } else {
+                assert!(!root.join("gamma-args").exists(), "Git failure must stop gamma");
+            }
+        }
+    }
 }
 
 #[test]
@@ -298,7 +432,7 @@ fn released_domain_tool_versions_are_pinned() {
         "cargo_aprz_version := \"1.2.2\"",
         "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.1\"",
-        "cargo_each_version := \"0.9.0\"",
+        "cargo_each_version := \"0.10.0\"",
         "cargo_gamma_version := \"0.9.2\"",
         "cargo_unused_deps_version := \"0.3.4\"",
     ] {

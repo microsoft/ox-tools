@@ -82,6 +82,14 @@ runs once per selected object.
 7. **Works identically locally and in CI**, on any platform, with no shell
    dialect assumptions. **Open source**: ships from `ox-tools` to crates.io.
 
+`--remove-file-after <PATH>` provides opt-in finalization for one transient file.
+It runs after the complete request, including setup or execution failure and
+empty selection, but not during dry runs. Relative paths are resolved from the
+invoking directory, independently of child working directories. A missing file
+is already clean; all other removal errors are reported and fail an otherwise
+successful request. Earlier failures retain their status and diagnostics.
+Forced termination or process abort can prevent finalization.
+
 ## 3. Non-Goals
 
 - **Computing an impact/affected set.** That is cargo-delta's job. `cargo-each`
