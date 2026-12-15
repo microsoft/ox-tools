@@ -87,32 +87,42 @@ impl Process {
 
     /// Lists current members of a process group, retaining each matching identity.
     ///
+    /// Returns retained identities alongside the scan result, including partial discoveries.
+    ///
     /// # Errors
     ///
     /// Returns procfs enumeration, open, read or parse errors, except for disappearing processes.
-    pub fn members(group: i32) -> io::Result<Vec<Self>> {
+    pub fn members(group: i32) -> (Vec<Self>, io::Result<()>) {
         scan(Entries::read(Path::new("/proc")), Self::open, |process| process.group == group)
     }
 
     /// Lists children while the caller keeps this process stopped.
     ///
+    /// Partial discoveries are returned only after the retained parent's identity is revalidated.
+    ///
     /// # Errors
     ///
     /// Returns discovery errors as for [`Self::members`]. A parent that disappears during the
     /// scan is an error: numeric parentage would no longer establish ownership.
-    pub fn children(&self) -> io::Result<Vec<Self>> {
+    pub fn children(&self) -> (Vec<Self>, io::Result<()>) {
         self.children_with(|| scan(Entries::read(Path::new("/proc")), Self::open, |process| process.parent == self.id))
     }
 
-    fn children_with(&self, scan_children: impl FnOnce() -> io::Result<Vec<Self>>) -> io::Result<Vec<Self>> {
-        if read_stat(self.directory.read(Path::new("stat")))?.is_none() {
-            return Ok(Vec::new());
+    fn children_with(&self, scan_children: impl FnOnce() -> (Vec<Self>, io::Result<()>)) -> (Vec<Self>, io::Result<()>) {
+        match read_stat(self.directory.read(Path::new("stat"))) {
+            Ok(Some(_)) => {}
+            Ok(None) => return (Vec::new(), Ok(())),
+            Err(cause) => return (Vec::new(), Err(cause)),
         }
-        let children = scan_children()?;
-        if read_stat(self.directory.read(Path::new("stat")))?.is_none() {
-            return Err(io::Error::other("the retained parent disappeared during child discovery"));
+        let (children, scanned) = scan_children();
+        match read_stat(self.directory.read(Path::new("stat"))) {
+            Ok(Some(_)) => (children, scanned),
+            Ok(None) => (
+                Vec::new(),
+                Err(io::Error::other("the retained parent disappeared during child discovery")),
+            ),
+            Err(cause) => (Vec::new(), Err(cause)),
         }
-        Ok(children)
     }
 
     /// Requests a group stop of this process's threads, not of its process group.
@@ -278,10 +288,17 @@ fn scan(
     entries: io::Result<Entries>,
     mut open: impl FnMut(i32) -> io::Result<Process>,
     mut selected: impl FnMut(&Process) -> bool,
-) -> io::Result<Vec<Process>> {
+) -> (Vec<Process>, io::Result<()>) {
     let mut found = Vec::new();
-    for entry in entries? {
-        let entry = entry?;
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(cause) => return (found, Err(cause)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(cause) => return (found, Err(cause)),
+        };
         let Some(id) = entry.to_str().and_then(|name| name.parse::<i32>().ok()) else {
             continue;
         };
@@ -289,10 +306,10 @@ fn scan(
             Ok(process) if selected(&process) => found.push(process),
             Ok(_) => {}
             Err(cause) if absent(&cause) => {}
-            Err(cause) => return Err(cause),
+            Err(cause) => return (found, Err(cause)),
         }
     }
-    Ok(found)
+    (found, Ok(()))
 }
 
 fn absent(cause: &io::Error) -> bool {
@@ -440,19 +457,18 @@ mod tests {
         ]);
         let parent = parent_script.process(42);
         let child_script = Script::new([Call::Read("stat", Ok(stat(43, 'T', 42, 43)))]);
-        let children = parent
-            .children_with(|| {
-                scan(
-                    Ok(entries(&["not-a-pid", "43", "44"])),
-                    |id| match id {
-                        43 => Ok(child_script.process(43)),
-                        44 => error(libc::ENOENT),
-                        _ => panic!("unexpected process open"),
-                    },
-                    |process| process.parent() == parent.id(),
-                )
-            })
-            .unwrap();
+        let (children, scanned) = parent.children_with(|| {
+            scan(
+                Ok(entries(&["not-a-pid", "43", "44"])),
+                |id| match id {
+                    43 => Ok(child_script.process(43)),
+                    44 => error(libc::ENOENT),
+                    _ => panic!("unexpected process open"),
+                },
+                |process| process.parent() == parent.id(),
+            )
+        });
+        scanned.unwrap();
         assert_eq!(children.iter().map(Process::id).collect::<Vec<_>>(), [43]);
         parent_script.done();
         child_script.done();
@@ -465,10 +481,14 @@ mod tests {
             Call::Read("stat", error(libc::ESRCH)),
         ]);
         let parent = lost.process(42);
-        let cause = parent.children_with(|| Ok(Vec::new())).unwrap_err();
+        let (children, scanned) = parent.children_with(|| (Vec::new(), Ok(())));
+        assert!(children.is_empty());
+        let cause = scanned.unwrap_err();
         assert_eq!(cause.kind(), io::ErrorKind::Other);
         assert_eq!(cause.to_string(), "the retained parent disappeared during child discovery");
-        assert!(parent.children().unwrap().is_empty());
+        let (children, scanned) = parent.children();
+        scanned.unwrap();
+        assert!(children.is_empty());
         assert!(parent.group().unwrap().is_none());
         lost.done();
     }
@@ -541,20 +561,85 @@ mod tests {
 
     #[test]
     fn linux_process_handle_discovery_propagates_only_nonabsence_errors() {
-        let cause = scan(error(libc::EACCES), |_| panic!("failed listing cannot open"), |_| true).unwrap_err();
+        let (found, scanned) = scan(error(libc::EACCES), |_| panic!("failed listing cannot open"), |_| true);
+        assert!(found.is_empty());
+        let cause = scanned.unwrap_err();
         assert_eq!(cause.raw_os_error(), Some(libc::EACCES));
-        let cause = scan(
+        let (found, scanned) = scan(
             Ok(Entries::Scripted(vec![error(libc::EIO)].into_iter())),
             |_| panic!("failed entry cannot open"),
             |_| true,
-        )
-        .unwrap_err();
+        );
+        assert!(found.is_empty());
+        let cause = scanned.unwrap_err();
         assert_eq!(cause.raw_os_error(), Some(libc::EIO));
-        let cause = scan(Ok(entries(&["42"])), |_| error(libc::EPERM), |_| true).unwrap_err();
+        let (found, scanned) = scan(Ok(entries(&["42"])), |_| error(libc::EPERM), |_| true);
+        assert!(found.is_empty());
+        let cause = scanned.unwrap_err();
         assert_eq!(cause.raw_os_error(), Some(libc::EPERM));
         let script = Script::new([Call::Read("stat", Ok(stat(42, 'R', 1, 42)))]);
-        let found = scan(Ok(entries(&["42"])), |_| Ok(script.process(42)), |_| false).unwrap();
+        let (found, scanned) = scan(Ok(entries(&["42"])), |_| Ok(script.process(42)), |_| false);
+        scanned.unwrap();
         assert!(found.is_empty());
         script.done();
+    }
+
+    #[test]
+    fn linux_process_handle_preserves_partial_discoveries_only_for_a_validated_parent() {
+        let unreadable = Script::new([Call::Read("stat", Ok(stat(42, 'T', 1, 42))), Call::Read("stat", error(libc::EIO))]);
+        let parent = unreadable.process(42);
+        let (found, scanned) = parent.children_with(|| panic!("an unreadable parent cannot authorize discovery"));
+        assert!(found.is_empty());
+        assert_eq!(scanned.unwrap_err().raw_os_error(), Some(libc::EIO));
+        unreadable.done();
+
+        for fail_entry in [false, true] {
+            let parent_script = Script::new([
+                Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+                Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+                Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+            ]);
+            let child_script = Script::new([Call::Read("stat", Ok(stat(43, 'T', 42, 43)))]);
+            let parent = parent_script.process(42);
+            let tail = if fail_entry { error(libc::EIO) } else { Ok("44".into()) };
+            let (found, scanned) = parent.children_with(|| {
+                scan(
+                    Ok(Entries::Scripted(vec![Ok("43".into()), tail].into_iter())),
+                    |id| match id {
+                        43 => Ok(child_script.process(43)),
+                        44 => error(libc::EIO),
+                        _ => panic!("unexpected process open"),
+                    },
+                    |process| process.parent() == 42,
+                )
+            });
+            assert_eq!(found.iter().map(Process::id).collect::<Vec<_>>(), [43]);
+            assert_eq!(scanned.unwrap_err().raw_os_error(), Some(libc::EIO));
+            parent_script.done();
+            child_script.done();
+        }
+
+        for (revalidation, expected_kind, expected_os_error) in [
+            (error(libc::ESRCH), io::ErrorKind::Other, None),
+            (error(libc::EACCES), io::ErrorKind::PermissionDenied, Some(libc::EACCES)),
+        ] {
+            let parent_script = Script::new([
+                Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+                Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+                Call::Read("stat", revalidation),
+            ]);
+            let child_script = Script::new([Call::Read("stat", Ok(stat(43, 'T', 42, 43)))]);
+            let parent = parent_script.process(42);
+            let (found, scanned) = parent.children_with(|| (vec![child_script.process(43)], error(libc::EIO)));
+            assert!(found.is_empty(), "unvalidated ancestry must not authorize signalling");
+            let cause = scanned.unwrap_err();
+            assert_eq!(cause.kind(), expected_kind);
+            assert_eq!(cause.raw_os_error(), expected_os_error);
+            if expected_os_error.is_none() {
+                assert_eq!(cause.to_string(), "the retained parent disappeared during child discovery");
+            }
+            parent_script.done();
+            child_script.done();
+        }
     }
 }

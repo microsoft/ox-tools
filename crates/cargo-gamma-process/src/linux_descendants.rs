@@ -22,8 +22,8 @@ trait Processes {
     fn id(handle: &Self::Handle) -> i32;
     fn parent(handle: &Self::Handle) -> i32;
     fn group(&mut self, handle: &Self::Handle) -> io::Result<Option<i32>>;
-    fn members(&mut self, group: i32) -> io::Result<Vec<Self::Handle>>;
-    fn children(&mut self, parent: &Self::Handle) -> io::Result<Vec<Self::Handle>>;
+    fn members(&mut self, group: i32) -> (Vec<Self::Handle>, io::Result<()>);
+    fn children(&mut self, parent: &Self::Handle) -> (Vec<Self::Handle>, io::Result<()>);
     fn stop_group(&mut self, group: i32) -> io::Result<()>;
     fn resume_group(&mut self, group: i32) -> io::Result<()>;
     fn signal(&mut self, process: &Self::Handle, signal: Signal) -> io::Result<()>;
@@ -52,11 +52,11 @@ impl Processes for Native {
         handle.group()
     }
 
-    fn members(&mut self, group: i32) -> io::Result<Vec<Process>> {
+    fn members(&mut self, group: i32) -> (Vec<Process>, io::Result<()>) {
         Process::members(group)
     }
 
-    fn children(&mut self, parent: &Process) -> io::Result<Vec<Process>> {
+    fn children(&mut self, parent: &Process) -> (Vec<Process>, io::Result<()>) {
         parent.children()
     }
 
@@ -174,13 +174,9 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
     let mut seen = BTreeSet::new();
     let deadline = sweep.processes.now() + OBSERVATION_BUDGET;
     loop {
-        let members = match sweep.processes.members(group) {
-            Ok(members) => members,
-            Err(cause) => {
-                retain_error(&mut result, Err(cause));
-                break;
-            }
-        };
+        let (members, scanned) = sweep.processes.members(group);
+        let scan_failed = scanned.is_err();
+        retain_error(&mut result, scanned);
         let mut added = false;
         for handle in members {
             if seen.insert(P::id(&handle)) {
@@ -188,7 +184,7 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
                 added = true;
             }
         }
-        if !added {
+        if scan_failed || !added {
             break;
         }
         if sweep.processes.now() >= deadline {
@@ -204,15 +200,12 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
     while next < sweep.tree.len() {
         let node = &sweep.tree[next];
         if node.stopped {
-            match sweep.processes.children(&node.handle) {
-                Ok(children) => {
-                    for child in children {
-                        if seen.insert(P::id(&child)) {
-                            sweep.freeze(child, &mut result);
-                        }
-                    }
+            let (children, scanned) = sweep.processes.children(&node.handle);
+            retain_error(&mut result, scanned);
+            for child in children {
+                if seen.insert(P::id(&child)) {
+                    sweep.freeze(child, &mut result);
                 }
-                Err(cause) => retain_error(&mut result, Err(cause)),
             }
         }
         next += 1;
@@ -279,6 +272,9 @@ fn retain_error(result: &mut io::Result<()>, operation: io::Result<()>) {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
 
     #[derive(Clone)]
@@ -291,7 +287,8 @@ mod tests {
         gone: BTreeSet<i32>,
         stopped: BTreeSet<i32>,
         killed: Vec<i32>,
-        resumed_group: bool,
+        resumed_groups: Vec<i32>,
+        effects: Rc<RefCell<Vec<(&'static str, i32)>>>,
         fail: Option<(&'static str, i32)>,
         clock: tick::ClockControl,
         stop_advance: Duration,
@@ -306,7 +303,8 @@ mod tests {
                 gone: BTreeSet::new(),
                 stopped: BTreeSet::new(),
                 killed: Vec::new(),
-                resumed_group: false,
+                resumed_groups: Vec::new(),
+                effects: Rc::default(),
                 fail: None,
                 clock: tick::ClockControl::new(),
                 stop_advance: Duration::ZERO,
@@ -344,23 +342,27 @@ mod tests {
             Ok((!self.gone.contains(&handle.0)).then(|| self.current_groups.get(&handle.0).copied().unwrap_or(handle.1)))
         }
 
-        fn members(&mut self, group: i32) -> io::Result<Vec<Handle>> {
-            self.operation("members", group)?;
-            Ok(self.members.clone())
+        fn members(&mut self, group: i32) -> (Vec<Handle>, io::Result<()>) {
+            match self.operation("members", group) {
+                Ok(()) => (self.members.clone(), Ok(())),
+                Err(cause) => (Vec::new(), Err(cause)),
+            }
         }
 
-        fn children(&mut self, parent: &Handle) -> io::Result<Vec<Handle>> {
+        fn children(&mut self, parent: &Handle) -> (Vec<Handle>, io::Result<()>) {
             assert!(self.stopped.contains(&parent.0), "discover only below a confirmed stopped parent");
-            self.operation("children", parent.0)?;
-            Ok(self.children.get(&parent.0).cloned().unwrap_or_default())
+            (
+                self.children.get(&parent.0).cloned().unwrap_or_default(),
+                self.operation("children", parent.0),
+            )
         }
 
         fn stop_group(&mut self, group: i32) -> io::Result<()> {
             self.operation("stop_group", group)
         }
 
-        fn resume_group(&mut self, _group: i32) -> io::Result<()> {
-            self.resumed_group = true;
+        fn resume_group(&mut self, group: i32) -> io::Result<()> {
+            self.resumed_groups.push(group);
             Ok(())
         }
 
@@ -372,6 +374,7 @@ mod tests {
                     let _ = self.stopped.insert(process.0);
                 }
                 Signal::Kill => {
+                    self.effects.borrow_mut().push(("kill", process.0));
                     self.operation("kill", process.0)?;
                     let _ = self.stopped.remove(&process.0);
                     self.killed.push(process.0);
@@ -388,6 +391,7 @@ mod tests {
         }
 
         fn exited(&mut self, process: &Handle) -> io::Result<()> {
+            self.effects.borrow_mut().push(("exited", process.0));
             self.operation("exited", process.0)
         }
     }
@@ -404,14 +408,30 @@ mod tests {
     fn linux_unsealed_sweep_ends_children_before_parents_and_confirms_group_exit() {
         let mut table = nextest();
         let group_killed = std::cell::Cell::new(false);
+        let effects = Rc::clone(&table.effects);
         sweep_with(&mut table, 10, || {
             group_killed.set(true);
+            effects.borrow_mut().push(("kill_group", 10));
             Ok(())
         })
         .unwrap();
         assert_eq!(table.killed, [21, 30, 20]);
         assert!(group_killed.get());
-        assert!(!table.resumed_group, "successful cleanup needs no resume");
+        assert!(table.resumed_groups.is_empty(), "successful cleanup needs no resume");
+        assert_eq!(
+            *effects.borrow(),
+            [
+                ("kill", 21),
+                ("exited", 21),
+                ("kill", 30),
+                ("exited", 30),
+                ("kill", 20),
+                ("exited", 20),
+                ("kill_group", 10),
+                ("exited", 10),
+            ],
+            "confirm each escaped exit before group cleanup, then confirm the owned group's exit"
+        );
 
         let mut rejoined = Table {
             members: vec![Handle(22, 10, 20), Handle(10, 10, 5)],
@@ -456,6 +476,7 @@ mod tests {
             ("group", 20),
             ("kill", 20),
             ("exited", 20),
+            ("exited", 10),
         ] {
             let mut table = Table {
                 fail: Some(failure),
@@ -470,7 +491,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::Other);
             assert_eq!(error.to_string(), format!("{} failed for {}", failure.0, failure.1));
             assert!(group_killed.get(), "{failure:?}: original group cleanup must still run");
-            assert!(table.resumed_group, "{failure:?}: failed cleanup must resume the group");
+            assert_eq!(table.resumed_groups, [10], "{failure:?}: resume only the owned group");
             assert!(table.stopped.is_empty(), "{failure:?}: no known task may remain suspended");
             if failure.0 != "members" {
                 assert!(table.killed.contains(&30), "{failure:?}: continue other discovered subtrees");
@@ -488,7 +509,17 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert_eq!(error.to_string(), "group kill failed");
         assert!(table.stopped.is_empty());
-        assert!(table.resumed_group);
+        assert_eq!(table.resumed_groups, [10]);
+
+        let mut table = Table {
+            fail: Some(("members", 10)),
+            ..nextest()
+        };
+        let error = sweep_with(&mut table, 10, || Err(io::Error::other("group kill failed"))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "members failed for 10; cleanup also failed: group kill failed");
+        assert!(table.stopped.is_empty());
+        assert_eq!(table.resumed_groups, [10], "failed discovery leaves only the owned group to resume");
 
         let mut table = nextest();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -496,7 +527,7 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert!(table.stopped.is_empty(), "unwinding must also resume owned stopped members");
-        assert!(table.resumed_group);
+        assert_eq!(table.resumed_groups, [10]);
     }
 
     #[test]
@@ -515,7 +546,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(group_killed.get());
         assert!(delayed.stopped.is_empty());
-        assert!(delayed.resumed_group);
+        assert_eq!(delayed.resumed_groups, [10]);
 
         let mut cyclic = Table {
             members: vec![Handle(10, 10, 20)],
@@ -530,7 +561,7 @@ mod tests {
         );
         assert_eq!(cyclic.killed, [20]);
         assert!(cyclic.stopped.is_empty());
-        assert!(cyclic.resumed_group);
+        assert_eq!(cyclic.resumed_groups, [10]);
     }
 
     #[test]
@@ -561,5 +592,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(Native.resume_group(1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn linux_unsealed_partial_child_discovery_still_ends_retained_descendants() {
+        let mut table = Table {
+            fail: Some(("children", 10)),
+            ..nextest()
+        };
+        let error = sweep_with(&mut table, 10, || Ok(())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "children failed for 10");
+        assert_eq!(
+            table.killed,
+            [21, 30, 20],
+            "a listing failure cannot discard known escaped identities"
+        );
+        assert_eq!(table.resumed_groups, [10]);
+        assert!(table.stopped.is_empty());
     }
 }

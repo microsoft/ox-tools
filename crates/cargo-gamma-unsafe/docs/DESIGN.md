@@ -35,6 +35,8 @@ crate's dependency graph and must remain dependency-free.
   `pidfd_send_signal` for identity-bound stop, resume, and kill operations.
   This requires readable procfs and Linux 5.1+; there is no numeric-PID signal
   fallback. Callers establish process ownership before using these operations.
+  Discovery returns partial identities alongside a scan error. Child identities
+  are returned only after the retained parent's identity is revalidated.
   A closed cleanup-signal operation lets the caller script the same boundary
   without adding a public test bypass. Scripted I/O and handles remain private
   to unit tests; bounded private system proof checks actual descriptor lifetime.

@@ -35,6 +35,8 @@ therefore covers the complete descendant tree.
   `pidfd_send_signal`; discovery, stop, signal, and exit-confirmation failures
   remain cleanup errors. It cannot recover descendants already orphaned before
   the sweep begins.
+  A failed listing still passes its retained, ownership-validated discoveries to
+  cleanup before returning the error.
   Its ordinary tests control time and process effects in memory; bounded private
   system proof checks real worker lifetimes and unrelated-group ownership.
 - On Linux, a process tree's cgroup keeps its own interrupt registration for as
