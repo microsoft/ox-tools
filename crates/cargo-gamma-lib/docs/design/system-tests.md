@@ -138,6 +138,11 @@ Miri is not a substitute for loading a real proc-macro in rustc or observing
 a Cargo build. Its in-process coverage and the native system acceptance
 coverage are complementary.
 
+The public helper target keeps small glob and registry-resolution cases under
+Miri. Its repeated-double-star stress fixture and full-registry spelling
+suggestion checks run natively: their cost comes from input size and repeated
+safe string comparisons, not additional ownership or aliasing behavior.
+
 ## Runtime budget and failure semantics
 
 After compilation/provisioning, the build probes target tens of seconds per

@@ -1170,6 +1170,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native CLI conflict/precedence matrix repeatedly constructs Clap; focused JSON validation and planning remain interpreted"
+    )]
     fn json_mode_names_each_conflicting_option_and_preserves_precedence() {
         let options = [
             "--package",

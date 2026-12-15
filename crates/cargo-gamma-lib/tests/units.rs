@@ -658,6 +658,10 @@ mod glob {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native repeated-glob stress; small wildcard, separator and Unicode cases remain interpreted"
+    )]
     fn repeated_double_stars_have_bounded_work() {
         let pattern = format!("{}b.rs", "**a".repeat(64));
         let path = format!("{}.rs", "a".repeat(1_024));
@@ -912,6 +916,10 @@ mod lookup {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native full-registry spelling search; small exact, family and preset resolution cases remain interpreted"
+    )]
     fn unknown_selectors_suggest_a_spelling() {
         let error = resolve("arith.add_to_subb").unwrap_err();
 
@@ -919,6 +927,10 @@ mod lookup {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native full-registry spelling search; small exact, family and preset resolution cases remain interpreted"
+    )]
     fn a_misspelled_preset_suggests_the_preset() {
         let error = resolve("@arithmetics").unwrap_err();
 
@@ -926,6 +938,10 @@ mod lookup {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native full-registry spelling search; small exact, family and preset resolution cases remain interpreted"
+    )]
     fn a_wildly_wrong_selector_points_at_the_registry() {
         let error = resolve("zzzzzzzzzzzz").unwrap_err();
 

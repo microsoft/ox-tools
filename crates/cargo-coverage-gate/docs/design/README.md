@@ -53,6 +53,13 @@ lower-coverage code.
    still removed.
 8. **Open source**: ships from `github.com/microsoft/ox-tools` to crates.io.
 
+### Interpreter verification
+
+Miri retains small selector, LCOV, policy and rendering cases, including focused
+writer failures. The 10,000-character selector stress case and byte-by-byte
+renderer failure sweeps run natively and under `cargo careful`; repeating their
+large safe-Rust workloads does not add useful interpreter coverage.
+
 ## 3. Non-Goals
 
 - Replacing cargo-llvm-cov, nextest, or LLVM. The optional `run` mode

@@ -180,6 +180,10 @@ fn target_names_do_not_select_packages() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native two-mode dispatch matrix repeats Clap/metadata setup; single root and exact-ID dispatch cases remain interpreted"
+)]
 fn command_dispatch_is_source_qualified_in_both_package_modes() {
     let checkout = "checkout with spaces";
     for (mode, label) in [(vec![], "alpha"), (vec!["--each-target", "lib"], "alpha::custom_library_name")] {
@@ -301,6 +305,10 @@ fn explicit_root_selection_does_not_dispatch_other_default_members() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native relocation matrix repeats Clap/metadata setup; single root and exact-ID dispatch cases remain interpreted"
+)]
 fn portable_package_file_resolves_against_each_checkout_without_filesystem_mutation() {
     for (checkout, id) in [
         ("original checkout", "original literal ID"),
@@ -375,6 +383,10 @@ fn portable_package_file_resolves_against_each_checkout_without_filesystem_mutat
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native removed-option matrix exercises Clap diagnostics; argument and selector parsing remain interpreted"
+)]
 fn aggregate_selection_options_are_not_exposed() {
     for option in ["--list-json", "--metadata-toolchain"] {
         let error = CargoCli::try_parse_from(["cargo", "each", option, "--", "cargo", "check"])
@@ -552,6 +564,10 @@ fn exact_metadata_id_selections_continue_through_all_inputs() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native stale-identity rejection matrix repeats Clap/metadata setup; selector resolution unit tests remain interpreted"
+)]
 fn source_selection_rejects_registry_and_stale_checkout_identities() {
     let id = "path+file:///original/alpha#alpha@0.1.0";
     for invalid in [

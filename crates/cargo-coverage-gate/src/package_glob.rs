@@ -79,6 +79,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native 10,000-character glob stress; small complete-selector cases retain interpreter coverage"
+    )]
     fn long_selector_is_bounded() {
         assert!(
             !parse(&format!("{}z", "a".repeat(10_000)))

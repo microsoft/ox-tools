@@ -233,6 +233,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native removed-option matrix exercises Clap diagnostics; argument and target-filter parsing remain interpreted"
+    )]
     fn target_filter_exclusion_and_legacy_options_are_not_cli_options() {
         for option in ["--exclude-target-filter", "--target-required-feature"] {
             let error = CargoCli::try_parse_from(["cargo", "each", "--each-target", "test", option, "loom", "--", "echo"])

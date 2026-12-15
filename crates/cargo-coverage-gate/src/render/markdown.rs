@@ -301,6 +301,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native byte-by-byte output failure sweep; focused row, diagnostic and note write failures remain interpreted"
+    )]
     fn every_truncated_markdown_write_propagates_an_error() {
         let mut failed = outcome("beta", 120, 0, 80.0, ThresholdSource::Package, Status::Fail);
         failed.diagnostics.push(LineDiagnostic {
