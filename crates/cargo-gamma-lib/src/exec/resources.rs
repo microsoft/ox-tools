@@ -531,7 +531,8 @@ mod tests {
         custom.libtest = Some(false);
         let empty = test_binary("empty");
         let binary_only = test_binary("binary-only");
-        let mixed = test_binary("mixed");
+        let mut mixed = test_binary("mixed");
+        mixed.libtest = None;
         let mut marker_calls = Vec::new();
         let mut selected_calls = Vec::new();
         let resources = Resources::discover_with(

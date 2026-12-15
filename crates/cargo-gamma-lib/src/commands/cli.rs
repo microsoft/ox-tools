@@ -679,6 +679,15 @@ pub struct RunArgs {
     #[command(flatten)]
     pub measure: MeasureArgs,
 
+    /// Stop direct-libtest mutant runs at the first test failure using nightly libtest.
+    ///
+    /// Build the test binaries with nightly; cargo-gamma itself may be built with stable.
+    /// Unsupported or unproven libtest harnesses are rejected before testing mutants.
+    /// Gamma does not inject these flags into baselines or controls; forwarded harness flags still apply.
+    /// This option has no effect with `--nextest`.
+    #[arg(long, help_heading = "Running tests")]
+    pub unstable_libtest_fail_fast: bool,
+
     /// How long the build may take.
     #[command(flatten)]
     pub limits: BuildLimitArgs,
@@ -1207,6 +1216,23 @@ mod tests {
     #[test]
     fn estimate_is_not_a_run_option() {
         Cli::try_parse_from(["cargo-gamma", "run", "--estimate"]).expect_err("the removed estimate flag must not parse");
+    }
+
+    #[test]
+    fn unstable_libtest_fail_fast_is_explicit_and_run_only() {
+        let cli = Cli::try_parse_from(["cargo-gamma", "run", "--unstable-libtest-fail-fast"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(super::super::run::run_config(&args, crate::report::Styler::new(false)).unstable_libtest_fail_fast);
+        assert!(!RunArgs::default().unstable_libtest_fail_fast);
+        for argv in [
+            ["cargo-gamma", "list", "mutants", "--unstable-libtest-fail-fast"].as_slice(),
+            ["cargo-gamma", "hints", "--unstable-libtest-fail-fast"].as_slice(),
+        ] {
+            let error = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{argv:?}: {error}");
+        }
     }
 
     #[test]

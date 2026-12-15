@@ -9,7 +9,9 @@ use tick::{SimpleClock, Stopwatch};
 
 use super::cargo_options::BuildLimits;
 use super::events::Events;
-use super::test_binary::{TestBinary, retain_linked_to_population, test_binaries_with_linkage};
+#[cfg(test)]
+use super::test_binary::test_binaries_with_linkage;
+use super::test_binary::{TestBinary, retain_linked_to_population};
 use super::workspace::Workspace;
 use crate::discover::Plan;
 use crate::error::{Error, error};
@@ -147,6 +149,40 @@ mod final_survivor_tests {
             status: std::process::ExitStatus::from_raw(if succeeded { 0 } else { 256 }),
             stdout: stdout.into_bytes(),
             stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_propagates_provenance_invalidation_and_inventory_failures() {
+        use super::super::test_binary::provenance::tests::with_store_failure;
+
+        for operation in ["remove", "identity"] {
+            let work = Workspace::adopt("never-written-provenance-root".into(), "never-written-provenance-target".into());
+            let mut plan = plan();
+            plan.root.clone_from(&work.root);
+            let stdout = serde_json::json!({
+                "reason": "compiler-artifact", "profile": {"test": true},
+                "executable": "target/test-bin", "target": {"src_path": "src/lib.rs"}, "fresh": operation == "identity",
+            })
+            .to_string();
+            let failure = with_store_failure(operation, || {
+                with_compiler(
+                    move |_, _, _, _| Ok(Some(memory_compiler_output(true, stdout.clone()))),
+                    || Converger::default().finish(&work, &mut plan, None, BuildLimits::default(), &mut RecordedConvergence::default()),
+                )
+            })
+            .unwrap_err();
+            let action = if operation == "remove" { "invalidate" } else { "retain" };
+            assert_eq!(
+                failure.to_string(),
+                format!("could not {action} test executable provenance in `never-written-provenance-target`: {operation}")
+            );
+            let cause = std::error::Error::source(&failure)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(cause.to_string(), operation);
         }
     }
 
@@ -778,6 +814,7 @@ mod final_survivor_tests {
                 crate_name: name.into(),
                 crate_types: vec!["bin".into()],
                 test: true,
+                libtest: Some(true),
                 source: root.join(path),
                 out_dir: out_dir.clone(),
                 extra_filename: "-0123456789abcdef".into(),
@@ -2103,7 +2140,7 @@ impl Converger {
         }
 
         let captures = work.rustc_captures();
-        let mut binaries = test_binaries_with_linkage(&stdout, &work.root, captures.as_deref());
+        let mut binaries = super::test_binary::provenance::inventory(&stdout, &work.root, captures.as_deref(), &work.target)?;
         retain_linked_to_population(&mut binaries, plan);
         let packages = roots.map(|roots| roots.iter().map(|package| plan.spec(&work.root, package)).collect());
 

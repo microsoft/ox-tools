@@ -19,6 +19,37 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 
 ## Boundaries
 
+- `run --unstable-libtest-fail-fast` opts direct mutant attempts into native
+  libtest `-Z unstable-options --fail-fast`. Every selected binary must have
+  compiler-proven libtest provenance and accept a bounded, contained listing
+  with those options before any mutant is scored, including with `--no-baseline`.
+  The caller builds test binaries with a supporting nightly toolchain; Gamma
+  itself may be stable-built. Custom or unproven harnesses are rejected.
+  A successful `--test` invocation alone is insufficient: the captured crate
+  source must parse without custom-test-framework, custom-inner-attribute
+  enablement, or a `no_main` entry-point override, including raw identifiers.
+  User compiler wrappers, response-file arguments, injected crate attributes,
+  and captures without that proof remain unproven. Conditional custom-framework
+  attributes are conservatively unproven rather than executing an unknown runner
+  during the capability probe. Unknown provenance still permits ordinary resource
+  marker discovery; only a proven custom harness is excluded from that discovery.
+  Gamma does not inject these options into baselines or unmutated controls;
+  user-forwarded harness flags still apply to those runs. Nextest is
+  unchanged. Existing user-supplied unstable-options and fail-fast flags are
+  reused rather than injected twice. The setting is retained in prepared testing
+  state for resume.
+  Raw compiler captures are reset each build sequence. Separately retained harness
+  and source-linkage proof may cover a Cargo-fresh artifact only when its canonical
+  executable path, BLAKE3 executable-byte digest, target source, and proof schema match.
+  Rebuilt artifacts invalidate older proof, including those emitted before a failed
+  build; a completed build atomically publishes its current proof. Missing or
+  mismatched, malformed, or incompatible proof never authorizes fail-fast; invalid
+  optional records are discarded, while filesystem errors remain explicit failures.
+  Provenance refusal retains and reports the built workspace and artifact paths for
+  diagnosis, distinguishes custom harnesses from unknown provenance, and explains
+  how to clear still-fresh cached binaries after removing compiler-proof blockers.
+  Verdicts still depend on process exit, never failure-shaped output, and native
+  process-tree cleanup and memory enforcement remain in force on every platform.
 - Rust parsing and instrumentation are delegated to `cargo-gamma-engine`.
 - Process-tree mechanics are delegated to `cargo-gamma-process` and
   `cargo-gamma-unsafe`.

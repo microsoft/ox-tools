@@ -2351,6 +2351,9 @@ pub struct Context<'a> {
     /// Whether to run test binaries through `cargo nextest`.
     pub nextest: bool,
 
+    /// Whether direct mutant attempts use nightly libtest's native fail-fast.
+    pub unstable_libtest_fail_fast: bool,
+
     /// Arguments added to every test binary with `--cargo-test-arg`.
     pub cargo_test_args: &'a [String],
 
@@ -2473,6 +2476,7 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         u8::from(of.test_lib),
         u8::from(of.whole_test_binaries),
         u8::from(of.nextest),
+        u8::from(of.unstable_libtest_fail_fast),
     ];
     test_parts.push(&test_flags);
 
@@ -5067,6 +5071,7 @@ mod tests {
             test_workspace: _tw,
             whole_test_binaries: _wtb,
             nextest: _nx,
+            unstable_libtest_fail_fast: _ulff,
             cargo_test_args: _cta,
             test_args: _ta,
             baseline: _b,
@@ -5172,6 +5177,13 @@ mod tests {
                 },
             ),
             ("nextest", Context { nextest: true, ..plain() }),
+            (
+                "unstable libtest fail-fast",
+                Context {
+                    unstable_libtest_fail_fast: true,
+                    ..plain()
+                },
+            ),
             (
                 "cargo test arguments",
                 Context {
