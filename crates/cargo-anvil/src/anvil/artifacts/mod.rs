@@ -124,6 +124,10 @@ mod tests {
     use crate::catalog::{Catalog, HostSelector};
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native repeated embedded-workflow string policy checks; focused artifact construction and rendering remain interpreted"
+    )]
     fn every_github_job_ends_with_failure_safe_disk_diagnostics() {
         for artifact in [github::pr_impl_workflow(), github::scheduled_impl_workflow()] {
             let Artifact::OwnedFile(spec) = artifact else {

@@ -59,6 +59,10 @@ fn historical() -> MemoryRepository {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native four-backend generation matrix; focused in-memory updates and publication failures remain interpreted"
+)]
 fn fresh_generation_selects_only_explicit_backends_and_deduplicates() {
     for (backends, github, ado) in [
         (vec![], false, false),
@@ -83,6 +87,10 @@ fn fresh_generation_selects_only_explicit_backends_and_deduplicates() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native historical/newline/idempotence lifecycle repeats four complete updates; focused region splicing and in-memory updates remain interpreted"
+)]
 fn unchanged_historical_region_upgrades_and_preserves_surrounding_content() {
     for newline in ["\n", "\r\n"] {
         let mut io = historical();
@@ -115,6 +123,10 @@ fn edited_historical_region_is_refused_not_overwritten() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native owned-file proposal/idempotence lifecycle; focused proposal failures and in-memory updates remain interpreted"
+)]
 fn preexisting_and_customized_owned_files_are_preserved_with_real_proposals() {
     let mut preexisting = repository();
     preexisting.insert("owned.just", "host recipe\n");
@@ -137,6 +149,10 @@ fn preexisting_and_customized_owned_files_are_preserved_with_real_proposals() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native fresh/historical dry-run equivalence matrix; focused dry-run refusal and in-memory update cases remain interpreted"
+)]
 fn dry_run_has_identical_planning_without_mutations() {
     for mut io in [repository(), historical()] {
         let before = io.files.clone();
@@ -155,6 +171,10 @@ fn dry_run_has_identical_planning_without_mutations() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native four-update legacy retirement/idempotence lifecycle; focused retirement failures and dry-run refusal remain interpreted"
+)]
 fn dry_run_reports_identical_legacy_manifest_retirement() {
     let mut io = repository();
     update(&upgraded_catalog(), &UpdateOptions::default(), &mut io).unwrap();
@@ -194,6 +214,10 @@ fn dry_run_reports_refusals_without_publishing_even_safe_changes() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native version-only update/idempotence lifecycle; focused manifest round trips and in-memory updates remain interpreted"
+)]
 fn lock_only_version_update_is_detected_and_then_idempotent() {
     let mut io = repository();
     let initial = upgraded_catalog();
@@ -324,6 +348,10 @@ fn ownership_guard_precedes_workspace_reads_and_force_switches_owner() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native backend-removal ownership lifecycle; focused removal failures and in-memory updates remain interpreted"
+)]
 fn disabling_a_backend_removes_only_unchanged_owned_files() {
     let mut io = repository();
     let mut options = UpdateOptions::default();
@@ -438,6 +466,10 @@ fn initial_manifest_read_failure_is_returned_without_mutation() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native three-location write-failure matrix; focused proposal/removal failures and pre-publication errors remain interpreted"
+)]
 fn failed_artifact_or_lock_writes_do_not_publish_a_successful_lock() {
     for path in [".gitattributes", "owned.just", ".anvil/manifest.toml"] {
         let mut io = FailingIo {

@@ -275,7 +275,10 @@ comment and Unicode cases remain interpreted. Multi-stage JSON lifecycle and
 ordinary/structural-region composition scenarios also run natively rather than
 repeating planning and manifest publication under each interpreter profile.
 Dedicated lexical and byte-boundary tests still interpret LF, CRLF, bare CR
-and Unicode inputs.
+and Unicode inputs. Downstream in-memory tests keep focused update, refusal and
+publication-failure cases interpreted; repeated backend, historical-upgrade,
+dry-run equivalence and idempotence lifecycles run natively and under
+`cargo careful`.
 
 Dependabot's large merge-policy and formatting matrices also remain native/
 `cargo careful` contracts. Small block and flow patching round trips, including

@@ -6532,6 +6532,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native complete TOML-array lifecycle and schema migration; focused array splicing, manifest parsing and in-memory planning remain interpreted"
+    )]
     fn toml_array_plan_lifecycle_preserves_repository_and_schema_one() {
         let catalog = array_catalog(None, true);
         let source = "# user\n[plugins]\ndefault = ['required', \"user\", { option = true }]\n";
