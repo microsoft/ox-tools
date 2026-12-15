@@ -30,6 +30,8 @@ credentials, runner pools, and additional checks.
   Member discovery respects workspace exclusions and follows local path
   dependencies, including inherited and target-specific dependencies.
   A workspace's root package is a member even without an explicit `"."` entry.
+  Excluded directories also keep their descendant path dependencies out of
+  automatic membership and lint edits.
   Explicit members may be siblings of a nested workspace when their paths
   stay inside the repository. This layout currently cannot run mutation checks:
   the pinned Gamma release refuses source files outside the Cargo workspace root

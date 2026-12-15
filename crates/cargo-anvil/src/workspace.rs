@@ -202,14 +202,16 @@ fn workspace_exclusions(doc: &DocumentMut, root: &Path) -> Result<Vec<glob::Patt
 
 fn workspace_excludes(exclusions: &[glob::Pattern], manifest: &Path) -> bool {
     exclusions.iter().any(|pattern| {
-        pattern.matches_path_with(
-            manifest,
-            glob::MatchOptions {
-                case_sensitive: true,
-                require_literal_separator: true,
-                require_literal_leading_dot: false,
-            },
-        )
+        manifest.parent().into_iter().flat_map(Path::ancestors).any(|directory| {
+            pattern.matches_path_with(
+                &directory.join("Cargo.toml"),
+                glob::MatchOptions {
+                    case_sensitive: true,
+                    require_literal_separator: true,
+                    require_literal_leading_dot: false,
+                },
+            )
+        })
     })
 }
 

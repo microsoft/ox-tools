@@ -317,6 +317,33 @@ fn workspace_exclusions_do_not_absorb_independent_packages() {
 }
 
 #[test]
+fn workspace_exclusions_preserve_descendant_packages() {
+    for (exclude, excluded) in [("vendor", "vendor/util"), ("vendor/tree", "vendor/tree/nested/util")] {
+        let mut io = MemoryRepository::default();
+        io.insert(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [\"app\"]\nexclude = [\"{exclude}\"]\n"),
+        );
+        io.insert(
+            "app/Cargo.toml",
+            &format!("{CARGO}\n[dependencies]\nutil = {{ path = \"../{excluded}\" }}\nneighbor = {{ path = \"../vendorish\" }}\n"),
+        );
+        io.insert(&format!("{excluded}/Cargo.toml"), CARGO);
+        io.insert("vendorish/Cargo.toml", CARGO);
+        let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+        assert_eq!(result.refusals, Vec::<String>::new());
+        assert_eq!(io.files[&format!("{excluded}/Cargo.toml")], CARGO);
+        for manifest in ["app/Cargo.toml", "vendorish/Cargo.toml"] {
+            assert_eq!(
+                io.files[manifest].parse::<toml_edit::DocumentMut>().unwrap()["lints"]["workspace"].as_bool(),
+                Some(true)
+            );
+        }
+        assert!(update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    }
+}
+
+#[test]
 fn nested_workspace_members_can_be_siblings_within_the_repository() {
     for pattern in ["../shared", "../shared/*"] {
         let mut io = MemoryRepository::default();
