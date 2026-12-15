@@ -6,12 +6,7 @@
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: drop rejected cleanup and correct mutation recipe quoting
-  - finalize Anvil mutation diffs with native cargo-each cleanup
-
-- ✔️ Tasks
-
-  - version native cleanup support and regenerate Anvil artifacts
+  - cargo-anvil: quote mutation diff arguments correctly on Windows
 
 ## [0.35.1] - 2026-12-14
 
