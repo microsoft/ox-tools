@@ -45,6 +45,10 @@ credentials, runner pools, and additional checks.
   inputs beneath the selected workspace as trip wires alongside root-level inputs.
   Explicit check reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
+  The pinned Gamma release still emits workspace-relative source locations in
+  SARIF and workflow annotations. For nested workspaces these locations omit
+  the workspace directory prefix and do not point to the correct checkout files.
+  Root-level report placement does not correct this known reporting limitation.
   Repository-wide Git diffs for unsafe-change detection and mutation selection
   include member files outside the workspace directory. Mutation diffs contain
   only Rust files, so infrastructure-only changes produce an empty mutation
