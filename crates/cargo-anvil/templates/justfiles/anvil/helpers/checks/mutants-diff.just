@@ -5,6 +5,6 @@
 # Regenerate with cargo-anvil to update this file.
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
-anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + just_pid() + ".diff")
+anvil_mutants_diff_file := absolute_path(join(justfile_directory(), anvil_mutants_diff_dir)) / ("anvil-mutants-diff-" + just_pid() + ".diff")
 # Comment out campaign commands when impact selected no packages.
 anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }

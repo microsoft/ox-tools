@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve repository diffs and root package members
   - cargo-anvil: resolve effective nested workspace members
   - cargo-anvil: refuse duplicate nested predecessor installations
   - cargo-anvil: preserve repository scope in nested workspace checks

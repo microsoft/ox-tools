@@ -197,6 +197,14 @@ fn nested_repository_git_checks_anchor_diff_collection_at_the_checkout_root() {
             "    {{ anvil_mutants_diff_skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- . \":(exclude)scripts/publish-gh-release.rs\""
         )
     );
+    assert_eq!(
+        io.files[".anvil/helpers.just"]
+            .lines()
+            .find(|line| line.starts_with("anvil_mutants_diff_file :=")),
+        Some(
+            "anvil_mutants_diff_file := absolute_path(join(justfile_directory(), anvil_mutants_diff_dir)) / (\"anvil-mutants-diff-\" + just_pid() + \".diff\")"
+        )
+    );
 }
 
 #[test]
