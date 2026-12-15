@@ -207,6 +207,49 @@ fn repository_scoped_checks_quote_paths_outside_the_nested_workspace() {
 }
 
 #[test]
+fn nested_predecessor_installations_are_refused_before_any_mutation() {
+    let catalog = Catalog::anvil();
+    let mut predecessor = repository();
+    update(&catalog, &UpdateOptions::default(), &mut predecessor).unwrap();
+    for manifest in [".anvil/manifest.toml", ".anvil.lock"] {
+        let mut io = MemoryRepository::default();
+        for (path, text) in &predecessor.files {
+            if path != ".anvil/manifest.toml" {
+                io.insert(&format!("sources/rust/{path}"), text);
+            }
+        }
+        io.insert(
+            &format!("sources/rust/{manifest}"),
+            if manifest == ".anvil.lock" {
+                HISTORICAL_LOCK
+            } else {
+                &predecessor.files[".anvil/manifest.toml"]
+            },
+        );
+        let before = io.files.clone();
+        for dry_run in [false, true] {
+            for force in [false, true] {
+                let mut options = UpdateOptions::default();
+                options.dry_run = dry_run;
+                options.force = force;
+                let error = update(&catalog, &options, &mut io).unwrap_err();
+                assert_eq!(
+                    error.to_string().replace('\\', "/"),
+                    format!(
+                        "existing workspace-local Anvil ownership at sources/rust/{manifest}; \
+                         refusing to create a second generated tree at the Git repository root. \
+                         Preserve user edits and retire the workspace-local generated files and \
+                         managed regions recorded by that manifest before rerunning. No files were changed."
+                    )
+                );
+                assert_eq!(io.files, before);
+                assert_eq!(io.mutations, Vec::<String>::new());
+            }
+        }
+    }
+}
+
+#[test]
 fn unchanged_historical_region_upgrades_and_preserves_surrounding_content() {
     for newline in ["\n", "\r\n"] {
         let mut io = historical();

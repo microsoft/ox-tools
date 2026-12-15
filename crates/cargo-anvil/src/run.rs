@@ -133,6 +133,23 @@ fn update_with_backend_resolution(
             let io = shared.borrow();
             let io = &**io;
             let workspace = workspace::load_workspace_with_io(io)?;
+            if let Some(directory) = Path::new(&workspace.manifest_relpath)
+                .parent()
+                .filter(|directory| !directory.as_os_str().is_empty())
+            {
+                for name in [crate::manifest::MANIFEST_FILE_NAME, crate::manifest::LEGACY_MANIFEST_FILE_NAME] {
+                    let path = directory.join(name);
+                    if io.read_file(&path)?.is_some() {
+                        bail!(
+                            "existing workspace-local Anvil ownership at {}; \
+                             refusing to create a second generated tree at the Git repository root. \
+                             Preserve user edits and retire the workspace-local generated files and \
+                             managed regions recorded by that manifest before rerunning. No files were changed.",
+                            path.display()
+                        );
+                    }
+                }
+            }
             let backends = backends()?;
             let mut hosts = HostTextCache {
                 io: Some(io),
