@@ -38,6 +38,7 @@ libc = { workspace = true }
 bolero = { workspace = true }
 camino = { workspace = true }
 tempfile = { workspace = true }
+tick = { workspace = true, features = ["test-util"] }
 
 # >>> anvil-managed: anvil-lints
 [lints]

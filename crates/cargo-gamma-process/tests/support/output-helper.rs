@@ -41,16 +41,9 @@ fn step(directive: &str) -> Option<i32> {
             None
         }
         "exit" => Some(payload.parse().unwrap_or(0)),
-        "connect" | "connect-pid" => {
-            connect(payload, name == "connect-pid");
-            None
-        }
-        "thread-sleep" => {
-            std::thread::scope(|scope| {
-                let _worker = scope.spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(payload.parse().expect("a sleep duration")));
-                });
-            });
+        "connect" => {
+            let connection = std::net::TcpStream::connect(payload).expect("the test listener accepts the helper");
+            CONNECTIONS.with(|connections| connections.borrow_mut().push(connection));
             None
         }
         "flood" => {
@@ -97,22 +90,12 @@ fn step(directive: &str) -> Option<i32> {
             }
             None
         }
-        "spawn" | "flee" => {
-            launch(payload, (name == "flee").then_some(0));
+        "spawn" => {
+            launch(payload, false);
             None
         }
-        "thread-flee" => {
-            std::thread::scope(|scope| {
-                let _worker = scope.spawn(|| {
-                    launch(payload, Some(0));
-                    std::thread::sleep(std::time::Duration::from_secs(30));
-                });
-            });
-            None
-        }
-        "join" => {
-            let (group, steps) = payload.split_once(':').expect("a group and child directives");
-            launch(steps, Some(group.parse().expect("a process group")));
+        "flee" => {
+            launch(payload, true);
             None
         }
         "eat" => {
@@ -132,19 +115,7 @@ fn step(directive: &str) -> Option<i32> {
     }
 }
 
-fn connect(address: &str, send_pid: bool) {
-    use std::io::Write as _;
-
-    let mut connection = std::net::TcpStream::connect(address).expect("the test listener accepts the helper");
-    if send_pid {
-        connection
-            .write_all(&std::process::id().to_le_bytes())
-            .expect("the readiness listener reads the helper's PID");
-    }
-    CONNECTIONS.with(|connections| connections.borrow_mut().push(connection));
-}
-
-fn launch(payload: &str, group: Option<i32>) {
+fn launch(payload: &str, own_group: bool) {
     let executable = if cfg!(target_os = "linux") {
         std::path::PathBuf::from("/proc/self/exe")
     } else {
@@ -155,11 +126,11 @@ fn launch(payload: &str, group: Option<i32>) {
         let _ = child.arg(format!("--gamma-step={inner}"));
     }
     #[cfg(unix)]
-    if let Some(group) = group {
-        let _ = child.process_group(group);
+    if own_group {
+        let _ = child.process_group(0);
     }
     #[cfg(not(unix))]
-    let _ = group;
+    let _ = own_group;
     #[expect(
         clippy::zombie_processes,
         reason = "the containment test needs a descendant independent of its leader"

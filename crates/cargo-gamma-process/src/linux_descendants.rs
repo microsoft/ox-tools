@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use cargo_gamma_unsafe::group;
-use cargo_gamma_unsafe::process::Process;
+use cargo_gamma_unsafe::process::{Process, Signal};
 
 // These bound failed suspension/exit observations, not test execution. Ordinary SIGSTOP/SIGKILL
 // completes promptly; a task stuck in the kernel must fail cleanup rather than release capacity.
@@ -18,6 +18,7 @@ const OBSERVATION_PAUSE: Duration = Duration::from_millis(1);
 trait Processes {
     type Handle;
 
+    fn now(&self) -> Instant;
     fn id(handle: &Self::Handle) -> i32;
     fn parent(handle: &Self::Handle) -> i32;
     fn group(&mut self, handle: &Self::Handle) -> io::Result<Option<i32>>;
@@ -25,17 +26,19 @@ trait Processes {
     fn children(&mut self, parent: &Self::Handle) -> io::Result<Vec<Self::Handle>>;
     fn stop_group(&mut self, group: i32) -> io::Result<()>;
     fn resume_group(&mut self, group: i32) -> io::Result<()>;
-    fn stop(&mut self, process: &Self::Handle) -> io::Result<()>;
+    fn signal(&mut self, process: &Self::Handle, signal: Signal) -> io::Result<()>;
     fn stopped(&mut self, process: &Self::Handle) -> io::Result<()>;
-    fn kill(&mut self, process: &Self::Handle) -> io::Result<()>;
     fn exited(&mut self, process: &Self::Handle) -> io::Result<()>;
-    fn resume(&mut self, process: &Self::Handle) -> io::Result<()>;
 }
 
 struct Native;
 
 impl Processes for Native {
     type Handle = Process;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 
     fn id(handle: &Process) -> i32 {
         handle.id()
@@ -65,37 +68,39 @@ impl Processes for Native {
         group::resume(group)
     }
 
-    fn stop(&mut self, process: &Process) -> io::Result<()> {
-        process.stop()
+    fn signal(&mut self, process: &Process, signal: Signal) -> io::Result<()> {
+        process.send(signal)
     }
 
     fn stopped(&mut self, process: &Process) -> io::Result<()> {
         wait(process.id(), "stop", || process.threads_stopped())
     }
 
-    fn kill(&mut self, process: &Process) -> io::Result<()> {
-        process.kill()
-    }
-
     fn exited(&mut self, process: &Process) -> io::Result<()> {
         wait(process.id(), "exit", || process.threads_exited())
-    }
-
-    fn resume(&mut self, process: &Process) -> io::Result<()> {
-        process.resume()
     }
 }
 
 fn wait(id: i32, state: &str, mut observed: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
-    let deadline = Instant::now() + OBSERVATION_BUDGET;
+    wait_with(id, state, &mut observed, Instant::now, || thread::sleep(OBSERVATION_PAUSE))
+}
+
+fn wait_with(
+    id: i32,
+    state: &str,
+    mut observed: impl FnMut() -> io::Result<bool>,
+    now: impl Fn() -> Instant,
+    mut pause: impl FnMut(),
+) -> io::Result<()> {
+    let deadline = now() + OBSERVATION_BUDGET;
     while !observed()? {
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("process {id} did not {state} during cleanup"),
             ));
         }
-        thread::sleep(OBSERVATION_PAUSE);
+        pause();
     }
     Ok(())
 }
@@ -119,7 +124,7 @@ impl<P: Processes> Sweep<'_, P> {
         let node = self.tree.last_mut().expect("the preceding push added this identity");
         let stopped = self
             .processes
-            .stop(&node.handle)
+            .signal(&node.handle, Signal::Stop)
             .and_then(|()| self.processes.stopped(&node.handle));
         node.stopped = stopped.is_ok();
         retain_error(result, stopped);
@@ -128,7 +133,7 @@ impl<P: Processes> Sweep<'_, P> {
     fn resume(&mut self) -> io::Result<()> {
         let mut result = Ok(());
         for node in self.tree.iter().rev() {
-            retain_error(&mut result, self.processes.resume(&node.handle));
+            retain_error(&mut result, self.processes.signal(&node.handle, Signal::Resume));
         }
         retain_error(&mut result, self.processes.resume_group(self.group));
         result
@@ -167,7 +172,7 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
     };
     let mut result = sweep.processes.stop_group(group);
     let mut seen = BTreeSet::new();
-    let deadline = Instant::now() + OBSERVATION_BUDGET;
+    let deadline = sweep.processes.now() + OBSERVATION_BUDGET;
     loop {
         let members = match sweep.processes.members(group) {
             Ok(members) => members,
@@ -186,7 +191,7 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
         if !added {
             break;
         }
-        if Instant::now() >= deadline {
+        if sweep.processes.now() >= deadline {
             retain_error(
                 &mut result,
                 Err(io::Error::new(io::ErrorKind::TimedOut, "the cleanup group did not stop growing")),
@@ -247,7 +252,7 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
     }
     ordered.sort_by_key(|(depth, _node, _escaped)| *depth);
     for (_depth, node, _escaped) in ordered.iter().rev().filter(|(_depth, _node, escaped)| *escaped) {
-        let killed = sweep.processes.kill(&node.handle);
+        let killed = sweep.processes.signal(&node.handle, Signal::Kill);
         retain_error(&mut result, killed);
         retain_error(&mut result, sweep.processes.exited(&node.handle));
     }
@@ -279,7 +284,6 @@ mod tests {
     #[derive(Clone)]
     struct Handle(i32, i32, i32);
 
-    #[derive(Default)]
     struct Table {
         children: BTreeMap<i32, Vec<Handle>>,
         members: Vec<Handle>,
@@ -289,7 +293,25 @@ mod tests {
         killed: Vec<i32>,
         resumed_group: bool,
         fail: Option<(&'static str, i32)>,
-        stop_delay: Duration,
+        clock: tick::ClockControl,
+        stop_advance: Duration,
+    }
+
+    impl Default for Table {
+        fn default() -> Self {
+            Self {
+                children: BTreeMap::new(),
+                members: Vec::new(),
+                current_groups: BTreeMap::new(),
+                gone: BTreeSet::new(),
+                stopped: BTreeSet::new(),
+                killed: Vec::new(),
+                resumed_group: false,
+                fail: None,
+                clock: tick::ClockControl::new(),
+                stop_advance: Duration::ZERO,
+            }
+        }
     }
 
     impl Table {
@@ -304,6 +326,10 @@ mod tests {
 
     impl Processes for Table {
         type Handle = Handle;
+
+        fn now(&self) -> Instant {
+            self.clock.to_simple_clock().instant()
+        }
 
         fn id(handle: &Handle) -> i32 {
             handle.0
@@ -338,10 +364,22 @@ mod tests {
             Ok(())
         }
 
-        fn stop(&mut self, process: &Handle) -> io::Result<()> {
-            self.operation("stop", process.0)?;
-            thread::sleep(self.stop_delay);
-            let _ = self.stopped.insert(process.0);
+        fn signal(&mut self, process: &Handle, signal: Signal) -> io::Result<()> {
+            match signal {
+                Signal::Stop => {
+                    self.operation("stop", process.0)?;
+                    self.clock.advance(self.stop_advance);
+                    let _ = self.stopped.insert(process.0);
+                }
+                Signal::Kill => {
+                    self.operation("kill", process.0)?;
+                    let _ = self.stopped.remove(&process.0);
+                    self.killed.push(process.0);
+                }
+                Signal::Resume => {
+                    let _ = self.stopped.remove(&process.0);
+                }
+            }
             Ok(())
         }
 
@@ -349,20 +387,8 @@ mod tests {
             self.operation("stopped", process.0)
         }
 
-        fn kill(&mut self, process: &Handle) -> io::Result<()> {
-            self.operation("kill", process.0)?;
-            let _ = self.stopped.remove(&process.0);
-            self.killed.push(process.0);
-            Ok(())
-        }
-
         fn exited(&mut self, process: &Handle) -> io::Result<()> {
             self.operation("exited", process.0)
-        }
-
-        fn resume(&mut self, process: &Handle) -> io::Result<()> {
-            let _ = self.stopped.remove(&process.0);
-            Ok(())
         }
     }
 
@@ -441,7 +467,8 @@ mod tests {
                 Ok(())
             })
             .unwrap_err();
-            assert!(error.to_string().contains(failure.0), "{failure:?}: {error}");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.to_string(), format!("{} failed for {}", failure.0, failure.1));
             assert!(group_killed.get(), "{failure:?}: original group cleanup must still run");
             assert!(table.resumed_group, "{failure:?}: failed cleanup must resume the group");
             assert!(table.stopped.is_empty(), "{failure:?}: no known task may remain suspended");
@@ -458,7 +485,8 @@ mod tests {
     fn linux_unsealed_group_kill_failure_and_unwind_resume_suspended_members() {
         let mut table = nextest();
         let error = sweep_with(&mut table, 10, || Err(io::Error::other("group kill failed"))).unwrap_err();
-        assert!(error.to_string().contains("group kill failed"));
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "group kill failed");
         assert!(table.stopped.is_empty());
         assert!(table.resumed_group);
 
@@ -475,7 +503,7 @@ mod tests {
     fn linux_unsealed_discovery_limits_still_clean_and_resume_known_members() {
         let mut delayed = Table {
             members: vec![Handle(10, 10, 5)],
-            stop_delay: OBSERVATION_BUDGET,
+            stop_advance: OBSERVATION_BUDGET,
             ..Table::default()
         };
         let group_killed = std::cell::Cell::new(false);
@@ -496,42 +524,42 @@ mod tests {
         };
         let error = sweep_with(&mut cyclic, 10, || Ok(())).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("cyclic cleanup parentage"));
+        assert_eq!(
+            error.to_string(),
+            "cyclic cleanup parentage; cleanup also failed: cyclic cleanup parentage"
+        );
         assert_eq!(cyclic.killed, [20]);
         assert!(cyclic.stopped.is_empty());
         assert!(cyclic.resumed_group);
     }
 
-    #[cfg(not(miri))]
     #[test]
-    fn linux_unsealed_native_kill_failure_reports_timeout_and_resumes_the_process() {
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Child, Command};
+    fn linux_unsealed_observation_waits_only_until_the_controlled_deadline() {
+        let control = tick::ClockControl::new();
+        let clock = control.to_simple_clock();
+        let mut observations = [Ok(false), Ok(true)].into_iter();
+        wait_with(
+            20,
+            "stop",
+            || observations.next().expect("only the scripted observations are needed"),
+            || clock.instant(),
+            || control.advance(OBSERVATION_PAUSE),
+        )
+        .unwrap();
+        assert!(observations.next().is_none());
 
-        struct Guard(Child);
-
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _killed = self.0.kill();
-                let _reaped = self.0.wait();
-            }
-        }
-
-        let child = Guard(
-            Command::new(crate::testing::helper_binary_path().as_std_path())
-                .arg(crate::testing::directive("sleep:30000"))
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        );
-        let process = Process::open(i32::try_from(child.0.id()).unwrap()).unwrap();
-        let error = sweep(process.id(), || Err(io::Error::other("injected group kill failure"))).unwrap_err();
-        assert!(error.to_string().contains("injected group kill failure"));
-        assert!(error.to_string().contains("did not exit during cleanup"));
-        wait(process.id(), "resume", || Ok(!process.threads_stopped()?)).unwrap();
-        assert!(
-            !process.threads_exited().unwrap(),
-            "failed cleanup must not strand a stopped live process"
-        );
+        let error = wait_with(20, "exit", || Ok(false), || clock.instant(), || control.advance(OBSERVATION_BUDGET)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "process 20 did not exit during cleanup");
+        let error = wait_with(
+            20,
+            "stop",
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || clock.instant(),
+            || panic!("a failed observation must not pause"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(Native.resume_group(1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }
