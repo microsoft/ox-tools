@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::Command;
 
 use cargo_anvil::Catalog;
 use cargo_anvil::test_support::{Cli, run_update};
@@ -96,6 +97,10 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(generated.checks.contains("anvil-build package="));
     assert!(generated.checks.contains("anvil-readme fix="));
     assert!(generated.checks.contains("anvil-impact:"));
+    for recipe in ["_anvil-careful-run", "_anvil-mutants-diff-run"] {
+        assert!(generated.checks.contains(&format!("\n{recipe} ")));
+        assert!(!generated.helpers.contains(&format!("\n{recipe} ")));
+    }
     assert!(!generated.checks.contains("anvil-pr-fast:"));
     assert!(!generated.checks.lines().any(|line| line.starts_with("_anvil-readme ")));
     assert!(generated.groups.contains("anvil-pr-fast:"));
@@ -111,6 +116,60 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(!generated.container.contains("anvil-clippy:"));
     assert!(!generated.groups.contains("anvil-clippy:"));
     assert!(!generated.helpers.contains("anvil-clippy:"));
+}
+
+#[test]
+fn scoped_checks_read_impact_after_the_producer_runs() {
+    for recipe in ["anvil-mutants-diff", "anvil-careful", "anvil-pr-miri"] {
+        let generated = generated();
+        let root = generated.temp.path();
+        let justfile = root.join("Justfile");
+        let contents = std::fs::read_to_string(&justfile).unwrap();
+        write(
+            &justfile,
+            &format!(
+                "{contents}\n\
+                 set allow-duplicate-recipes\n\
+                 {recipe}-validate-prereqs:\n\
+                 anvil-impact:\n    @echo ' ' > affected.packages\n    @echo false > unsafe-rs-touched\n",
+            ),
+        );
+
+        let output = match Command::new("just")
+            .args([
+                "--justfile",
+                "Justfile",
+                "--color",
+                "never",
+                "--set",
+                "anvil_impact_input_dir",
+                ".",
+                "--set",
+                "anvil_stable_toolchain_arg",
+                "",
+                recipe,
+            ])
+            .current_dir(root)
+            .env_remove("ANVIL_IMPACT")
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping: just not installed");
+                return;
+            }
+            Err(error) => panic!("failed to launch just for {recipe}: {error}"),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{recipe} failed:\n{stdout}\n{stderr}");
+        if recipe == "anvil-pr-miri" {
+            assert!(
+                stdout.contains("no unsafe code detected in changed Rust files; skipping Miri"),
+                "expected Miri skip notice:\n{stdout}\n{stderr}"
+            );
+        }
+    }
 }
 
 #[test]
