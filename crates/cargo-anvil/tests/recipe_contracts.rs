@@ -260,7 +260,9 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     let spellcheck = include_str!("../templates/justfiles/anvil/checks/spellcheck.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/spellcheck.just");
     let tools = include_str!("../templates/justfiles/anvil/setup/tools.just");
-    assert!(spellcheck.contains("anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check .\n"));
+    assert!(spellcheck.contains(
+        "anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}\n"
+    ));
     assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
     assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(

@@ -14,4 +14,4 @@ anvil-release-candidates:
 # All release checks in this Just process share one complete candidate report.
 [private]
 _anvil-release-candidates-file:
-    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates --output {{ anvil_release_candidates_file }}
+    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates --output {{ quote(anvil_release_candidates_file) }}

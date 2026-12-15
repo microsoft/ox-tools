@@ -25,7 +25,8 @@ credentials, runner pools, and additional checks.
   workspace manifest and its members, not a synthesized root manifest.
   A root `Cargo.toml` takes precedence. Otherwise discovery uses Git's tracked
   and non-ignored untracked manifest inventory and requires one workspace.
-  Multiple independent workspaces are rejected rather than selected arbitrarily.
+  Multiple independent workspaces, including standalone packages outside the
+  selected workspace's members, are rejected rather than selected arbitrarily.
   The root Justfile runs recipes from the selected workspace. Explicit check
   reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.

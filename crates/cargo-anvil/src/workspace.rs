@@ -139,8 +139,12 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
     let (manifest, text) = discover_manifest(io)?;
+    load_manifest_with_io(io, &manifest, &text)
+}
+
+fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) -> Result<Workspace, AppError> {
     let root = manifest.parent().unwrap_or_else(|| Path::new(""));
-    let mut workspace = parse_workspace(root, &text, |doc| {
+    let mut workspace = parse_workspace(root, text, |doc| {
         resolve_workspace_members_with(doc, |pattern, out| {
             expand_member_pattern_using(
                 root,
@@ -195,7 +199,14 @@ fn discover_manifest(io: &dyn crate::UpdateIo) -> Result<(PathBuf, String), AppE
             packages.push((path, text));
         }
     }
-    let mut candidates = if workspaces.is_empty() { packages } else { workspaces };
+    if let [(manifest, text)] = workspaces.as_slice() {
+        let workspace = load_manifest_with_io(io, manifest, text)?;
+        packages.retain(|(path, _)| !workspace.members.iter().any(|member| Path::new(&member.manifest_relpath) == path));
+        workspaces.extend(packages);
+    } else if workspaces.is_empty() {
+        workspaces = packages;
+    }
+    let mut candidates = workspaces;
     if candidates.len() == 1 {
         return Ok(candidates.remove(0));
     }

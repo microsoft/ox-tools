@@ -106,6 +106,107 @@ fn nested_single_package_uses_inventory_without_changing_generation_root() {
 }
 
 #[test]
+fn nested_workspace_keeps_generation_at_repository_root() {
+    let workspace = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n";
+    let mut io = MemoryRepository::default();
+    io.insert("sources/Rust/Cargo.toml", workspace);
+    io.insert("sources/Rust/crates/alpha/Cargo.toml", CARGO);
+    let before = io.files.clone();
+    let catalog = Catalog::anvil();
+    let mut options = UpdateOptions::default();
+    options.dry_run = true;
+    let dry_run = update(&catalog, &options, &mut io).unwrap();
+    assert!(dry_run.has_changes);
+    assert_eq!(io.files, before);
+    assert_eq!(io.mutations, Vec::<String>::new());
+
+    options.dry_run = false;
+    let result = update(&catalog, &options, &mut io).unwrap();
+    assert_eq!(result.refusals, Vec::<String>::new());
+    assert!(io.files.contains_key(".anvil/manifest.toml"));
+    assert!(io.files.contains_key("Justfile"));
+    assert!(!io.files.contains_key("Cargo.toml"));
+    assert!(!io.files.keys().any(|path| path.starts_with("sources/Rust/.anvil/")));
+    assert_eq!(
+        io.files[".anvil/anvil.just"]
+            .lines()
+            .filter(|line| line.starts_with("set working-directory")
+                || line.starts_with("anvil_workspace_directory")
+                || line.starts_with("anvil_target_directory"))
+            .collect::<Vec<_>>(),
+        [
+            "set working-directory := \"sources/Rust\"",
+            "anvil_workspace_directory := justfile_directory() / \"sources/Rust\"",
+            "anvil_target_directory := justfile_directory() / \"target\"",
+        ]
+    );
+
+    let mut root = MemoryRepository::default();
+    root.insert("Cargo.toml", workspace);
+    root.insert("crates/alpha/Cargo.toml", CARGO);
+    update(&catalog, &options, &mut root).unwrap();
+    assert_eq!(io.files["sources/Rust/Cargo.toml"], root.files["Cargo.toml"]);
+    assert_eq!(
+        io.files["sources/Rust/crates/alpha/Cargo.toml"],
+        root.files["crates/alpha/Cargo.toml"]
+    );
+    let generated = io.files.clone();
+    assert!(update(&catalog, &options, &mut io).unwrap().in_sync);
+    assert_eq!(io.files, generated);
+}
+
+#[test]
+fn independent_nested_workspaces_fail_without_writes() {
+    for (first, second, members) in [
+        (
+            "[workspace]\nmembers = [\"member\"]\n",
+            "[workspace]\nmembers = [\"member\"]\n",
+            &["first/member", "second/member"][..],
+        ),
+        ("[workspace]\nmembers = [\"member\"]\n", CARGO, &["first/member"][..]),
+        (CARGO, CARGO, &[][..]),
+    ] {
+        let mut io = MemoryRepository::default();
+        io.insert("first/Cargo.toml", first);
+        io.insert("second/Cargo.toml", second);
+        for member in members {
+            io.insert(&format!("{member}/Cargo.toml"), CARGO);
+        }
+        let before = io.files.clone();
+        let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+        assert_eq!(
+            error.to_string().replace('\\', "/"),
+            "multiple Cargo workspaces found; refusing to choose between: first/Cargo.toml, second/Cargo.toml"
+        );
+        assert_eq!(io.files, before);
+        assert_eq!(io.mutations, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn repository_scoped_checks_quote_paths_outside_the_nested_workspace() {
+    let mut io = MemoryRepository::default();
+    io.insert("nested workspace/Cargo.toml", CARGO);
+    update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+    assert_eq!(
+        io.files[".anvil/checks.just"]
+            .lines()
+            .filter(|line| {
+                line.starts_with("    cargo")
+                    && (line.contains(" ark release-candidates --output")
+                        || line.contains(" ark release-dependencies --candidates")
+                        || line.contains(" spellotron "))
+            })
+            .collect::<Vec<_>>(),
+        [
+            "    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates --output {{ quote(anvil_release_candidates_file) }}",
+            "    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ quote(anvil_release_candidates_file) }} --registry crates-io",
+            "    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}",
+        ]
+    );
+}
+
+#[test]
 fn unchanged_historical_region_upgrades_and_preserves_surrounding_content() {
     for newline in ["\n", "\r\n"] {
         let mut io = historical();
