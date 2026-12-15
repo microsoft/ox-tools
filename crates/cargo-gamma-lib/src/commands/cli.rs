@@ -683,7 +683,8 @@ pub struct RunArgs {
     ///
     /// Build the test binaries with nightly; cargo-gamma itself may be built with stable.
     /// Unsupported or unproven libtest harnesses are rejected before testing mutants.
-    /// Baselines still run completely. This option has no effect with `--nextest`.
+    /// Gamma does not inject these flags into baselines or controls; forwarded harness flags still apply.
+    /// This option has no effect with `--nextest`.
     #[arg(long, help_heading = "Running tests")]
     pub unstable_libtest_fail_fast: bool,
 

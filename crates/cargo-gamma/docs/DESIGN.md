@@ -372,7 +372,8 @@ Unevaluated conditional attributes remain unknown, not proven custom harnesses,
 so resource marker discovery continues when fail-fast is disabled.
 Existing user-supplied `-Z unstable-options` (including `-Zunstable-options`)
 and `--fail-fast` are reused rather than injected twice.
-Baselines remain complete, nextest is unchanged, and process exit remains
+Gamma does not inject these flags into baselines or unmutated controls;
+user-forwarded harness flags still apply to those runs. Nextest is unchanged, and process exit remains
 authoritative regardless of failure-shaped stdout from tests or subprocesses.
 Process-tree cleanup and memory enforcement are unchanged on all platforms.
 

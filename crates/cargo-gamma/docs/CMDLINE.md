@@ -228,7 +228,7 @@ Not every option has a configuration key, and not every key has an option. A key
 noted in [CONFIG.md](CONFIG.md); an option with no key is generally one that makes no sense to
 persist, such as `--dry-run`.
 
-## Passing arguments through
+## Native libtest fail-fast
 
 `run --unstable-libtest-fail-fast` enables nightly libtest's native
 `-Z unstable-options --fail-fast` only for direct mutant attempts. Build the
@@ -240,10 +240,14 @@ Custom harnesses can be excluded with `--exclude-test`, or library harnesses
 selected with `--test-lib`. Compiler wrappers (including `sccache`), response-file
 arguments, unsupported crate-root attributes, or missing compiler captures can
 leave ordinary tests unproven; rebuild without these blockers before retrying.
-Baselines remain complete, nextest behavior is unchanged, and passing subprocess
+Gamma does not inject these flags into baselines or unmutated controls; flags
+forwarded through `--` or `--cargo-test-arg` still apply to those runs.
+Nextest behavior is unchanged, and passing subprocess
 tests cannot become kills merely by printing failure-shaped output. Process-tree
 cleanup and configured memory enforcement still apply, including on macOS.
 The option is off by default and is retained by `--resume-testing`.
+
+## Passing arguments through
 
 Three options forward arguments to something else, and they are not interchangeable:
 

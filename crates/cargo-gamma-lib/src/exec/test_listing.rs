@@ -54,8 +54,8 @@ pub(super) fn validate_libtest_fail_fast(work: &Workspace, binaries: &[TestBinar
         let _ = command.args(user.selecting());
         list_in_workspace(work, command, request).map_err(|cause| {
             error!(
-                "`--unstable-libtest-fail-fast` is not supported by `{}`; \
-                 build the test binaries with a nightly toolchain supporting \
+                "could not verify `--unstable-libtest-fail-fast` support in `{}`; \
+                 test binaries require a nightly toolchain supporting \
                  `-Z unstable-options --fail-fast`.\n\n{cause}",
                 binary.path
             )
@@ -515,8 +515,8 @@ mod tests {
                 assert_eq!(
                     text,
                     format!(
-                        "`--unstable-libtest-fail-fast` is not supported by `unsupported-binary`; \
-                         build the test binaries with a nightly toolchain supporting \
+                        "could not verify `--unstable-libtest-fail-fast` support in `unsupported-binary`; \
+                         test binaries require a nightly toolchain supporting \
                          `-Z unstable-options --fail-fast`.\n\n\
                          test enumeration failed: the scripted listing failed\n\nTest Stderr\n(no output)\n\n\
                          Retry command:\n{retry} '--list' '--format=terse' '--fail-fast' '-Z' \

@@ -33,7 +33,8 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   attributes are conservatively unproven rather than executing an unknown runner
   during the capability probe. Unknown provenance still permits ordinary resource
   marker discovery; only a proven custom harness is excluded from that discovery.
-  Baselines and unmutated controls do not receive these options. Nextest is
+  Gamma does not inject these options into baselines or unmutated controls;
+  user-forwarded harness flags still apply to those runs. Nextest is
   unchanged. Existing user-supplied unstable-options and fail-fast flags are
   reused rather than injected twice. The setting is retained in prepared testing
   state for resume.
