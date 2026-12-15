@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-14
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-gamma 0.9.2 and cargo-unused-deps 0.3.4
+
+- ✔️ Tasks
+
+  - cargo-anvil: generate 0.34.1 changelog
+
 ## [0.35.0] - 2026-12-14
 
 - ✨ Features
