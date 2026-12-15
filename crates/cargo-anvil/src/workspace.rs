@@ -172,6 +172,11 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                 .to_string_lossy()
                 .replace('\\', "/");
         }
+        if doc.get("package").is_some() {
+            members.push(WorkspaceMember {
+                manifest_relpath: manifest.to_string_lossy().replace('\\', "/"),
+            });
+        }
         members.retain(|member| !workspace_excludes(&exclusions, Path::new(&member.manifest_relpath)));
         include_path_dependency_members(io, doc, root, &exclusions, &mut members)?;
         Ok(members)

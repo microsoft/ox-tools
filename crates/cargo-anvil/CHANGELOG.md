@@ -6,9 +6,16 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: resolve effective nested workspace members
+  - cargo-anvil: refuse duplicate nested predecessor installations
+  - cargo-anvil: preserve repository scope in nested workspace checks
   - cargo-anvil: anchor downstream pipeline execution to the checkout
   - cargo-anvil: run generated checks in the discovered workspace
   - cargo-anvil: discover nested workspaces from the repository root
+
+- Merge
+
+  - reconcile nested workspace support with current main
 
 ## [0.35.1] - 2026-12-14
 

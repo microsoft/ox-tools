@@ -139,7 +139,7 @@ _anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
 # are intentionally ignored. Scheduled runtime analysis remains the full-workspace
 # backstop.
 [private]
-_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git -C " + quote(justfile_directory()) + " diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
     {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
 
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.

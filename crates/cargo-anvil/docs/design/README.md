@@ -29,11 +29,14 @@ credentials, runner pools, and additional checks.
   selected workspace's members, are rejected rather than selected arbitrarily.
   Member discovery respects workspace exclusions and follows local path
   dependencies, including inherited and target-specific dependencies.
+  A workspace's root package is a member even without an explicit `"."` entry.
   Explicit members may be siblings of a nested workspace when their paths
   stay inside the repository.
   The root Justfile runs recipes from the selected workspace. Explicit check
   reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
+  Repository-wide Git diffs for unsafe-change detection and mutation selection
+  include member files outside the workspace directory.
   Repository-owned recipes needing the repository root can set their own
   working-directory attribute.
   Container image bootstrap still requires a root workspace manifest.

@@ -156,6 +156,50 @@ fn nested_workspace_keeps_generation_at_repository_root() {
 }
 
 #[test]
+fn nested_workspace_root_package_seeds_path_dependency_members() {
+    let mut io = MemoryRepository::default();
+    io.insert(
+        "rust/Cargo.toml",
+        &format!(
+            "{}\n[workspace]\nmembers = [\"app\"]\n[dependencies]\nutil = {{ path = \"util\" }}\n",
+            CARGO.replace("single-crate-fixture", "root")
+        ),
+    );
+    io.insert("rust/app/Cargo.toml", &CARGO.replace("single-crate-fixture", "app"));
+    io.insert("rust/util/Cargo.toml", &CARGO.replace("single-crate-fixture", "util"));
+    let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    for path in ["rust/Cargo.toml", "rust/app/Cargo.toml", "rust/util/Cargo.toml"] {
+        assert!(io.files[path].contains("[lints]\nworkspace = true\n"), "{path}");
+    }
+    assert!(!io.files.contains_key("Cargo.toml"));
+    assert!(update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
+}
+
+#[test]
+fn nested_repository_git_checks_anchor_diff_collection_at_the_checkout_root() {
+    let mut io = MemoryRepository::default();
+    io.insert("nested workspace/Cargo.toml", CARGO);
+    update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+    let unsafe_recipe = io.files[".anvil/helpers.just"]
+        .lines()
+        .find(|line| line.starts_with("_anvil-impact-detect-unsafe diff="))
+        .unwrap();
+    assert!(
+        unsafe_recipe.contains("shell(\"git -C \" + quote(justfile_directory()) + \" diff --find-renames=100% -U99999 "),
+        "{unsafe_recipe}"
+    );
+    assert_eq!(
+        io.files[".anvil/checks.just"]
+            .lines()
+            .find(|line| line.contains("git ") && line.contains("--src-prefix=a/")),
+        Some(
+            "    {{ anvil_mutants_diff_skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- . \":(exclude)scripts/publish-gh-release.rs\""
+        )
+    );
+}
+
+#[test]
 fn nested_workspace_includes_automatic_path_dependency_members() {
     for (workspace_dependencies, dependencies) in [
         ("", "[dependencies]\nutil = { path = \"../util\" }\n"),
