@@ -110,7 +110,10 @@ affecting `crates/<crate>` from that tag (exclusive) through the requested tag
 through the requested tag.
 
 Ark groups Conventional Commits by type, puts breaking changes first, skips
-test commits, and lists unparseable subjects under Miscellaneous. It prints
+test commits, and lists unparseable subjects under Miscellaneous. Ark quotes
+all `BREAKING CHANGE:` and `BREAKING-CHANGE:` footer explanations beneath
+their commit's subject, separating multiple explanations with a paragraph
+break. Commits without these footers keep only the subject. It prints
 the generated notes and uses `gh release create` with the title
 `<crate> v<version>` to publish them. Publishing requires `--repo` and an
 authenticated GitHub CLI with write access to the target repository.

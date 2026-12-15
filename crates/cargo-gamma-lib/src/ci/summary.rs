@@ -24,31 +24,20 @@ const SUMMARY_FILES: usize = 10;
 pub(crate) fn append(path: &Utf8Path, panel: &str) -> io::Result<()> {
     // #[gamma::skip(literal.bool_flip, reason = "These OpenOptions affect a real owning lock/file; checking append access without filesystem fixtures requires the deferred native-open adapter.", tag = "native-boundary")]
     let lock = OpenOptions::new().append(true).create(true).read(true).open(path)?;
-    append_with_lock(&lock, panel, File::try_clone, |lock, writer, panel| {
-        append_locked(lock, writer, panel, File::lock, File::unlock)
-    })
+    append_with_lock(&lock, panel, File::try_clone, File::lock, File::unlock)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn append_with_lock<L, W: io::Write>(
     lock: &L,
     panel: &str,
     clone: impl FnOnce(&L) -> io::Result<W>,
-    append: impl FnOnce(&L, &mut W, &str) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut writer = clone(lock)?;
-    append(lock, &mut writer, panel)
-}
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn append_locked<L>(
-    lock: &L,
-    writer: &mut impl io::Write,
-    panel: &str,
     acquire: impl FnOnce(&L) -> io::Result<()>,
     unlock: impl FnOnce(&L) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut writer = clone(lock)?;
     acquire(lock)?;
-    append_unlocking(writer, panel, || unlock(lock))
+    append_unlocking(&mut writer, panel, || unlock(lock))
 }
 
 fn append_unlocking(writer: &mut impl io::Write, panel: &str, unlock: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -65,21 +54,97 @@ fn append_unlocking(writer: &mut impl io::Write, panel: &str, unlock: impl FnOnc
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod writer_tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    #[derive(Debug, PartialEq)]
+    enum Operation {
+        Clone,
+        Lock,
+        Write(Vec<u8>),
+        WriteFailed,
+        Unlock,
+    }
+
+    struct ShortWriter<'a> {
+        operations: &'a RefCell<Vec<Operation>>,
+        fail_after_first: bool,
+    }
+
+    impl io::Write for ShortWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut operations = self.operations.borrow_mut();
+            if self.fail_after_first && matches!(operations.last(), Some(Operation::Write(_))) {
+                operations.push(Operation::WriteFailed);
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "short writer closed"));
+            }
+            let prefix = &buf[..buf.len().min(2)];
+            operations.push(Operation::Write(prefix.to_vec()));
+            Ok(prefix.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn append_locks_before_short_writes_and_unlocks_after_the_last_byte_or_error() {
+        let lock = "original summary handle";
+        for fail_after_first in [false, true] {
+            let operations = RefCell::new(Vec::new());
+            let result = append_with_lock(
+                &lock,
+                "panel",
+                |original| {
+                    assert!(std::ptr::eq(original, &raw const lock));
+                    operations.borrow_mut().push(Operation::Clone);
+                    Ok(ShortWriter {
+                        operations: &operations,
+                        fail_after_first,
+                    })
+                },
+                |original| {
+                    assert!(std::ptr::eq(original, &raw const lock));
+                    operations.borrow_mut().push(Operation::Lock);
+                    Ok(())
+                },
+                |original| {
+                    assert!(std::ptr::eq(original, &raw const lock));
+                    operations.borrow_mut().push(Operation::Unlock);
+                    Ok(())
+                },
+            );
+            let mut expected = vec![Operation::Clone, Operation::Lock, Operation::Write(b"pa".to_vec())];
+            if fail_after_first {
+                let cause = result.unwrap_err();
+                assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(cause.to_string(), "short writer closed");
+                expected.push(Operation::WriteFailed);
+            } else {
+                result.unwrap();
+                expected.extend([Operation::Write(b"ne".to_vec()), Operation::Write(b"l".to_vec())]);
+            }
+            expected.push(Operation::Unlock);
+            assert_eq!(operations.into_inner(), expected);
+        }
+    }
 
     #[test]
     fn recovered_summary_clone_refusal_returns_its_exact_error_before_locking_or_appending() {
-        let lock = ();
+        let lock = "original summary handle";
         let mut calls = 0;
         let failure = append_with_lock(
             &lock,
             "must not append",
             |original| {
                 calls += 1;
-                assert!(std::ptr::eq(std::ptr::from_ref(original), std::ptr::from_ref(&lock)));
+                assert!(std::ptr::eq(original, &raw const lock));
                 Err::<Vec<u8>, _>(io::Error::new(io::ErrorKind::PermissionDenied, "named handle-duplication refusal"))
             },
-            |(), _, _| panic!("clone failure must precede locking or appending"),
+            |_| panic!("clone failure must precede locking"),
+            |_| panic!("a failed clone must not unlock"),
         )
         .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
@@ -89,22 +154,30 @@ mod writer_tests {
 
     #[test]
     fn recovered_native_summary_lock_errors_return_before_the_panel_writer_is_touched() {
-        let lock = ();
-        let mut output = Vec::new();
-        let failure = append_locked(
+        let lock = "original summary handle";
+        let operations = RefCell::new(Vec::new());
+        let failure = append_with_lock(
             &lock,
-            &mut output,
             "must not be written",
             |original| {
-                assert!(std::ptr::eq(std::ptr::from_ref(original), std::ptr::from_ref(&lock)));
+                assert!(std::ptr::eq(original, &raw const lock));
+                operations.borrow_mut().push(Operation::Clone);
+                Ok(ShortWriter {
+                    operations: &operations,
+                    fail_after_first: false,
+                })
+            },
+            |original| {
+                assert!(std::ptr::eq(original, &raw const lock));
+                operations.borrow_mut().push(Operation::Lock);
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "summary lock refused"))
             },
-            |()| panic!("failed lock acquisition must not unlock"),
+            |_| panic!("failed lock acquisition must not unlock"),
         )
         .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(failure.to_string(), "summary lock refused");
-        assert_eq!(output.len(), 0);
+        assert_eq!(operations.into_inner(), [Operation::Clone, Operation::Lock]);
     }
 
     pub(super) struct Broken;
@@ -121,10 +194,16 @@ mod writer_tests {
     #[test]
     fn append_preserves_the_writer_error_even_when_unlocking_also_fails() {
         let mut unlocked = false;
-        let cause = append_unlocking(&mut Broken, "panel", || {
-            unlocked = true;
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "unlock denied"))
-        })
+        let cause = append_with_lock(
+            &(),
+            "panel",
+            |()| Ok(Broken),
+            |()| Ok(()),
+            |()| {
+                unlocked = true;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "unlock denied"))
+            },
+        )
         .unwrap_err();
         assert!(unlocked);
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
@@ -313,18 +392,37 @@ fn under_tested(mutants: &[Mutant], root: &Utf8Path) -> Vec<(String, usize)> {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[cfg(feature = "system-tests")]
     use core::time::Duration;
-    use std::process::Command;
+    #[cfg(feature = "system-tests")]
+    use std::io::Write as _;
+    #[cfg(feature = "system-tests")]
+    use std::process::{Child, Command, ExitStatus};
+    #[cfg(feature = "system-tests")]
+    use std::time::Instant;
+    #[cfg(feature = "system-tests")]
     use std::{env, fs, thread};
 
+    #[cfg(feature = "system-tests")]
     use camino::Utf8PathBuf;
 
     use super::*;
     use crate::testing::ci_fixture::{mutant, root};
 
-    const SHORT_WRITER_PATH: &str = "CARGO_GAMMA_SHORT_WRITER_PATH";
-    const SHORT_WRITER_GATE: &str = "CARGO_GAMMA_SHORT_WRITER_GATE";
-    const SHORT_WRITER_PANEL: &str = "CARGO_GAMMA_SHORT_WRITER_PANEL";
+    #[cfg(feature = "system-tests")]
+    const WRITER_ROOT: &str = "CARGO_GAMMA_SUMMARY_WRITER_ROOT";
+    #[cfg(feature = "system-tests")]
+    const WRITER_ROLE: &str = "CARGO_GAMMA_SUMMARY_WRITER_ROLE";
+    #[cfg(feature = "system-tests")]
+    const WRITER_TEST: &str = "ci::summary::tests::concurrent_short_writes_keep_each_summary_panel_contiguous";
+    #[cfg(feature = "system-tests")]
+    const PANEL_A: &str = "<!-- A -->\nfirst complete panel\n<!-- /A -->\n";
+    #[cfg(feature = "system-tests")]
+    const PANEL_B: &str = "<!-- B -->\nsecond complete panel\n<!-- /B -->\n";
+    #[cfg(feature = "system-tests")]
+    const PHASE_TIMEOUT: Duration = Duration::from_secs(30);
+    #[cfg(feature = "system-tests")]
+    const POLL: Duration = Duration::from_millis(5);
 
     #[test]
     fn survivor_markdown_cell_boundaries_and_controls_have_exact_spellings() {
@@ -366,7 +464,7 @@ mod tests {
         let directory = crate::testing::workdir("summary-writer-error-");
         let path = directory.path().join("summary");
         let lock = OpenOptions::new().create(true).append(true).read(true).open(&path).unwrap();
-        let cause = append_locked(&lock, &mut Broken, "panel", File::lock, File::unlock).unwrap_err();
+        let cause = append_with_lock(&lock, "panel", |_| Ok(Broken), File::lock, File::unlock).unwrap_err();
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(cause.to_string(), "summary sink closed");
         let other = OpenOptions::new().append(true).read(true).open(&path).unwrap();
@@ -374,17 +472,24 @@ mod tests {
         other.unlock().unwrap();
     }
 
-    struct ShortWriter {
+    #[cfg(feature = "system-tests")]
+    struct PausingWriter<'a> {
         file: File,
+        gate: Option<&'a Utf8Path>,
     }
 
-    impl io::Write for ShortWriter {
+    #[cfg(feature = "system-tests")]
+    impl io::Write for PausingWriter<'_> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let written = self.file.write(&buf[..buf.len().min(1)])?;
-
-            thread::sleep(Duration::from_millis(1));
-
-            Ok(written)
+            if let Some(root) = self.gate.take() {
+                let written = self.file.write(&buf[..1])?;
+                assert!(written > 0 && written < buf.len(), "A must acknowledge a proper prefix");
+                fs::write(root.join("a-partial"), [])?;
+                wait_for_release(root)?;
+                Ok(written)
+            } else {
+                self.file.write(buf)
+            }
         }
 
         #[cfg_attr(coverage_nightly, coverage(off))]
@@ -393,71 +498,210 @@ mod tests {
         }
     }
 
-    #[test]
-    fn concurrent_short_writes_keep_each_summary_panel_contiguous() {
-        if let (Some(path), Some(gate), Some(panel)) = (
-            env::var_os(SHORT_WRITER_PATH),
-            env::var_os(SHORT_WRITER_GATE),
-            env::var_os(SHORT_WRITER_PANEL),
-        ) {
-            let path = Utf8PathBuf::from(path.into_string().expect("the test path is UTF-8"));
-            let gate = Utf8PathBuf::from(gate.into_string().expect("the test gate is UTF-8"));
-            let panel = panel.into_string().expect("the test panel is UTF-8");
-
-            while !gate.exists() {
-                thread::sleep(Duration::from_millis(1));
+    #[cfg(feature = "system-tests")]
+    fn wait_for_release(root: &Utf8Path) -> io::Result<()> {
+        let deadline = Instant::now() + PHASE_TIMEOUT * 3;
+        while !root.join("release").try_exists()? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "summary writer never received parent release",
+                ));
             }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
 
-            let lock = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .read(true)
-                .open(&path)
-                .expect("open step summary");
-            let writer = lock.try_clone().expect("clone summary handle");
-            let mut writer = ShortWriter { file: writer };
+    #[cfg(feature = "system-tests")]
+    fn child_writer(root: &Utf8Path, role: &str) -> io::Result<()> {
+        let path = root.join("summary.md");
+        if role == "a" {
+            let lock = OpenOptions::new().append(true).create(true).read(true).open(&path)?;
+            append_with_lock(
+                &lock,
+                PANEL_A,
+                |lock| {
+                    Ok(PausingWriter {
+                        file: lock.try_clone()?,
+                        gate: Some(root),
+                    })
+                },
+                File::lock,
+                File::unlock,
+            )
+        } else if role == "b" {
+            let probe = OpenOptions::new().append(true).read(true).open(&path)?;
+            let result = probe.try_lock();
+            assert!(
+                matches!(result, Err(std::fs::TryLockError::WouldBlock)),
+                "B expected WouldBlock while A holds the native lock: {result:?}"
+            );
+            drop(probe);
+            fs::write(root.join("b-contended"), [])?;
+            append(&path, PANEL_B)
+        } else {
+            assert!(matches!(role, "parked-a" | "parked-b"), "unknown writer role: {role}");
+            fs::write(root.join(role), [])?;
+            wait_for_release(root)
+        }
+    }
 
-            append_locked(&lock, &mut writer, &panel, File::lock, File::unlock).expect("append one panel");
+    #[cfg(feature = "system-tests")]
+    struct Writers<'a> {
+        children: [Option<Child>; 2],
+        reaped: &'a mut [Option<ExitStatus>; 2],
+    }
 
+    #[cfg(feature = "system-tests")]
+    impl<'a> Writers<'a> {
+        const fn new(reaped: &'a mut [Option<ExitStatus>; 2]) -> Self {
+            Self {
+                children: [None, None],
+                reaped,
+            }
+        }
+
+        fn start(&mut self, slot: usize, root: &Utf8Path, role: &str) {
+            assert!(self.children[slot].is_none());
+            self.children[slot] = Some(
+                Command::new(env::current_exe().expect("the test executable is known"))
+                    .args(["--exact", WRITER_TEST, "--nocapture"])
+                    .env(WRITER_ROOT, root)
+                    .env(WRITER_ROLE, role)
+                    .spawn()
+                    .unwrap_or_else(|cause| panic!("start summary writer {role}: {cause}")),
+            );
+        }
+
+        fn poll(&mut self, slot: usize) -> io::Result<Option<ExitStatus>> {
+            if let Some(child) = &mut self.children[slot]
+                && self.reaped[slot].is_none()
+            {
+                self.reaped[slot] = child.try_wait()?;
+            }
+            Ok(self.reaped[slot])
+        }
+
+        fn await_ack(&mut self, root: &Utf8Path, phase: &str, timeout: Duration) -> io::Result<()> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                for slot in 0..self.children.len() {
+                    if let Some(status) = self.poll(slot)? {
+                        return Err(io::Error::other(format!("{phase}: writer {slot} exited early: {status}")));
+                    }
+                }
+                if root.join(phase).try_exists()? {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("waiting for {phase}")));
+                }
+                thread::sleep(POLL);
+            }
+        }
+
+        fn await_success(&mut self, writer: usize) {
+            let deadline = Instant::now() + PHASE_TIMEOUT;
+            loop {
+                for slot in 0..self.children.len() {
+                    if let Some(status) = self.poll(slot).expect("poll summary writer exit") {
+                        assert!(status.success(), "writer {slot} failed after release: {status}");
+                    }
+                }
+                if self.reaped[writer].is_some() {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for writer {writer} after release");
+                thread::sleep(POLL);
+            }
+        }
+    }
+
+    #[cfg(feature = "system-tests")]
+    impl Drop for Writers<'_> {
+        fn drop(&mut self) {
+            for (child, reaped) in self.children.iter_mut().zip(self.reaped.iter()) {
+                if let Some(child) = child
+                    && reaped.is_none()
+                {
+                    let _ = child.kill();
+                }
+            }
+            for slot in 0..self.children.len() {
+                if self.children[slot].is_none() {
+                    continue;
+                }
+                let deadline = Instant::now() + PHASE_TIMEOUT;
+                while !matches!(self.poll(slot), Ok(Some(_))) {
+                    if Instant::now() >= deadline {
+                        let _ = writeln!(io::stderr(), "could not reap summary writer {slot} after termination");
+                        break;
+                    }
+                    thread::sleep(POLL);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn concurrent_short_writes_keep_each_summary_panel_contiguous() {
+        if let Some(root) = env::var_os(WRITER_ROOT) {
+            let root = Utf8PathBuf::from_path_buf(root.into()).expect("the test directory is UTF-8");
+            let role = env::var(WRITER_ROLE).expect("the parent selects the writer role");
+            child_writer(&root, &role).unwrap_or_else(|cause| panic!("summary writer {role}: {cause}"));
             return;
         }
 
         let directory = crate::testing::workdir("ci-summary-lock-");
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("the test directory is UTF-8");
-        let path = root.join("summary.md");
-        let gate = root.join("go");
-        let first = format!("<!-- first -->\n{}\n<!-- /first -->\n", "a".repeat(64));
-        let second = format!("<!-- second -->\n{}\n<!-- /second -->\n", "b".repeat(64));
-        let test = "ci::summary::tests::concurrent_short_writes_keep_each_summary_panel_contiguous";
-        let executable = env::current_exe().expect("the test executable is known");
+        let root = Utf8Path::from_path(directory.path()).expect("the test directory is UTF-8");
+        let mut reaped = [None, None];
+        let mut writers = Writers::new(&mut reaped);
+        writers.start(0, root, "a");
+        writers.await_ack(root, "a-partial", PHASE_TIMEOUT).unwrap();
+        writers.start(1, root, "b");
+        writers.await_ack(root, "b-contended", PHASE_TIMEOUT).unwrap();
+        fs::write(root.join("release"), []).expect("release A only after B proved contention");
+        writers.await_success(0);
+        writers.await_success(1);
+        drop(writers);
 
-        let mut children = Vec::new();
+        let written = fs::read(root.join("summary.md")).expect("read the completed summary");
+        assert_eq!(written, format!("{PANEL_A}{PANEL_B}").as_bytes());
+    }
 
-        for panel in [&first, &second] {
-            children.push(
-                Command::new(&executable)
-                    .args(["--exact", test, "--nocapture"])
-                    .env(SHORT_WRITER_PATH, path.as_str())
-                    .env(SHORT_WRITER_GATE, gate.as_str())
-                    .env(SHORT_WRITER_PANEL, panel)
-                    .spawn()
-                    .expect("start concurrent writer"),
-            );
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn summary_writer_cleanup_reaps_all_started_children_after_timeout_or_unwind() {
+        for unwind in [false, true] {
+            let directory = crate::testing::workdir("ci-summary-cleanup-");
+            let root = Utf8Path::from_path(directory.path()).expect("the test directory is UTF-8");
+            let mut reaped = [None, None];
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut writers = Writers::new(&mut reaped);
+                writers.start(0, root, "parked-a");
+                writers.await_ack(root, "parked-a", PHASE_TIMEOUT).unwrap();
+                assert!(!unwind, "injected unwind before releasing writers");
+                writers.start(1, root, "parked-b");
+                writers.await_ack(root, "parked-b", PHASE_TIMEOUT).unwrap();
+                writers.await_ack(root, "missing-ack", Duration::ZERO)
+            }));
+            if unwind {
+                let panic = result.unwrap_err();
+                assert_eq!(
+                    panic.downcast_ref::<&str>().copied(),
+                    Some("injected unwind before releasing writers")
+                );
+                assert!(reaped[1].is_none(), "{reaped:?}");
+            } else {
+                let cause = result.unwrap().unwrap_err();
+                assert_eq!(cause.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(cause.to_string(), "waiting for missing-ack");
+                assert!(reaped[1].is_some_and(|status| !status.success()), "{reaped:?}");
+            }
+            assert!(reaped[0].is_some_and(|status| !status.success()), "{reaped:?}");
         }
-
-        thread::sleep(Duration::from_millis(20));
-        fs::write(&gate, "").expect("release writers");
-
-        for mut child in children {
-            assert!(child.wait().expect("wait for writer").success(), "the writer process failed");
-        }
-
-        let written = fs::read_to_string(&path).expect("read step summary");
-
-        assert!(
-            written == format!("{first}{second}") || written == format!("{second}{first}"),
-            "short writes interleaved panels: {written:?}"
-        );
     }
 
     /// How many cells a Markdown reader finds in a table row.

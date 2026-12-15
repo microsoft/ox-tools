@@ -53,6 +53,11 @@ LAUNCHER_JOBS = {"publish-pypi": "package-pypi.py", "publish-npm": "package-npm.
 HOST_DRAFT_JOB = "create-spellotron-release"
 HOST_CALL_JOB = "spellotron-distribution"
 HOST_JOBS = ("create-release", HOST_DRAFT_JOB, HOST_CALL_JOB)
+ARK_RELEASE = re.compile(
+    r"\bcargo[ \t]+(?:ark[ \t]+|run[ \t]+"
+    r"(?:(?!--[ \t])\S+[ \t]+)*--package[ \t]+cargo-ark[ \t]+"
+    r"(?:(?!--[ \t])\S+[ \t]+)*--[ \t]+)publish-github-release(?=\s|$)"
+)
 
 SECRET_REFERENCE = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)")
 COMPILE_COMMAND = re.compile(r"\b(?:cargo|rustc|cross)\b(?!-)|\bnpm\s+run\b")
@@ -318,8 +323,10 @@ def check_host(workflow: dict, failures: list[str]) -> None:
     if draft.get("environment") != ENVIRONMENT:
         failures.append(f"{label}: '{HOST_DRAFT_JOB}' is not gated by the '{ENVIRONMENT}' environment")
     for name, job in jobs.items():
-        creates = any("publish-gh-release.rs" in run for run in runs(job))
-        if creates and not excludes_spellotron(job) and not all("--draft" in run for run in runs(job)):
+        creators = [run for run in runs(job) if ARK_RELEASE.search(run)]
+        if name == HOST_DRAFT_JOB and not creators:
+            failures.append(f"{label}: '{HOST_DRAFT_JOB}' does not invoke the Ark publisher")
+        if not excludes_spellotron(job) and any("--draft" not in run.split() for run in creators):
             failures.append(f"{label}: job '{name}' creates a published Spellotron release instead of a draft")
 
     call = jobs.get(HOST_CALL_JOB, {})

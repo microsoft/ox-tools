@@ -1148,13 +1148,8 @@ mod tests {
                 "resource name must start with an ASCII letter and contain only ASCII letters, digits, `.`, `_`, or `-`",
             ),
         ] {
-            let output = resource(stream(arguments), stream("#[test] fn fixture() {}"));
-            let syntax = syn::parse2::<syn::File>(output).expect("diagnostic output is valid Rust items");
-            let syn::Item::Macro(error) = &syntax.items[0] else {
-                panic!("the invalid resource starts with compile_error");
-            };
-            let message = syn::parse2::<syn::LitStr>(error.mac.tokens.clone()).expect("compile_error contains one literal");
-            assert_eq!(message.value(), format!("#[gamma::resource]: {expected}"));
+            let item = stream("#[test] fn fixture() {}");
+            assert_diagnostic_payload(resource(stream(arguments), item.clone()), "resource", expected, &item);
         }
     }
 
@@ -1240,6 +1235,19 @@ mod tests {
         source.parse().expect("test input is valid Rust tokens")
     }
 
+    #[track_caller]
+    fn assert_diagnostic_payload(output: TokenStream, name: &str, reason: &str, item: &TokenStream) {
+        let syntax = syn::parse2::<syn::File>(output).expect("diagnostic output is valid Rust items");
+        let [syn::Item::Macro(error), preserved] = syntax.items.as_slice() else {
+            panic!("the rejected expansion must contain one error and the input item");
+        };
+        let expected_path: syn::Path = syn::parse_quote!(::core::compile_error);
+        assert_eq!(error.mac.path, expected_path);
+        let message = syn::parse2::<syn::LitStr>(error.mac.tokens.clone()).expect("compile_error contains one literal");
+        assert_eq!(message.value(), format!("#[gamma::{name}]: {reason}"));
+        assert_eq!(preserved.to_token_stream().to_string(), item.to_string());
+    }
+
     /// The overwhelmingly common case: a well-formed attribute must expand to the item and to
     /// nothing else. Anything extra would show up in every annotated crate in the world.
     #[test]
@@ -1282,20 +1290,24 @@ mod tests {
 
     #[test]
     fn a_resource_attribute_rejects_non_functions() {
-        let out = resource(stream("\"cargo\""), stream("struct Fixture;")).to_string();
-
-        assert!(out.contains("compile_error"));
-        assert!(out.contains("resource annotations may only be applied to test functions or test modules"));
-        assert!(out.ends_with("struct Fixture ;"));
+        let item = stream("struct Fixture;");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations may only be applied to test functions or test modules",
+            &item,
+        );
     }
 
     #[test]
     fn a_function_resource_requires_a_test_attribute() {
-        let out = resource(stream("\"cargo\""), stream("fn helper() {}")).to_string();
-
-        assert!(out.contains("compile_error"));
-        assert!(out.contains("resource annotations on functions require a test attribute"));
-        assert!(out.contains("fn helper"));
+        let item = stream("fn helper() {}");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations on functions require a test attribute such as `#[test]` or `#[tokio::test]`",
+            &item,
+        );
     }
 
     #[test]
@@ -1324,11 +1336,13 @@ mod tests {
 
     #[test]
     fn a_resource_module_requires_an_inline_body() {
-        let out = resource(stream("\"cargo\""), stream("mod external;")).to_string();
-
-        assert!(out.contains("compile_error"));
-        assert!(out.contains("resource annotations on modules require an inline module body"));
-        assert!(out.contains("mod external"));
+        let item = stream("mod external;");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations on modules require an inline module body",
+            &item,
+        );
     }
 
     /// No arguments at all means every mutator, and is the shortest thing a user can write, so it
@@ -1362,24 +1376,14 @@ mod tests {
     /// A malformed attribute must still leave the item behind. Swallowing it would turn one
     /// diagnostic about the attribute into a pile of diagnostics about the missing function.
     #[test]
-    fn a_malformed_attribute_keeps_the_item_and_adds_one_error() {
-        let out = inert("skip", stream("reason = performance"), stream("fn f() {}")).to_string();
-
-        assert!(out.contains("compile_error"), "expected a compile_error in `{out}`");
-        assert!(out.ends_with("fn f () { }"), "expected the item to survive in `{out}`");
-    }
-
-    /// The message names the macro that was misused, because a file can carry all three and the
-    /// user needs to know which line to look at.
-    #[test]
-    fn the_message_names_the_macro_that_was_misused() {
-        for name in ["skip", "expect_survived", "expect_killed"] {
-            let out = inert(name, stream("reason = performance"), stream("fn f() {}")).to_string();
-
-            assert!(
-                out.contains(&format!("#[gamma::{name}]")),
-                "expected `{name}` to be named in `{out}`"
-            );
+    fn malformed_inert_attributes_keep_the_item_and_name_the_macro_in_one_error() {
+        let item = stream("fn f() {}");
+        for (name, arguments, reason) in [
+            ("skip", "reason = performance", "`reason` must be a string literal"),
+            ("expect_survived", "tag = 7", "`tag` must be a string literal"),
+            ("expect_killed", "reason = 5", "`reason` must be a string literal"),
+        ] {
+            assert_diagnostic_payload(inert(name, stream(arguments), item.clone()), name, reason, &item);
         }
     }
 
@@ -1892,10 +1896,13 @@ mod tests {
     /// does: one diagnostic about the attribute beats a pile about the missing function.
     #[test]
     fn a_rejected_value_keeps_the_item_and_names_the_macro() {
-        let out = value(stream(""), stream("fn f() -> u32 { 1 }")).to_string();
-
-        assert!(out.contains("#[gamma::value]"), "expected the macro to be named in `{out}`");
-        assert!(out.ends_with("fn f () -> u32 { 1 }"), "expected the item to survive in `{out}`");
+        let item = stream("fn f() -> u32 { 1 }");
+        assert_diagnostic_payload(
+            value(stream(""), item.clone()),
+            "value",
+            "expected one expression, as in `#[gamma::value(0)]`",
+            &item,
+        );
     }
 
     /// An accepted timeout multiplier expands to the item alone, with no `compile_error!` added —
@@ -1915,15 +1922,16 @@ mod tests {
     /// returned the item unchanged from the `Err` arm (dropping the `compile_error!`) would let a
     /// malformed multiplier compile clean.
     #[test]
-    fn a_rejected_timeout_multiplier_keeps_the_item_and_names_the_macro() {
-        let out = inert_timeout("test_timeout_multiplier", &stream("inf"), stream("fn f() {}")).to_string();
-
-        assert!(out.contains("compile_error"), "expected a compile_error in `{out}`");
-        assert!(
-            out.contains("#[gamma::test_timeout_multiplier]"),
-            "expected the macro to be named in `{out}`"
-        );
-        assert!(out.ends_with("fn f () { }"), "expected the item to survive in `{out}`");
+    fn rejected_timeout_multipliers_keep_the_item_and_name_each_alias() {
+        let item = stream("fn f() {}");
+        for name in ["test_timeout_multiplier", "timeout_multiplier", "gamma"] {
+            assert_diagnostic_payload(
+                inert_timeout(name, &stream("\"fast\""), item.clone()),
+                name,
+                "timeout multiplier must be a positive number no greater than 1000000",
+                &item,
+            );
+        }
     }
 
     /// A timeout multiplier must be a positive, bounded number when written with `key = value`.

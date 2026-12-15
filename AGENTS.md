@@ -37,6 +37,13 @@ A changed `catalog_checksum` with an unchanged `tool_version` in
 may be missing. Keep the crate version, `Cargo.lock`, and generated manifest
 metadata synchronized; do not hand-edit `.anvil/manifest.toml` to fix this.
 
+When publishing a new version of an `ox-tools` tool that `cargo-anvil` uses,
+update its pin in
+`crates/cargo-anvil/templates/justfiles/anvil/setup/versions.just`, bump
+`cargo-anvil` with
+`.\scripts\release-crate.ps1 cargo-anvil -Version <new-version>`, and
+regenerate the Anvil artifacts, snapshots, and `.anvil/manifest.toml`.
+
 Dependabot intentionally continues updating generated GitHub Actions in this
 source repository. Apply those pin changes to cargo-anvil's source templates,
 then bump the crate version and regenerate the workflows and manifest metadata;

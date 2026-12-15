@@ -61,6 +61,8 @@ distinguished from live ownership.
 Private backend functions isolate Win32 calls from the ownership algorithms.
 Unit tests inject per-thread failures at selected calls while retaining the same
 job, process, completion-port, and handle lifetimes as production.
+Native fault injections are one-shot and thread-local, while release disposal
+uses a per-case fake and checks that the real pipe peers report closure.
 
 ### Native test oracles and isolation
 
