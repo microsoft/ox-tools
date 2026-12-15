@@ -932,14 +932,24 @@ fn disabling_a_backend_removes_only_unchanged_owned_files() {
 struct FailingIo {
     repository: MemoryRepository,
     read: Option<String>,
+    read_skip: Cell<usize>,
     directory: Option<String>,
     write: Option<String>,
     remove: Option<String>,
     fail_second_lock_read: bool,
     lock_reads: Cell<usize>,
+    manifests: Option<Vec<std::path::PathBuf>>,
+    fail_inventory: bool,
 }
 
 impl UpdateIo for FailingIo {
+    fn cargo_manifests(&self) -> Result<Vec<std::path::PathBuf>, AppError> {
+        if self.fail_inventory {
+            return Err(app_err!("scripted inventory failure"));
+        }
+        Ok(self.manifests.clone().unwrap_or_else(|| vec!["Cargo.toml".into()]))
+    }
+
     fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
         if path == Path::new(".anvil/manifest.toml") {
             self.lock_reads.set(self.lock_reads.get() + 1);
@@ -948,7 +958,10 @@ impl UpdateIo for FailingIo {
             }
         }
         if self.read.as_deref().is_some_and(|fail| path == Path::new(fail)) {
-            return Err(app_err!("scripted read failure"));
+            if self.read_skip.get() == 0 {
+                return Err(app_err!("scripted read failure"));
+            }
+            self.read_skip.set(self.read_skip.get() - 1);
         }
         self.repository.read_file(path)
     }
@@ -973,6 +986,90 @@ impl UpdateIo for FailingIo {
         }
         self.repository.remove_file(path)
     }
+}
+
+#[test]
+fn nested_discovery_read_failures_are_returned_without_mutations() {
+    for (read, skip) in [
+        (Some("rust/Cargo.toml"), 0),
+        (Some("rust/app/Cargo.toml"), 0),
+        (Some("rust/app/Cargo.toml"), 1),
+        (Some("rust/util/Cargo.toml"), 0),
+        (Some("rust/util/Cargo.toml"), 1),
+        (Some("rust/.anvil/manifest.toml"), 0),
+        (Some("rust/.anvil.lock"), 0),
+        (None, 0),
+    ] {
+        let mut io = FailingIo {
+            read: read.map(str::to_owned),
+            read_skip: Cell::new(skip),
+            manifests: Some(vec!["rust/Cargo.toml".into()]),
+            fail_inventory: read.is_none(),
+            ..FailingIo::default()
+        };
+        io.repository.insert("rust/Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+        io.repository.insert(
+            "rust/app/Cargo.toml",
+            &format!("{CARGO}\n[dependencies]\nutil = {{ path = \"../util\" }}\n"),
+        );
+        io.repository.insert("rust/util/Cargo.toml", CARGO);
+        let before = io.repository.files.clone();
+        let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            if read.is_some() {
+                "scripted read failure"
+            } else {
+                "scripted inventory failure"
+            }
+        );
+        assert_eq!(io.repository.files, before);
+        assert_eq!(io.repository.mutations, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn nested_predecessor_refusal_prefers_the_current_manifest_when_both_exist() {
+    let mut io = FailingIo {
+        manifests: Some(vec!["rust/Cargo.toml".into()]),
+        ..FailingIo::default()
+    };
+    io.repository.insert("rust/Cargo.toml", CARGO);
+    io.repository.insert("rust/.anvil/manifest.toml", "current ownership");
+    io.repository.insert("rust/.anvil.lock", "legacy ownership");
+    let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .replace('\\', "/")
+            .starts_with("existing workspace-local Anvil ownership at rust/.anvil/manifest.toml;"),
+        "{error}"
+    );
+    assert_eq!(io.repository.mutations, Vec::<String>::new());
+}
+
+#[test]
+fn manifest_inventory_is_deduplicated_and_deleted_entries_do_not_stop_discovery() {
+    let mut io = FailingIo {
+        manifests: Some(vec![
+            "z/Cargo.toml".into(),
+            "deleted/Cargo.toml".into(),
+            "a/Cargo.toml".into(),
+            "z/Cargo.toml".into(),
+        ]),
+        ..FailingIo::default()
+    };
+    io.repository.insert("z/Cargo.toml", CARGO);
+    io.repository.insert("a/Cargo.toml", CARGO);
+    let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert_eq!(
+        error.to_string().replace('\\', "/"),
+        "multiple Cargo workspaces found; refusing to choose between: a/Cargo.toml, z/Cargo.toml"
+    );
+    io.repository.files.remove("z/Cargo.toml");
+    let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(!io.repository.files.contains_key("Cargo.toml"));
 }
 
 #[test]

@@ -51,6 +51,7 @@ pub trait UpdateIo {
     /// # Errors
     ///
     /// Returns inventory failures rather than silently selecting another workspace.
+    // #[gamma::skip(fn_value.ok, tag = "equivalent", reason = "Discovery checks the root manifest before consulting this default inventory; listing that same absent root adds no candidate.")]
     fn cargo_manifests(&self) -> Result<Vec<std::path::PathBuf>, AppError> {
         Ok(vec![std::path::PathBuf::from("Cargo.toml")])
     }

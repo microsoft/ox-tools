@@ -361,6 +361,7 @@ mod tests {
         };
         let error = io.cargo_manifests().unwrap_err();
         assert_eq!(error.message(), "scripted Git absence");
+        assert!(format!("{error:?}").contains("failed to inventory Cargo manifests with Git"));
         assert_eq!(error.find_source::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
         let io = RepositoryIo {
             root: Path::new("repository"),
@@ -373,6 +374,7 @@ mod tests {
             },
         };
         let error = io.cargo_manifests().unwrap_err();
+        assert!(format!("{error:?}").contains("Cargo manifest paths are not UTF-8"));
         let source = error.find_source::<std::string::FromUtf8Error>().unwrap().utf8_error();
         assert_eq!(source.valid_up_to(), 0);
         assert_eq!(source.error_len(), Some(1));
@@ -390,6 +392,21 @@ mod tests {
             io.cargo_manifests().unwrap_err().message(),
             "failed to inventory Cargo manifests with Git: scripted refusal"
         );
+    }
+
+    #[test]
+    fn git_manifest_inventory_returns_containment_errors() {
+        let io = RepositoryIo {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            git_output: |_| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"../Cargo.toml\0".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        };
+        assert!(io.cargo_manifests().unwrap_err().to_string().contains(".."));
     }
 
     #[test]
