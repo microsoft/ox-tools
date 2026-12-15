@@ -154,7 +154,6 @@ impl DepInfo {
             let expected = match key {
                 "CARGO_PKG_NAME" => Some(package.name.as_str()),
                 "CARGO_PKG_VERSION" => Some(version.as_str()),
-                "CARGO_MANIFEST_DIR" => package.manifest_path.parent().map(cargo_metadata::camino::Utf8Path::as_str),
                 _ => ohno::bail!("{ENVIRONMENT_REJECTED}"),
             };
             if expected.is_none() || value.as_deref() != expected {
@@ -192,7 +191,7 @@ fn environment_dependencies(text: &str) -> Result<BTreeMap<&str, Option<String>>
             }
         }
         let key = assignment.map_or(record, |index| &record[..index]);
-        if !matches!(key, "CARGO_MANIFEST_DIR" | "CARGO_PKG_NAME" | "CARGO_PKG_VERSION") {
+        if !matches!(key, "CARGO_PKG_NAME" | "CARGO_PKG_VERSION") {
             ohno::bail!("{ENVIRONMENT_REJECTED}");
         }
         let value = assignment.map(|index| decode_environment_value(&record[index + 1..])).transpose()?;
@@ -609,14 +608,11 @@ mod tests {
 
     #[test]
     fn environment_records_distinguish_unset_empty_and_escaped_values() {
-        let records = environment_dependencies(
-            "# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_VERSION=\n\
-             # env-dep:CARGO_MANIFEST_DIR=C:\\\\pkg=a\\nnext\\rreturn\n",
-        )
-        .unwrap();
+        let records = environment_dependencies("# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_VERSION=\n").unwrap();
         assert_eq!(records["CARGO_PKG_NAME"], None);
         assert_eq!(records["CARGO_PKG_VERSION"].as_deref(), Some(""));
-        assert_eq!(records["CARGO_MANIFEST_DIR"].as_deref(), Some("C:\\pkg=a\nnext\rreturn"));
+        let escaped = environment_dependencies("# env-dep:CARGO_PKG_NAME=C:\\\\pkg=a\\nnext\\rreturn\n").unwrap();
+        assert_eq!(escaped["CARGO_PKG_NAME"].as_deref(), Some("C:\\pkg=a\nnext\rreturn"));
 
         for malformed in [
             "# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_NAME=",
@@ -628,6 +624,18 @@ mod tests {
         ] {
             let error = environment_dependencies(malformed).unwrap_err().to_string();
             assert!(error.contains(ENVIRONMENT_REJECTED) && !error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn manifest_directory_environment_records_are_rejected_without_disclosing_values() {
+        for record in [
+            "# env-dep:CARGO_MANIFEST_DIR\n",
+            "# env-dep:CARGO_MANIFEST_DIR=\n",
+            "# env-dep:CARGO_MANIFEST_DIR=C:\\\\SENTINEL\n",
+        ] {
+            let error = environment_dependencies(record).unwrap_err().to_string();
+            assert!(error.contains(ENVIRONMENT_REJECTED) && !error.contains("SENTINEL"), "{error}");
         }
     }
 

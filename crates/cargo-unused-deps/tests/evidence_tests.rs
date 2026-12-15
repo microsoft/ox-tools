@@ -108,13 +108,9 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
         .unwrap();
     assert!(rustc.status.success());
     let version = String::from_utf8(rustc.stdout).unwrap();
-    if !version
+    let nightly = version
         .lines()
-        .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
-    {
-        eprintln!("skipping strict reconciliation fixture: matrix mode requires nightly rustc");
-        return;
-    }
+        .any(|line| line.starts_with("release: ") && line.contains("-nightly"));
     let triple = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
     let parent = tempfile::Builder::new()
         .prefix("strict-audit-")
@@ -137,18 +133,31 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     )
     .unwrap();
     let artifact = artifacts.join("leg.json");
-    let collected = strict_command(&fixture)
-        .env_remove("RUSTC_WRAPPER")
-        .arg("--collect")
-        .arg(&artifact)
-        .args(["--publisher-job", "native"])
-        .output()
-        .unwrap();
+    let mut command = strict_command(&fixture);
+    command.env_remove("RUSTC_WRAPPER");
+    if !nightly {
+        // Let Cargo report its configuration without changing rustc's stable identity.
+        command.env("RUSTC_BOOTSTRAP", "1");
+    }
+    let collected = collect_fixture(command, &artifact);
+    if !nightly {
+        let stderr = String::from_utf8_lossy(&collected.stderr);
+        assert_eq!(collected.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("matrix mode requires matching nightly rustc and rustdoc"),
+            "{stderr}"
+        );
+        assert!(!artifact.exists());
+        eprintln!("strict collection rejected stable rustc before publishing");
+        return;
+    }
     assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
     let original = fs::read(&artifact).unwrap();
     reconcile_fixture(&fixture, triple, &artifact, &original, 0, "No selected dependency problems");
 
     let evidence: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    reject_incompatible_checker_source(&fixture, triple, &artifact, evidence.clone());
+
     assert_native_build_script_profile(&evidence, triple);
     let harnesses = evidence["checks"][1]["harnesses"].as_array().unwrap();
     assert!(
@@ -188,6 +197,23 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
 
     reject_missing_phases(&fixture, triple, &artifact, evidence);
     eprintln!("strict reconciliation fixture completed all assertions");
+}
+
+fn reject_incompatible_checker_source(fixture: &Path, triple: &str, artifact: &Path, mut leg: serde_json::Value) {
+    let checker_source = leg["inputs"]["checker_source"].as_str().unwrap();
+    let mut different_source = "0".repeat(64);
+    if checker_source == different_source {
+        different_source.replace_range(..1, "1");
+    }
+    leg["inputs"]["checker_source"] = different_source.into();
+    reconcile_fixture(
+        fixture,
+        triple,
+        artifact,
+        &serde_json::to_vec(&leg).unwrap(),
+        2,
+        "incompatible dependency audit evidence",
+    );
 }
 
 fn assert_native_build_script_profile(evidence: &serde_json::Value, triple: &str) {
@@ -354,11 +380,11 @@ fn strict_sources_must_belong_to_the_git_inventory() {
     rejects("ignored-lib.rs", "source evidence for compiler target helper");
 
     fs::write(&manifest, &original_manifest).unwrap();
+    let ignored = dunce::canonicalize(fixture.join("src/ignored-input.txt")).unwrap();
+    let ignored = ignored.to_str().unwrap();
     fs::write(
         &root,
-        format!(
-            "{includes}\n/// ```rust\n/// let _ = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/ignored-input.txt\"));\n/// ```\npub fn doctest_only() {{}}\n"
-        ),
+        format!("{includes}\n/// ```rust\n/// let _ = include_str!({ignored:?});\n/// ```\npub fn doctest_only() {{}}\n"),
     )
     .unwrap();
     rejects("ignored-input.txt", "source evidence for doctest start-");
@@ -477,24 +503,14 @@ fn strict_matrix_rejects_ignored_local_manifests_before_dispatch() {
 
 #[test]
 fn strict_sources_reject_environment_selectors_without_publishing() {
-    let compiler = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-        .arg("-vV")
-        .output()
-        .unwrap();
-    assert!(compiler.status.success());
-    let version = String::from_utf8(compiler.stdout).unwrap();
-    if !version
-        .lines()
-        .any(|line| line.starts_with("release: ") && line.contains("-nightly"))
-    {
+    let Some(triple) = nightly_host() else {
         eprintln!("skipping strict environment fixture: matrix mode requires nightly rustc");
         return;
-    }
-    let triple = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    };
     let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let fixture = parent.path().join("fixture");
     fs::create_dir(&fixture).unwrap();
-    strict_fixture(&fixture, triple);
+    strict_fixture(&fixture, &triple);
     fs::write(fixture.join("src/selector-used.rs"), "alias::use_me()").unwrap();
     fs::write(fixture.join("src/selector-unused.rs"), "()").unwrap();
     let added = Command::new("git")
@@ -506,14 +522,13 @@ fn strict_sources_reject_environment_selectors_without_publishing() {
     let root = fixture.join("src/lib.rs");
     let artifact = parent.path().join("leg.json");
     let rejects = |value: Option<&str>, expected: &str| {
+        assert!(!artifact.exists());
         let mut command = strict_command(&fixture);
-        command.arg("--collect").arg(&artifact).args(["--publisher-job", "native"]);
+        command.env_remove("AUDIT_SOURCE");
         if let Some(value) = value {
             command.env("AUDIT_SOURCE", value);
-        } else {
-            command.env_remove("AUDIT_SOURCE");
         }
-        let output = command.output().unwrap();
+        let output = collect_fixture(command, &artifact);
         let messages = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -525,7 +540,8 @@ fn strict_sources_reject_environment_selectors_without_publishing() {
             assert!(!messages.contains(secret), "{messages}");
         }
         assert!(!messages.contains("process didn't exit successfully"), "{messages}");
-        assert!(!artifact.exists());
+        assert!(!artifact.exists(), "{messages}");
+        messages
     };
     let unsupported = "rejects unsupported, malformed, or conflicting rustc environment dependencies";
     fs::write(&root, "pub fn use_me() { include!(env!(\"AUDIT_SOURCE\")); }\n").unwrap();
@@ -543,13 +559,55 @@ fn strict_sources_reject_environment_selectors_without_publishing() {
     .unwrap();
     rejects(Some("snippet-secret"), unsupported);
 
-    fs::write(&root, "const _: &str = env!(\"CARGO_PKG_NAME\");\n").unwrap();
+    let metadata_reads = concat!(
+        "const _: &str = env!(\"CARGO_PKG_NAME\");\n",
+        "const _: &str = env!(\"CARGO_PKG_VERSION\");\n",
+        "pub fn use_me() { alias::use_me(); }\n",
+    );
+    fs::write(&root, metadata_reads).unwrap();
+    let collected = collect_fixture(strict_command(&fixture), &artifact);
+    assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
+    let bytes = fs::read(&artifact).unwrap();
+    reconcile_fixture(&fixture, &triple, &artifact, &bytes, 0, "No selected dependency problems");
+    fs::remove_file(&artifact).unwrap();
+
+    let script = fixture.join("build.rs");
+    fs::write(&script, "fn main() { let _ = env!(\"CARGO_MANIFEST_DIR\"); }\n").unwrap();
+    let ordinary = command()
+        .current_dir(&fixture)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", parent.path().join("ordinary-build"))
+        .args(["unused-deps", "--package", "app"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ordinary.stdout);
+    assert_eq!(
+        ordinary.status.code(),
+        Some(0),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&ordinary.stderr)
+    );
+    assert!(stdout.contains("No selected dependency problems found"), "{stdout}");
+    let messages = rejects(None, unsupported);
+    assert!(messages.contains("`cargo check` failed"), "{messages}");
+
+    fs::remove_file(&script).unwrap();
     fs::write(
-        fixture.join("build.rs"),
+        &root,
+        "/// ```rust\n/// let _ = env!(\"CARGO_MANIFEST_DIR\");\n/// ```\npub fn use_me() { alias::use_me(); }\n",
+    )
+    .unwrap();
+    let messages = rejects(None, unsupported);
+    assert!(messages.contains("failed while collecting doctest evidence"), "{messages}");
+
+    fs::write(&root, metadata_reads).unwrap();
+    fs::write(
+        &script,
         "fn main() { println!(\"cargo:rustc-env=CARGO_PKG_NAME=wrong-locked-package\"); }\n",
     )
     .unwrap();
     rejects(None, "CARGO_PKG_NAME does not match locked Cargo package metadata");
+    eprintln!("strict environment fixture completed all assertions");
 }
 
 #[test]

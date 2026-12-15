@@ -97,8 +97,13 @@
 //! The matrix requires identical actual bytes for Git-inventoried files and
 //! `Cargo.lock`, not just equivalent Git text. It checks local source
 //! prerequisites and compile-time environment dependencies reported by rustc.
-//! Only `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`, and `CARGO_PKG_VERSION` are
-//! allowed, and any reported values must match the local locked Cargo package.
+//! Only `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` are allowed, and any reported
+//! values must match the owning package in locked Cargo metadata.
+//! `CARGO_MANIFEST_DIR` is a checkout-specific absolute path, not a portable
+//! input. Matrix collection exits with code 2 without publishing evidence if
+//! rustc reports it, including for `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"))`.
+//! Use ordinary checking for such builds. The matrix does not trace runtime
+//! environment reads.
 //! It does not attest ignored files read only during doctest extraction.
 //! Track those files in Git before relying on cross-host reconciliation.
 //! Matrix commands pin `split-debuginfo` for the `dev` and `test` profiles and

@@ -130,14 +130,22 @@ files included by those invocations are not eligible as matrix inputs; use
 ordinary checking for those builds. This check is not a trace of arbitrary
 filesystem reads by build scripts or procedural macros.
 Rustc's dep-info environment records are checked separately from file
-prerequisites. Every record other than `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`,
-and `CARGO_PKG_VERSION` is rejected, including unset or empty values. If an
-allowed key is recorded, it must be present and match the owning package's
-locked Cargo metadata, and the manifest must be in the Git inventory or belong
-to a bound external package. A recorded manifest directory must match the local
-Cargo spelling exactly. Unsupported or mismatched records fail before publishing
-evidence; no environment records enter a portable leg. Use ordinary checking
-for compilations that depend on other environment variables.
+prerequisites. Only `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` are allowed. If an
+allowed key is recorded, its value must be present and match the owning
+package's locked Cargo metadata, and the manifest must be in the Git inventory
+or belong to a bound external package. Other keys are rejected even when unset
+or empty. In particular, `CARGO_MANIFEST_DIR` is a checkout-specific absolute
+path. Inventory membership identifies and fingerprints the manifest file, not
+the absolute path supplied to the compiler. No environment records enter a
+portable leg.
+
+Unsupported or mismatched records make collection exit with code 2 before
+publishing evidence. This applies to compiler units including build scripts and
+to successful doctest snippets. Use ordinary checking for builds that rely on
+other compile-time keys, including
+`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"))`.
+This check covers only compile-time reads reported by rustc; it does not trace
+runtime environment reads or prove that a build is hermetic.
 
 Collection rejects evidence larger than the reader's 128 MiB limit (including
 the final newline) before publication.
