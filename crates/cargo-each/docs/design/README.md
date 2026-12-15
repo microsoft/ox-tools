@@ -651,3 +651,97 @@ fields remain available through ordinary JSON placeholders such as
   with an empty file meaning an explicitly empty set.
 - **Reuse `cargo xtask`/a justfile function.** Neither is cargo-native selection;
   both re-introduce a shell dialect. A small binary is portable and testable.
+
+## 8. PROPOSED: request-level transient-file cleanup (pending approval)
+
+**This is a design proposal, not an approved or implemented contract.**
+Approval is required before any cargo-each implementation or dependent Anvil
+adoption. The combined implementation in
+[#497](https://github.com/microsoft/ox-tools/pull/497) is parked, not approved;
+this proposal does not authorize resuming it.
+
+### Need and ownership
+
+Anvil's mutation-diff recipe runs Git to write a transient diff, runs gamma
+with that diff, then removes the file. Just stops on a failed Git or gamma
+command, so the final removal line is skipped. A failed campaign can therefore
+leave the diff behind. Cleanup must cover ordinary failure without adding a
+PowerShell, Bash, or other platform-shell dependency.
+
+Anvil should remain a generator: it can emit a request to an existing native
+executor, but should not gain a runtime cleanup engine. The caller still owns
+file creation and knows when the file is disposable. cargo-each would receive
+only explicit, narrowly scoped deletion authority; it must not discover files
+to remove, infer ownership from input paths, or understand mutation campaigns.
+
+### Candidate contract: `--remove-file-after <PATH>`
+
+The candidate is a non-repeatable option naming **one explicit transient
+file**. It would be independent of execution mode, without changing behavior
+when omitted. This is not a generic finally-command hook or a prepare phase.
+
+- **Request boundary.** After successful CLI parsing accepts the option, retain
+  the invoking working directory and finalize the entire request, not each
+  package, target, or record. Attempt cleanup once after selection, validation,
+  planning, and execution return, including ordinary errors and empty
+  selections. Argument-parser failures and help/version exits do not acquire
+  deletion authority. Producers remain outside cargo-each; a caller must place
+  producer work inside the delegated request if its failures need coverage.
+- **Path and authority.** Resolve relative paths against the invoking working
+  directory, never a child's `--chdir` or record-derived directory. The caller
+  asserts that the named file is disposable for the whole request, even if it
+  predates execution or no child starts. Do not implicitly remove package or
+  JSON input files. Do not expand globs, traverse directories, or recursively
+  delete anything. A directory path is a cleanup error; a symbolic link names
+  the link entry, not authority to delete its target.
+- **Dry run.** Never delete, including when dry-run planning fails or selects
+  nothing. Display the proposed cleanup path as a dry-run action without
+  claiming removal occurred.
+- **Results.** A missing file is already clean. Other removal errors must
+  report the path and cause. Cleanup failure changes an otherwise successful
+  request (including an empty selection) to infrastructure exit code `2`.
+  If the request already failed, retain its existing exit code and diagnostics
+  and additionally report the cleanup error; neither failure hides the other.
+- **Limits.** No guarantee after abrupt kill, process abort, or machine loss.
+  Finalization does not extend child-lifetime guarantees or terminate preserved
+  background descendants; a file still held open may fail removal and must be
+  reported rather than silently ignored.
+
+### Is cargo-each the right home?
+
+cargo-each already owns selection and command execution, including early-return
+paths, so a single request finalizer could cover both failed and empty requests
+portably. Against that fit, deleting a caller-created file expands its lifecycle
+responsibility beyond iteration. Review must explicitly approve that transfer
+of authority, the request boundary, and the proposed option name.
+
+Alternatives remain open: caller-owned shell `finally`/trap logic expresses the
+lifecycle locally but adds a shell dependency; a separate native runner keeps
+cargo-each focused but adds another tool for one file; cleanup in gamma would
+put deletion of a caller-owned input in the consumer and cannot cover a preceding
+Git failure. Retaining the recipe's final removal line does not cover ordinary
+failure. This proposal favors the bounded cargo-each option for discussion, not
+as a settled choice.
+
+### Acceptance criteria for a separately approved implementation
+
+Focused CLI tests on Windows and Unix must demonstrate removal after success,
+child nonzero exit, spawn failure, pre-execution selection/input errors, and
+empty package, target, and JSON-record selections. Cover fail-fast and
+keep-going results, and verify cleanup happens once after the complete request,
+not between children that still need the file.
+
+Verify that dry runs leave an existing file intact on success, error, and empty
+selection; missing files succeed; a directory is untouched and produces exit
+`2` after an otherwise successful request; and a prior child failure retains
+its code and diagnostic alongside that cleanup error. Exercise relative paths
+with a changed child directory, paths with spaces and shell metacharacters,
+and link-entry removal without modifying the target where supported. Verify
+that omitting the option preserves files and that parser/help exits never
+delete.
+
+Before any dependent Anvil adoption, a separate recipe-level regression must
+show that both Git and gamma failures reach cleanup under the chosen request
+boundary, while impact skipping and mutation selection remain unchanged. No
+implementation, tests, versions, releases, or Anvil changes are part of this
+design-only proposal.
