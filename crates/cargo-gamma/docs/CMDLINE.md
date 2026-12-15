@@ -240,6 +240,9 @@ Custom harnesses can be excluded with `--exclude-test`, or library harnesses
 selected with `--test-lib`. Compiler wrappers (including `sccache`), response-file
 arguments, unsupported crate-root attributes, or missing compiler captures can
 leave ordinary tests unproven; rebuild without these blockers before retrying.
+If Cargo keeps cached binaries fresh after removing a blocker, run `cargo gamma clean`
+first. With `--cache-dir`, remove the retained build-artifact directory reported by
+the refusal instead. The refusal reports both retained workspace and build-artifact paths.
 Gamma does not inject these flags into baselines or unmutated controls; flags
 forwarded through `--` or `--cargo-test-arg` still apply to those runs.
 Nextest behavior is unchanged, and passing subprocess

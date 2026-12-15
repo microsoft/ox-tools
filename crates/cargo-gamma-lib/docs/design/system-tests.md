@@ -34,6 +34,11 @@ The boundary comprises:
   `discover::survey` require `system-tests` and platform link support. Their
   native filename cases use private system-temporary storage rather than a
   checkout mount, which can translate unrepresentable Unix filenames.
+- The native provenance-store case in `exec::test_binary::provenance` requires
+  `system-tests`. It exercises atomic record publication, canonical regular-file
+  identity, byte hashing and removal in private temporary output, without
+  subprocesses or privileged filesystem features. Scripted tests independently
+  cover unavailable identities, filesystem errors and proof admission policy.
 - The native cache-generation acceptance case in `tests/discovery/source_generations.rs`
   requires `system-tests` because it invokes Cargo metadata. Its supplied-source
   generation checks remain ordinary tests.

@@ -4018,13 +4018,15 @@ pub(super) mod tests {
                 "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
             } else {
                 "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
-                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                 If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
             };
             assert_eq!(
                 failure.to_string(),
                 format!(
                     "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
-                     `never-launched-proof-binary` {detail}"
+                     `never-launched-proof-binary` {detail}\n\nThe workspace at `never-created-proof-root` and build artifacts at \
+                     `never-created-proof-target` have been retained for diagnosis."
                 )
             );
             assert!(work.settled.load(Ordering::Relaxed));

@@ -43,8 +43,11 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   executable path, BLAKE3 executable-byte digest, target source, and proof schema match.
   Rebuilt artifacts invalidate older proof, including those emitted before a failed
   build; a completed build atomically publishes its current proof. Missing or
-  mismatched proof never authorizes fail-fast. Provenance refusal retains the built
-  workspace for diagnosis and distinguishes custom harnesses from unknown provenance.
+  mismatched, malformed, or incompatible proof never authorizes fail-fast; invalid
+  optional records are discarded, while filesystem errors remain explicit failures.
+  Provenance refusal retains and reports the built workspace and artifact paths for
+  diagnosis, distinguishes custom harnesses from unknown provenance, and explains
+  how to clear still-fresh cached binaries after removing compiler-proof blockers.
   Verdicts still depend on process exit, never failure-shaped output, and native
   process-tree cleanup and memory enforcement remain in force on every platform.
 - Rust parsing and instrumentation are delegated to `cargo-gamma-engine`.

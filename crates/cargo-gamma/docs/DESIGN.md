@@ -366,8 +366,11 @@ Gamma can recover separately retained harness and linkage proof only after match
 the canonical executable path, BLAKE3 executable bytes, target source, and proof schema.
 Rebuilt artifacts invalidate the previous record even if their bytes are unchanged;
 the completed build atomically records current proof. Unknown or mismatched proof
-still refuses fail-fast before scoring. Refusal retains build artifacts for diagnosis,
-with separate guidance for custom harnesses and missing compiler proof.
+still refuses fail-fast before scoring. Malformed or incompatible optional records
+are discarded without aborting ordinary campaigns; filesystem errors still propagate.
+Refusal retains and reports workspace and artifact paths for diagnosis, with separate
+guidance for custom harnesses and missing compiler proof. If removing a compiler-proof
+blocker leaves cached binaries fresh, the user clears the cache before rebuilding.
 Unevaluated conditional attributes remain unknown, not proven custom harnesses,
 so resource marker discovery continues when fail-fast is disabled.
 Existing user-supplied `-Z unstable-options` (including `-Zunstable-options`)

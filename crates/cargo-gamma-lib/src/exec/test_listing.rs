@@ -40,12 +40,13 @@ pub(super) fn validate_libtest_fail_fast(work: &Workspace, binaries: &[TestBinar
                 "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
             } else {
                 "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
-                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                 If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
             };
             return Err(error!(
                 "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
-                 `{}` {detail}",
-                binary.path,
+                 `{}` {detail}\n\nThe workspace at `{}` and build artifacts at `{}` have been retained for diagnosis.",
+                binary.path, work.root, work.target,
             ));
         }
         let mut command = listing_command(work, binary, false, false);
@@ -443,11 +444,16 @@ mod tests {
                         "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
                     } else {
                         "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
-                         or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+                         or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                         If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
                     };
                     assert_eq!(
                         error.to_string(),
-                        format!("`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; `unused-binary` {detail}")
+                        format!(
+                            "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                             `unused-binary` {detail}\n\nThe workspace at `unused-root` and build artifacts at \
+                             `unused-target` have been retained for diagnosis."
+                        )
                     );
                 },
             );

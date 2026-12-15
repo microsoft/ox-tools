@@ -2686,6 +2686,8 @@ mod tests {
             let synthetic_test_bin = Utf8PathBuf::from("/synthetic/alpha-test-bin");
             let package_id = "path+file:///synthetic#alpha@0.1.0";
             let mut failed = FailedMeasurement::default();
+            let built_paths = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let compiler_paths = std::rc::Rc::clone(&built_paths);
             let measured = crate::testing::with_cache_home_at(cache_dir, || {
                 super::super::rustc_wrapper::with_current_exe(fake_gamma, || {
                     crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
@@ -2701,6 +2703,7 @@ mod tests {
                                 || {
                                     super::super::build::with_compiler(
                                         move |work, _, _, _| {
+                                            compiler_paths.replace(Some((work.root.clone(), work.target.clone())));
                                             let captures = work
                                                 .rustc_captures()
                                                 .expect("the Gamma executable must start a fresh capture generation before preflight");
@@ -2773,12 +2776,17 @@ mod tests {
             });
             if unstable_libtest_fail_fast {
                 let error = measured.expect_err("the synthetic compiler artifact has no proven libtest provenance");
+                let (root, target) = built_paths.borrow().clone().expect("the scripted compiler records its workspace");
                 assert_eq!(
                     error.to_string(),
-                    "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                    format!(
+                        "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
                      `/synthetic/alpha-test-bin` has unproven harness provenance; compiler wrappers, response files, \
                      crate-root attributes, or missing compiler captures can prevent proof; \
-                     rebuild the test binaries without these blockers"
+                     rebuild the test binaries without these blockers. If cached binaries remain fresh, \
+                     run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`\
+                     \n\nThe workspace at `{root}` and build artifacts at `{target}` have been retained for diagnosis."
+                    )
                 );
                 assert!(
                     !failed
@@ -2974,13 +2982,15 @@ mod tests {
                     "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
                 } else {
                     "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
-                     or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+                     or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                     If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
                 };
                 assert_eq!(
                     failure.to_string(),
                     format!(
                         "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
-                         `unproven-test-binary` {detail}"
+                         `unproven-test-binary` {detail}\n\nThe workspace at `unproven-harness` and build artifacts at \
+                         `unproven-harness/target` have been retained for diagnosis."
                     )
                 );
                 assert!(!work.unstable_libtest_fail_fast);
