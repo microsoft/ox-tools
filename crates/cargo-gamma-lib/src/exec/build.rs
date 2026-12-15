@@ -152,6 +152,40 @@ mod final_survivor_tests {
         }
     }
 
+    #[test]
+    fn build_propagates_provenance_invalidation_and_inventory_failures() {
+        use super::super::test_binary::provenance::tests::with_store_failure;
+
+        for operation in ["remove", "identity"] {
+            let work = Workspace::adopt("never-written-provenance-root".into(), "never-written-provenance-target".into());
+            let mut plan = plan();
+            plan.root.clone_from(&work.root);
+            let stdout = serde_json::json!({
+                "reason": "compiler-artifact", "profile": {"test": true},
+                "executable": "target/test-bin", "target": {"src_path": "src/lib.rs"}, "fresh": operation == "identity",
+            })
+            .to_string();
+            let failure = with_store_failure(operation, || {
+                with_compiler(
+                    move |_, _, _, _| Ok(Some(memory_compiler_output(true, stdout.clone()))),
+                    || Converger::default().finish(&work, &mut plan, None, BuildLimits::default(), &mut RecordedConvergence::default()),
+                )
+            })
+            .unwrap_err();
+            let action = if operation == "remove" { "invalidate" } else { "retain" };
+            assert_eq!(
+                failure.to_string(),
+                format!("could not {action} test executable provenance in `never-written-provenance-target`: {operation}")
+            );
+            let cause = std::error::Error::source(&failure)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(cause.to_string(), operation);
+        }
+    }
+
     /// Separates selected/foreign attribution; nonzero prior learning exposes accidental progress resets.
     fn seeded_convergence_plan(root: &Utf8Path) -> (Plan, Converger) {
         let mut plan = plan();

@@ -42,12 +42,14 @@ impl Store for NativeStore {
             fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_file()),
             #[cfg_attr(coverage_nightly, coverage(off))]
             || {
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "This exact canonicalize syscall requires a host filesystem failure; executable_identity tests injected canonicalization errors without permission changes or races.")]
                 Utf8PathBuf::from_path_buf(fs::canonicalize(path)?)
                     .map_err(|path| io::Error::other(format!("canonical executable path is not UTF-8: {}", path.display())))
             },
             #[cfg_attr(coverage_nightly, coverage(off))]
             || {
                 let mut hash = blake3::Hasher::new();
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Opening and reading the native executable requires host filesystem failures; executable_identity tests injected digest errors without permission changes or races.")]
                 let _ = hash.update_reader(fs::File::open(path)?)?;
                 Ok(*hash.finalize().as_bytes())
             },
@@ -91,13 +93,25 @@ fn executable_identity(
 
 /// Invalidates rebuilt artifacts even when Cargo later fails on another target.
 pub(crate) fn invalidate_rebuilt(stdout: &str, target: &Utf8Path) -> crate::Result<()> {
-    invalidate(stdout, &target.join(".cargo-gamma-test-provenance"), &mut NativeStore).map_err(
-        #[cfg_attr(coverage_nightly, coverage(off))]
-        |cause| error!("could not invalidate test executable provenance in `{target}`").caused_by(cause),
-    )
+    with_store(|store| {
+        invalidate(stdout, &target.join(".cargo-gamma-test-provenance"), store)
+            .map_err(|cause| error!("could not invalidate test executable provenance in `{target}`").caused_by(cause))
+    })
 }
 
-fn invalidate(stdout: &str, directory: &Utf8Path, store: &mut impl Store) -> io::Result<()> {
+fn with_store<T>(run: impl FnOnce(&mut dyn Store) -> T) -> T {
+    #[cfg(test)]
+    let mut scripted = tests::STORE.with_borrow_mut(Option::take);
+    #[cfg(test)]
+    if let Some(store) = scripted.as_mut() {
+        let result = run(&mut **store);
+        tests::STORE.with_borrow_mut(|slot| *slot = scripted);
+        return result;
+    }
+    run(&mut NativeStore)
+}
+
+fn invalidate(stdout: &str, directory: &Utf8Path, store: &mut (impl Store + ?Sized)) -> io::Result<()> {
     for line in stdout.lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -114,7 +128,7 @@ fn invalidate(stdout: &str, directory: &Utf8Path, store: &mut impl Store) -> io:
 
 /// Attaches proof only to the same executable bytes and target source.
 pub(crate) fn inventory(stdout: &str, root: &Utf8Path, captures: Option<&Utf8Path>, target: &Utf8Path) -> crate::Result<Vec<TestBinary>> {
-    inventory_with(stdout, root, captures, target, &mut NativeStore)
+    with_store(|store| inventory_with(stdout, root, captures, target, store))
 }
 
 fn inventory_with(
@@ -122,7 +136,7 @@ fn inventory_with(
     root: &Utf8Path,
     captures: Option<&Utf8Path>,
     target: &Utf8Path,
-    store: &mut impl Store,
+    store: &mut (impl Store + ?Sized),
 ) -> crate::Result<Vec<TestBinary>> {
     let mut binaries = test_binaries_with_linkage(stdout, root, captures);
     refresh(stdout, root, &target.join(".cargo-gamma-test-provenance"), &mut binaries, store)
@@ -130,7 +144,13 @@ fn inventory_with(
         .map_err(|cause| error!("could not retain test executable provenance in `{target}`").caused_by(cause))
 }
 
-fn refresh(stdout: &str, root: &Utf8Path, directory: &Utf8Path, binaries: &mut [TestBinary], store: &mut impl Store) -> io::Result<()> {
+fn refresh(
+    stdout: &str,
+    root: &Utf8Path,
+    directory: &Utf8Path,
+    binaries: &mut [TestBinary],
+    store: &mut (impl Store + ?Sized),
+) -> io::Result<()> {
     for line in stdout.lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -155,7 +175,13 @@ fn refresh(stdout: &str, root: &Utf8Path, directory: &Utf8Path, binaries: &mut [
     Ok(())
 }
 
-fn reconcile(binary: &mut TestBinary, source: &Utf8Path, fresh: bool, directory: &Utf8Path, store: &mut impl Store) -> io::Result<()> {
+fn reconcile(
+    binary: &mut TestBinary,
+    source: &Utf8Path,
+    fresh: bool,
+    directory: &Utf8Path,
+    store: &mut (impl Store + ?Sized),
+) -> io::Result<()> {
     let path = entry_path(directory, &binary.path);
     // Invalidate before any fallible read/hash: even a failed rebuild cannot leave old proof usable.
     if !fresh {
@@ -194,6 +220,7 @@ fn reconcile(binary: &mut TestBinary, source: &Utf8Path, fresh: bool, directory:
         linked_sources: binary.linked_sources.clone(),
         libtest: binary.libtest,
     };
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Proof derives Serialize over UTF-8 paths, integers, byte arrays, string sets and optional booleans; Vec serialization has no fallible writer or custom serializer.")]
     let bytes = serde_json::to_vec(&proof).map_err(io::Error::other)?;
     store.write(&path, &bytes)
 }
@@ -204,14 +231,40 @@ fn entry_path(directory: &Utf8Path, executable: &Utf8Path) -> Utf8PathBuf {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static STORE: std::cell::RefCell<Option<Box<dyn Store>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn with_memory_store<T>(store: MemoryStore, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STORE.with_borrow_mut(|slot| *slot = None);
+            }
+        }
+        STORE.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "provenance store scripts must not nest");
+            *slot = Some(Box::new(store));
+        });
+        let _reset = Reset;
+        run()
+    }
+
+    pub(crate) fn with_store_failure<T>(operation: &'static str, run: impl FnOnce() -> T) -> T {
+        let mut store = store();
+        store.failure = Some(operation);
+        with_memory_store(store, run)
+    }
 
     #[derive(Default)]
     struct MemoryStore {
         identity: Option<Identity>,
         records: crate::HashMap<Utf8PathBuf, Vec<u8>>,
         failure: Option<&'static str>,
+        directory: Option<Utf8PathBuf>,
     }
 
     impl Store for MemoryStore {
@@ -221,17 +274,20 @@ mod tests {
         }
 
         fn read(&self, path: &Utf8Path) -> io::Result<Option<Vec<u8>>> {
+            self.check_directory(path);
             self.check("read")?;
             Ok(self.records.get(path).cloned())
         }
 
         fn write(&mut self, path: &Utf8Path, bytes: &[u8]) -> io::Result<()> {
+            self.check_directory(path);
             self.check("write")?;
             let _ = self.records.insert(path.to_owned(), bytes.to_owned());
             Ok(())
         }
 
         fn remove(&mut self, path: &Utf8Path) -> io::Result<()> {
+            self.check_directory(path);
             self.check("remove")?;
             let _ = self.records.remove(path);
             Ok(())
@@ -239,6 +295,12 @@ mod tests {
     }
 
     impl MemoryStore {
+        fn check_directory(&self, path: &Utf8Path) {
+            if let Some(directory) = &self.directory {
+                assert_eq!(path.parent(), Some(directory.as_path()));
+            }
+        }
+
         fn check(&self, operation: &'static str) -> io::Result<()> {
             if self.failure == Some(operation) {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, operation))
@@ -285,7 +347,9 @@ mod tests {
         })
         .to_string();
         refresh(
-            &format!("Cargo progress, not an artifact\n{{\"reason\":\"build-finished\"}}\n{stdout}"),
+            &format!(
+                "Cargo progress, not an artifact\n{{\"reason\":\"build-finished\"}}\n{{\"executable\":\"target/test-bin\"}}\n{stdout}"
+            ),
             Utf8Path::new("workspace"),
             directory,
             core::slice::from_mut(&mut binary),
@@ -432,6 +496,13 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(error.to_string(), operation);
         }
+        let mut corrupt_store = store();
+        reconcile(&mut captured(), source, false, directory, &mut corrupt_store).unwrap();
+        *corrupt_store.records.values_mut().next().unwrap() = b"{truncated".to_vec();
+        corrupt_store.failure = Some("remove");
+        let error = reconcile(&mut uncaptured(), source, true, directory, &mut corrupt_store).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "remove");
         let mut inventory_store = store();
         inventory_store.failure = Some("identity");
         let stdout = serde_json::json!({
@@ -493,6 +564,7 @@ mod tests {
         invalidate(
             concat!(
                 "{\"reason\":\"build-finished\"}\n",
+                "{\"reason\":\"build-finished\",\"executable\":\"target/test-bin\",\"fresh\":false}\n",
                 "{\"reason\":\"compiler-artifact\",\"executable\":\"target/test-bin\",\"fresh\":true}\n",
                 "{\"reason\":\"compiler-artifact\",\"fresh\":false}",
             ),
@@ -511,6 +583,30 @@ mod tests {
         reconcile(&mut binary, source, true, directory, &mut store).unwrap();
         assert_eq!(binary.libtest, None);
         assert_eq!(binary.linked_sources, None);
+    }
+
+    #[test]
+    fn public_inventory_and_invalidation_share_the_private_target_namespace() {
+        let directory = Utf8Path::new("target/.cargo-gamma-test-provenance");
+        let mut store = store();
+        store.directory = Some(directory.to_owned());
+        reconcile(&mut captured(), Utf8Path::new("workspace/src/lib.rs"), false, directory, &mut store).unwrap();
+        let stdout = serde_json::json!({
+            "reason": "compiler-artifact", "profile": {"test": true},
+            "executable": "target/test-bin", "target": {"src_path": "src/lib.rs"}, "fresh": true,
+        });
+        with_memory_store(store, || {
+            let binaries = inventory(&stdout.to_string(), Utf8Path::new("workspace"), None, Utf8Path::new("target")).unwrap();
+            assert_eq!(binaries.len(), 1);
+            assert_eq!(binaries[0].libtest, Some(true));
+            let mut rebuilt = stdout.clone();
+            rebuilt["fresh"] = false.into();
+            invalidate_rebuilt(&rebuilt.to_string(), Utf8Path::new("target")).unwrap();
+            let binaries = inventory(&stdout.to_string(), Utf8Path::new("workspace"), None, Utf8Path::new("target")).unwrap();
+            assert_eq!(binaries.len(), 1);
+            assert_eq!(binaries[0].libtest, None);
+            assert_eq!(binaries[0].linked_sources, None);
+        });
     }
 
     #[cfg(all(feature = "system-tests", not(miri)))]
