@@ -153,6 +153,7 @@ fn run_if_requested_with_source<I: IntoIterator<Item = OsString>>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn run_if_requested_with<I: IntoIterator<Item = OsString>>(
     args: impl IntoIterator<Item = OsString>,
     environment: impl FnMut(&str) -> Option<OsString>,
