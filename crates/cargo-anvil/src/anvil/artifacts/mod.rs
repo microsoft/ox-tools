@@ -184,6 +184,11 @@ mod tests {
                 .all(|(_, item)| !item.is_array_of_tables() && item.as_table().is_none_or(no_arrays))
         }
         for workspace in [false, true] {
+            let rendered_workspace = crate::workspace::Workspace {
+                manifest_relpath: "Cargo.toml".to_owned(),
+                members: Vec::new(),
+                has_workspace_table: workspace,
+            };
             let mut hosts = std::collections::BTreeMap::<String, String>::new();
             for artifact in anvil_artifacts() {
                 let Artifact::Region(spec) = artifact else { continue };
@@ -200,10 +205,11 @@ mod tests {
                     HostSelector::EachMemberManifest if workspace => "member/Cargo.toml".into(),
                     _ => continue,
                 };
-                let parsed = spec.body.parse::<toml_edit::DocumentMut>().unwrap();
+                let body = rendered_workspace.render(&spec.body);
+                let parsed = body.parse::<toml_edit::DocumentMut>().unwrap();
                 assert!(no_arrays(parsed.as_table()), "{} claims an array of tables", spec.id.as_str());
                 let text = hosts.entry(host.clone()).or_default();
-                text.push_str(&spec.body);
+                text.push_str(&body);
                 text.push('\n');
                 text.parse::<toml_edit::DocumentMut>()
                     .unwrap_or_else(|error| panic!("{host} catalog composition is invalid: {error}"));

@@ -6,6 +6,8 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve excluded workspace subtrees
+  - cargo-anvil: exclude non-Rust changes from mutation diffs
   - cargo-anvil: preserve nested setup roots and cover workspace discovery
   - cargo-anvil: anchor shared mutation diff paths
   - cargo-anvil: preserve repository diffs and root package members

@@ -9865,7 +9865,11 @@ mod tests {
             host: ".delta.toml".to_owned(),
             id: DELTA_REGION_ID.to_owned(),
         };
-        let expected_checksum = checksum_str(include_str!("../templates/regions/delta.toml"));
+        let expected_checksum = checksum_str(
+            &crate::workspace::load_workspace(tmp.path())
+                .unwrap()
+                .render(include_str!("../templates/regions/delta.toml")),
+        );
         assert_eq!(saved.regions.get(&key).map(String::as_str), Some(expected_checksum.as_str()));
 
         let second = run_update(&Catalog::anvil(), &local_only(), tmp.path()).unwrap();

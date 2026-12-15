@@ -409,6 +409,11 @@ mod tests {
         ignore = "native/cargo-careful retain all embedded-config round trips; focused TOML parsing, splicing and rendering remain interpreted"
     )]
     fn shared_config_bodies_round_trip_through_toml_parser() {
+        let workspace = crate::workspace::Workspace {
+            manifest_relpath: "Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: true,
+        };
         for (id, body) in [
             (DENY_ADVISORIES_REGION_ID, DENY_ADVISORIES_BODY),
             (DENY_LICENSES_REGION_ID, DENY_LICENSES_BODY),
@@ -418,7 +423,7 @@ mod tests {
             (DELTA_REGION_ID, DELTA_BODY),
             (CLIPPY_REGION_ID, CLIPPY_BODY),
         ] {
-            let spliced = upsert_region("", id, body, CommentSyntax::Hash).unwrap();
+            let spliced = upsert_region("", id, &workspace.render(body), CommentSyntax::Hash).unwrap();
             let _: toml_edit::DocumentMut = spliced
                 .parse()
                 .unwrap_or_else(|e| panic!("body for region '{id}' did not parse: {e}"));

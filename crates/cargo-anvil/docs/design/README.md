@@ -31,7 +31,8 @@ credentials, runner pools, and additional checks.
   dependencies, including inherited and target-specific dependencies.
   A workspace's root package is a member even without an explicit `"."` entry.
   Excluded directories also keep their descendant path dependencies out of
-  automatic membership and lint edits.
+  automatic membership and lint edits, unless an explicitly listed member
+  prefix selects them.
   Explicit members may be siblings of a nested workspace when their paths
   stay inside the repository. This layout currently cannot run mutation checks:
   the pinned Gamma release refuses source files outside the Cargo workspace root
@@ -40,6 +41,8 @@ credentials, runner pools, and additional checks.
   The root Justfile runs recipes from the selected workspace. GitHub bootstrap
   uses that workspace's toolchain; recursive Anvil recipes keep selecting
   the generated root Justfile even if the workspace has its own Justfile.
+  Impact analysis treats Cargo configuration, toolchain, Clippy, and formatting
+  inputs beneath the selected workspace as trip wires alongside root-level inputs.
   Explicit check reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
   Repository-wide Git diffs for unsafe-change detection and mutation selection

@@ -344,6 +344,66 @@ fn workspace_exclusions_preserve_descendant_packages() {
 }
 
 #[test]
+fn nested_workspace_configuration_changes_are_delta_trip_wires() {
+    let mut io = MemoryRepository::default();
+    io.insert("sources/Rust workspace/Cargo.toml", CARGO);
+    update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+    let delta = io.files[".delta.toml"].parse::<toml_edit::DocumentMut>().unwrap();
+    let patterns = delta["trip_wire_patterns"].as_array().unwrap();
+    for path in [
+        ".cargo/**",
+        "rust-toolchain.toml",
+        "sources/Rust workspace/.cargo/**",
+        "sources/Rust workspace/rust-toolchain.toml",
+        "sources/Rust workspace/clippy.toml",
+        "sources/Rust workspace/rustfmt.toml",
+        "sources/Rust workspace/unstable-rustfmt.toml",
+    ] {
+        assert_eq!(patterns.iter().filter(|value| value.as_str() == Some(path)).count(), 1, "{path}");
+    }
+}
+
+#[test]
+fn explicitly_listed_members_override_ancestor_exclusions() {
+    for root in ["", "rust/"] {
+        let mut io = MemoryRepository::default();
+        io.insert(
+            &format!("{root}Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"vendor/keep\"]\nexclude = [\"vendor\"]\n",
+        );
+        io.insert(&format!("{root}app/Cargo.toml"), CARGO);
+        if root.is_empty() {
+            io.insert(
+                "app/Cargo.toml",
+                &format!("{CARGO}\n[dependencies]\ndrop = {{ path = \"../vendor/drop\" }}\nkeepish = {{ path = \"../vendor/keepish\" }}\n"),
+            );
+            io.insert("vendor/drop/Cargo.toml", CARGO);
+            io.insert("vendor/keepish/Cargo.toml", CARGO);
+        }
+        io.insert(
+            &format!("{root}vendor/keep/Cargo.toml"),
+            &format!("{CARGO}\n[dependencies]\nutil = {{ path = \"util\" }}\n"),
+        );
+        io.insert(&format!("{root}vendor/keep/util/Cargo.toml"), CARGO);
+        let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+        assert_eq!(result.refusals, Vec::<String>::new());
+        for path in ["app", "vendor/keep", "vendor/keep/util"] {
+            let manifest = &io.files[&format!("{root}{path}/Cargo.toml")];
+            assert_eq!(
+                manifest.parse::<toml_edit::DocumentMut>().unwrap()["lints"]["workspace"].as_bool(),
+                Some(true)
+            );
+        }
+        if root.is_empty() {
+            for path in ["vendor/drop", "vendor/keepish"] {
+                assert_eq!(io.files[&format!("{path}/Cargo.toml")], CARGO);
+            }
+        }
+        assert!(update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    }
+}
+
+#[test]
 fn nested_workspace_members_can_be_siblings_within_the_repository() {
     for pattern in ["../shared", "../shared/*"] {
         let mut io = MemoryRepository::default();

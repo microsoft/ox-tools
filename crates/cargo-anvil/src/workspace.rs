@@ -46,10 +46,24 @@ pub struct WorkspaceMember {
 impl Workspace {
     pub(crate) fn render(&self, body: &str) -> String {
         let directory = self.manifest_relpath.strip_suffix("/Cargo.toml").unwrap_or(".");
+        let trip_wires = if directory == "." {
+            String::new()
+        } else {
+            [
+                ".cargo/**",
+                "clippy.toml",
+                "rust-toolchain.toml",
+                "rustfmt.toml",
+                "unstable-rustfmt.toml",
+            ]
+            .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{directory}/{path}"))))
+            .concat()
+        };
         body.replace(
             "@ANVIL_WORKSPACE_DIR_JSON@",
             &serde_json::Value::String(directory.to_owned()).to_string(),
         )
+        .replace("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", &trip_wires)
         .replace(
             "@ANVIL_WORKSPACE_DIR_ADO_JSON@",
             &serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string(),
@@ -177,8 +191,17 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                 manifest_relpath: manifest.to_string_lossy().replace('\\', "/"),
             });
         }
-        members.retain(|member| !workspace_excludes(&exclusions, Path::new(&member.manifest_relpath)));
-        include_path_dependency_members(io, doc, root, &exclusions, &mut members)?;
+        let explicit_members = doc
+            .get("workspace")
+            .and_then(|workspace| workspace.get("members"))
+            .and_then(toml_edit::Item::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml_edit::Value::as_str)
+            .map(|member| workspace_path(&root.join(member)))
+            .collect::<Result<Vec<_>, _>>()?;
+        members.retain(|member| !workspace_excludes(&exclusions, &explicit_members, Path::new(&member.manifest_relpath)));
+        include_path_dependency_members(io, doc, root, &exclusions, &explicit_members, &mut members)?;
         Ok(members)
     })
 }
@@ -200,7 +223,10 @@ fn workspace_exclusions(doc: &DocumentMut, root: &Path) -> Result<Vec<glob::Patt
         .collect()
 }
 
-fn workspace_excludes(exclusions: &[glob::Pattern], manifest: &Path) -> bool {
+fn workspace_excludes(exclusions: &[glob::Pattern], explicit_members: &[PathBuf], manifest: &Path) -> bool {
+    if explicit_members.iter().any(|member| manifest.starts_with(member)) {
+        return false;
+    }
     exclusions.iter().any(|pattern| {
         manifest.parent().into_iter().flat_map(Path::ancestors).any(|directory| {
             pattern.matches_path_with(
@@ -220,6 +246,7 @@ fn include_path_dependency_members(
     workspace: &DocumentMut,
     root: &Path,
     exclusions: &[glob::Pattern],
+    explicit_members: &[PathBuf],
     members: &mut Vec<WorkspaceMember>,
 ) -> Result<(), AppError> {
     let mut seen = std::collections::BTreeSet::new();
@@ -241,7 +268,7 @@ fn include_path_dependency_members(
                 continue;
             };
             let relpath = path.to_string_lossy().replace('\\', "/");
-            if seen.contains(&relpath) || workspace_excludes(exclusions, &path) {
+            if seen.contains(&relpath) || workspace_excludes(exclusions, explicit_members, &path) {
                 continue;
             }
             let text = io
@@ -645,7 +672,7 @@ mod tests {
             let mut members = vec![WorkspaceMember {
                 manifest_relpath: "rust/member/Cargo.toml".to_owned(),
             }];
-            let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &mut members).unwrap_err();
+            let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &[], &mut members).unwrap_err();
             if let Some(expected) = expected {
                 assert_eq!(error.message().replace('\\', "/"), expected);
             } else {
@@ -673,7 +700,7 @@ mod tests {
         let mut members = vec![WorkspaceMember {
             manifest_relpath: "rust/member/Cargo.toml".to_owned(),
         }];
-        let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &mut members).unwrap_err();
+        let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &[], &mut members).unwrap_err();
         assert_eq!(
             error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
             invalid.parse::<DocumentMut>().unwrap_err().to_string()
