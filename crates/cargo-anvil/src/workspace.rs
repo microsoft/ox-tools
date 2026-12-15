@@ -268,9 +268,12 @@ fn include_path_dependency_members(
                 continue;
             };
             let relpath = path.to_string_lossy().replace('\\', "/");
-            // #[gamma::skip(cond.always_false, logical.or_remove_left, logical.or_to_and, tag = "timeout", reason = "Without the revisit guard, cyclic path dependencies append each other to the work queue forever.")]
-            if seen.contains(&relpath) || workspace_excludes(exclusions, explicit_members, &path) {
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "Without the revisit guard, cyclic path dependencies append each other to the work queue forever.")]
+            if seen.contains(&relpath) {
                 // #[gamma::skip(loop.delete_continue, tag = "timeout", reason = "Revisited dependencies must not be appended again or a dependency cycle grows the work queue forever.")]
+                continue;
+            }
+            if workspace_excludes(exclusions, explicit_members, &path) {
                 continue;
             }
             let text = io
