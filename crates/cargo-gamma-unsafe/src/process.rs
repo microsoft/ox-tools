@@ -8,15 +8,27 @@
 //! accepts procfs process directories on Linux 5.1 and later. No numeric-PID signal fallback is
 //! used. Callers establish ownership and decide when to stop, resume or kill a process.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
+/// One process-directed cleanup operation; none addresses the process's group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Signal {
+    /// Suspend every thread.
+    Stop,
+    /// Resume suspended threads.
+    Resume,
+    /// Terminate every thread.
+    Kill,
+}
+
 /// A retained identity and the parent/group observed when it was opened.
 #[derive(Debug)]
 pub struct Process {
-    directory: File,
+    directory: Directory,
     id: i32,
     parent: i32,
     group: i32,
@@ -29,21 +41,21 @@ impl Process {
     ///
     /// Returns an invalid-input error for a nonpositive PID, or the procfs open/read/parse error.
     pub fn open(id: i32) -> io::Result<Self> {
-        Self::open_in(id, Path::new("/proc"))
+        Self::open_with(id, |id| File::open(format!("/proc/{id}")).map(Directory::Native))
     }
 
-    fn open_in(id: i32, root: &Path) -> io::Result<Self> {
+    fn open_with(id: i32, open: impl FnOnce(i32) -> io::Result<Directory>) -> io::Result<Self> {
         if id <= 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a process PID must be positive"));
         }
-        let directory = File::open(root.join(id.to_string()))?;
+        let directory = open(id)?;
         let mut process = Self {
             directory,
             id,
             parent: 0,
             group: 0,
         };
-        let stat = parse_stat(&fs::read(process.path().join("stat"))?)?;
+        let stat = parse_stat(&process.directory.read(Path::new("stat"))?)?;
         process.parent = stat.parent;
         process.group = stat.group;
         Ok(process)
@@ -70,7 +82,7 @@ impl Process {
     ///
     /// Returns procfs read/parse errors other than a disappeared retained process.
     pub fn group(&self) -> io::Result<Option<i32>> {
-        Ok(read_stat(self.path().join("stat"))?.map(|stat| stat.group))
+        Ok(read_stat(self.directory.read(Path::new("stat")))?.map(|stat| stat.group))
     }
 
     /// Lists current members of a process group, retaining each matching identity.
@@ -79,7 +91,7 @@ impl Process {
     ///
     /// Returns procfs enumeration, open, read or parse errors, except for disappearing processes.
     pub fn members(group: i32) -> io::Result<Vec<Self>> {
-        scan(Path::new("/proc"), |process| process.group == group)
+        scan(Entries::read(Path::new("/proc")), Self::open, |process| process.group == group)
     }
 
     /// Lists children while the caller keeps this process stopped.
@@ -89,15 +101,15 @@ impl Process {
     /// Returns discovery errors as for [`Self::members`]. A parent that disappears during the
     /// scan is an error: numeric parentage would no longer establish ownership.
     pub fn children(&self) -> io::Result<Vec<Self>> {
-        self.children_with(|| scan(Path::new("/proc"), |process| process.parent == self.id))
+        self.children_with(|| scan(Entries::read(Path::new("/proc")), Self::open, |process| process.parent == self.id))
     }
 
     fn children_with(&self, scan_children: impl FnOnce() -> io::Result<Vec<Self>>) -> io::Result<Vec<Self>> {
-        if read_stat(self.path().join("stat"))?.is_none() {
+        if read_stat(self.directory.read(Path::new("stat")))?.is_none() {
             return Ok(Vec::new());
         }
         let children = scan_children()?;
-        if read_stat(self.path().join("stat"))?.is_none() {
+        if read_stat(self.directory.read(Path::new("stat")))?.is_none() {
             return Err(io::Error::other("the retained parent disappeared during child discovery"));
         }
         Ok(children)
@@ -110,7 +122,7 @@ impl Process {
     /// Returns the kernel signalling error, including unavailable or blocked `pidfd_send_signal`.
     /// An already-dead retained identity (`ESRCH`) is successfully absent.
     pub fn stop(&self) -> io::Result<()> {
-        self.signal(libc::SIGSTOP)
+        self.send(Signal::Stop)
     }
 
     /// Resumes this process's threads.
@@ -119,7 +131,7 @@ impl Process {
     ///
     /// As for [`Self::stop`].
     pub fn resume(&self) -> io::Result<()> {
-        self.signal(libc::SIGCONT)
+        self.send(Signal::Resume)
     }
 
     /// Kills this process's threads without signalling other members of its process group.
@@ -128,7 +140,24 @@ impl Process {
     ///
     /// As for [`Self::stop`].
     pub fn kill(&self) -> io::Result<()> {
-        self.signal(libc::SIGKILL)
+        self.send(Signal::Kill)
+    }
+
+    /// Sends one identity-bound cleanup signal to this process's threads.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::stop`].
+    pub fn send(&self, signal: Signal) -> io::Result<()> {
+        let number = match signal {
+            Signal::Stop => libc::SIGSTOP,
+            Signal::Resume => libc::SIGCONT,
+            Signal::Kill => libc::SIGKILL,
+        };
+        match self.directory.signal(number) {
+            Err(cause) if cause.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            result => result,
+        }
     }
 
     /// Whether every thread is stopped or terminal.
@@ -149,42 +178,14 @@ impl Process {
         self.quiescent(true)
     }
 
-    fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
-    }
-
-    fn signal(&self, number: libc::c_int) -> io::Result<()> {
-        // SAFETY: the owned descriptor stays open throughout the call. Null siginfo and zero
-        // flags request process-directed signalling without reading any caller-provided memory.
-        // The kernel binds the signal to this procfs object, never to a replacement numeric PID.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.directory.as_raw_fd(),
-                number,
-                core::ptr::null::<libc::siginfo_t>(),
-                0_u32,
-            )
-        };
-        if result == 0 {
-            return Ok(());
-        }
-        let cause = io::Error::last_os_error();
-        if cause.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(cause)
-        }
-    }
-
     fn quiescent(&self, dead: bool) -> io::Result<bool> {
-        let tasks = match fs::read_dir(self.path().join("task")) {
+        let tasks = match self.directory.tasks() {
             Ok(tasks) => tasks,
             Err(cause) if absent(&cause) => return Ok(true),
             Err(cause) => return Err(cause),
         };
         for task in tasks {
-            let Some(stat) = read_stat(task?.path().join("stat"))? else {
+            let Some(stat) = read_stat(self.directory.read(&Path::new("task").join(task?).join("stat")))? else {
                 continue;
             };
             if !matches!(stat.state, b'Z' | b'X' | b'x') && (dead || stat.state != b'T') {
@@ -195,14 +196,96 @@ impl Process {
     }
 }
 
-fn scan(root: &Path, mut selected: impl FnMut(&Process) -> bool) -> io::Result<Vec<Process>> {
+#[derive(Debug)]
+enum Directory {
+    Native(File),
+    #[cfg(test)]
+    Scripted(tests::Script),
+}
+
+impl Directory {
+    fn read(&self, relative: &Path) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Native(file) => fs::read(path(file).join(relative)),
+            #[cfg(test)]
+            Self::Scripted(script) => script.read(relative),
+        }
+    }
+
+    fn tasks(&self) -> io::Result<Entries> {
+        match self {
+            Self::Native(file) => Entries::read(&path(file).join("task")),
+            #[cfg(test)]
+            Self::Scripted(script) => script.tasks(),
+        }
+    }
+
+    fn signal(&self, number: libc::c_int) -> io::Result<()> {
+        let file = match self {
+            Self::Native(file) => file,
+            #[cfg(test)]
+            Self::Scripted(script) => return script.signal(number),
+        };
+        // SAFETY: the owned descriptor stays open throughout the call. Null siginfo and zero
+        // flags request process-directed signalling without reading any caller-provided memory.
+        // The kernel binds the signal to this procfs object, never to a replacement numeric PID.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                file.as_raw_fd(),
+                number,
+                core::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            )
+        };
+        signal_result(result, io::Error::last_os_error)
+    }
+}
+
+fn signal_result(result: libc::c_long, last_error: impl FnOnce() -> io::Error) -> io::Result<()> {
+    if result == 0 { Ok(()) } else { Err(last_error()) }
+}
+
+fn path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+enum Entries {
+    Native(fs::ReadDir),
+    #[cfg(test)]
+    Scripted(std::vec::IntoIter<io::Result<OsString>>),
+}
+
+impl Entries {
+    fn read(path: &Path) -> io::Result<Self> {
+        fs::read_dir(path).map(Self::Native)
+    }
+}
+
+impl Iterator for Entries {
+    type Item = io::Result<OsString>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Native(entries) => entries.next().map(|entry| entry.map(|entry| entry.file_name())),
+            #[cfg(test)]
+            Self::Scripted(entries) => entries.next(),
+        }
+    }
+}
+
+fn scan(
+    entries: io::Result<Entries>,
+    mut open: impl FnMut(i32) -> io::Result<Process>,
+    mut selected: impl FnMut(&Process) -> bool,
+) -> io::Result<Vec<Process>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir(root)? {
+    for entry in entries? {
         let entry = entry?;
-        let Some(id) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+        let Some(id) = entry.to_str().and_then(|name| name.parse::<i32>().ok()) else {
             continue;
         };
-        match Process::open_in(id, root) {
+        match open(id) {
             Ok(process) if selected(&process) => found.push(process),
             Ok(_) => {}
             Err(cause) if absent(&cause) => {}
@@ -222,8 +305,8 @@ struct Stat {
     group: i32,
 }
 
-fn read_stat(path: PathBuf) -> io::Result<Option<Stat>> {
-    match fs::read(path) {
+fn read_stat(bytes: io::Result<Vec<u8>>) -> io::Result<Option<Stat>> {
+    match bytes {
         Ok(bytes) => parse_stat(&bytes).map(Some),
         Err(cause) if absent(&cause) => Ok(None),
         Err(cause) => Err(cause),
@@ -255,7 +338,78 @@ fn parse_stat(bytes: &[u8]) -> io::Result<Stat> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
     use super::*;
+
+    #[derive(Debug)]
+    enum Call {
+        Read(&'static str, io::Result<Vec<u8>>),
+        Tasks(io::Result<Vec<io::Result<OsString>>>),
+        Signal(i32, io::Result<()>),
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct Script(Rc<RefCell<VecDeque<Call>>>);
+
+    impl Script {
+        fn new(calls: impl IntoIterator<Item = Call>) -> Self {
+            Self(Rc::new(RefCell::new(calls.into_iter().collect())))
+        }
+
+        fn next(&self) -> Call {
+            self.0.borrow_mut().pop_front().expect("every effect must be explicitly scripted")
+        }
+
+        pub(super) fn read(&self, relative: &Path) -> io::Result<Vec<u8>> {
+            let Call::Read(expected, result) = self.next() else {
+                panic!("expected a scripted read");
+            };
+            assert_eq!(relative, Path::new(expected));
+            result
+        }
+
+        pub(super) fn tasks(&self) -> io::Result<Entries> {
+            let Call::Tasks(result) = self.next() else {
+                panic!("expected scripted task enumeration");
+            };
+            result.map(|entries| Entries::Scripted(entries.into_iter()))
+        }
+
+        pub(super) fn signal(&self, number: i32) -> io::Result<()> {
+            let Call::Signal(expected, result) = self.next() else {
+                panic!("expected a scripted signal");
+            };
+            assert_eq!(number, expected);
+            result
+        }
+
+        fn done(&self) {
+            assert!(self.0.borrow().is_empty(), "every scripted effect must be consumed");
+        }
+
+        fn process(&self, id: i32) -> Process {
+            Process::open_with(id, |actual| {
+                assert_eq!(actual, id);
+                Ok(Directory::Scripted(self.clone()))
+            })
+            .unwrap()
+        }
+    }
+
+    fn stat(id: i32, state: char, parent: i32, group: i32) -> Vec<u8> {
+        format!("{id} (fixture) {state} {parent} {group}").into_bytes()
+    }
+
+    fn error<T>(number: i32) -> io::Result<T> {
+        Err(io::Error::from_raw_os_error(number))
+    }
+
+    fn entries(names: &[&str]) -> Entries {
+        Entries::Scripted(names.iter().map(|name| Ok(OsString::from(name))).collect::<Vec<_>>().into_iter())
+    }
 
     #[test]
     fn linux_process_handle_parses_parentage_after_arbitrary_comm() {
@@ -272,58 +426,135 @@ mod tests {
         }
     }
 
-    #[cfg(not(miri))]
-    fn entry(root: &Path, id: i32, parent: i32) -> Process {
-        let directory = root.join(id.to_string());
-        fs::create_dir(&directory).unwrap();
-        fs::write(directory.join("stat"), format!("{id} (fixture) T {parent} 42")).unwrap();
-        Process::open_in(id, root).unwrap()
-    }
-
-    #[cfg(not(miri))]
     #[test]
     fn linux_process_handle_discovery_rejects_lost_parentage_and_bad_entries() {
         for id in [0, -1] {
-            assert_eq!(Process::open(id).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            let cause = Process::open_with(id, |_| panic!("invalid PID must never open")).unwrap_err();
+            assert_eq!(cause.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(cause.to_string(), "a process PID must be positive");
         }
-        let root = tempfile::tempdir().unwrap();
-        let parent = entry(root.path(), 42, 1);
-        let _child = entry(root.path(), 43, 42);
-        fs::create_dir(root.path().join("44")).unwrap();
-        fs::write(root.path().join("not-a-pid"), "").unwrap();
-        let children = parent.children_with(|| scan(root.path(), |process| process.parent == 42)).unwrap();
-        assert_eq!(children.iter().map(Process::id).collect::<Vec<_>>(), [43]);
-
-        fs::write(root.path().join("45"), "").unwrap();
-        assert_eq!(scan(root.path(), |_| true).unwrap_err().raw_os_error(), Some(libc::ENOTDIR));
-        fs::remove_file(root.path().join("45")).unwrap();
-
-        let error = parent
+        let parent_script = Script::new([
+            Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+        ]);
+        let parent = parent_script.process(42);
+        let child_script = Script::new([Call::Read("stat", Ok(stat(43, 'T', 42, 43)))]);
+        let children = parent
             .children_with(|| {
-                let children = scan(root.path(), |process| process.parent == 42)?;
-                fs::remove_file(root.path().join("42/stat"))?;
-                Ok(children)
+                scan(
+                    Ok(entries(&["not-a-pid", "43", "44"])),
+                    |id| match id {
+                        43 => Ok(child_script.process(43)),
+                        44 => error(libc::ENOENT),
+                        _ => panic!("unexpected process open"),
+                    },
+                    |process| process.parent() == parent.id(),
+                )
             })
-            .unwrap_err();
-        assert!(error.to_string().contains("parent disappeared"));
+            .unwrap();
+        assert_eq!(children.iter().map(Process::id).collect::<Vec<_>>(), [43]);
+        parent_script.done();
+        child_script.done();
+
+        let lost = Script::new([
+            Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Read("stat", error(libc::ESRCH)),
+            Call::Read("stat", error(libc::ENOENT)),
+            Call::Read("stat", error(libc::ESRCH)),
+        ]);
+        let parent = lost.process(42);
+        let cause = parent.children_with(|| Ok(Vec::new())).unwrap_err();
+        assert_eq!(cause.kind(), io::ErrorKind::Other);
+        assert_eq!(cause.to_string(), "the retained parent disappeared during child discovery");
         assert!(parent.children().unwrap().is_empty());
         assert!(parent.group().unwrap().is_none());
+        lost.done();
     }
 
-    #[cfg(not(miri))]
     #[test]
     fn linux_process_handle_observation_preserves_procfs_and_signal_errors() {
-        let root = tempfile::tempdir().unwrap();
-        let process = entry(root.path(), 42, 1);
-        fs::write(root.path().join("42/task"), "").unwrap();
+        let script = Script::new([
+            Call::Read("stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Tasks(error(libc::ENOTDIR)),
+            Call::Tasks(Ok(vec![Ok("42".into())])),
+            Call::Read("task/42/stat", error(libc::ENOENT)),
+            Call::Tasks(Ok(vec![Ok("42".into())])),
+            Call::Read("task/42/stat", error(libc::EISDIR)),
+            Call::Tasks(error(libc::ESRCH)),
+            Call::Signal(libc::SIGCONT, error(libc::EPERM)),
+        ]);
+        let process = script.process(42);
         assert_eq!(process.threads_exited().unwrap_err().raw_os_error(), Some(libc::ENOTDIR));
-        fs::remove_file(root.path().join("42/task")).unwrap();
-        fs::create_dir_all(root.path().join("42/task/42")).unwrap();
         assert!(process.threads_exited().unwrap(), "a vanished task is terminal");
-        fs::create_dir(root.path().join("42/task/42/stat")).unwrap();
         assert_eq!(process.threads_stopped().unwrap_err().raw_os_error(), Some(libc::EISDIR));
+        assert!(process.threads_exited().unwrap());
+        assert_eq!(process.resume().unwrap_err().raw_os_error(), Some(libc::EPERM));
+        script.done();
+        signal_result(0, || panic!("successful syscall must not read errno")).unwrap();
+        assert_eq!(
+            signal_result(-1, || io::Error::from_raw_os_error(libc::EINVAL))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
 
-        let current = Process::open(i32::try_from(std::process::id()).unwrap()).unwrap();
-        assert_eq!(current.signal(-1).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+    #[test]
+    fn linux_process_handle_tracks_threads_and_keeps_stale_signals_identity_bound() {
+        let script = Script::new([
+            Call::Read("stat", Ok(stat(42, 'R', 1, 42))),
+            Call::Signal(libc::SIGSTOP, Ok(())),
+            Call::Tasks(Ok(vec![Ok("42".into()), Ok("43".into())])),
+            Call::Read("task/42/stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Read("task/43/stat", Ok(stat(43, 'R', 1, 42))),
+            Call::Tasks(Ok(vec![Ok("42".into()), Ok("43".into())])),
+            Call::Read("task/42/stat", Ok(stat(42, 'T', 1, 42))),
+            Call::Read("task/43/stat", Ok(stat(43, 'T', 1, 42))),
+            Call::Signal(libc::SIGCONT, Ok(())),
+            Call::Tasks(Ok(vec![Ok("42".into())])),
+            Call::Read("task/42/stat", Ok(stat(42, 'R', 1, 42))),
+            Call::Signal(libc::SIGKILL, Ok(())),
+            Call::Tasks(Ok(vec![Ok("42".into())])),
+            Call::Read("task/42/stat", Ok(stat(42, 'Z', 1, 42))),
+            Call::Signal(libc::SIGSTOP, error(libc::ESRCH)),
+            Call::Signal(libc::SIGCONT, error(libc::ESRCH)),
+            Call::Signal(libc::SIGKILL, error(libc::ESRCH)),
+        ]);
+        let process = script.process(42);
+        process.stop().unwrap();
+        assert!(
+            !process.threads_stopped().unwrap(),
+            "a running worker prevents confirmed suspension"
+        );
+        assert!(process.threads_stopped().unwrap());
+        process.resume().unwrap();
+        assert!(!process.threads_exited().unwrap());
+        process.kill().unwrap();
+        assert!(process.threads_exited().unwrap());
+        process.stop().unwrap();
+        process.resume().unwrap();
+        process.kill().unwrap();
+        script.done();
+    }
+
+    #[test]
+    fn linux_process_handle_discovery_propagates_only_nonabsence_errors() {
+        let cause = scan(error(libc::EACCES), |_| panic!("failed listing cannot open"), |_| true).unwrap_err();
+        assert_eq!(cause.raw_os_error(), Some(libc::EACCES));
+        let cause = scan(
+            Ok(Entries::Scripted(vec![error(libc::EIO)].into_iter())),
+            |_| panic!("failed entry cannot open"),
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(cause.raw_os_error(), Some(libc::EIO));
+        let cause = scan(Ok(entries(&["42"])), |_| error(libc::EPERM), |_| true).unwrap_err();
+        assert_eq!(cause.raw_os_error(), Some(libc::EPERM));
+        let script = Script::new([Call::Read("stat", Ok(stat(42, 'R', 1, 42)))]);
+        let found = scan(Ok(entries(&["42"])), |_| Ok(script.process(42)), |_| false).unwrap();
+        assert!(found.is_empty());
+        script.done();
     }
 }

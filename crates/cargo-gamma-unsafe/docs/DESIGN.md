@@ -35,6 +35,9 @@ crate's dependency graph and must remain dependency-free.
   `pidfd_send_signal` for identity-bound stop, resume, and kill operations.
   This requires readable procfs and Linux 5.1+; there is no numeric-PID signal
   fallback. Callers establish process ownership before using these operations.
+  A closed cleanup-signal operation lets the caller script the same boundary
+  without adding a public test bypass. Scripted I/O and handles remain private
+  to unit tests; bounded private system proof checks actual descriptor lifetime.
 - Linux cgroups and Windows job objects provide process-tree memory limits.
   macOS has no such boundary. This crate exposes only the readings a
   supervisor needs to sample one: the members of a process group and the
