@@ -5508,10 +5508,10 @@ mod tests {
             if enabled {
                 argv.push("--settle-on-timeout");
             }
-            let super::super::Command::Run(args) = super::super::Cli::try_parse_from(argv).unwrap().command else {
+            let super::super::Command::Run(options) = super::super::Cli::try_parse_from(argv).unwrap().command else {
                 panic!("the run command must parse as run arguments");
             };
-            assert_eq!(run_config(&args, Styler::new(false)).settle_on_timeout, enabled);
+            assert_eq!(run_config(&options, Styler::new(false)).settle_on_timeout, enabled);
         }
     }
 

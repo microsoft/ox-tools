@@ -75,7 +75,7 @@ fn frozen_testing_snapshot() -> Value {
         "workspace": {},
         "settings": {
             "jobs": 1, "mutators": null, "timeout_floor": Duration::ZERO,
-            "narrowed": false, "incremental": false
+            "settle_on_timeout": false, "narrowed": false, "incremental": false
         },
         "killers": empty_execution_killers(),
         "record": {
