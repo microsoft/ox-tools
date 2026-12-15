@@ -561,20 +561,6 @@ fn automatic_path_members_respect_explicit_workspace_ownership() {
 }
 
 #[test]
-fn root_only_io_defaults_do_not_discover_nested_packages() {
-    let mut io = FailingIo::default();
-    io.repository.insert("nested/Cargo.toml", CARGO);
-    let before = io.repository.files.clone();
-    let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory"
-    );
-    assert_eq!(io.repository.files, before);
-    assert_eq!(io.repository.mutations, Vec::<String>::new());
-}
-
-#[test]
 fn independent_nested_workspaces_fail_without_writes() {
     for (first, second, members) in [
         (
@@ -1070,6 +1056,45 @@ fn manifest_inventory_is_deduplicated_and_deleted_entries_do_not_stop_discovery(
     let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert!(!io.repository.files.contains_key("Cargo.toml"));
+}
+
+#[test]
+fn root_only_io_defaults_do_not_discover_nested_packages() {
+    struct RootOnlyIo(MemoryRepository);
+
+    impl UpdateIo for RootOnlyIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            self.0.read_file(path)
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<RepositoryEntry>>, AppError> {
+            self.0.read_directory(path)
+        }
+
+        fn write_file(&mut self, path: &Path, content: &str) -> Result<(), AppError> {
+            self.0.write_file(path, content)
+        }
+
+        fn remove_file(&mut self, path: &Path) -> std::io::Result<()> {
+            self.0.remove_file(path)
+        }
+    }
+
+    let mut io = RootOnlyIo(MemoryRepository::default());
+    io.0.insert("rust/Cargo.toml", CARGO);
+    let before = io.0.files.clone();
+    let error = update(&catalog(""), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory"
+    );
+    assert_eq!(io.0.files, before);
+    assert_eq!(io.0.mutations, Vec::<String>::new());
+    io.0.insert("Cargo.toml", CARGO);
+    let result = update(&catalog(""), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert_eq!(io.0.files["rust/Cargo.toml"], CARGO);
+    assert_eq!(io.0.files["owned.just"], "new recipe\n");
 }
 
 #[test]
