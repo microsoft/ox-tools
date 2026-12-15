@@ -570,6 +570,7 @@ mod tests {
     use crate::Catalog;
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded recipe-content assertions")]
     fn release_accessors_select_their_own_catalog_sections() {
         for (artifact, path, source) in [
             (checks::release_candidates(), CHECKS_JUST_PATH, "checks/release-candidates"),
@@ -751,6 +752,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded recipe-content assertions")]
     fn generated_headers_and_dev_sections_keep_catalog_order() {
         let identities = |artifacts: Vec<Artifact>| {
             artifacts

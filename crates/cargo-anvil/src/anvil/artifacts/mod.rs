@@ -159,6 +159,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn ado_disk_diagnostics_follow_hooks_and_artifact_publication() {
         let Artifact::OwnedFile(spec) = ado::job_wrapper() else {
             panic!("wrapper must be a file")
@@ -216,6 +217,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn parser_rejects_conflicting_catalog_compositions() {
         for (a, b) in [
             ("[licenses]\nallow = ['MIT']\n", "[licenses]\nconfidence-threshold = 0.93\n"),

@@ -635,8 +635,8 @@ fields remain available through ordinary JSON placeholders such as
 ## Verification
 
 Miri covers the in-process selection, parsing, planning, and small identity
-regressions. Individual large identity-dispatch, relocation and CLI
-conflict/removed-option matrices run natively: repeatedly parsing CLI arguments
+regressions. Individual identity-dispatch, relocation and CLI option,
+conflict and execution-precedence policy matrices run natively: repeatedly parsing CLI arguments
 and metadata adds interpreter cost without additional ownership or aliasing
 coverage. Native and mutation runs retain every assertion.
 

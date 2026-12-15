@@ -695,6 +695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn array_entry_templates_cannot_escape_into_other_top_level_keys() {
         for body in [
             "\"managed\",\n]\nforeign = [\n\"unmanaged\",",
@@ -714,6 +715,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn mixed_string_and_nonstring_entries_are_rejected_in_any_position() {
         for body in ["\"managed\", 1,", "false, \"managed\",", "\"first\", [], \"last\","] {
             let refusal = body_array(body).unwrap_err();
@@ -792,6 +794,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn only_toml_suffixes_are_accepted_without_persisted_scanner_metadata() {
         for host in ["config", "config.conf", "config.toml.backup"] {
             let mut array = spec();
@@ -884,6 +887,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn campaign_regression_missing_neighbor_selectors_do_not_disable_later_live_array_checks() {
         let paths = [vec!["absent".to_owned()], vec!["items".to_owned()]];
         let error = validate_neighbor_splice("items = []\n", "", &paths).unwrap_err();
@@ -918,6 +922,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn campaign_regression_scaffolding_an_owned_table_reports_why_relocation_is_unsafe() {
         let host = "# >>> anvil-managed: owner\n[plugins]\nmode = true\n# <<< anvil-managed: owner\n";
         let error = scaffold(host, &["plugins".to_owned(), "default".to_owned()]).unwrap_err();
@@ -1066,6 +1071,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn mutation_owned_inline_parent_has_its_specific_diagnostic() {
         for newline in ["\n", "\r\n"] {
             let host = "# >>> anvil-managed: cfg\na = { b = {} }\n# <<< anvil-managed: cfg\n".replace('\n', newline);
@@ -1375,6 +1381,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn compound_generated_entries_are_rejected_without_adoption() {
         for body in ["{ a.b = 1 },\n", "[1, 2],\n", "true,\n", "123,\n"] {
             let mut spec = spec();
@@ -1404,6 +1411,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn absent_host_creates_unowned_scaffold_and_region_only_lock_entry() {
         let item = plan(None);
         assert_eq!(item.decision, Decision::Write);
@@ -1430,6 +1438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn existing_multiline_array_preserves_comments_settings_and_last_entry_without_comma() {
         let host = "# header\n[plugins]\nmode = true\ndefault = [\n  # User guidance.\n  \"other\"\n]\n[settings]\nvalue = 1\n";
         assert_eq!(
@@ -1447,6 +1456,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn empty_array_and_dotted_keys_remain_repository_owned() {
         assert_eq!(output("plugins.default=[]\n"), format!("plugins.default=[\n{REGION}]\n"));
         assert_eq!(
@@ -1492,6 +1502,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn scaffolding_refuses_to_move_a_key_into_another_table() {
         let host = "# >>> anvil-managed: cfg\n[plugins]\nmode = true\n[settings]\nvalue = 1\n# <<< anvil-managed: cfg\n";
         assert_eq!(
@@ -1571,6 +1582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn existing_inline_parent_refuses_with_shape_guidance() {
         let error = plan_toml_array_region(&Manifest::default(), Some("plugins = { default = [] }\n"), "config.toml", &spec()).unwrap_err();
         assert_eq!(error.remedy, RefusalRemedy::ArrayShape);
@@ -1613,6 +1625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn nonstring_templates_refuse_even_when_matching_repository_values() {
         let mut spec = spec();
         for (body, host) in [
@@ -1640,6 +1653,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn repository_compounds_and_their_comments_are_preserved() {
         let host = "plugins.default = [{ '#key' = ['#data', '''\n# multiline string data\n'''] }, \"user\"]\n";
         assert_eq!(
@@ -1682,6 +1696,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn duplicate_adoption_preserves_generated_order_and_unmatched_host_values() {
         let mut spec = spec();
         spec.region.body = "\"x\",\n\"managed\",\n\"x\",\n".to_owned();
@@ -1755,6 +1770,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn selector_can_use_quoted_keys() {
         let mut spec = spec();
         spec.path = vec!["a.b".to_owned(), "x".to_owned()];
@@ -1769,6 +1785,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn matching_strings_are_adopted_but_repository_compounds_are_not() {
         let mut spec = spec();
         spec.region.body = "\"managed\",\n".to_owned();
@@ -1786,6 +1803,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn malformed_host_and_non_array_are_refused() {
         let error = plan_toml_array_region(&Manifest::default(), Some("plugins.default = ["), "config.toml", &spec()).unwrap_err();
         assert_eq!(error.remedy, RefusalRemedy::HostAlreadyUnparsable);
@@ -1796,6 +1814,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn invalid_templates_and_selectors_are_refused_before_planning() {
         for body in ["\"managed\"\n", "\"unterminated,\n", "]\nextra = [\n"] {
             let mut spec = spec();
@@ -1997,6 +2016,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn retirement_keeps_user_entries_and_valid_trailing_commas() {
         let generated = output("plugins.default = [\"other\", \"managed\"]\n");
         let retired = remove_region(&generated, "entries", CommentSyntax::Hash).unwrap();
@@ -2065,6 +2085,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn duplicated_and_unpaired_markers_are_refused_without_a_write_plan() {
         for host in [
             "plugins.default = [\n# >>> anvil-managed: entries\n\"managed\",\n]\n",
@@ -2089,6 +2110,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn catalog_identity_includes_selector_but_region_identity_does_not() {
         let artifact = Artifact::region(spec().region);
         let mut different = spec();
@@ -2114,6 +2136,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn selector_survives_builder_round_trip_and_body_replacement_but_not_removal() {
         let catalog = Catalog::builder(test_cli()).with_toml_array_region(spec()).build().unwrap();
         let Artifact::Region(region) = &catalog.artifacts()[0] else {
@@ -2148,6 +2171,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn array_registration_rejects_both_ordinary_and_array_identity_conflicts() {
         for builder in [
             Catalog::builder(test_cli()).with_artifact(Artifact::region(spec().region)),
@@ -2161,6 +2185,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML scaffold/adoption policy")]
     fn builder_validates_selectors_and_replaced_array_body() {
         let mut invalid = spec();
         invalid.path.clear();

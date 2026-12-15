@@ -11,6 +11,7 @@ use cargo_anvil::{Backend, Catalog, CliMeta, UpdateOptions, artifacts, update};
 use memory::MemoryRepository;
 
 #[test]
+#[cfg_attr(miri, ignore = "native embedded repository/catalog policy matrix")]
 fn this_repository_keeps_receiving_generated_action_updates() {
     let policy = include_str!("../../../.github/dependabot.yml");
     assert!(!policy.contains("exclude-paths:"));

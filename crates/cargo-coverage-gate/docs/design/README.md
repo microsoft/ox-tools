@@ -57,8 +57,11 @@ lower-coverage code.
 
 Miri retains small selector, LCOV, policy and rendering cases, including focused
 writer failures. The 10,000-character selector stress case and byte-by-byte
-renderer failure sweeps run natively and under `cargo careful`; repeating their
-large safe-Rust workloads does not add useful interpreter coverage.
+renderer failure sweeps run natively and under `cargo careful`. Individual
+multi-file aggregation, metadata-attribution, CLI option and complete formatted
+output assertions also stay native; small parsing, selector, rendering and
+writer-error cases retain interpreter coverage. Repeating safe-Rust policy
+matrices does not add useful coverage of distinct memory-safety mechanisms.
 
 ## 3. Non-Goals
 

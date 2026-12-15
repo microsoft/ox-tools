@@ -280,6 +280,14 @@ publication-failure cases interpreted; repeated backend, historical-upgrade,
 dry-run equivalence and idempotence lifecycles run natively and under
 `cargo careful`.
 
+Individual schema/path validation, TOML adoption, placement, reconciliation and
+cross-format planner policy cases also stay native. These exercise repeated
+safe-Rust configuration parsing rather than distinct memory-safety mechanisms.
+The interpreted set retains direct source-span, deletion-offset, delimiter,
+Unicode, newline and lexical-boundary checks, small creation/update operations,
+and focused injected I/O failures. Embedded workflow, pipeline and repository
+policy assertions are native checks, not execution of those scripts under Miri.
+
 Dependabot's large merge-policy and formatting matrices also remain native/
 `cargo careful` contracts. Small block and flow patching round trips, including
 BOM/Unicode/CRLF preservation, malformed input, alias cycles and completed-lookup
@@ -289,7 +297,7 @@ still verify the full built-in catalog. Built-in source replacement, container
 inventory and composed-host inventory tests also remain native: smaller catalog
 replacement and region construction tests exercise their memory behavior.
 No Miri profile or workspace unsafe/concurrency test is removed. The combined
-four-profile Miri budget is under one hour on each supported platform, measured
+four-profile Miri budget targets under one hour on each supported platform, measured
 with an external wall clock rather than interpreter-reported per-test time.
 
 ### `scheduled-exhaustive`

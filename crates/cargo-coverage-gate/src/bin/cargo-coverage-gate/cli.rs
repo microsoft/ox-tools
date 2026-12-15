@@ -127,11 +127,13 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap option/conflict policy")]
     fn cli_definition_is_well_formed() {
         CargoCli::command().debug_assert();
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap option/conflict policy")]
     fn bare_invocation_retains_evaluation_options() {
         let CargoCli::CoverageGate(args) =
             CargoCli::try_parse_from(["cargo", "coverage-gate", "--lcov", "one.info", "-p", "alpha", "--quiet"])
@@ -144,6 +146,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap option/conflict policy")]
     fn run_accepts_collection_and_global_evaluation_options() {
         let CargoCli::CoverageGate(args) = CargoCli::try_parse_from([
             "cargo",
@@ -177,6 +180,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap option/conflict policy")]
     fn collect_only_requires_instrumented_collection() {
         let CargoCli::CoverageGate(args) =
             CargoCli::try_parse_from(["cargo", "coverage-gate", "run", "--collect-only"]).expect("collection-only invocation must parse");

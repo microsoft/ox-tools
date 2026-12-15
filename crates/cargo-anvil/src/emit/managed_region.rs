@@ -517,6 +517,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn adopted_residue_cannot_be_inserted_after_duplicate_generated_markers() {
         let refusal = splice(
             HostScanner::Toml,
@@ -693,6 +694,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_missing_host_is_not_classified_as_already_unparsable() {
         assert_eq!(
             remedy(None, request("deny.toml", "r", "[invalid")),
@@ -766,6 +768,7 @@ mod tests {
     /// forbids repeating it, and choosing either value discards a decision
     /// somebody made. The run refuses the region and leaves the host alone.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_conflicting_key_is_refused_rather_than_written() {
         let host = "[advisories]\nyanked = \"warn\"\n";
         let body = "[advisories]\nyanked = \"deny\"\n";
@@ -782,6 +785,7 @@ mod tests {
     /// region and names both tables, so the user can see what would have moved
     /// where.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_setting_that_would_change_table_is_refused_rather_than_written() {
         let host = "[Hunspell]\nlang = \"en_US\"\ntransform_regex = [\"^'\"]\n";
         let body = "[Hunspell]\nlang = \"en_US\"\n\n[Hunspell.quirks]\nallow_concatenation = true\n";
@@ -895,6 +899,7 @@ yanked = \"deny\"
     /// table the body declares is already the region's own and invisible behind
     /// the mask, so an ordinary template bump is byte-identical to what it was.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn an_ordinary_update_is_untouched_by_adoption() {
         let host = "# >>> anvil-managed: r\n[advisories]\nyanked = \"warn\"\n# <<< anvil-managed: r\n";
         let new_body = "[advisories]\nyanked = \"deny\"\n";
@@ -912,6 +917,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn xml_regions_keep_the_existing_drift_and_reconciliation_contract() {
         let old_body = "  <Project Include=\"old.proj\" />\n";
         let new_body = "  <Project Include=\"new.proj\" />\n";
@@ -1104,6 +1110,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn review_ordinary_toml_actual_malformed_markers_still_refuse() {
         for host in [
             "message = '''\n# >>> anvil-managed: r\n# <<< anvil-managed: r\n'''\n# >>> anvil-managed: r\n",
@@ -1185,6 +1192,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn crlf_region_updates_keep_normalized_checksum_decisions() {
         let old_body = "old\n";
         let host = "# user\r\n\r\n# >>> anvil-managed: r\r\nold\r\n# <<< anvil-managed: r\r\n";
@@ -1221,6 +1229,7 @@ yanked = \"deny\"
     /// blindly does not merely produce redundant text — it makes the manifest
     /// unparseable and takes the whole workspace down with it.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn an_unmanaged_lints_table_is_adopted_rather_than_duplicated() {
         let host = "[package]\nname = \"demo\"\n\n[lints]\nworkspace = true\n";
         let item = plan_managed_region(
@@ -1298,6 +1307,7 @@ yanked = \"deny\"
     /// host-type restriction keeps it, and weakening that restriction fails
     /// this test rather than passing it by accident.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_non_toml_host_is_not_subject_to_table_adoption() {
         let host = "[recipe]\ncommand = \"cargo test\"\n";
         let item = plan_managed_region(&Manifest::default(), Some(host), request("Justfile", "r", host)).unwrap();
@@ -1314,6 +1324,7 @@ yanked = \"deny\"
     /// duplicate. It is never deleted — it is kept as residue and re-emitted
     /// inside the table the region opens, which is where it was written.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_hand_written_entry_is_never_dropped() {
         let host = "[advisories]\nignore = [\"RUSTSEC-9999-0001\"]\n";
         let item = plan_managed_region(
@@ -1328,6 +1339,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn start_placement_moves_an_in_sync_body_at_the_end() {
         let body = "trip_wire_patterns = []\n";
         let host = "[git]\nremote_branch = \"origin/main\"\n\n# >>> anvil-managed: r\ntrip_wire_patterns = []\n# <<< anvil-managed: r\n";
@@ -1369,6 +1381,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn start_placement_updates_an_untouched_legacy_region_at_the_start() {
         let old_body = "[delta]\nroot-files = [\"Cargo.toml\"]\n";
         let new_body = "trip_wire_patterns = [\"Cargo.toml\"]\n";
@@ -1402,6 +1415,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn user_modified_is_refused_when_template_changed() {
         let host = "# >>> anvil-managed: r\nuser body\n# <<< anvil-managed: r\n";
         let mut manifest = Manifest::default();
@@ -1418,6 +1432,7 @@ yanked = \"deny\"
     /// empties it by hand. The retirement path already looks it up
     /// case-insensitively -- this is its live-region counterpart.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_case_only_host_rename_does_not_make_a_clean_region_look_edited() {
         let generated = "old body\n";
         let host = format!("# >>> anvil-managed: r\n{generated}# <<< anvil-managed: r\n");
@@ -1435,6 +1450,7 @@ yanked = \"deny\"
     /// ids differing only in case are two different regions and must not be
     /// conflated by the lookup above.
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn a_case_only_id_difference_is_still_a_different_region() {
         let host = "# >>> anvil-managed: r\nuser body\n# <<< anvil-managed: r\n";
         let mut manifest = Manifest::default();
@@ -1469,6 +1485,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn an_unpaired_legacy_marker_is_classified_as_a_marker_fault() {
         let host = "# >>> anvil-managed: anvil-workspace-lints\nbody\n";
 
@@ -1483,6 +1500,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn user_modified_is_refused_when_template_unchanged() {
         let host = "# >>> anvil-managed: r\nuser body\n# <<< anvil-managed: r\n";
         let mut manifest = Manifest::default();
@@ -1491,6 +1509,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn empty_region_is_regenerated_when_template_unchanged() {
         let host = "# >>> anvil-managed: r\n# <<< anvil-managed: r\n";
         let mut manifest = Manifest::default();
@@ -1500,6 +1519,7 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native reconciliation/adoption policy")]
     fn empty_region_is_regenerated_with_new_template() {
         let host = "# >>> anvil-managed: r\n# <<< anvil-managed: r\n";
         let mut manifest = Manifest::default();

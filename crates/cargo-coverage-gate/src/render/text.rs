@@ -191,6 +191,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_two_separator_rules() {
         // The text renderer wraps the data rows with ─-bar separators
         // above and below; both must appear.
@@ -204,6 +205,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_fail_with_negative_delta() {
         let mut beta = outcome("beta", 100, 60, 80.0, ThresholdSource::Workspace, Status::Fail);
         beta.diagnostics.push(LineDiagnostic {
@@ -225,6 +227,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn failure_details_are_bounded() {
         let mut failed = outcome("alpha", 200, 0, 80.0, ThresholdSource::Package, Status::Fail);
         failed.diagnostics.push(LineDiagnostic {
@@ -242,6 +245,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn failure_detail_limit_spans_diagnostic_files() {
         let mut failed = outcome("alpha", 120, 0, 80.0, ThresholdSource::Package, Status::Fail);
         failed.diagnostics.push(LineDiagnostic {
@@ -269,6 +273,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn exact_failure_detail_limit_has_no_omission_notice() {
         let mut failed = outcome("alpha", 100, 0, 80.0, ThresholdSource::Package, Status::Fail);
         failed.diagnostics.push(LineDiagnostic {
@@ -285,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_no_data_row_and_summary() {
         let report = Report {
             outcomes: vec![outcome("gamma", 0, 0, 100.0, ThresholdSource::Default, Status::NoData)],
@@ -300,6 +306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_combined_fail_and_no_data_summary() {
         let report = Report {
             outcomes: vec![
@@ -313,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_no_coverable_lines_row() {
         // A package asserting (and having) no coverable lines renders as a
         // passing EMPTY row with dashes in the numeric columns.
@@ -327,6 +335,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_unexpected_coverable_lines_row_and_summary() {
         let mut alpha = outcome("alpha", 7, 0, 0.0, ThresholdSource::Package, Status::UnexpectedCoverableLines);
         alpha.diagnostics.push(LineDiagnostic {
@@ -346,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn output_is_deterministic() {
         let report = Report {
             outcomes: vec![
@@ -358,6 +368,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete table-formatting assertion")]
     fn renders_unattributed_warning_when_present() {
         let report = Report {
             outcomes: vec![outcome("alpha", 100, 95, 80.0, ThresholdSource::Package, Status::Ok)],

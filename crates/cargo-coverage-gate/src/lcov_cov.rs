@@ -239,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native multi-file LCOV aggregation fixture")]
     fn parses_multi_file() {
         let report = CoverageReport::from_str(MULTI_FILE).expect("multi-file parses");
         assert_eq!(report.files.len(), 4);

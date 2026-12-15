@@ -2946,6 +2946,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn regression_case_renamed_retention_preserves_exact_item_provenance() {
         for (structural, scanner, checksum_update) in [
             (true, true, false),
@@ -3038,6 +3039,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn a_later_splice_must_preserve_an_earlier_written_json_regions_required_entry() {
         let spec = crate::JsonArrayRegionSpec {
             region: RegionSpec {
@@ -3187,6 +3189,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn array_placement_validation_is_scoped_to_the_recorded_json_host_and_format() {
         let workspace = Workspace {
             members: Vec::new(),
@@ -3669,6 +3672,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn dependabot_patches_do_not_recreate_retired_configuration() {
         let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
         for (recorded, resolved) in [
@@ -3695,6 +3699,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn dependabot_exclusions_follow_the_owned_files_resolved_casing() {
         let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
         let catalog = Catalog::builder(test_cli())
@@ -3819,6 +3824,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn dependabot_region_retirement_does_not_skip_the_repository_file_patch() {
         let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
         let catalog = Catalog::builder(test_cli())
@@ -3996,6 +4002,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn generation_leaves_absent_inapplicable_and_opted_out_dependabot_jobs_alone() {
         let opted_out = concat!(
             "# anvil: keep-generated-action-updates\n",
@@ -4688,6 +4695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_invalid_retirement_refuses_before_producing_a_plan() {
         let source = concat!(
             "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[\n",
@@ -4716,6 +4724,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_dotfile_retirement_runs_structural_preflight() {
         let source = concat!(
             "{\"entries\":[\n",
@@ -4900,6 +4909,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn scanner_only_host_supports_single_quoted_strings_during_update_and_retirement() {
         let settings = RegionSpec {
             host: HostSelector::Path("config.json".to_owned()),
@@ -5153,6 +5163,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn scanner_only_host_refuses_unterminated_block_comment_for_update_and_retirement() {
         let settings = RegionSpec {
             host: HostSelector::Path("config.json".to_owned()),
@@ -5319,6 +5330,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_invalid_retirement_resolves_repeated_separators() {
         let source = concat!(
             "{\"entries\":[\n",
@@ -5614,6 +5626,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_retirement_refuses_empty_markers_moved_outside_arrays() {
         let error = misplaced_json_array_retirement_error(concat!(
             "{\n",
@@ -5629,6 +5642,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_retirement_refuses_empty_markers_moved_to_another_array() {
         let error = misplaced_json_array_retirement_error(concat!(
             "{\n",
@@ -5645,6 +5659,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn ordinary_reintroduction_refuses_markers_outside_retained_json_array() {
         let source = "{\"entries\":[]}\n";
         let mut manifest = Manifest::default();
@@ -6441,6 +6456,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_plan_refuses_existing_whole_file_ownership() {
         let source = "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[]}}\n";
         let mut manifest = Manifest::default();
@@ -6728,6 +6744,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn array_plan_refusal_preserves_guidance_without_partial_apply_advice() {
         for (remedy, expected) in [
             (
@@ -6799,6 +6816,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn json_array_refusal_uses_json_parse_guidance_only_for_existing_host_errors() {
         let unparsable = crate::emit::managed_region::ManagedRegionRefusal::new(app_err!("problem"), RefusalRemedy::HostAlreadyUnparsable);
         assert_eq!(
@@ -6879,6 +6897,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn toml_array_plan_retirement_ignores_markers_in_multiline_string_data() {
         let source = "text = '''\n# >>> anvil-managed: entries\nnot ownership\n# <<< anvil-managed: entries\n'''\n[plugins]\ndefault = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n\"user\"]\n";
         let mut manifest = Manifest::default();
@@ -7126,6 +7145,7 @@ mod tests {
     /// visible to the parser and refuses the replacement declaring the same
     /// table as a duplicate of something that is on its way out.
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn a_case_only_host_rename_still_retires_a_clean_region() {
         let body = "[licenses]\nallow = [\"MIT\"]\n";
         let host_text = format!("# >>> anvil-managed: old\n{body}# <<< anvil-managed: old\n");
@@ -7854,6 +7874,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn absent_xml_region_is_inserted_inside_the_project_root() {
         let spec = RegionSpec {
             host: HostSelector::Path("dirs.proj".to_owned()),
@@ -7884,6 +7905,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn absent_xml_region_is_inserted_inside_an_arbitrary_document_root() {
         let spec = RegionSpec {
             host: HostSelector::Path("config.xml".to_owned()),
@@ -7913,6 +7935,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn changing_a_live_region_syntax_refuses_without_duplicating_the_region() {
         let spec = RegionSpec {
             host: HostSelector::Path("host.txt".to_owned()),
@@ -7965,6 +7988,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn empty_declared_syntax_pair_does_not_mask_the_tracked_region() {
         let host = "# >>> anvil-managed: projects\ngenerated\n# <<< anvil-managed: projects\n\
                     // >>> anvil-managed: projects\n// <<< anvil-managed: projects\n";
@@ -7990,6 +8014,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn live_syntax_change_refuses_when_xml_failure_hides_the_tracked_pair() {
         let host = "<root>\n<broken attr=>\n<!-- >>> anvil-managed: settings -->\n  <generated />\n<!-- <<< anvil-managed: settings -->\n</root>\n";
         let spec = RegionSpec {
@@ -8013,6 +8038,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn deleted_live_region_markers_allow_regeneration_in_the_declared_syntax() {
         for (host, syntax, path) in [
             ("<root>\n</root>\n", CommentSyntax::Xml, "config.xml"),
@@ -8035,6 +8061,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn existing_xml_region_outside_the_document_root_is_refused() {
         let spec = RegionSpec {
             host: HostSelector::Path("config.xml".to_owned()),
@@ -8062,6 +8089,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn existing_xml_region_may_touch_the_document_root_boundaries() {
         let host = "<configuration>\n<!-- >>> anvil-managed: settings -->\n\
                     <!-- <<< anvil-managed: settings -->\n</configuration>\n";
@@ -8093,6 +8121,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn compact_xml_root_refuses_region_introduction() {
         let spec = RegionSpec {
             host: HostSelector::Path("dirs.proj".to_owned()),
@@ -8344,6 +8373,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn ambiguous_retirement_refuses_only_that_region_and_plans_unrelated_artifacts() {
         let host = "# >>> anvil-managed: retired\nsame body\n# <<< anvil-managed: retired\n\
                     // >>> anvil-managed: retired\nsame body\n// <<< anvil-managed: retired\n";
@@ -9112,6 +9142,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn malformed_marker_refusals_distinguish_live_and_retired_regions() {
         let text = "# >>> anvil-managed: test\ngenerated\n";
 
@@ -9664,6 +9695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format planning/retirement policy")]
     fn word_files_resolve_against_the_canonical_repository_root() {
         let windows = cfg!(windows);
         let root = if windows { r"\\?\C:\work\repo" } else { "/work/repo" };

@@ -330,6 +330,7 @@ fn equivalent_workspace_paths_resolve_to_the_same_memory_files() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native repeated complete update/error scenario")]
 fn ownership_guard_precedes_workspace_reads_and_force_switches_owner() {
     let mut io = historical();
     io.insert(
@@ -418,6 +419,7 @@ impl UpdateIo for FailingIo {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native repeated complete update/error scenario")]
 fn read_directory_and_late_lock_failures_stop_before_publication() {
     for (read, directory, late, expected) in [
         (Some("Cargo.toml"), None, false, "scripted read failure"),
@@ -484,6 +486,7 @@ fn failed_artifact_or_lock_writes_do_not_publish_a_successful_lock() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native repeated complete update/error scenario")]
 fn removal_failure_prevents_lock_publication() {
     let mut io = FailingIo {
         repository: repository(),
@@ -501,6 +504,7 @@ fn removal_failure_prevents_lock_publication() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native repeated complete update/error scenario")]
 fn legacy_manifest_removal_failure_retains_context() {
     let mut io = FailingIo {
         repository: historical(),
@@ -541,6 +545,7 @@ fn missing_root_manifest_returns_an_error_without_mutation() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native repeated complete update/error scenario")]
 fn workspace_member_read_and_enumeration_failures_do_not_mutate() {
     for (member, read, directory, expected) in [
         ("crates/*", Some("crates/alpha/Cargo.toml"), None, "scripted read failure"),

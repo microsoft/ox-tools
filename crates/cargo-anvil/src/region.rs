@@ -2240,6 +2240,7 @@ mod tests {
     const SYN: CommentSyntax = CommentSyntax::Hash;
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn dotted_root_setting_conflicts_report_the_full_key_path() {
         let adoption = adopt_unmanaged_toml_tables("settings.feature = true\n", "settings.feature = false\n", SYN);
 
@@ -2260,12 +2261,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn nonempty_legacy_bodies_without_the_parent_header_stay_masked() {
         let text = "# >>> anvil-managed: anvil-lints\nunrelated = \"not a parent header\"\n# <<< anvil-managed: anvil-lints\n";
         assert_eq!(mask_legacy_lint_region_to_header(text, SYN), mask_managed_regions(text, SYN));
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn lint_placement_uses_the_earliest_legacy_region_or_exact_eof() {
         let text = concat!(
             "# >>> anvil-managed: anvil-lints\n[lints]\n# <<< anvil-managed: anvil-lints\n",
@@ -2309,6 +2312,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn root_adoption_keeps_headers_and_no_match_is_observably_unchanged() {
         assert_eq!(
             adopted_text("# keep\nroot = 1\n[package]\nname = \"fixture\"\n", "root = 1\n"),
@@ -2366,6 +2370,7 @@ mod tests {
     /// the whole host whenever one appeared anywhere in it, disabling the
     /// feature rather than handling the case. The parser has no such trouble.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_multi_line_string_no_longer_defeats_adoption() {
         let text = "[lints]\nworkspace = true\n\n[package]\ndescription = \"\"\"\nnote # not a comment\n\"\"\"\n";
         let adopted = adopted_text(text, "[lints]\nworkspace = true\n");
@@ -2391,6 +2396,7 @@ mod tests {
     /// not be mistaken for a multi-line one, or ordinary adoption would stop
     /// working wherever a quoted value appears.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn an_ordinary_quoted_value_still_permits_adoption() {
         let text = "[advisories]\nyanked = \"deny\"\n";
         let adopted = adopted_text(text, "[advisories]\nyanked = \"deny\"\n");
@@ -2403,6 +2409,7 @@ mod tests {
     /// truncate both values to the same prefix and adopt — that is, delete —
     /// a table that declares something else.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_quoted_hash_keeps_two_differing_values_distinct() {
         let adoption = adopt_unmanaged_toml_tables("[advisories]\nignore = [\"a#b\"]\n", "[advisories]\nignore = [\"a#c\"]\n", SYN);
 
@@ -2419,6 +2426,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn adoption_compares_parsed_values_not_their_source_notation() {
         let body = "[settings]\nvalues = [1, 2]\npolicy = { a = true, b = \"a#b\" }\ncount = 1000\n";
         let text = "[settings]\ncount=1_000 # our policy\npolicy={b='a#b',a=true}\nvalues=[ 1,\n 2, ]\nkeep = 'ours'\n";
@@ -2438,6 +2446,7 @@ mod tests {
     /// back for the caller to re-emit after the region, inside the table the
     /// region opens.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_hand_written_entry_the_body_does_not_declare_is_kept_as_residue() {
         let text = "[advisories]\nignore = [\"RUSTSEC-9999-0001\"]\n";
         let (adopted, residue) = adopted_with_residue(text, "[advisories]\nyanked = \"deny\"\n");
@@ -2451,6 +2460,7 @@ mod tests {
     /// from parsed values would silently discard the reasoning and leave a bare
     /// key behind.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn residue_keeps_the_comments_written_around_it() {
         let text = "[advisories]\nyanked = \"deny\"\n# waiting on upstream\nignore = [\"RUSTSEC-9999-0001\"] # ours\n";
         let (_, residue) = adopted_with_residue(text, "[advisories]\nyanked = \"deny\"\n");
@@ -2466,6 +2476,7 @@ mod tests {
     /// relocated under the region's header it becomes a setting of a different
     /// table entirely.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn residue_does_not_reach_past_the_adopted_table() {
         let text = "[advisories]\nignore = [\"X\"]\n\n[bans]\nmultiple-versions = \"warn\"\n";
         let (adopted, residue) = adopted_with_residue(text, "[advisories]\nyanked = \"deny\"\n");
@@ -2482,6 +2493,7 @@ mod tests {
     /// source-text comparison judged them different, declined adoption, and
     /// appended the duplicate header this module exists to remove.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn spacing_around_the_assignment_does_not_defeat_adoption() {
         let adopted = adopted_text("[lints]\nworkspace=true\n", "[lints]\nworkspace = true\n");
 
@@ -2492,6 +2504,7 @@ mod tests {
     /// settings in a different order are the same table to TOML, so adoption
     /// must not turn the ordering into a duplicate header.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn entry_order_does_not_defeat_adoption() {
         let text = "[advisories]\nyanked = \"deny\"\nunmaintained = \"warn\"\n";
         let adopted = adopted_text(text, "[advisories]\nunmaintained = \"warn\"\nyanked = \"deny\"\n");
@@ -2504,6 +2517,7 @@ mod tests {
     /// make them compare equal and delete a table the body never declared,
     /// which is why the path is compared as segments.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_quoted_dotted_key_is_not_a_nested_path() {
         let text = "[\"a.b\"]\nx = 1\n";
         let adopted = adopted_text(text, "[a.b]\nx = 1\n");
@@ -2518,6 +2532,7 @@ mod tests {
     /// replaced did read such a file, and had to carry the array-of-tables
     /// exclusion into the rewrite to avoid deleting the element.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn an_array_of_tables_survives_a_table_sharing_its_name() {
         let text = "[bin]\nname = \"x\"\n\n[[bin]]\nname = \"x\"\n";
         let adopted = adopted_text(text, "[bin]\nname = \"x\"\n");
@@ -2531,6 +2546,7 @@ mod tests {
     /// which is precisely the unparseable manifest this module exists to
     /// prevent.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_key_line_with_a_trailing_comment_is_still_adoptable() {
         let text = "[lints]\nworkspace = true # our policy\n";
         let adopted = adopted_text(text, "[lints]\nworkspace = true\n");
@@ -2559,6 +2575,7 @@ mod tests {
     /// is not a duplicate and there is no parse failure to fix. Treating one
     /// as an ordinary table would let adoption delete a genuine array element.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn an_array_of_tables_is_never_adopted() {
         let text = "[[bin]]\nname = \"a\"\n\n[[bin]]\nname = \"b\"\n";
         let adopted = adopted_text(text, "[[bin]]\nname = \"a\"\n");
@@ -2567,6 +2584,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn adoption_continues_after_an_array_of_tables() {
         let text = "[[bin]]\nname = \"a\"\n\n[lints]\nworkspace = true\n";
         let adopted = adopted_text(text, "[lints]\nworkspace = true\n");
@@ -2582,6 +2600,7 @@ mod tests {
     /// would be attributed to the table above, making that table look like it
     /// carried extra user keys and silently defeating adoption.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn an_array_of_tables_bounds_the_table_above_it() {
         let text = "[lints]\nworkspace = true\n\n[[bin]]\nname = \"a\"\n";
         let adopted = adopted_text(text, "[lints]\nworkspace = true\n");
@@ -2597,6 +2616,7 @@ mod tests {
     /// follows the region's closing sentinel, up to the next table header --
     /// silently deleting user content that adoption never examined.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn adoption_stops_at_a_managed_region_that_follows_the_adopted_table() {
         let text = "[lints]\nworkspace = true\n\n\
                     # >>> anvil-managed: other\n\
@@ -2617,6 +2637,7 @@ mod tests {
     /// dropped from the candidates -- leaving the duplicate this exists to
     /// remove.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn an_array_element_on_its_own_line_is_not_a_table_header() {
         let text = "[lints]\nworkspace = true\npairs = [\n  [1, 2]\n]\n";
         let adopted = adopted_text(text, text);
@@ -2625,6 +2646,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn adoption_preserves_an_existing_managed_region() {
         let text = "[lints]\nworkspace = true\n\n\
                     # >>> anvil-managed: existing\n\
@@ -2643,6 +2665,7 @@ mod tests {
     /// lacks, and the extra key beneath the hand-written header would be
     /// deleted as part of a duplicate it never was.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_table_inside_a_managed_region_does_not_make_an_unmanaged_one_adoptable() {
         let text = "[lints]\nworkspace = true\nrust.unsafe_code = \"forbid\"\n\n\
                     # >>> anvil-managed: existing\n\
@@ -2698,6 +2721,7 @@ mod tests {
     /// which still parses and is never read. Refusing is the only answer that
     /// keeps the setting meaning what it says.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn residue_that_would_land_in_another_table_is_refused() {
         let text = "[Hunspell]\nlang = \"en_US\"\ntransform_regex = [\"^'\"]\n";
         let adoption = adopt_unmanaged_toml_tables(
@@ -2720,6 +2744,7 @@ mod tests {
     /// body opens: extras belonging to the last table are still relocatable, and
     /// a multi-table body that produces no residue at all still adopts.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn residue_from_the_body_s_last_table_is_still_relocated() {
         let body = "[Hunspell]\nlang = \"en_US\"\n\n[Hunspell.quirks]\nallow_concatenation = true\n";
         let text = "[Hunspell]\nlang = \"en_US\"\n\n[Hunspell.quirks]\nallow_concatenation = true\ntransform_regex = [\"^'\"]\n";
@@ -2753,6 +2778,7 @@ mod tests {
     /// `[workspace.package]` collide, and adoption would delete a table the
     /// managed body never declared.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_dotted_header_is_compared_past_its_first_segment() {
         let text = "[workspace.package]\nedition = \"2024\"\n";
         let adopted = adopted_text(text, "[workspace.lints]\nedition = \"2024\"\n");
@@ -3662,6 +3688,7 @@ mod tests {
     /// would hide a genuine disagreement, and the hand-written value would be
     /// deleted in favour of the managed one instead of being reported.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_differing_dotted_key_is_reported_as_a_conflict() {
         let adoption = adopt_unmanaged_toml_tables(
             "[lints]\nrust.unsafe_code = \"forbid\"\n",
@@ -3687,6 +3714,7 @@ mod tests {
     /// assignments this never saw. The headed path already refuses such a host;
     /// the root path has to refuse it for the same reason.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn an_unparsable_host_is_left_alone_by_root_adoption() {
         let adoption = adopt_unmanaged_toml_tables("edition = = \"2024\"\n", "edition = \"2024\"\n", SYN);
 
@@ -3698,6 +3726,7 @@ mod tests {
     /// timestamps look equal, and the hand-written one would be deleted in
     /// favour of the managed one instead of being reported.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_differing_root_datetime_is_reported_as_a_conflict() {
         let adoption = adopt_unmanaged_toml_tables("stamp = 1979-05-27T07:32:00Z\n", "stamp = 2001-01-01T00:00:00Z\n", SYN);
 
@@ -3722,6 +3751,7 @@ mod tests {
     /// body's last header is `[workspace.package]`, so there is nowhere after
     /// the region that still reads it as a `[workspace]` setting.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_nested_headed_table_is_not_part_of_the_table_that_declares_it() {
         let text = "[workspace]\nmembers = []\npackage.edition = \"2024\"\n";
         let body = "[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n";
@@ -3741,6 +3771,7 @@ mod tests {
     /// entry of the table above it. Counted as one, it would be relocated out
     /// from under its own header and become a setting of a different table.
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn a_nested_headed_table_is_not_an_entry_of_the_table_above_it() {
         let text = "[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n";
         let adopted = adopted_text(text, "[workspace]\nmembers = []\n");
@@ -3777,6 +3808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn legacy_lint_mask_restores_only_a_nonleading_table_header() {
         let text = "# >>> anvil-managed: anvil-workspace-lints\n\
                     # old catalog\n\
@@ -3794,6 +3826,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn legacy_lint_mask_ignores_a_region_without_its_expected_parent_header() {
         let text = "# >>> anvil-managed: anvil-workspace-lints\n\
                     [workspace.metadata]\n\
@@ -3804,6 +3837,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn lint_region_placement_uses_the_next_namespace_and_canonical_table_boundary() {
         let clippy = "# >>> anvil-managed: anvil-workspace-clippy-lints\n\
                       [workspace.lints.clippy]\n\
@@ -3834,6 +3868,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn metadata_region_placement_never_moves_assignments_into_the_new_table() {
         let owned_keys = "[workspace]\nmembers = []\n# >>> anvil-managed: other\nresolver = \"2\"\n\n\
                           [profile.release]\nlto = true\n# <<< anvil-managed: other\n";
@@ -3982,6 +4017,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn differing_dotted_child_assignment_is_a_conflict() {
         let adoption = adopt_unmanaged_toml_tables(
             "[workspace.lints]\nrust.unsafe_op_in_unsafe_fn = \"deny\"\n",
@@ -4001,6 +4037,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn exact_namespace_inline_table_is_refused_instead_of_panicking() {
         let adoption = adopt_unmanaged_toml_tables(
             "[workspace.lints]\nrust = { missing_docs = \"warn\" }\n",
@@ -4170,6 +4207,7 @@ mod tests {
     // Legacy lint-region migration contracts.
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_empty_legacy_region_reports_exact_table_names() {
         let text = "# >>> anvil-managed: anvil-lints\n\
                     # <<< anvil-managed: anvil-lints\n\
@@ -4185,6 +4223,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_legacy_region_order_prefers_workspace_lints() {
         let text = "# >>> anvil-managed: anvil-workspace-lints\n\
                     # <<< anvil-managed: anvil-workspace-lints\n\
@@ -4202,6 +4241,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_legacy_masking_continues_to_the_second_region_kind() {
         let text = "# >>> anvil-managed: anvil-workspace-lints\n\
                     [workspace.metadata]\n\
@@ -4215,6 +4255,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_legacy_adoption_stops_at_the_next_managed_region() {
         let text = "# >>> anvil-managed: anvil-lints\n\
                     # <<< anvil-managed: anvil-lints\n\
@@ -4235,6 +4276,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn legacy_adoption_orders_managed_boundaries_before_later_table_headers() {
         let text = "# >>> anvil-managed: anvil-lints\n\
                     # <<< anvil-managed: anvil-lints\n\
@@ -4257,6 +4299,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_array_tables_never_match_managed_ordinary_tables() {
         assert_eq!(
             adopt_unmanaged_toml_tables("[bin]\nname = \"app\"\n", "[[bin]]\nname = \"app\"\n", SYN),
@@ -4306,6 +4349,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_patch_is_a_lint_insertion_boundary() {
         let text = "[package]\nname = \"x\"\n\n[patch.crates-io]\nx = \"1\"\n";
         assert_eq!(
@@ -4315,6 +4359,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_workspace_legacy_region_is_a_lint_insertion_boundary() {
         let legacy = "# >>> anvil-managed: anvil-workspace-lints\n\
                       [workspace.lints]\n\
@@ -4330,6 +4375,7 @@ mod tests {
     // Residue preservation and canonical-value contracts.
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_dotted_adoption_continues_after_unrelated_entries() {
         let text = "[lints]\nworkspace = true\nrust.custom = \"warn\"\nrust.managed = \"warn\"\n";
         let (adopted, residue) = adopted_with_residue(text, "[lints.rust]\nmanaged = \"warn\"\n");
@@ -4442,6 +4488,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_final_clippy_adoption_keeps_parent_residue() {
         let text = "[lints]\nworkspace = true\nclippy.custom = \"warn\"\nclippy.managed = \"warn\"\n[package]\nname = \"x\"\n";
         let (adopted, residue) = adopted_with_residue(text, "[lints.clippy]\nmanaged = \"warn\"\n");
@@ -4450,6 +4497,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_no_matching_dotted_namespace_is_unchanged() {
         assert_eq!(
             adopt_unmanaged_toml_tables("[lints]\nworkspace = true\n", "[lints.rust]\nunsafe_code = \"warn\"\n", SYN),
@@ -4458,6 +4506,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_unrelocatable_table_path_uses_dot_separators() {
         let adoption = adopt_unmanaged_toml_tables(
             "[workspace]\nmembers = []\npackage.edition = \"2024\"\n",
@@ -4480,6 +4529,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn mutation_contract_root_adoption_stops_at_managed_regions() {
         let text = "edition = \"2024\"\n\
                     # >>> anvil-managed: keep\n\
@@ -4527,6 +4577,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn root_adoption_preserves_every_protected_boundary_and_exact_eof() {
         for newline in ["\n", "\r\n"] {
             let protected = render_region("retained", "generated = 7", SYN, newline);
@@ -4607,6 +4658,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native TOML adoption/placement policy")]
     fn clippy_outside_lints_does_not_move_unrelated_parent_values() {
         let text = "[tool]\nother = 9\nclippy.managed = 1\n";
         let TomlAdoption::Adopted { text, residue } = adopt_unmanaged_toml_tables(text, "[tool.clippy]\nmanaged = 1\n", SYN) else {

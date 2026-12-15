@@ -547,6 +547,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Cargo identity/version selector matrix")]
     fn selectors_do_not_parse_legacy_or_modern_metadata_ids() {
         let mut fixture: Value = from_str(include_str!("../tests/fixtures/doctest-metadata.json")).expect("metadata fixture");
         let path = PathBuf::from(if cfg!(windows) { r"C:\checkouts" } else { "/checkouts" })

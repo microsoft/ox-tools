@@ -115,6 +115,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn uses_check_emoji_for_pass_and_cross_for_fail() {
         let mut beta = outcome("beta", 100, 50, 80.0, ThresholdSource::Workspace, Status::Fail);
         beta.diagnostics.push(LineDiagnostic {
@@ -135,6 +136,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn failure_detail_limit_spans_diagnostic_files() {
         let mut failed = outcome("alpha", 120, 0, 80.0, ThresholdSource::Package, Status::Fail);
         failed.diagnostics.push(LineDiagnostic {
@@ -162,6 +164,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn exact_failure_detail_limit_has_no_omission_notice() {
         let mut failed = outcome("alpha", 100, 0, 80.0, ThresholdSource::Package, Status::Fail);
         failed.diagnostics.push(LineDiagnostic {
@@ -178,6 +181,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn renders_no_data_with_warning_emoji() {
         let report = Report {
             outcomes: vec![outcome("gamma", 0, 0, 100.0, ThresholdSource::Default, Status::NoData)],
@@ -190,6 +194,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn renders_unattributed_warning_when_present() {
         let report = Report {
             outcomes: vec![outcome("alpha", 100, 95, 80.0, ThresholdSource::Package, Status::Ok)],
@@ -211,6 +216,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn renders_combined_fail_and_no_data_summary() {
         // Exercises the multi-clause summary: a report with both a
         // below-threshold package and a no-data package.
@@ -229,6 +235,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn renders_no_coverable_lines_with_dash_emoji() {
         let report = Report {
             outcomes: vec![outcome("alpha", 0, 0, 0.0, ThresholdSource::Package, Status::NoCoverableLines)],
@@ -241,6 +248,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native complete Markdown-formatting assertion")]
     fn renders_unexpected_coverable_lines_with_cross_and_summary() {
         let report = Report {
             outcomes: vec![outcome(

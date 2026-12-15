@@ -169,6 +169,7 @@ fn dispatch_resolves_only_workspace_packages_and_applies_existing_filters() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native Clap/metadata dispatch matrix")]
 fn target_names_do_not_select_packages() {
     let workspace = workspace("checkout with spaces", "literal-local-id");
     let selection = selection_without_files(&args(&["-p", "custom_library_name", "--", "cargo", "check"]), &workspace).expect("selection");
@@ -241,6 +242,7 @@ fn command_dispatch_is_source_qualified_in_both_package_modes() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native Clap/metadata dispatch matrix")]
 fn explicit_root_selection_does_not_dispatch_other_default_members() {
     let checkout = "checkout with spaces";
     let args = args(&[
@@ -545,6 +547,7 @@ fn cargo_specs_preserve_selection_policy_and_mixed_input_order() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native Clap/metadata dispatch matrix")]
 fn exact_metadata_id_selections_continue_through_all_inputs() {
     let id = "path+file:///checkout/alpha#alpha@0.1.0";
     for (options, contents) in [
@@ -590,6 +593,7 @@ fn source_selection_rejects_registry_and_stale_checkout_identities() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "native Clap/metadata dispatch matrix")]
 fn metadata_id_file_inputs_are_not_split_as_name_version_specs() {
     let id = "path+file:///C:/checkout@branch@two/renamed#0.1.0";
     let invocations = dispatch_source_selection(

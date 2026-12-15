@@ -563,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn scanner_host_paths_reject_escapes_with_the_field_context() {
         let error = super::Manifest::parse("version = 2\njson_scanner_hosts = ['../outside.json']\n").unwrap_err();
         assert_eq!(
@@ -614,6 +615,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn manifest_source_errors_name_the_failing_source() {
         for (current, legacy, expected) in [
             (Some("not = [valid".to_owned()), None, "current.toml"),
@@ -625,6 +627,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn divergent_manifest_sources_are_refused() {
         let current = sample_manifest().to_toml();
         let mut legacy = sample_manifest();
@@ -675,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn to_toml_always_ends_with_exactly_one_newline() {
         // Catches mutation of the `if !out.ends_with('\n')` guard in to_toml.
         // Asserting `ends_with('\n')` alone is insufficient: when toml_edit's
@@ -698,6 +702,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn toml_output_is_deterministic() {
         // Same content via two different insertion orders should serialize identically.
         let mut a = Manifest::default();
@@ -717,6 +722,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn provenance_fields_round_trip() {
         let m = sample_manifest();
         let parsed = Manifest::parse(&m.to_toml()).unwrap();
@@ -738,6 +744,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn provenance_keys_serialize_after_version() {
         let text = sample_manifest().to_toml();
         let version_pos = text.find("version =").unwrap();
@@ -763,6 +770,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_malformed_file_entry() {
         for (text, expected) in [
             (
@@ -780,6 +788,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_malformed_region_entry() {
         for (text, expected) in [
             (
@@ -817,6 +826,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn schema_one_ignores_json_provenance_fields() {
         let manifest = Manifest::parse(concat!(
             "version = 1\n",
@@ -834,6 +844,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn schema_one_rewrites_as_schema_two_without_losing_ownership() {
         let manifest = Manifest::parse(concat!(
             "version = 1\n",
@@ -856,6 +867,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_malformed_json_scanner_hosts() {
         for (text, expected) in [
             (
@@ -873,6 +885,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_duplicate_file_entry() {
         let text = "version = 1\n[[file]]\npath=\"x\"\nchecksum=\"sha256:1\"\n[[file]]\npath=\"x\"\nchecksum=\"sha256:2\"\n";
         let err = Manifest::parse(text).unwrap_err();
@@ -880,6 +893,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_duplicate_region_entry() {
         let text = "version = 1\n\
             [[region]]\nhost=\"Justfile\"\nid=\"anvil-x\"\nchecksum=\"sha256:1\"\n\
@@ -1082,6 +1096,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_a_file_path_that_escapes_the_repository() {
         for escape in [
             "../outside.txt",
@@ -1112,6 +1127,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn file_path_errors_retain_the_file_entry_context() {
         let toml = "version = 1\ntool = \"anvil\"\n\n[[file]]\npath = \"../outside.txt\"\nchecksum = \"sha256:x\"\n";
         let err = Manifest::parse(toml).unwrap_err();
@@ -1122,6 +1138,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_a_region_host_that_escapes_the_repository() {
         let toml = "version = 1\ntool = \"anvil\"\n\n[[region]]\nhost = \"../Justfile\"\nid = \"anvil-imports\"\nchecksum = \"sha256:x\"\n";
         let err = Manifest::parse(toml).unwrap_err();
@@ -1144,6 +1161,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native manifest schema/path policy matrix")]
     fn rejects_a_path_that_names_no_file() {
         // `a/.` reaches here rather than the escape test: `Path::components`
         // folds a trailing `.` away, so the component loop never sees it and the

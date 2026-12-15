@@ -196,6 +196,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded workflow-content assertions")]
     fn setup_installs_the_checkout_toolchain_before_cargo_backed_steps() {
         let toolchain = SETUP_ACTION
             .find("    - name: Install checkout Rust toolchain\n")

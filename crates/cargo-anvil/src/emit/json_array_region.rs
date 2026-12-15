@@ -1038,6 +1038,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn regression_scaffolding_and_marker_errors_are_returned_with_exact_reasons() {
         let text = "{\n// <<< anvil-managed: id\n}";
         let refusal = validated_regions(text).unwrap_err();
@@ -1072,6 +1073,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn regression_required_and_recorded_validation_return_parse_lookup_and_body_errors() {
         let mut spec = spec();
         spec.path = vec!["entries".to_owned()];
@@ -1144,6 +1146,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn regression_neighbor_checks_continue_after_current_regions_and_absent_selectors() {
         let mut spec = spec();
         spec.path = vec!["entries".to_owned()];
@@ -1178,6 +1181,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn regression_misplaced_and_split_markers_keep_exact_diagnostics() {
         let mut spec = spec();
         spec.path = vec!["entries".to_owned()];
@@ -1395,6 +1399,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn catalog_rejects_invalid_json_array_specs() {
         let cases = [
             (
@@ -1485,6 +1490,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn template_validation_rejects_invalid_json_types_and_sentinels() {
         for (body, expected) in [
             ("\"unterminated,\n", RefusalRemedy::InvalidGeneratedJson),
@@ -1578,6 +1584,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn missing_path_is_scaffolded_by_insertion() {
         let source = "{\n  \"RepositoryOwned\": true\n}\n";
         let output = plan(Some(source), &Manifest::default())
@@ -1844,6 +1851,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn independent_neighboring_region_preserves_the_selected_array() {
         let source = concat!(
             "{\n",
@@ -1864,6 +1872,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn malformed_wrong_typed_and_ambiguous_hosts_refuse() {
         let cases = [
             ("{", RefusalRemedy::HostAlreadyUnparsable, None),
@@ -2108,6 +2117,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn required_entry_validation_handles_absent_and_wrong_shaped_regions() {
         let mut spec = spec();
         spec.path = vec!["entries".to_owned()];
@@ -2156,6 +2166,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn recorded_placement_covers_absent_wrong_shaped_moved_and_split_regions() {
         let path = vec!["entries".to_owned()];
         validate_recorded_placement("{\"entries\":[]}", "entries", &path).unwrap();
@@ -2339,6 +2350,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native JSON planning/diagnostic matrix")]
     fn checksum_includes_json_array_selector_metadata() {
         let first = Catalog::builder(CliMeta::new("anvil"))
             .with_json_array_region(spec())

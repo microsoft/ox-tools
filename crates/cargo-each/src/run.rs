@@ -1218,6 +1218,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn json_controls_require_json_input() {
         for (option, value) in [
             ("--json-filter", "reason=compiler-artifact"),
@@ -1241,6 +1242,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn invalid_json_filter_preserves_expression_and_context() {
         let CargoCli::Each(args) =
             CargoCli::try_parse_from(["cargo", "each", "--json-lines", "{}", "--json-filter", "=value", "--", "echo"])
@@ -1259,6 +1261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn target_requirement_preflight_prevents_execution() {
         let CargoCli::Each(args) = CargoCli::try_parse_from([
             "cargo",
@@ -1303,6 +1306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn workspace_run_propagates_target_filter_parse_errors_before_execution() {
         let CargoCli::Each(args) = CargoCli::try_parse_from([
             "cargo",
@@ -1332,6 +1336,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn package_filter_narrows_target_requirement_before_execution() {
         let CargoCli::Each(args) = CargoCli::try_parse_from([
             "cargo",
@@ -1384,6 +1389,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn json_execution_preserves_keep_going_jobs_timeout_and_executor_result() {
         for keep_going in [false, true] {
             let CargoCli::Each(mut args) = CargoCli::try_parse_from(["cargo", "each", "--json-lines", "{}\n{}", "--", "echo"])
@@ -1404,6 +1410,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap validation/dispatch policy")]
     fn generic_json_filters_cargo_messages_and_derives_package_roots() {
         let fixture = include_str!("../tests/fixtures/cargo-messages.jsonl");
         let CargoCli::Each(mut args) = CargoCli::try_parse_from([

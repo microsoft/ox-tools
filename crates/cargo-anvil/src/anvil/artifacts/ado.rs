@@ -267,6 +267,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn fixed_artifacts_keep_their_emission_order() {
         let paths: Vec<_> = all()
             .into_iter()
@@ -302,6 +303,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn check_hooks_default_to_empty_steps_and_surround_check_work() {
         for artifact in [before_checks(), after_checks()] {
             let Artifact::OwnedFile(spec) = artifact else {
@@ -331,6 +333,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn group_step_passes_group_to_setup() {
         let body = render_group_step("pr-fast");
         assert!(body.contains("template: setup.yml"));
@@ -338,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn render_pr_fast_group_shares_impact_and_resolves_title() {
         let body = render_group_step("pr-fast");
         assert!(body.contains("just anvil-pr-fast"));
@@ -368,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn render_pr_msrv_group_has_no_title_api_or_token_dependency() {
         let body = render_group_step("pr-msrv");
         for needle in ["PR_TITLE", "Invoke-RestMethod", "SYSTEM_ACCESSTOKEN", "System.AccessToken"] {
@@ -376,6 +381,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native embedded pipeline-content assertions")]
     fn scheduled_group_step_forces_impact_off_unconditionally() {
         // The scheduled tier always validates the full workspace. Its impact
         // mode is fixed by group class at emit time, never probed at runtime from

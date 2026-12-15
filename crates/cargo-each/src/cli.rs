@@ -214,11 +214,13 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap argument/conflict policy")]
     fn cli_definition_is_well_formed() {
         CargoCli::command().debug_assert();
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap argument/conflict policy")]
     fn jobs_default_is_one() {
         let CargoCli::Each(args) =
             CargoCli::try_parse_from(["cargo", "each", "--", "echo"]).expect("documented minimal invocation must parse");
@@ -226,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap argument/conflict policy")]
     fn exclude_filter_is_not_a_cli_option() {
         let error = CargoCli::try_parse_from(["cargo", "each", "--exclude-filter", "bin", "--", "echo"])
             .expect_err("the redundant exclusion-specific option must stay removed");
@@ -246,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap argument/conflict policy")]
     fn target_requirement_requires_target_mode() {
         let error = CargoCli::try_parse_from(["cargo", "each", "--require-target-per-package", "--", "echo"])
             .expect_err("the per-package target invariant only applies in target mode");
@@ -257,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native Clap argument/conflict policy")]
     fn target_filter_requires_target_mode() {
         let error = CargoCli::try_parse_from(["cargo", "each", "--target-filter", "name:unit", "--", "echo"])
             .expect_err("target filtering requires per-target mode");

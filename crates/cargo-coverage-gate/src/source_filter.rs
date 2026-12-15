@@ -2262,6 +2262,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native metadata/attribution policy matrix")]
     fn oct28_report_classification_preserves_member_ownership_and_retention_errors() {
         let root = source_index_fixture_root();
         let member = root.join("member");
@@ -3622,6 +3623,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native metadata/attribution policy matrix")]
     fn oct28_conservative_retention_preserves_external_attribution_errors() {
         let member = PathBuf::from("/workspace/member");
         let other = PathBuf::from("/workspace/other");
@@ -4079,6 +4081,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native metadata/attribution policy matrix")]
     fn oct28_measured_member_source_requires_an_unambiguous_rust_edition() {
         let root = source_index_fixture_root();
         let mut metadata = source_index_fixture_metadata(&root);
@@ -5264,6 +5267,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native metadata/attribution policy matrix")]
     fn normalized_sections_preserve_and_fill_optional_checksums_and_saturate_counts() {
         for (first, second, expected) in [
             ("", "", None),
@@ -5746,6 +5750,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native metadata/attribution policy matrix")]
     fn survivor_missing_sources_return_errors_without_panicking() {
         let missing = missing_source_path();
         let mut read = |path: &Path| {
@@ -5898,6 +5903,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native metadata/attribution policy matrix")]
     fn survivor_metadata_resolution_failures_are_returned_and_empty_reports_do_not_resolve() {
         let root = source_index_fixture_root();
         let metadata = source_index_fixture_metadata(&root);
