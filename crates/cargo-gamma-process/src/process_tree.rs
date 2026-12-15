@@ -1638,7 +1638,13 @@ impl ProcessTree {
 
         // Signalling the group has to come first: killing the leader on its own leaves the group
         // without one, and the descendants are then reparented and unreachable.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        let killed = match (self.cgroup.is_none(), self.group) {
+            (true, Some(group)) => crate::linux_descendants::sweep(group, || sweep_group(Some(group), leader_exited)),
+            _ => sweep_group(self.group, leader_exited),
+        };
+
+        #[cfg(all(unix, not(target_os = "linux")))]
         let killed = sweep_group(self.group, leader_exited);
 
         #[cfg(windows)]
@@ -3742,6 +3748,70 @@ mod tests {
                 "cleanup must kill the sleeping leader"
             );
             testing::assert_closed(connection);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_unsealed_tree(mut command: Command) -> ProcessTree {
+        use std::os::unix::process::CommandExt as _;
+
+        interrupt::arm().expect("terminal-signal protection");
+        let _ = command.process_group(0);
+        let prepared = PreparedCommand {
+            command,
+            guard: SpawnGuard {
+                spawning: window().expect("a protected spawn window"),
+                cgroup: None,
+                metered: false,
+            },
+        };
+        ProcessTree::adopt(prepared.spawn().expect("an explicitly unsealed spawn")).expect("unsealed adoption")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unsealed_cleanup_ends_separate_group_threads_without_killing_unrelated_members() {
+        use std::io::Read as _;
+
+        testing::within(Duration::from_secs(15), "unsealed separate-group cleanup", || {
+            for join_unrelated in [false, true] {
+                let mut sentinel_command = Command::new(testing::helper_binary_path().as_std_path());
+                let _ = sentinel_command.arg(testing::directive("sleep:30000"));
+                let mut sentinel = linux_unsealed_tree(sentinel_command);
+                let sentinel_group = sentinel.group.expect("the sentinel owns a distinct group");
+
+                let listener = testing::listener();
+                let address = listener.local_addr().expect("bound address");
+                let launch = if join_unrelated {
+                    format!("join:{sentinel_group}")
+                } else {
+                    "thread-flee".to_owned()
+                };
+                let mut command = Command::new(testing::helper_binary_path().as_std_path());
+                let _ = command.arg(testing::directive(format_args!(
+                    "{launch}:connect-pid:{address}|thread-sleep:30000"
+                )));
+                let _ = command.arg(testing::directive("sleep:30000"));
+                let mut subtree = linux_unsealed_tree(command);
+                assert!(!subtree.sealed());
+                let mut connection = testing::accepted(&listener);
+                connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut bytes = [0; 4];
+                connection.read_exact(&mut bytes).unwrap();
+                let descendant = cargo_gamma_unsafe::process::Process::open(i32::from_le_bytes(bytes)).unwrap();
+                assert_ne!(descendant.group().unwrap(), subtree.group);
+
+                let cleaned = subtree.terminate();
+                connection.set_nonblocking(true).unwrap();
+                let closed = matches!(connection.read(&mut [0_u8]), Ok(0));
+                let terminal = descendant.threads_exited().unwrap();
+                let sentinel_alive = sentinel.observe().unwrap().is_none();
+                let _reaped = sentinel.terminate().expect("sentinel cleanup");
+                cleaned.expect("unsealed descendant cleanup");
+                assert!(closed, "the descendant's socket must already be closed when cleanup returns");
+                assert!(terminal, "no descendant thread may outlive cleanup");
+                assert!(sentinel_alive, "joining a group must not make its unrelated members owned");
+            }
         });
     }
 

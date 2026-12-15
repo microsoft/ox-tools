@@ -568,8 +568,17 @@ Memory ceilings use baseline peaks plus policy and receive
 resource-specific retries. Enforcement is kernel-backed on usable Linux cgroups
 and Windows jobs; macOS sampling is a soft bound. Unsupported inherited defaults
 may degrade explicitly, while an unavailable explicitly requested guarantee fails.
-Where no sealed process-tree boundary exists, process groups are best effort
-and escaping descendants can outlive cleanup.
+Without a Linux cgroup, normal cleanup stops the owned process group, confirms
+all threads are stopped, and discovers descendants through retained procfs
+parentage. It stops each descendant before looking below it, kills descendants
+outside the original group individually, and confirms thread exit before releasing
+capacity. This reaches nextest's separate test groups without signalling unrelated
+members of a group a descendant joined. Identity-bound signals require Linux 5.1+
+`pidfd_send_signal` and readable procfs; discovery, stop, signal or exit-confirmation
+failures report cleanup errors and still attempt known cleanup and resume.
+Sealed cgroups and relaunch policy are unchanged. Where no sealed process-tree
+boundary exists, cleanup is still best effort: ancestry lost before cleanup
+cannot be recovered, and the terminal-signal handler retains group-only cleanup.
 
 This is not a sandbox for hostile projects: build scripts and tests execute
 user code. Metadata, compiler-version, and cfg discovery helpers are trusted,
