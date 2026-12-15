@@ -345,6 +345,32 @@
 //! #[cfg_attr(miri, ignore = "spawns a process")]
 //! ```
 //!
+//! Pull-request and direct `anvil-miri` runs do not set
+//! `cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
+//! inputs there. The scheduled runtime-analysis group enables
+//! `cfg(anvil_miri_exhaustive)` for adopter tests to use in its four Miri
+//! profiles. Cargo fingerprints the input mode.
+//!
+//! If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+//! selects it and retains its existing arguments. Otherwise, Anvil selects
+//! `RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+//! environment source with `build.rustflags` or `target.*.rustflags`. Put any
+//! required extra flags in the selected environment variable. Cargo Careful
+//! and Loom keep their normal compiler environments.
+//!
+//! Generated `Cargo.toml` lint configuration also lists
+//! `cfg(anvil_miri_exhaustive)` in
+//! `[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+//! therefore accept the cfg without an `unexpected_cfgs` warning. An adopter
+//! that takes ownership of this lint assignment must keep the entry.
+//!
+//! ```text
+//! #[cfg(any(not(miri), anvil_miri_exhaustive))]
+//! let inputs = exhaustive_inputs();
+//! #[cfg(all(miri, not(anvil_miri_exhaustive)))]
+//! let inputs = representative_inputs();
+//! ```
+//!
 //! The scheduled Tree Borrows, strict-provenance, and race-coverage profiles
 //! each define their own cfg so a test can opt out of one profile without
 //! disappearing from the others:

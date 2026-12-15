@@ -2,12 +2,53 @@
 
 ## [Unreleased]
 
-## [0.34.1] - 2026-12-14
+## [0.35.2] - 2026-12-15
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: anchor downstream pipeline execution to the checkout
   - cargo-anvil: run generated checks in the discovered workspace
   - cargo-anvil: discover nested workspaces from the repository root
+
+## [0.35.1] - 2026-12-14
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-gamma 0.9.2 and cargo-unused-deps 0.3.4
+
+- ✔️ Tasks
+
+  - cargo-anvil: generate 0.34.1 changelog
+
+## [0.35.0] - 2026-12-14
+
+- ✨ Features
+
+  - cargo-anvil: add exhaustive scheduled Miri cfg
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: forward Miri nightly override
+  - cargo-anvil: propagate Miri impact mode
+  - cargo-anvil: reuse Miri impact selection
+  - cargo-anvil: avoid empty encoded Miri argument
+  - cargo-anvil: centralize Miri flag dispatch
+  - cargo-anvil: preserve encoded Miri profile cfgs
+  - cargo-anvil: handle empty encoded Rust flags
+  - cargo-anvil: preserve encoded Rust flags
+  - cargo-anvil: validate scheduled tools before Miri
+  - cargo-anvil: preserve Loom flags in scheduled analysis
+
+- 📚 Documentation
+
+  - cargo-anvil: clarify scheduled Miri cfg behavior
+  - cargo-anvil: document exhaustive cfg allowlist
+  - cargo-anvil: keep native test inputs exhaustive
+  - cargo-anvil: regenerate README
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: select scheduled Miri wrapper directly
 
 ## [0.34.0] - 2026-12-11
 

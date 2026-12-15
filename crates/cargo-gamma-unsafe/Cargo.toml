@@ -56,6 +56,7 @@ tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 cargo-gamma-rt = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
 
 [[test]]
 name = "loom"
