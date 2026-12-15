@@ -160,6 +160,7 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
     let root = manifest.parent().unwrap_or_else(|| Path::new(""));
     parse_workspace(root, text, |doc| {
         let exclusions = workspace_exclusions(doc, root)?;
+        let mut explicit_members = Vec::new();
         let mut members = resolve_workspace_members_with(doc, |pattern, out| {
             expand_member_pattern_using(
                 root,
@@ -179,7 +180,12 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                     Ok(paths)
                 },
                 |path| Ok(io.read_file(&workspace_path(path)?)?.is_some()),
-            )
+            )?;
+            explicit_members.push(
+                workspace_path(&root.join(pattern))
+                    .expect("member expansion above validated every literal path or glob parent stays inside the repository"),
+            );
+            Ok(())
         })?;
         for member in &mut members {
             member.manifest_relpath = workspace_path(&root.join(&member.manifest_relpath))?
@@ -191,15 +197,6 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                 manifest_relpath: manifest.to_string_lossy().replace('\\', "/"),
             });
         }
-        let explicit_members = doc
-            .get("workspace")
-            .and_then(|workspace| workspace.get("members"))
-            .and_then(toml_edit::Item::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(toml_edit::Value::as_str)
-            .map(|member| workspace_path(&root.join(member)))
-            .collect::<Result<Vec<_>, _>>()?;
         members.retain(|member| !workspace_excludes(&exclusions, &explicit_members, Path::new(&member.manifest_relpath)));
         include_path_dependency_members(io, doc, root, &exclusions, &explicit_members, &mut members)?;
         Ok(members)
