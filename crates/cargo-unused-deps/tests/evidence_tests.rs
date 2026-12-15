@@ -138,6 +138,7 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     .unwrap();
     let artifact = artifacts.join("leg.json");
     let collected = strict_command(&fixture)
+        .env_remove("RUSTC_WRAPPER")
         .arg("--collect")
         .arg(&artifact)
         .args(["--publisher-job", "native"])
@@ -859,9 +860,9 @@ fn strict_command(fixture: &Path) -> Command {
 
 fn reconcile_fixture(fixture: &Path, triple: &str, artifact: &Path, bytes: &[u8], code: i32, expected: &str) {
     fs::write(artifact, bytes).unwrap();
-    let result = reconcile_command(strict_command(fixture), triple, artifact, bytes)
-        .output()
-        .unwrap();
+    let mut command = strict_command(fixture);
+    command.env_remove("RUSTC_WRAPPER");
+    let result = reconcile_command(command, triple, artifact, bytes).output().unwrap();
     let messages = format!(
         "{}{}",
         String::from_utf8_lossy(&result.stdout),
@@ -933,7 +934,7 @@ fn matrix_rejects_unattested_cargo_host_rustflags() {
         (&matching_table, Some((triple_env.as_str(), marker)), ""),
         (&format!("{generic}{matching_table}rustflags = []\n"), None, ""),
         ("[host]\nrustflags = []\n", None, cpu),
-        ("[host]\nrustflags = \"-C target-cpu=x86-64\"\n", None, cpu),
+        ("[host]\nrustflags = \"-C target-cpu=native\"\n", None, cpu),
         (&equivalent, Some((triple_env.as_str(), cpu)), cpu),
         ("[host]\nrustflags = \"-C target-cpu=generic\"\n", Some((host_env, cpu)), cpu),
     ] {
@@ -2162,6 +2163,7 @@ fn ordinary_check_uses_cargo_cfg_and_environment_from_included_configuration() {
         command()
             .current_dir(root)
             .args(["unused-deps", "--package", "main"])
+            .env_remove("RUSTFLAGS")
             .output()
             .unwrap()
     };

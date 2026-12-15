@@ -1209,6 +1209,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "publishes a real file and checks its destination length")]
     fn publishes_leg_at_size_limit() {
         let dir = tempfile::tempdir_in(".").unwrap();
         let path = dir.path().join("evidence.json");
@@ -1221,6 +1222,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "checks that oversized file publication leaves no destination")]
     fn rejects_leg_above_size_limit_without_publishing() {
         let dir = tempfile::tempdir_in(".").unwrap();
         let path = dir.path().join("evidence.json");
@@ -1234,6 +1236,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "checks that filesystem publication preserves existing destination bytes")]
     fn preserves_existing_leg_on_publication_conflict() {
         let dir = tempfile::tempdir_in(".").unwrap();
         let path = dir.path().join("evidence.json");
