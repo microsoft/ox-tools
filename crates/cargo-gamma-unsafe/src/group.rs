@@ -82,7 +82,7 @@ pub fn kill(group: i32) -> io::Result<()> {
 /// # Errors
 ///
 /// As for [`kill`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn stop(group: i32) -> io::Result<()> {
     signal(group, libc::SIGSTOP)
 }
@@ -92,7 +92,7 @@ pub fn stop(group: i32) -> io::Result<()> {
 /// # Errors
 ///
 /// As for [`kill`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn resume(group: i32) -> io::Result<()> {
     signal(group, libc::SIGCONT)
 }

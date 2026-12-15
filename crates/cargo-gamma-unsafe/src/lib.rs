@@ -41,6 +41,8 @@ pub mod job;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod native_faults;
 mod platform_error;
+#[cfg(target_os = "linux")]
+pub mod process;
 mod situation;
 mod support;
 
