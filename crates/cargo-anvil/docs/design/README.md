@@ -27,6 +27,10 @@ credentials, runner pools, and additional checks.
   and non-ignored untracked manifest inventory and requires one workspace.
   Multiple independent workspaces, including standalone packages outside the
   selected workspace's members, are rejected rather than selected arbitrarily.
+  Member discovery respects workspace exclusions and follows local path
+  dependencies, including inherited and target-specific dependencies.
+  Explicit members may be siblings of a nested workspace when their paths
+  stay inside the repository.
   The root Justfile runs recipes from the selected workspace. Explicit check
   reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.

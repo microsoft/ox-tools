@@ -156,6 +156,115 @@ fn nested_workspace_keeps_generation_at_repository_root() {
 }
 
 #[test]
+fn nested_workspace_includes_automatic_path_dependency_members() {
+    for (workspace_dependencies, dependencies) in [
+        ("", "[dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[build-dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[dev-dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[target.'cfg(unix)'.dependencies]\nutil = { path = \"../util\" }\n"),
+        (
+            "[workspace.dependencies]\nutil = { path = \"util\" }\n",
+            "[target.'cfg(unix)'.build-dependencies]\nutil.workspace = true\n",
+        ),
+    ] {
+        let mut io = MemoryRepository::default();
+        io.insert(
+            "rust/Cargo.toml",
+            &format!("[workspace]\nmembers = [\"app\"]\n{workspace_dependencies}"),
+        );
+        io.insert(
+            "rust/app/Cargo.toml",
+            &format!("{}\n{dependencies}", CARGO.replace("single-crate-fixture", "app")),
+        );
+        io.insert(
+            "rust/util/Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\nsupport = {{ path = \"../support\" }}\n",
+                CARGO.replace("single-crate-fixture", "util")
+            ),
+        );
+        io.insert(
+            "rust/support/Cargo.toml",
+            &format!(
+                "{}\n[dev-dependencies]\nutil = {{ path = \"../util\" }}\n",
+                CARGO.replace("single-crate-fixture", "support")
+            ),
+        );
+        let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+        assert!(result.refusals.is_empty(), "{}", result.summary);
+        for manifest in ["rust/app/Cargo.toml", "rust/util/Cargo.toml", "rust/support/Cargo.toml"] {
+            assert!(io.files[manifest].contains("[lints]\nworkspace = true\n"), "{manifest}");
+        }
+        assert!(!io.files.contains_key("Cargo.toml"));
+        assert!(update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    }
+}
+
+#[test]
+fn workspace_exclusions_do_not_absorb_independent_packages() {
+    for root in ["", "rust/"] {
+        let mut io = MemoryRepository::default();
+        io.insert(
+            &format!("{root}Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/tool\", \"absent\"]\n",
+        );
+        io.insert(
+            &format!("{root}crates/app/Cargo.toml"),
+            &format!("{CARGO}\n[dependencies]\ntool = {{ path = \"../tool\" }}\n"),
+        );
+        io.insert(&format!("{root}crates/tool/Cargo.toml"), CARGO);
+        let before = io.files.clone();
+        let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io);
+        if root.is_empty() {
+            let result = result.unwrap();
+            assert!(result.refusals.is_empty(), "{}", result.summary);
+            assert!(io.files["crates/app/Cargo.toml"].contains("[lints]\nworkspace = true\n"));
+            assert_eq!(io.files["crates/tool/Cargo.toml"], CARGO);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string().replace('\\', "/"),
+                "multiple Cargo workspaces found; refusing to choose between: rust/Cargo.toml, rust/crates/tool/Cargo.toml"
+            );
+            assert_eq!(io.files, before);
+            assert_eq!(io.mutations, Vec::<String>::new());
+        }
+    }
+}
+
+#[test]
+fn nested_workspace_members_can_be_siblings_within_the_repository() {
+    for pattern in ["../shared", "../shared/*"] {
+        let mut io = MemoryRepository::default();
+        io.insert("rust/Cargo.toml", &format!("[workspace]\nmembers = [\"{pattern}\"]\n"));
+        let (member, workspace) = if pattern.ends_with("/*") {
+            ("shared/member/Cargo.toml", "../../rust")
+        } else {
+            ("shared/Cargo.toml", "../rust")
+        };
+        io.insert(member, &format!("{CARGO}workspace = \"{workspace}\"\n"));
+        let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+        assert!(result.refusals.is_empty(), "{}", result.summary);
+        assert!(io.files[member].contains("[lints]\nworkspace = true\n"));
+        assert!(!io.files.contains_key("rust/shared/Cargo.toml"));
+        assert!(update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    }
+}
+
+#[test]
+fn nested_workspace_members_cannot_escape_the_repository() {
+    let mut io = MemoryRepository::default();
+    io.insert("rust/Cargo.toml", "[workspace]\nmembers = [\"../../outside\"]\n");
+    let before = io.files.clone();
+    let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert_eq!(
+        error.to_string().replace('\\', "/"),
+        "workspace path escapes the repository: rust/../../outside/Cargo.toml"
+    );
+    assert_eq!(io.files, before);
+    assert_eq!(io.mutations, Vec::<String>::new());
+}
+
+#[test]
 fn independent_nested_workspaces_fail_without_writes() {
     for (first, second, members) in [
         (
