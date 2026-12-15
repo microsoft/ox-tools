@@ -565,6 +565,7 @@ fn selected_library_is_checked_and_built_for_a_build_script() {
         check
             .current_dir(&root)
             .env("CARGO_TARGET_DIR", &target_dir)
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
             .args(["unused-deps", "--workspace"]);
         check
     };
@@ -905,7 +906,11 @@ fn matrix_rejects_unattested_cargo_host_rustflags() {
 
     let host_env = "CARGO_HOST_RUSTFLAGS";
     let triple_env = format!("CARGO_HOST_{}_RUSTFLAGS", host.replace('-', "_").to_ascii_uppercase());
-    let command = |flags: &str| host_rustflags_command(&fixture, &cargo_home, &rustc, flags, &triple_env);
+    let command = |flags: &str| {
+        let mut invocation = host_rustflags_command(&fixture, &cargo_home, &rustc, flags, &triple_env);
+        invocation.env_remove("RUSTC_WRAPPER");
+        invocation
+    };
     let config = |host_settings: &str| write_host_rustflags_config(&cargo_home, host_settings);
     let artifact = dir.path().join("leg.json");
     let rejected = dir.path().join("rejected.json");
@@ -1082,7 +1087,11 @@ fn matrix_requires_the_selected_host_flags_in_host_only_mode() {
 
     let triple_env = format!("CARGO_HOST_{}_RUSTFLAGS", host.replace('-', "_").to_ascii_uppercase());
     let cpu = "-C target-cpu=generic";
-    let command = || host_rustflags_command(&fixture, &cargo_home, &rustc, cpu, &triple_env);
+    let command = || {
+        let mut invocation = host_rustflags_command(&fixture, &cargo_home, &rustc, cpu, &triple_env);
+        invocation.env_remove("RUSTC_WRAPPER");
+        invocation
+    };
     let config_file = cargo_home.join("config.toml");
     let generic = format!("[host]\nrustflags = \"{cpu}\"\n");
     let gated = "[unstable]\ntarget-applies-to-host = true\nhost-config = true\n";
@@ -1200,13 +1209,18 @@ fn matrix_rejects_unattested_native_cargo_config() {
         return;
     };
     let rustc = host_rustflags_rustc();
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    // An isolated Cargo home does not prevent Cargo from merging ancestor configuration.
+    let dir = tempfile::tempdir().unwrap();
     let fixture = dir.path().join("fixture");
     let cargo_home = dir.path().join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     native_config_fixture(&fixture);
     let config = |settings: &str| fs::write(cargo_home.join("config.toml"), settings).unwrap();
-    let command = || native_config_command(strict_command(&fixture), &cargo_home, &rustc, &host);
+    let command = || {
+        let mut invocation = native_config_command(strict_command(&fixture), &cargo_home, &rustc, &host);
+        invocation.env_remove("RUSTC_WRAPPER");
+        invocation
+    };
     let target_env = target_flag_env(&host, "RUSTFLAGS");
     let doc_env = target_flag_env(&host, "RUSTDOCFLAGS");
     let cpu = "-C target-cpu=generic";
@@ -1307,7 +1321,11 @@ fn matrix_rejects_cargo_build_rustc_without_changing_ordinary_checking() {
     let cargo_home = dir.path().join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     native_config_fixture(&fixture);
-    let command = || native_config_command(strict_command(&fixture), &cargo_home, &rustc, &host);
+    let command = || {
+        let mut invocation = native_config_command(strict_command(&fixture), &cargo_home, &rustc, &host);
+        invocation.env_remove("RUSTC_WRAPPER");
+        invocation
+    };
     let artifact = dir.path().join("leg.json");
     let clean = collect_fixture(command(), &artifact);
     assert!(clean.status.success(), "{clean:?}");
@@ -1315,17 +1333,23 @@ fn matrix_rejects_cargo_build_rustc_without_changing_ordinary_checking() {
 
     let key = "CARGO_BUILD_RUSTC";
     let error = "cannot attest the native recipe with CARGO_BUILD_RUSTC set";
-    let strict_override = || {
-        let mut invocation = command();
-        invocation.env(key, &rustc);
-        invocation
-    };
     let rejected = dir.path().join("rejected.json");
-    assert_native_config_rejected(&collect_fixture(strict_override(), &rejected), error);
-    assert!(!rejected.exists(), "rejected selector published an evidence artifact");
-    let result = reconcile_command(strict_override(), &host, &artifact, &original).output().unwrap();
-    assert_native_config_rejected(&result, error);
-    assert_eq!(fs::read(&artifact).unwrap(), original);
+    let wrapper = compile_wrapper(dir.path(), FORWARDING_WRAPPER);
+    for (selector, executable, diagnostic) in [
+        (key, &rustc, error),
+        ("RUSTC_WRAPPER", &wrapper, "cannot attest the native recipe with RUSTC_WRAPPER set"),
+    ] {
+        let strict_override = || {
+            let mut invocation = command();
+            invocation.env(selector, executable);
+            invocation
+        };
+        assert_native_config_rejected(&collect_fixture(strict_override(), &rejected), diagnostic);
+        assert!(!rejected.exists(), "rejected selector published an evidence artifact");
+        let result = reconcile_command(strict_override(), &host, &artifact, &original).output().unwrap();
+        assert_native_config_rejected(&result, diagnostic);
+        assert_eq!(fs::read(&artifact).unwrap(), original);
+    }
 
     let mut empty = command();
     empty.env(key, "");
@@ -2033,6 +2057,8 @@ fn explicit_host_target_keeps_target_and_host_predicates_separate() {
             check
                 .current_dir(root)
                 .args(["unused-deps", "--package", "main"])
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
                 .env_remove("CARGO_BUILD_TARGET");
             if mode == "environment" {
                 check.env("CARGO_BUILD_TARGET", "host-tuple");

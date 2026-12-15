@@ -633,15 +633,15 @@ mod tests {
 
     #[test]
     fn dep_info_must_be_notified_by_kind_and_identify_its_primary_input() {
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = Path::new(if cfg!(windows) { r"C:\fixture" } else { "/fixture" });
         let only_metadata = diagnostic_stream(br#"{"$message_type":"artifact","artifact":"named.d","emit":"metadata"}"#).unwrap();
-        let error = DepInfo::read(&only_metadata.dep_info, &cwd).unwrap_err();
+        let error = DepInfo::read(&only_metadata.dep_info, cwd).unwrap_err();
         assert!(error.to_string().contains("dep-info artifact notification"));
         let evidence = DepInfo {
             output: "named.d".into(),
             text: "named.d: different.rs\ninput.rs:\n".into(),
         };
-        let error = evidence.prerequisites(&cwd, Some(Path::new("input.rs"))).unwrap_err();
+        let error = evidence.prerequisites(cwd, Some(Path::new("input.rs"))).unwrap_err();
         assert!(error.to_string().contains("does not identify primary input"));
     }
 
