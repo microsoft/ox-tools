@@ -268,7 +268,9 @@ fn include_path_dependency_members(
                 continue;
             };
             let relpath = path.to_string_lossy().replace('\\', "/");
+            // #[gamma::skip(cond.always_false, logical.or_remove_left, logical.or_to_and, tag = "timeout", reason = "Without the revisit guard, cyclic path dependencies append each other to the work queue forever.")]
             if seen.contains(&relpath) || workspace_excludes(exclusions, explicit_members, &path) {
+                // #[gamma::skip(loop.delete_continue, tag = "timeout", reason = "Revisited dependencies must not be appended again or a dependency cycle grows the work queue forever.")]
                 continue;
             }
             let text = io
@@ -288,10 +290,12 @@ fn include_path_dependency_members(
                 directory.starts_with(root) && dependency.get("workspace").is_none()
             };
             if belongs {
+                // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "Recording each dependency is required to stop cyclic dependencies from appending each other forever.")]
                 seen.insert(relpath.clone());
                 members.push(WorkspaceMember { manifest_relpath: relpath });
             }
         }
+        // #[gamma::skip(stmt.delete_assign, literal.int_decrement, tag = "timeout", reason = "Removing the cursor advance or reducing it to zero processes the same queued member forever.")]
         index += 1;
     }
     Ok(())
