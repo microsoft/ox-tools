@@ -1524,6 +1524,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native JSONC duplicate-adoption scenario; focused JSON parsing, offsets and splicing remain interpreted"
+    )]
     fn introduction_preserves_jsonc_and_adopts_all_duplicate_entries() {
         let source = concat!(
             "{\n",
@@ -1589,6 +1593,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native parent-scaffolding policy; focused JSON parsing, offsets and splicing remain interpreted"
+    )]
     fn missing_path_scaffolds_inline_parent_objects_without_cutting_existing_values() {
         for source in [
             "{\n  \"EnlistmentRootPaths\": {\"Other\": true}\n}\n",
@@ -1608,6 +1616,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native scaffold-layout matrix; focused JSON lexical and splice boundaries remain interpreted"
+    )]
     fn scaffolding_preserves_exact_inline_and_multiline_separator_layouts() {
         let inline = plan(Some("{\"EnlistmentRootPaths\":{\"Other\":true}}\n"), &Manifest::default())
             .unwrap()
@@ -1911,10 +1923,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "native JSONC duplicate-adoption scenario; focused JSON parsing, offsets and splicing remain interpreted"
-    )]
     fn preindented_templates_reuse_existing_marker_indentation() {
         let spec = JsonArrayRegionSpec {
             region: RegionSpec {
@@ -1942,10 +1950,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "native parent-scaffolding policy; focused JSON parsing, offsets and splicing remain interpreted"
-    )]
     fn array_indent_uses_only_deeper_element_indentation() {
         for (source, expected) in [
             ("{\"entries\":[\"value\"]}", "  "),
@@ -1962,10 +1966,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "native scaffold-layout matrix; focused JSON lexical and splice boundaries remain interpreted"
-    )]
     fn neighboring_splice_validation_covers_parse_absence_and_rebinding() {
         let path = vec!["entries".to_owned()];
         validate_neighbor_splice("", "", std::slice::from_ref(&path)).unwrap();

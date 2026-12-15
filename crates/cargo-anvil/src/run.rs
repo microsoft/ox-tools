@@ -9577,6 +9577,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native complete spelling-migration policy; focused config parsing and in-memory planning remain interpreted"
+    )]
     fn spelling_migration_leftovers_are_noted_unless_spellotron_reads_them() {
         let notes = |files: &[(&str, &str)]| {
             let mut hosts = HostTextCache {
@@ -9743,10 +9747,6 @@ mod tests {
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "native complete spelling-migration policy; focused config parsing and in-memory planning remain interpreted"
-    )]
     fn existing_delta_trip_wires_are_preserved_without_duplicate_key() {
         let tmp = empty_workspace();
         fs::write(
