@@ -90,19 +90,22 @@ impl Workspace {
 /// Returns path access failures, or an error when neither a Git root nor an
 /// enclosing Cargo manifest can be found.
 pub fn find_repository_root(start: &Path) -> Result<PathBuf, AppError> {
-    find_repository_root_with(start, Path::try_exists)
+    find_repository_root_with(start, Path::canonicalize, Path::try_exists, find_workspace_root)
 }
 
-fn find_repository_root_with(start: &Path, exists: impl Fn(&Path) -> std::io::Result<bool>) -> Result<PathBuf, AppError> {
-    let start = start
-        .canonicalize()
-        .into_app_err_with(|| format!("cannot canonicalize start path '{}'", start.display()))?;
+fn find_repository_root_with(
+    start: &Path,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
+    workspace_root: impl FnOnce(&Path) -> Result<PathBuf, AppError>,
+) -> Result<PathBuf, AppError> {
+    let start = canonicalize(start).into_app_err_with(|| format!("cannot canonicalize start path '{}'", start.display()))?;
     for ancestor in start.ancestors() {
         if exists(&ancestor.join(".git"))? {
             return Ok(ancestor.to_path_buf());
         }
     }
-    find_workspace_root(&start)
+    workspace_root(&start)
 }
 
 /// Find the workspace root by walking up from `start`.
@@ -616,22 +619,62 @@ mod tests {
         );
     }
 
-    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
     fn repository_discovery_prefers_git_markers_and_preserves_metadata_errors() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        write(&root.join(".git"), "gitdir: worktree-metadata");
-        write(&root.join("rust/Cargo.toml"), "[workspace]\n");
-        fs::create_dir(root.join("rust/src")).unwrap();
-        assert_eq!(find_repository_root(&root.join("rust/src")).unwrap(), root);
-        fs::remove_file(root.join(".git")).unwrap();
-        assert_eq!(find_repository_root(&root.join("rust/src")).unwrap(), root.join("rust"));
-        let error = find_repository_root_with(&root.join("rust"), |_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        let root = Path::new("repository");
+        let start = root.join("rust/src");
+        let canonicalize = |path: &Path| {
+            assert_eq!(path, start);
+            Ok(start.clone())
+        };
+        assert_eq!(
+            find_repository_root_with(
+                &start,
+                canonicalize,
+                |path| {
+                    assert!([start.join(".git"), root.join("rust/.git"), root.join(".git")].contains(&path.to_path_buf()));
+                    Ok(path == root.join(".git"))
+                },
+                |_| panic!("Git discovery must not consult Cargo"),
+            )
+            .unwrap(),
+            root
+        );
+        assert_eq!(
+            find_repository_root_with(
+                &start,
+                canonicalize,
+                |path| {
+                    assert!(start.ancestors().any(|ancestor| ancestor.join(".git") == path));
+                    Ok(false)
+                },
+                |path| {
+                    assert_eq!(path, start);
+                    Ok(root.join("rust"))
+                },
+            )
+            .unwrap(),
+            root.join("rust")
+        );
+        let error = find_repository_root_with(
+            &start,
+            canonicalize,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+            |_| panic!("metadata errors must not fall through to Cargo"),
+        )
+        .unwrap_err();
         assert_eq!(
             error.find_source::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+        let error = find_repository_root_with(
+            &start,
+            |_| Err(std::io::ErrorKind::NotFound.into()),
+            |_| panic!("canonicalization must precede metadata queries"),
+            |_| panic!("canonicalization errors must not fall through to Cargo"),
+        )
+        .unwrap_err();
+        assert_eq!(error.find_source::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
