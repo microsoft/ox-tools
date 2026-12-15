@@ -311,6 +311,61 @@ pub(super) enum EmitMode {
     Build,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PanicStrategy {
+    Abort,
+    Unwind,
+}
+
+impl PanicStrategy {
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "abort" => Some(Self::Abort),
+            "unwind" => Some(Self::Unwind),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn panic_option(args: &[String]) -> Result<Option<PanicStrategy>> {
+    if args.iter().any(|arg| arg.starts_with('@') || arg == "--") {
+        ohno::bail!("opaque compiler arguments cannot establish a panic strategy");
+    }
+    let mut strategy = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (spec, bundled) = if matches!(arg, "-C" | "--codegen") {
+            (args.next(), false)
+        } else if let Some(spec) = arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")) {
+            (Some(spec), false)
+        } else if let Some(spec) = arg
+            .strip_prefix('-')
+            .and_then(|short| short.trim_start_matches(['g', 'O', 'V', 'h', 'v']).strip_prefix('C'))
+        {
+            // rustc accepts short option groups such as -gOCpanic=abort.
+            (if spec.is_empty() { args.next() } else { Some(spec) }, true)
+        } else {
+            continue;
+        };
+        let Some(spec) = spec.filter(|spec| !spec.is_empty() && !spec.starts_with(['-', '='])) else {
+            ohno::bail!("malformed compiler codegen option");
+        };
+        let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+        if key != "panic" {
+            continue;
+        }
+        if bundled {
+            ohno::bail!("unsupported bundled compiler panic option");
+        }
+        let next = PanicStrategy::parse(value).ok_or_else(|| ohno::app_err!("unsupported compiler panic strategy"))?;
+        if strategy.is_some_and(|previous| previous != next) {
+            ohno::bail!("conflicting compiler panic options cannot distinguish planned jobs");
+        }
+        strategy = Some(next);
+    }
+    Ok(strategy)
+}
+
 pub(super) fn emit_mode(args: &[String]) -> Option<EmitMode> {
     let mut link = false;
     let mut metadata = false;
@@ -551,6 +606,38 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_options_require_supported_spelling_and_agreement() {
+        for (args, expected) in [
+            (&["-C", "panic=abort"][..], Some(PanicStrategy::Abort)),
+            (&["-Cpanic=unwind"], Some(PanicStrategy::Unwind)),
+            (&["--codegen", "panic=abort"], Some(PanicStrategy::Abort)),
+            (&["--codegen=panic=unwind"], Some(PanicStrategy::Unwind)),
+            (&["-Cpanic=unwind", "--codegen", "panic=unwind"], Some(PanicStrategy::Unwind)),
+            (&["-Cpanic-in-drop=abort", "-C", "link-arg=panic=abort"], None),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            assert_eq!(panic_option(&args).unwrap(), expected, "{args:?}");
+        }
+        for args in [
+            &["-C", "panic=abort", "--codegen=panic=unwind"][..],
+            &["--codegen=panic=unwind", "-Cpanic=abort"],
+            &["-C"],
+            &["--codegen", "--test"],
+            &["-C", "panic"],
+            &["--codegen=panic="],
+            &["-Cpanic=immediate-abort"],
+            &["-C=panic=abort"],
+            &["-gOCpanic=abort"],
+            &["-gC", "panic=unwind"],
+            &["-Cpanic=unwind", "@flags"],
+            &["--", "-Cpanic=unwind"],
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            assert!(panic_option(&args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn target_probe_cfg_excludes_the_preamble_but_keeps_cfg_after_the_delimiter() {

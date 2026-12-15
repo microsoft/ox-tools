@@ -199,6 +199,111 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     eprintln!("strict reconciliation fixture completed all assertions");
 }
 
+#[test]
+fn panic_profile_jobs_keep_their_counts_and_requested_harness() {
+    let Some(triple) = nightly_host() else {
+        eprintln!("skipping panic profile fixture: matrix mode requires nightly rustc");
+        return;
+    };
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let fixture = parent.path().join("fixture");
+    let artifact = parent.path().join("leg.json");
+    fs::create_dir(&fixture).unwrap();
+    strict_fixture(&fixture, &triple);
+    let manifest = fixture.join("Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{contents}\n[profile.dev]\npanic = \"abort\"\n")).unwrap();
+
+    let ordinary = command()
+        .current_dir(&fixture)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", parent.path().join("ordinary-build"))
+        .args(["unused-deps", "--workspace", "--exclude", "helper"])
+        .output()
+        .unwrap();
+    assert_eq!(ordinary.status.code(), Some(0), "{}", String::from_utf8_lossy(&ordinary.stderr));
+    assert!(String::from_utf8_lossy(&ordinary.stdout).contains("No selected dependency problems"));
+
+    let mut strict = strict_command(&fixture);
+    strict.env_remove("RUSTC_WRAPPER");
+    let collected = collect_fixture(strict, &artifact);
+    assert_eq!(collected.status.code(), Some(0), "{}", String::from_utf8_lossy(&collected.stderr));
+    let original = fs::read(&artifact).unwrap();
+    reconcile_fixture(&fixture, &triple, &artifact, &original, 0, "No selected dependency problems");
+    let mut evidence: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let all_targets = &evidence["checks"][1];
+    let library = |job: &serde_json::Value| has_target(&job["consumer"]["target"], "lib");
+    let mut counts = all_targets["expected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|bucket| library(&bucket["job"]))
+        .map(|bucket| (job_panic(&bucket["job"]), bucket["count"].as_u64().unwrap()))
+        .collect::<Vec<_>>();
+    counts.sort_unstable();
+    assert_eq!(counts, [("abort".into(), 1), ("unwind".into(), 2)]);
+
+    let observed = all_targets["observed"].as_array().unwrap();
+    let position = |kind, strategy, harness| {
+        let matches = observed
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                has_target(&row["job"]["consumer"]["target"], kind) && job_panic(&row["job"]) == strategy && row["test_harness"] == harness
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let [index] = matches.as_slice() else {
+            panic!("expected one {kind} {strategy} job with harness={harness}, got {matches:?}");
+        };
+        *index
+    };
+    let abort = position("lib", "abort", false);
+    let harness = position("lib", "unwind", true);
+    position("bin", "unwind", true); // This binary has test=false but is selected by --benches.
+    let bench = position("bench", "unwind", false);
+    assert_eq!(observed[bench]["test_compilation"], true);
+
+    let mut omitted = evidence.clone();
+    omitted["checks"][1]["observed"][harness]["test_harness"] = false.into();
+    omitted["checks"][1]["harnesses"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| !has_target(&entry["target"], "lib"));
+    reconcile_fixture(
+        &fixture,
+        &triple,
+        &artifact,
+        &serde_json::to_vec(&omitted).unwrap(),
+        2,
+        "published AllTargets plan differs from independent Cargo target/job coverage",
+    );
+
+    let observed = evidence["checks"][1]["observed"].as_array_mut().unwrap();
+    // Change only the role and corresponding declaration membership, not either
+    // full job, its lint evidence, or any published count.
+    let abort_members = observed[abort]["slots"][0]["members"].clone();
+    let harness_members = observed[harness]["slots"][0]["members"].clone();
+    for (index, test, members) in [(abort, true, harness_members), (harness, false, abort_members)] {
+        observed[index]["test_compilation"] = test.into();
+        observed[index]["test_harness"] = test.into();
+        observed[index]["slots"][0]["members"] = members;
+    }
+    reconcile_fixture(
+        &fixture,
+        &triple,
+        &artifact,
+        &serde_json::to_vec(&evidence).unwrap(),
+        2,
+        "actual harness does not match the requested Cargo job bucket for app",
+    );
+}
+
+fn job_panic(job: &serde_json::Value) -> String {
+    let profile: serde_json::Value = serde_json::from_str(job["consumer"]["plan_profile"].as_str().unwrap()).unwrap();
+    profile["panic"].as_str().unwrap().to_owned()
+}
+
 fn reject_incompatible_checker_source(fixture: &Path, triple: &str, artifact: &Path, mut leg: serde_json::Value) {
     let checker_source = leg["inputs"]["checker_source"].as_str().unwrap();
     let mut different_source = "0".repeat(64);
@@ -439,6 +544,8 @@ fn strict_matrix_rejects_ignored_local_manifests_before_dispatch() {
         let mut command = command();
         command
             .env_remove("RUSTDOC")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTFLAGS")
             .args(["--workspace", "--exclude", "switch", "--evidence-run", "coverage"]);
         command
     };
@@ -468,9 +575,8 @@ fn strict_matrix_rejects_ignored_local_manifests_before_dispatch() {
     assert_eq!(unused.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("helper: no compiled unit loaded it"), "{stderr}");
 
-    let reconciled = reconcile_command(strict(), &triple, candidate, &fs::read(candidate).unwrap())
-        .output()
-        .unwrap();
+    let bytes = fs::read(candidate).unwrap();
+    let reconciled = reconcile_command(strict(), &triple, candidate, &bytes).output().unwrap();
     for (mode, output) in [("collect", &collected), ("reconcile", &reconciled)] {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -636,6 +742,8 @@ fn selected_library_is_checked_and_built_for_a_build_script() {
         initialize_strict_fixture(&root);
         let collected = check()
             .env_remove("RUSTC_BOOTSTRAP")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTFLAGS")
             .args(["--evidence-run", "compile-modes", "--publisher-job", "native", "--collect"])
             .arg(&artifact)
             .output()
@@ -912,6 +1020,8 @@ fn strict_command(fixture: &Path) -> Command {
         .current_dir(fixture)
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", fixture.with_file_name("build"))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTFLAGS")
         .args(["unused-deps", "--workspace", "--exclude", "helper", "--evidence-run", "coverage"]);
     command
 }

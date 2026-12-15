@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::Result;
-use crate::attest::{self, EmitMode, Invocation};
+use crate::attest::{self, EmitMode, Invocation, PanicStrategy};
 use crate::edges::{
     Applicability, Edge, Job, Observation, Phase, PlatformContext, Platforms, Role, Slot, Target, Variant, platform_context, platform_key,
 };
@@ -383,8 +383,9 @@ impl Plan {
         Ok(())
     }
 
-    fn verify_harness_roles(&self, app: &Applicability<'_>) -> Result<()> {
-        for (target, buckets) in &self.harness_jobs {
+    fn refine_harness_jobs(&mut self, app: &Applicability<'_>, mut load_roots: impl FnMut() -> Result<Self>) -> Result<()> {
+        let mut roots = None;
+        for (target, buckets) in &mut self.harness_jobs {
             if buckets.len() < 2 {
                 continue;
             }
@@ -398,12 +399,27 @@ impl Plan {
                 } else {
                     Role::Ordinary
                 };
-                if candidates.iter().all(|job| app.membership(job, ordinary).is_ok()) {
-                    ohno::bail!(
+                if !candidates.iter().all(|job| app.membership(job, ordinary).is_ok()) {
+                    continue;
+                }
+                let ambiguous = || {
+                    ohno::app_err!(
                         "cannot assign requested harness to an unambiguous Cargo job bucket for {}",
                         target.name
-                    );
+                    )
+                };
+                if !panic_distinguishes(candidates.iter().copied()) {
+                    return Err(ambiguous());
                 }
+                if roots.is_none() {
+                    roots = Some(load_roots()?.harness_jobs);
+                }
+                let root_jobs = roots.as_ref().and_then(|roots| roots.get(target)).ok_or_else(ambiguous)?;
+                let eligible: BTreeSet<_> = candidates.into_iter().filter(|job| root_jobs.contains(job)).cloned().collect();
+                if eligible.len() != 1 {
+                    return Err(ambiguous());
+                }
+                *buckets = eligible;
             }
         }
         Ok(())
@@ -545,6 +561,55 @@ fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_
     Ok(true)
 }
 
+fn planned_panic(job: &Job) -> Option<PanicStrategy> {
+    let profile: Value = serde_json::from_str(&job.consumer.plan_profile).ok()?;
+    PanicStrategy::parse(profile["panic"].as_str()?)
+}
+
+fn panic_distinguishes<'a>(jobs: impl IntoIterator<Item = &'a Job>) -> bool {
+    let mut abort = false;
+    let mut unwind = false;
+    for job in jobs {
+        match planned_panic(job) {
+            Some(PanicStrategy::Abort) => abort = true,
+            Some(PanicStrategy::Unwind) => unwind = true,
+            None => return false,
+        }
+    }
+    abort && unwind
+}
+
+fn default_unwind(cfg: &[cargo_platform::Cfg]) -> Option<PanicStrategy> {
+    let mut values = cfg.iter().filter_map(|cfg| match cfg {
+        cargo_platform::Cfg::KeyPair(key, value) if key == "panic" => Some(value.as_str()),
+        _ => None,
+    });
+    (values.next() == Some("unwind") && values.next().is_none()).then_some(PanicStrategy::Unwind)
+}
+
+fn narrow_panic_matches(choices: &mut BTreeSet<&Job>, args: &[String], app: &Applicability<'_>) -> Result<()> {
+    if choices.len() < 2 || !panic_distinguishes(choices.iter().copied()) {
+        return Ok(());
+    }
+    let strategy = match attest::panic_option(args) {
+        Ok(Some(strategy)) => Some(strategy),
+        Ok(None) => {
+            // Every candidate already matched this invocation's compile kind.
+            let cfg = if let (Some(platforms), Some(job)) = (app.platforms, choices.first()) {
+                platform_context(platforms, job.consumer.platform.as_deref())?.cfg.as_slice()
+            } else {
+                app.cfg
+            };
+            default_unwind(cfg)
+        }
+        Err(_) => None,
+    };
+    if let Some(strategy) = strategy {
+        choices.retain(|job| planned_panic(job) == Some(strategy));
+    }
+    Ok(())
+}
+
 fn bind(
     plan: Plan,
     records: Vec<CompilerRecord<'_>>,
@@ -571,6 +636,7 @@ fn bind(
                 choices.insert(job);
             }
         }
+        narrow_panic_matches(&mut choices, &capture.args, app)?;
         if choices.len() != 1 {
             ohno::bail!(
                 "missing or ambiguous planned compiler job for {} (phase {phase:?}, {} matches, externs {:?})",
@@ -848,15 +914,17 @@ impl Recipe<'_> {
     }
 
     fn command(&self, phase: Phase) -> Command {
+        self.check_command(if phase == Phase::AllTargets { &["--all-targets"] } else { &[] })
+    }
+
+    fn check_command(&self, targets: &[&str]) -> Command {
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
             .arg("check")
             .arg("--manifest-path")
             .arg(dunce::simplified(self.manifest))
-            .args(self.selectors);
-        if phase == Phase::AllTargets {
-            command.arg("--all-targets");
-        }
+            .args(self.selectors)
+            .args(targets);
         if self.locked {
             command.arg("--locked");
         }
@@ -873,15 +941,21 @@ impl Recipe<'_> {
         host: &Applicability<'_>,
         leg: &Applicability<'_>,
     ) -> Result<()> {
-        let mut command = self.command(check.phase);
-        if host.native != leg.native {
-            command.args(["--target", leg.native]);
-        }
-        let mut graph = unit_graph(&mut command)?;
-        project_native(&mut graph, packages, host, leg)?;
-        let plan = Plan::parse(graph, packages, selected, check.phase)?;
+        let read_graph = |mut command: Command| -> Result<Graph> {
+            if host.native != leg.native {
+                command.args(["--target", leg.native]);
+            }
+            let mut graph = unit_graph(&mut command)?;
+            project_native(&mut graph, packages, host, leg)?;
+            Ok(graph)
+        };
+        let graph = read_graph(self.command(check.phase))?;
+        let mut plan = Plan::parse(graph, packages, selected, check.phase)?;
         plan.verify_published(check, leg.native)?;
-        plan.verify_harness_roles(leg)?;
+        plan.refine_harness_jobs(leg, || {
+            let graph = read_graph(self.check_command(&["--tests", "--benches"]))?;
+            Plan::parse(graph, packages, selected, check.phase)
+        })?;
         plan.verify_harness_jobs(&check.observed)
     }
 
@@ -1073,8 +1147,7 @@ pub(super) fn check(
 ) -> Result<(CheckEvidence, Option<Platforms>)> {
     let captures = target.join("captures");
     fs::create_dir_all(&captures).into_app_err("cannot create compiler capture directory")?;
-    let command = || -> Result<Command> {
-        let mut command = recipe.command(phase);
+    let command = |mut command: Command| -> Result<Command> {
         command.arg("--target-dir").arg(dunce::simplified(target));
         if sources.is_some() {
             install_source_wrapper(&mut command, &captures)?;
@@ -1084,16 +1157,19 @@ pub(super) fn check(
         Ok(command)
     };
     let (graph, platforms) = if recipe.locked {
-        (unit_graph(&mut command()?)?, None)
+        (unit_graph(&mut command(recipe.command(phase))?)?, None)
     } else {
-        let (graph, platforms) = ordinary_graph(&mut command()?, &captures)?;
+        let (graph, platforms) = ordinary_graph(&mut command(recipe.command(phase))?, &captures)?;
         (graph, Some(platforms))
     };
-    let plan = Plan::parse(graph, packages, selected, phase)?;
+    let mut plan = Plan::parse(graph, packages, selected, phase)?;
     if recipe.locked {
-        plan.verify_harness_roles(app)?;
+        plan.refine_harness_jobs(app, || {
+            let graph = unit_graph(&mut command(recipe.check_command(&["--tests", "--benches"]))?)?;
+            Plan::parse(graph, packages, selected, phase)
+        })?;
     }
-    let messages = run(command()?.arg("--message-format=json"), "`cargo check`")?;
+    let messages = run(command(recipe.command(phase))?.arg("--message-format=json"), "`cargo check`")?;
     let app = Applicability {
         platforms: platforms.as_ref(),
         ..*app
@@ -1486,6 +1562,125 @@ fn main() {
             )),
             "{error}"
         );
+    }
+
+    #[test]
+    fn panic_only_narrows_to_observable_complete_jobs() {
+        let (plan, _) = published_plan_fixture();
+        let mut abort = plan.jobs[1].clone();
+        abort.consumer.plan_profile = r#"{"panic":"abort"}"#.into();
+        let mut unwind = abort.clone();
+        unwind.consumer.plan_profile = r#"{"panic":"unwind"}"#.into();
+        let mut other_unwind = unwind.clone();
+        other_unwind.consumer.plan_profile = r#"{"panic":"unwind","lto":"thin"}"#.into();
+        let mut unknown = unwind.clone();
+        unknown.consumer.plan_profile = r#"{"panic":"immediate-abort"}"#.into();
+        let cfg = |value: &str| format!("panic=\"{value}\"").parse::<cargo_platform::Cfg>().unwrap();
+        let unwind_cfg = [cfg("unwind")];
+        let app = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: NATIVE,
+            cfg: &unwind_cfg,
+            platforms: None,
+        };
+
+        for (cfg, expected) in [
+            (&[][..], BTreeSet::from([&abort, &unwind])),
+            (&[cfg("abort")], BTreeSet::from([&abort, &unwind])),
+            (&[cfg("unwind"), cfg("abort")], BTreeSet::from([&abort, &unwind])),
+            (&[cfg("unwind"), cfg("unwind")], BTreeSet::from([&abort, &unwind])),
+            (&unwind_cfg, BTreeSet::from([&unwind])),
+        ] {
+            let mut choices = BTreeSet::from([&abort, &unwind]);
+            narrow_panic_matches(&mut choices, &[], &Applicability { cfg, ..app }).unwrap();
+            assert_eq!(choices, expected, "{cfg:?}");
+        }
+
+        for (input, args, expected) in [
+            (BTreeSet::from([&abort, &unwind]), vec!["-Cpanic=abort"], BTreeSet::from([&abort])),
+            (
+                BTreeSet::from([&abort, &unwind]),
+                vec!["-Cpanic=abort", "-Cpanic=unwind"],
+                BTreeSet::from([&abort, &unwind]),
+            ),
+            (
+                BTreeSet::from([&abort, &unwind, &other_unwind]),
+                vec!["-Cpanic=unwind"],
+                BTreeSet::from([&unwind, &other_unwind]),
+            ),
+            (
+                BTreeSet::from([&abort, &unwind, &unknown]),
+                vec!["-Cpanic=abort"],
+                BTreeSet::from([&abort, &unwind, &unknown]),
+            ),
+            (BTreeSet::from([&abort]), vec!["-Cpanic=unwind"], BTreeSet::from([&abort])),
+        ] {
+            let mut choices = input;
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            narrow_panic_matches(&mut choices, &args, &app).unwrap();
+            assert_eq!(choices, expected, "{args:?}");
+        }
+
+        let platforms = BTreeMap::from([(
+            None,
+            PlatformContext {
+                tuple: NATIVE.into(),
+                cfg: vec![cfg("abort")],
+            },
+        )]);
+        let mut choices = BTreeSet::from([&abort, &unwind]);
+        narrow_panic_matches(
+            &mut choices,
+            &[],
+            &Applicability {
+                platforms: Some(&platforms),
+                ..app
+            },
+        )
+        .unwrap();
+        assert_eq!(choices, BTreeSet::from([&abort, &unwind]));
+    }
+
+    #[test]
+    fn ambiguous_harness_needs_one_exact_test_or_bench_root() {
+        let (plan, _) = published_plan_fixture();
+        let mut abort = plan.jobs[1].clone();
+        abort.consumer.plan_profile = r#"{"panic":"abort"}"#.into();
+        let mut unwind = abort.clone();
+        unwind.consumer.plan_profile = r#"{"panic":"unwind"}"#.into();
+        let mut different_unwind = unwind.clone();
+        different_unwind.consumer.plan_profile = r#"{"panic":"unwind","lto":"thin"}"#.into();
+        let target = &abort.consumer.target;
+        let app = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: NATIVE,
+            cfg: &[],
+            platforms: None,
+        };
+        let plan_with_harnesses = |jobs| {
+            let (mut plan, _) = published_plan_fixture();
+            plan.harness_jobs.insert(target.clone(), jobs);
+            plan
+        };
+        let choices = BTreeSet::from([abort.clone(), unwind.clone()]);
+        let mut plan = plan_with_harnesses(choices.clone());
+        plan.refine_harness_jobs(&app, || Ok(plan_with_harnesses(BTreeSet::from([abort.clone()]))))
+            .unwrap();
+        assert_eq!(plan.harness_jobs[target], BTreeSet::from([abort.clone()]));
+        assert_eq!(plan.harnesses[0].count, 1);
+
+        for roots in [choices.clone(), BTreeSet::from([different_unwind.clone()])] {
+            let error = plan_with_harnesses(choices.clone())
+                .refine_harness_jobs(&app, || Ok(plan_with_harnesses(roots.clone())))
+                .unwrap_err();
+            assert!(error.to_string().contains("unambiguous Cargo job bucket"), "{error}");
+        }
+        let error = plan_with_harnesses(BTreeSet::from([unwind, different_unwind]))
+            .refine_harness_jobs(&app, || panic!("unrelated ambiguity must not query a second graph"))
+            .unwrap_err();
+        assert!(error.to_string().contains("unambiguous Cargo job bucket"), "{error}");
     }
 
     #[test]

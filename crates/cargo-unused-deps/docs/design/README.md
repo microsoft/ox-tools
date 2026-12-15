@@ -18,6 +18,16 @@ emissions distinguish metadata-only checks from linking builds. An extern's
 mode can only be witnessed by the compiler invocation that produced its
 artifact, not by the filename or by the consumer's emissions.
 
+If several full jobs still match and their planned consumer panic strategies
+differ, the check can distinguish them using the output-bound compiler's
+`-C panic` or `--codegen panic` option. Only `abort` and `unwind` are
+supported, and repeated options must agree. An absent option supports
+`unwind` only when the job's own compile-kind cfg probe reports a unique
+`panic="unwind"`; an abort or unknown default cannot distinguish jobs.
+Matrix collection uses the publisher's native cfg for this purpose. A
+single match needs no panic check, and an unresolved ambiguity still fails.
+Full job identities and their multiplicities are retained.
+
 Cargo stdout can also contain plain text, such as output from a procedural
 macro. Both check and doctest collection skip non-JSON lines and JSON messages
 without a top-level `reason` of `"compiler-artifact"`. Messages identified as
@@ -72,7 +82,15 @@ native identity, plan, and observed slots. Reconciliation requires explicitly
 named current-run jobs, files, checksums and triples; it does not recompile or
 infer missing legs. Before judging, it independently queries locked Cargo unit
 graphs in the verifier's checkout and compares job multiplicities, harness
-obligations, and doctest targets and jobs. An explicit-target graph still uses
+obligations, and doctest targets and jobs. The all-targets graph and manifest
+determine the requested harness count. For an otherwise ambiguous harness with
+distinct panic strategies, collection and reconciliation also plan `cargo
+check --tests --benches` with the same selectors and profile pins. A manifest-
+enabled test or bench root must identify exactly one role-compatible full job;
+transitive units cannot identify a harness. An actual or published harness in
+a different job bucket is rejected even if the counts agree. Reconciliation
+compares the published plan and observations without replaying rustc arguments.
+An explicit-target graph still uses
 the verifier's host for host jobs; only build-dependencies affect build-script
 host units, while normal dependencies affect host-built libraries and proc macros.
 If platform-dependent host edges make that projection ambiguous, reconciliation
