@@ -171,10 +171,11 @@ anvil-msrv-test: anvil-msrv-test-validate-prereqs anvil-impact
     cargo each {{ anvil_msrv_selection }} --once -- cargo '+{workspace-rust-version}' test '{cargo-specs}' --tests --locked
 
 # Mutation-test code changed from the selected base branch.
+[env("ANVIL_MUTANTS_DIFF_FILE", anvil_mutants_diff_file)]
+[env("ANVIL_MUTANTS_DIFF_BASE", anvil_base_ref)]
+[env("ANVIL_MUTANTS_DIFF_TOOLCHAIN", anvil_stable_toolchain_arg)]
 anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
-    {{ anvil_mutants_diff_skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- . ":(exclude)scripts/publish-gh-release.rs"
-    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ quote(anvil_mutants_diff_file) }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
-    {{ anvil_mutants_diff_skip_prefix }}rm {{ quote(anvil_mutants_diff_file) }}
+    {{ anvil_mutants_diff_skip_prefix }}cargo each --json-lines '{}' --remove-file-after {{ if os() == "windows" { replace(quote(anvil_mutants_diff_file), "'\\''", "''") } else { quote(anvil_mutants_diff_file) } }} -- {{ if os() == "windows" { replace(quote(just_executable()), "'\\''", "''") } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { replace(quote(justfile()), "'\\''", "''") } else { quote(justfile()) } }} _anvil-mutants-diff-run
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
@@ -1814,6 +1815,12 @@ anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + jus
 # Comment out campaign commands when impact selected no packages.
 anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
 
+# The outer cargo-each invocation owns cleanup even when this child fails.
+[private]
+_anvil-mutants-diff-run:
+    git diff --src-prefix=a/ --dst-prefix=b/ {{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_BASE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_BASE")) } }} --output={{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_FILE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_FILE")) } }} -- . ":(exclude)scripts/publish-gh-release.rs"
+    cargo {{ env("ANVIL_MUTANTS_DIFF_TOOLCHAIN") }} gamma run --workspace --in-diff {{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_FILE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_FILE")) } }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+
 anvil_pr_title := env("PR_TITLE", "")
 anvil_pr_title_pattern := '^(?i:feat|fix|chore|docs|refactor|test|build|ci|perf|revert)(?:\([^)]+\))?!?: .+$'
 anvil_pr_title_error := "PR title '" + anvil_pr_title + "' does not match the accepted Conventional Commits subset.\nAllowed patterns: <type>: <description>, <type>(<scope>): <description>, <type>!: <description>, <type>(<scope>)!: <description>\nAllowed types (case-insensitive): feat, fix, chore, docs, refactor, test, build, ci, perf, revert"
@@ -2214,7 +2221,7 @@ cargo_coverage_gate_version := "0.7.6"
 cargo_delta_version := "0.5.1"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
-cargo_each_version := "0.9.0"
+cargo_each_version := "0.10.0"
 cargo_ensure_no_cyclic_deps_version := "0.2.0"
 cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"

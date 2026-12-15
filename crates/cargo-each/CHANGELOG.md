@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-15
+
+- 🐛 Bug Fixes
+
+  - finalize Anvil mutation diffs with native cargo-each cleanup
+
 ## [0.9.0] - 2026-11-24
 
 - ✨ Features

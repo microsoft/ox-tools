@@ -245,6 +245,12 @@ anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + jus
 # Comment out campaign commands when impact selected no packages.
 anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
 
+# The outer cargo-each invocation owns cleanup even when this child fails.
+[private]
+_anvil-mutants-diff-run:
+    git diff --src-prefix=a/ --dst-prefix=b/ {{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_BASE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_BASE")) } }} --output={{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_FILE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_FILE")) } }} -- . ":(exclude)scripts/publish-gh-release.rs"
+    cargo {{ env("ANVIL_MUTANTS_DIFF_TOOLCHAIN") }} gamma run --workspace --in-diff {{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_FILE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_FILE")) } }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+
 anvil_pr_title := env("PR_TITLE", "")
 anvil_pr_title_pattern := '^(?i:feat|fix|chore|docs|refactor|test|build|ci|perf|revert)(?:\([^)]+\))?!?: .+$'
 anvil_pr_title_error := "PR title '" + anvil_pr_title + "' does not match the accepted Conventional Commits subset.\nAllowed patterns: <type>: <description>, <type>(<scope>): <description>, <type>!: <description>, <type>(<scope>)!: <description>\nAllowed types (case-insensitive): feat, fix, chore, docs, refactor, test, build, ci, perf, revert"
