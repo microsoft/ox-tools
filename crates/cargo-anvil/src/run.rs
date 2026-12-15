@@ -4485,6 +4485,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native complete JSON lifecycle repeats planning and manifest projection; focused JSON parsing, splicing and planning remain interpreted"
+    )]
     fn json_array_plan_lifecycle_preserves_repository_content_and_line_endings() {
         let catalog = json_array_catalog();
         let lf_source = concat!(
@@ -4624,6 +4628,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native template/host newline lifecycle; direct JSON line-ending and byte-boundary cases remain interpreted"
+    )]
     fn json_array_templates_with_cr_line_endings_round_trip_in_lf_hosts() {
         for body in ["\"one\",\r\"two\",\r", "\"one\",\r\n\"two\",\r"] {
             let catalog = Catalog::builder(test_cli())
@@ -4748,6 +4756,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native ordinary-JSON retirement lifecycle; direct region retirement and JSON lexical cases remain interpreted"
+    )]
     fn ordinary_json_region_retirement_does_not_require_strict_json() {
         let spec = RegionSpec {
             host: HostSelector::Path("config.json".to_owned()),
@@ -4818,6 +4830,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native ordinary/structural JSON composition lifecycle; focused block-comment and ownership scanners remain interpreted"
+    )]
     fn ordinary_region_in_structural_json_host_preserves_block_comment_examples() {
         let ordinary = RegionSpec {
             host: HostSelector::Path("config.json".to_owned()),
@@ -5209,6 +5225,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native bare-CR ordinary/structural JSON lifecycle; direct bare-CR lexical and splice cases remain interpreted"
+    )]
     fn ordinary_region_round_trips_in_bare_cr_structural_json_host() {
         let ordinary = RegionSpec {
             host: HostSelector::Path("config.json".to_owned()),
@@ -5486,6 +5506,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native multi-stage JSON comment lifecycle; focused bare-CR and block-comment scanners remain interpreted"
+    )]
     fn json_array_lifecycle_preserves_block_comment_after_bare_cr_line_comment() {
         let array = crate::JsonArrayRegionSpec {
             region: RegionSpec {
@@ -5664,6 +5688,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native ordinary/structural JSON retirement lifecycle; focused block-comment and retirement cases remain interpreted"
+    )]
     fn ordinary_region_retirement_in_structural_json_host_preserves_block_comment_examples() {
         let array = crate::JsonArrayRegionSpec {
             region: RegionSpec {
@@ -9174,7 +9202,8 @@ mod tests {
     #[test]
     fn run_propagates_current_directory_failures() {
         let error = std::io::Error::new(std::io::ErrorKind::NotFound, "working directory disappeared");
-        let err = run_with_current_dir(&Catalog::anvil(), &local_only(), Err(error)).unwrap_err();
+        let catalog = Catalog::builder(test_cli()).build().unwrap();
+        let err = run_with_current_dir(&catalog, &local_only(), Err(error)).unwrap_err();
         assert!(err.to_string().contains("working directory disappeared"), "{err}");
     }
 
@@ -9648,6 +9677,10 @@ mod tests {
         );
     }
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native complete spelling-migration policy; focused config parsing and in-memory planning remain interpreted"
+    )]
     fn spelling_migration_leftovers_are_noted_only_when_the_catalog_manages_spellotron() {
         let notes = |catalog: &Catalog, has_workspace_table: bool| {
             let mut hosts = HostTextCache {
@@ -9706,6 +9739,10 @@ mod tests {
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native complete spelling-migration policy; focused config parsing and in-memory planning remain interpreted"
+    )]
     fn existing_delta_trip_wires_are_preserved_without_duplicate_key() {
         let tmp = empty_workspace();
         fs::write(

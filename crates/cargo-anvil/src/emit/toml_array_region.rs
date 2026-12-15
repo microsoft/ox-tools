@@ -623,6 +623,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native shape/scaffold policy matrix; direct Unicode offsets and malformed-input cases remain interpreted"
+    )]
     fn survivor_array_shape_errors_and_unicode_scaffolding_have_exact_results() {
         let body = "\"managed\",\n]\nentries = false\n#";
         let refusal = body_array(body).unwrap_err();
@@ -651,6 +655,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native separator/refusal matrix; direct separator ownership and error propagation remain interpreted"
+    )]
     fn survivor_array_separator_ownership_errors_propagate_without_panicking() {
         let mut spec = spec();
         spec.path = vec!["items".to_owned()];
@@ -1077,6 +1085,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native scaffold relocation policy; direct array offset and ownership-boundary tests remain interpreted"
+    )]
     fn scaffold_relocation_is_refused() {
         for newline in ["\n", "\r\n"] {
             let host = "# >>> anvil-managed: cfg\n[plugins]\nmode = true\n\n# <<< anvil-managed: cfg\n".replace('\n', newline);
@@ -1086,6 +1098,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/diagnostic planning matrix; direct array delimiter and ownership-boundary checks remain interpreted"
+    )]
     fn mutation_one_sided_value_cuts_and_outside_closer_have_precise_diagnostics() {
         for newline in ["\n", "\r\n"] {
             for (source, reason) in [
@@ -1117,6 +1133,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/value-position update matrix; direct array splice and offset boundaries remain interpreted"
+    )]
     fn mutation_whole_values_at_the_first_owned_byte_and_before_it_are_not_split() {
         for newline in ["\n", "\r\n"] {
             for (source, expected) in [
@@ -1177,6 +1197,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/comment/adoption round-trip matrix; direct comment-comma adoption and lexical boundaries remain interpreted"
+    )]
     fn mutation_adoption_never_removes_a_comment_comma_and_resets_after_newline() {
         for newline in ["\n", "\r\n"] {
             for (source, expected, values) in [
@@ -1209,6 +1233,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native quote/marker planning matrix; direct string-data and ownership-marker scanners remain interpreted"
+    )]
     fn review_marker_data_is_not_ownership() {
         for quote in ["\"\"\"", "'''"] {
             for markers in [
@@ -1359,6 +1387,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/migration-refusal matrix; direct malformed TOML and Unicode boundaries remain interpreted"
+    )]
     fn invalid_partial_migrations_are_not_reconstructed() {
         for newline in ["\n", "\r\n"] {
             for prefix in ["# Repository comment: café\n", "plugins.default = [\"user\"]\n"] {
@@ -1424,6 +1456,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native scaffold preservation scenario; direct table scanning and byte-boundary tests remain interpreted"
+    )]
     fn missing_array_scaffold_preserves_existing_table_and_other_tables() {
         assert_eq!(
             output("[plugins]\nmode = true\n\n[settings]\nvalue = 1\n"),
@@ -1432,6 +1468,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native scaffold ownership scenario; direct parent-header and region-boundary tests remain interpreted"
+    )]
     fn missing_array_cannot_use_another_regions_parent_header() {
         let cfg = crate::emit::managed_region::plan_managed_region(
             &Manifest::default(),
@@ -1463,6 +1503,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/dotted-key refusal matrix repeats TOML planning; focused scaffold and lexical cases remain interpreted"
+    )]
     fn scaffolding_refuses_to_reorder_interleaved_managed_dotted_keys() {
         for body in [
             "plugins.a = true\nother = true\nplugins.b = true\n",
@@ -1481,6 +1525,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/scaffold policy matrix; direct CRLF and ownership-boundary tests remain interpreted"
+    )]
     fn missing_array_after_managed_parent_refuses_with_any_line_ending() {
         for newline in ["\n", "\r\n"] {
             let host = "# >>> anvil-managed: cfg\n[plugins]\nmode = true\n# <<< anvil-managed: cfg".replace('\n', newline);
@@ -1500,6 +1548,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native ownership/refusal matrix; direct malformed markers and separator ownership remain interpreted"
+    )]
     fn malformed_other_regions_refuse_before_adopting_matching_entries() {
         for host in [
             "plugins.default = [\n# >>> anvil-managed: other\n\"managed\",\n]\n",
@@ -1597,6 +1649,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native array-adoption/idempotence scenario; direct comment-comma adoption and deletion offsets remain interpreted"
+    )]
     fn identical_unmanaged_entry_is_adopted_once_with_comments_left_outside_ownership() {
         assert_eq!(
             output("[plugins]\ndefault = [\n  # Repository comment, with comma.\n  'managed',\n  \"other\"\n]\n"),
@@ -1613,6 +1669,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native array-adoption ownership scenario; direct separator ownership and deletion offsets remain interpreted"
+    )]
     fn identical_entry_owned_by_another_region_is_not_adopted() {
         let other = "# >>> anvil-managed: other\n\"managed\",\n# <<< anvil-managed: other\n";
         assert_eq!(
@@ -1654,6 +1714,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native nested-adoption policy; direct enclosing-owner and deletion-offset checks remain interpreted"
+    )]
     fn nested_candidate_enclosing_another_region_is_not_adopted() {
         let host = "items = [[\n# >>> anvil-managed: other\n\"x\",\n# <<< anvil-managed: other\n], \"user\"]\n";
         let mut spec = spec();
@@ -1747,6 +1811,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native add/replace/empty-template matrix repeats catalog validation; focused array-body validation remains interpreted"
+    )]
     fn generated_templates_require_entries_but_allow_empty_string_values() {
         for body in ["", " \t\r\n", "# guidance only\n"] {
             let mut empty = spec();
@@ -1829,6 +1897,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native empty-body/scaffold policy matrix; focused body validation and array splicing remain interpreted"
+    )]
     fn empty_managed_body_is_regenerated_but_inline_table_scaffolding_refuses() {
         let empty = "[plugins]\ndefault = [\n  # >>> anvil-managed: entries\n  # <<< anvil-managed: entries\n\"other\"\n]\n";
         assert_eq!(output(empty), format!("[plugins]\ndefault = [\n{REGION}\"other\"\n]\n"));
@@ -1852,6 +1924,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native selector-migration lifecycle; focused selector validation and array splicing remain interpreted"
+    )]
     fn changing_a_selector_requires_retiring_the_old_region_first() {
         let mut pending = Plan::default();
         pending.push(plan(None));
@@ -1879,6 +1955,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native complete array lifecycle repeats parse/plan/checksum cycles; focused creation, edit refusal and retirement remain interpreted"
+    )]
     fn update_insync_edit_refusal_and_retirement_use_the_ordinary_region_contract() {
         let item = plan(None);
         let mut pending = Plan::default();
@@ -1949,6 +2029,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native adoption/idempotence/multiple-region lifecycle; direct array adoption and neighbor-boundary tests remain interpreted"
+    )]
     fn adopted_user_host_is_insync_and_multiple_regions_compose_without_claiming_each_other() {
         let first = output("plugins.default = [\"managed\", \"other\"]\n");
         assert_eq!(first, format!("plugins.default = [\n{REGION} \"other\"]\n"));
@@ -2100,6 +2184,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native host/checksum ordering policy; focused selector lookup and canonical encoding remain interpreted"
+    )]
     fn selectors_are_host_scoped_and_checksum_order_independent() {
         let mut other = spec();
         other.region.host = HostSelector::Path("other.toml".to_owned());

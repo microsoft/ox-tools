@@ -564,6 +564,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native historical-lint migration scenario; focused empty-region and adoption cases remain interpreted"
+    )]
     fn emptied_legacy_lints_can_migrate_even_when_the_old_checksum_differs() {
         for (legacy, replacement, body) in [
             (
@@ -594,6 +598,10 @@ mod tests {
 
     /// The generic parse backstop sees every region that is staying.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML parse-backstop policy; direct malformed-input and table scanning remain interpreted"
+    )]
     fn a_duplicate_table_fails_the_parse_backstop() {
         let host = "# >>> anvil-managed: other\n[licenses]\nallow = [\"MIT\"]\n# <<< anvil-managed: other\n";
         let body = "[licenses]\nconfidence-threshold = 0.9\n";
@@ -607,6 +615,10 @@ mod tests {
     /// migration, not a fault: the old region is blanked, so the splice is
     /// judged against the file as it will be left.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native replacement/retirement composition; direct region retirement and splicing remain interpreted"
+    )]
     fn a_retiring_sibling_does_not_refuse_the_region_replacing_it() {
         let host = "# >>> anvil-managed: old\n[licenses]\nallow = [\"MIT\"]\n# <<< anvil-managed: old\n";
         let body = "[licenses]\nconfidence-threshold = 0.9\n";
@@ -625,6 +637,10 @@ mod tests {
     /// write; blaming either for a host that was already broken sends them to
     /// look at the wrong line entirely.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native multi-cause diagnostic matrix repeats TOML planning; focused refusal and parser cases remain interpreted"
+    )]
     fn the_remedy_names_the_fault_that_actually_produced_the_failure() {
         let body = "[licenses]\nconfidence-threshold = 0.9\n";
 
@@ -689,6 +705,10 @@ mod tests {
     /// collision. Nothing enumerates table *headers* any more — the parser is
     /// asked, and it rejects declaring `a` twice.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML collision policy; direct table scanning and byte-boundary tests remain interpreted"
+    )]
     fn a_dotted_key_collides_with_a_siblings_header() {
         let host = "# >>> anvil-managed: other\nlints.rust.unsafe_code = \"deny\"\n# <<< anvil-managed: other\n";
         let body = "[lints]\nworkspace = true\n";
@@ -704,6 +724,10 @@ mod tests {
     /// and recorded in the manifest before anything noticed, because the
     /// fixtures only ever asserted on fragments of its text.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML composition round trip; direct table scanning and splicing remain interpreted"
+    )]
     fn splicing_beside_a_hand_written_table_produces_parsable_toml() {
         let host = "[advisories]\n# waiting on upstream\nignore = [\"RUSTSEC-9999-0001\"]\n";
         let body = "[advisories]\nyanked = \"deny\"\nunmaintained = \"all\"\n";
@@ -775,6 +799,10 @@ mod tests {
     /// adoption that keeps residue — has to pass it, or onboarding stops for
     /// every repository that ever hand-wrote one of these tables.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native adoption/refusal policy; direct table scanning and byte-boundary tests remain interpreted"
+    )]
     fn an_adoptable_host_is_not_refused() {
         let host = "[advisories]\nignore = [\"RUSTSEC-9999-0001\"]\n";
         let body = "[advisories]\nyanked = \"deny\"\n";
@@ -790,6 +818,10 @@ mod tests {
     /// written: two `[advisories]` headers. Adoption masks the region, sees the
     /// hand-written copy, and takes it over.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native adoption/repair scenario repeatedly parses TOML; focused adoption and byte-boundary tests remain interpreted"
+    )]
     fn an_existing_region_beside_a_hand_written_copy_is_repaired() {
         let host = "# >>> anvil-managed: r\n[advisories]\nyanked = \"warn\"\n# <<< anvil-managed: r\n\n[advisories]\nignore = []\n";
         assert!(host.parse::<DocumentMut>().is_err(), "the host starts out broken");
@@ -814,6 +846,10 @@ mod tests {
 
     /// A new independent table gets its own region, preserving the older one.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native adoption/repair scenario repeatedly parses TOML; focused adoption and byte-boundary tests remain interpreted"
+    )]
     fn a_new_table_region_adopts_the_hand_written_copy() {
         let host = "\
 [licenses]
@@ -915,6 +951,10 @@ yanked = \"deny\"
     /// safe output, so it refuses exactly as an introduction does — and the
     /// remedy the diagnostic names is one the user can actually carry out.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML conflict policy; focused conflict detection and byte-boundary tests remain interpreted"
+    )]
     fn an_update_that_conflicts_with_a_hand_written_value_is_refused() {
         let host =
             "[licenses]\nconfidence-threshold = 0.8\n\n# >>> anvil-managed: r\n[advisories]\nyanked = \"deny\"\n# <<< anvil-managed: r\n";
@@ -945,6 +985,10 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native ordinary-region planning scenario; direct TOML string and marker boundaries remain interpreted"
+    )]
     fn review_ordinary_toml_write_preserves_marker_string_data() {
         let host = "message = '''\n# >>> anvil-managed: r\nrepository data\n# <<< anvil-managed: r\n'''\n";
         let body = "enabled = true\n";
@@ -1011,6 +1055,10 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native ordinary-region planning scenario; direct TOML string and marker boundaries remain interpreted"
+    )]
     fn review_ordinary_toml_start_update_uses_real_boundary() {
         let data = "message = '''\n# >>> anvil-managed: r\nrepository data\n# <<< anvil-managed: r\n'''\n";
         let old = "enabled = false\n";
@@ -1072,6 +1120,10 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native neighbor/legacy adoption matrix repeats TOML planning; focused ownership and marker scanners remain interpreted"
+    )]
     fn review_ordinary_toml_adoption_protects_real_neighbor_and_false_legacy() {
         let data = "note = '''\n# >>> anvil-managed: r\nrepository note\n# <<< anvil-managed: r\n'''\n";
         let neighbor = format!("# >>> anvil-managed: other\n[other]\n{data}# <<< anvil-managed: other\n");
@@ -1098,6 +1150,10 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native newline/residue/idempotence matrix repeats TOML planning; direct CRLF insertion and removal remain interpreted"
+    )]
     fn adoption_keeps_the_original_line_ending_when_it_removes_the_whole_host() {
         for newline in ["\n", "\r\n"] {
             for residue in ["", "ignore = []"] {
@@ -1188,6 +1244,10 @@ yanked = \"deny\"
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML adoption scenario; direct table scanning and comment boundaries remain interpreted"
+    )]
     fn a_table_header_with_a_trailing_comment_is_adopted() {
         let host = "[package]\nname = \"demo\"\n\n[lints] # configured by hand\nworkspace = true\n";
         let item = plan_managed_region(
@@ -1212,6 +1272,10 @@ yanked = \"deny\"
     /// Adoption must drop the duplicated table and nothing else: a table that
     /// merely follows the adopted one is unrelated and must survive intact.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML adoption scenario; direct table scanning and byte-boundary tests remain interpreted"
+    )]
     fn adoption_stops_at_the_next_table_header() {
         let host = "[package]\nname = \"demo\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nserde = \"1\"\n";
         let item = plan_managed_region(
@@ -1452,6 +1516,10 @@ yanked = \"deny\"
     /// copy is taken over instead. Its lone entry is one the body declares
     /// identically, so it is covered and simply dropped.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native TOML adoption scenario; direct table scanning and byte-boundary tests remain interpreted"
+    )]
     fn an_existing_region_adopts_a_hand_written_table_its_body_declares() {
         let host = "[lints]\nworkspace = true\n\n# >>> anvil-managed: r\nold = true\n# <<< anvil-managed: r\n";
         let mut manifest = Manifest::default();

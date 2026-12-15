@@ -269,10 +269,13 @@ The planner's exhaustive resolver-failure, multi-deletion adoption, neighbor-ord
 ownership-migration and cross-host policy scenarios run natively and under
 `cargo careful`, rather than repeating complete parse/plan/settle cycles in every
 Miri profile. Focused cache/error, lexical, adoption, TOML/JSON splicing and
-in-memory planning tests remain interpreted. The TOML planner lifecycle remains
-complete; the JSON lifecycle uses CRLF under Miri and all three newline forms
-natively. Dedicated lexical and byte-boundary tests still interpret LF, CRLF,
-bare CR and Unicode inputs.
+in-memory planning tests remain interpreted. Repeated TOML array lifecycle,
+adoption and diagnostic matrices run natively; direct array offset, delimiter,
+comment and Unicode cases remain interpreted. Multi-stage JSON lifecycle and
+ordinary/structural-region composition scenarios also run natively rather than
+repeating planning and manifest publication under each interpreter profile.
+Dedicated lexical and byte-boundary tests still interpret LF, CRLF, bare CR
+and Unicode inputs.
 
 Dependabot's large merge-policy and formatting matrices also remain native/
 `cargo careful` contracts. Small block and flow patching round trips, including

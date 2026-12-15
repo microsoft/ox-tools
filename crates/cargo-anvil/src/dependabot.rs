@@ -507,6 +507,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native repository-policy round trip; focused block/flow and Unicode patching remain interpreted"
+    )]
     fn adds_exclusions_without_replacing_repository_settings() {
         let source = format!(
             "{JOB}    cooldown:\n      default-days: 7\n    groups:\n      actions:\n        patterns: ['*']\n\
@@ -1067,6 +1071,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native refusal policy matrix; focused malformed-input and alias-cycle cases remain interpreted"
+    )]
     fn configuration_refusals_retain_specific_causes_and_fields() {
         let error = update("", PATHS).unwrap_err();
         error_cause::<EmptyConfigurationError>(&error);
@@ -1100,6 +1108,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native YAML document-shape matrix; focused malformed-input and alias-cycle cases remain interpreted"
+    )]
     fn empty_additional_yaml_documents_are_refused() {
         for source in [
             format!("{JOB}---"),
@@ -1150,6 +1162,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native YAML shape/diagnostic matrix; focused malformed-input and alias-cycle cases remain interpreted"
+    )]
     fn incorrect_yaml_shapes_retain_the_expected_type_refusal() {
         for source in ["[]\n", "version: 2\nupdates: [github-actions]\n"] {
             let error = update(source, PATHS).unwrap_err();

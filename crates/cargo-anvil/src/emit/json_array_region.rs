@@ -1888,6 +1888,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native edit/regeneration lifecycle; focused JSON parsing, offsets and splicing remain interpreted"
+    )]
     fn edited_managed_content_refuses_and_empty_content_regenerates() {
         let introduced = plan(Some("{}\n"), &Manifest::default()).unwrap();
         let output = introduced.spliced_host.as_deref().unwrap();
@@ -1907,6 +1911,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native JSONC duplicate-adoption scenario; focused JSON parsing, offsets and splicing remain interpreted"
+    )]
     fn preindented_templates_reuse_existing_marker_indentation() {
         let spec = JsonArrayRegionSpec {
             region: RegionSpec {
@@ -1934,6 +1942,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native parent-scaffolding policy; focused JSON parsing, offsets and splicing remain interpreted"
+    )]
     fn array_indent_uses_only_deeper_element_indentation() {
         for (source, expected) in [
             ("{\"entries\":[\"value\"]}", "  "),
@@ -1950,6 +1962,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native scaffold-layout matrix; focused JSON lexical and splice boundaries remain interpreted"
+    )]
     fn neighboring_splice_validation_covers_parse_absence_and_rebinding() {
         let path = vec!["entries".to_owned()];
         validate_neighbor_splice("", "", std::slice::from_ref(&path)).unwrap();

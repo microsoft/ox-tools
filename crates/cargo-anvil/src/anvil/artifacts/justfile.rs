@@ -598,6 +598,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native embedded-template role inventory; small section normalization and artifact construction remain interpreted"
+    )]
     fn public_section_apis_return_their_generated_roles() {
         assert!(matches!(
             checks::clippy(),
@@ -675,6 +679,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native embedded-template role inventory; small section normalization and artifact construction remain interpreted"
+    )]
     fn source_layout_determines_generated_responsibility() {
         for (artifact, expected_path) in [
             (checks::aprz(), CHECKS_JUST_PATH),
@@ -692,6 +700,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native embedded-template identity inventory; small section normalization and artifact construction remain interpreted"
+    )]
     fn special_source_sections_keep_their_catalog_identities() {
         for (artifact, expected_path, expected_id) in [
             (checks::impact(), CHECKS_JUST_PATH, "source:justfiles/anvil/checks/impact.just"),

@@ -2139,6 +2139,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native 60-level TOML nesting fixture; small array-region removal and byte-boundary cases remain interpreted"
+    )]
     fn removing_a_deeply_nested_array_region_preserves_adjacent_blank_lines() {
         // Representative deep input, not a parser or traversal limit.
         let table = format!("[{}leaf]\n", "nested.".repeat(60));
@@ -2862,6 +2866,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native placement/body/newline matrix; focused CRLF insertion, removal and residue boundaries remain interpreted"
+    )]
     fn generated_regions_and_separators_match_host_line_endings() {
         for newline in ["\n", "\r\n"] {
             let region = format!("# >>> anvil-managed: x{newline}body{newline}next{newline}# <<< anvil-managed: x{newline}");
@@ -3857,6 +3865,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native multi-scenario metadata placement policy; focused table-boundary and byte-offset cases remain interpreted"
+    )]
     fn metadata_region_placement_keeps_the_root_tables_together() {
         let clippy = "[workspace]\n\
                       # >>> anvil-managed: anvil-workspace-clippy-lints\n\
@@ -4034,6 +4046,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native profile/patch/legacy placement policy; focused table scanning and insertion boundaries remain interpreted"
+    )]
     fn lint_placement_uses_the_earliest_profile_patch_or_legacy_boundary() {
         let text = "[package]\nname = \"x\"\n\n[profile.release]\nlto = true\n\n[patch.crates-io]\nx = \"1\"\n";
         assert_eq!(
@@ -4540,6 +4556,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native nested diagnostic-path matrix; focused dotted-key parsing and conflict cases remain interpreted"
+    )]
     fn nested_adoption_refusals_preserve_complete_dot_separated_paths() {
         for (text, body, table, key) in [
             (
