@@ -88,6 +88,79 @@ fn command() -> Command {
     command
 }
 
+#[test]
+fn evidence_run_requires_collection_or_reconciliation() {
+    let output = command().args(["unused-deps", "--evidence-run", "fixture"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--evidence-run requires --collect or --reconcile"));
+}
+
+#[test]
+fn wrapper_records_only_successful_compilations_with_bound_outputs() {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let compiler = compile_wrapper(
+        root.path(),
+        r#"fn main() {
+    if std::env::var_os("FIXTURE_FAIL").is_some() {
+        std::process::exit(7);
+    }
+    if let Some(diagnostic) = std::env::var("FIXTURE_DIAGNOSTIC").ok().filter(|value| !value.is_empty()) {
+        eprintln!("{diagnostic}");
+    }
+}"#,
+    );
+    let captures = root.path().join("captures");
+    fs::create_dir(&captures).unwrap();
+    let invocation = || {
+        let mut invocation = command();
+        invocation
+            .current_dir(root.path())
+            .env("CARGO_UNUSED_DEPS_RUSTC_WRAPPER", "1")
+            .env("CARGO_UNUSED_DEPS_RUSTC_RECORDS", &captures)
+            .env_remove("CARGO_MANIFEST_DIR")
+            .arg(&compiler);
+        invocation
+    };
+    let artifact = r#"{"$message_type":"artifact","artifact":"fixture.rmeta","emit":"metadata"}"#;
+    let failed = invocation()
+        .args(["--crate-name", "fixture"])
+        .env("FIXTURE_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(7));
+    for (args, diagnostic, expected) in [
+        (&["--crate-name", "fixture", "@flags"][..], artifact, "opaque rustc response file"),
+        (&["--crate-name", "fixture"], "", "lacks an output attestation"),
+        (&["--crate-name", "fixture"], artifact, "missing CARGO_MANIFEST_DIR"),
+    ] {
+        let output = invocation().args(args).env("FIXTURE_DIAGNOSTIC", diagnostic).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{output:?}");
+    }
+    assert_eq!(fs::read_dir(&captures).unwrap().count(), 0);
+
+    fs::remove_dir(&captures).unwrap();
+    for (create, expected) in [(false, "cannot create compiler attestation"), (true, "")] {
+        if create {
+            fs::create_dir(&captures).unwrap();
+        }
+        let output = invocation()
+            .args(["--crate-name", "fixture"])
+            .env("FIXTURE_DIAGNOSTIC", artifact)
+            .env("CARGO_MANIFEST_DIR", root.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), create, "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+    let records = fs::read_dir(&captures).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let [record] = records.as_slice() else {
+        panic!("one successful compilation must retain one capture");
+    };
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(record.path()).unwrap()).unwrap();
+    assert_eq!(record["outputs"], serde_json::json!(["fixture.rmeta"]));
+}
+
 fn with_isolated_cargo(mut command: Command, home: &Path) -> Command {
     let rustdoc = rustdoc();
     let executable = |name| rustdoc.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -2157,28 +2230,28 @@ fn an_environment_workspace_wrapper_is_chained() {
 #[test]
 fn a_workspace_wrapper_must_invoke_the_supplied_compiler_unchanged() {
     let fixture = Fixture::new(&[], "", "pub fn go() {}\n");
-    for (source, diagnostic) in [
-        (
-            FORWARDING_WRAPPER.replace(
-                "let status =",
-                "if std::env::var_os(\"CARGO_UNUSED_DEPS_INNER_COMPILER\").is_some() { return; }\n    let status =",
-            ),
-            "did not invoke the supplied compiler",
-        ),
-        (
-            FORWARDING_WRAPPER.replace(
-                "let args: Vec<_> = args.collect();",
-                "let mut args: Vec<_> = args.collect();\n    if std::env::var_os(\"CARGO_UNUSED_DEPS_INNER_COMPILER\").is_some() { args.push(\"--test\".into()); }",
-            ),
-            "workspace wrapper changed compiler arguments",
-        ),
+    let source = FORWARDING_WRAPPER.replace(
+        "let args: Vec<_> = args.collect();",
+        r#"let mut args: Vec<_> = args.collect();
+    if std::env::var_os("CARGO_UNUSED_DEPS_INNER_COMPILER").is_some() {
+        match std::env::var("TEST_UNUSED_DEPS_WRAPPER_MODE").as_deref() {
+            Ok("skip") => return,
+            Ok("alter") => args.push("--test".into()),
+            _ => panic!("invalid fixture mode"),
+        }
+    }"#,
+    );
+    let wrapper = compile_wrapper(fixture.dir.path(), &source);
+    for (mode, diagnostic) in [
+        ("skip", "did not invoke the supplied compiler"),
+        ("alter", "workspace wrapper changed compiler arguments"),
     ] {
-        let wrapper = compile_wrapper(fixture.dir.path(), &source);
         let output = command()
             .args(["unused-deps", "--manifest-path"])
             .arg(fixture.dir.path().join("Cargo.toml"))
             .args(["--package", "main"])
-            .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+            .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+            .env("TEST_UNUSED_DEPS_WRAPPER_MODE", mode)
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

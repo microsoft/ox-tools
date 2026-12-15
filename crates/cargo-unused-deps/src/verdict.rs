@@ -76,7 +76,7 @@ pub(super) fn judge_matrix<'a>(
                 active.insert(index);
             }
         }
-        record_uses(observations, &mut active, &mut used)?;
+        record_uses(observations, &mut active, &mut used);
     }
     Ok(report_findings(declarations, checks, &active, &used))
 }
@@ -110,7 +110,7 @@ pub(super) fn judge_ordinary(
                 .iter()
                 .filter(|row| row.job.consumer.target.package == declaration.owner)
             {
-                let role = observation.role()?;
+                let role = observation.classify_role();
                 let platform = observation.job.consumer.platform.as_deref();
                 if role.admits(declaration.kind) {
                     has_consumer = true;
@@ -133,7 +133,7 @@ pub(super) fn judge_ordinary(
             .chain(docs.iter().flat_map(|row| &row.observed)),
         &mut active,
         &mut used,
-    )?;
+    );
     Ok(report_findings(app.declarations, checks, &active, &used))
 }
 
@@ -141,11 +141,11 @@ fn record_uses<'a>(
     observations: impl Iterator<Item = &'a crate::edges::Observation>,
     active: &mut BTreeSet<usize>,
     used: &mut BTreeMap<(usize, String), BTreeSet<Use>>,
-) -> crate::Result<()> {
+) {
     use crate::edges::{Phase, Role};
 
     for observation in observations {
-        let role = observation.role()?;
+        let role = observation.classify_role();
         for slot in &observation.slots {
             for &index in &slot.members {
                 active.insert(index);
@@ -161,7 +161,6 @@ fn record_uses<'a>(
             }
         }
     }
-    Ok(())
 }
 
 fn report_findings(

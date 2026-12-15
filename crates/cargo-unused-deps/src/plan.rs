@@ -76,6 +76,7 @@ pub(super) fn portable_path(root: &Path, path: &Path) -> Result<String> {
             ohno::bail!("Cargo path cannot be represented relative to its source root");
         };
         let part = part.to_str().ok_or_else(|| ohno::app_err!("non-Unicode Cargo source path"))?;
+        #[cfg(not(windows))]
         if part.contains('\\') {
             ohno::bail!("non-portable Cargo path component {part:?}");
         }
@@ -637,16 +638,14 @@ fn bind(
             }
         }
         narrow_panic_matches(&mut choices, &capture.args, app)?;
-        if choices.len() != 1 {
+        let choices = choices.into_iter().collect::<Vec<_>>();
+        let [job] = choices.as_slice() else {
             ohno::bail!(
                 "missing or ambiguous planned compiler job for {} (phase {phase:?}, {} matches, externs {:?})",
                 artifact.target.name,
                 choices.len(),
                 attest::externs(&capture.args)?.keys().collect::<Vec<_>>(),
             );
-        }
-        let Some(job) = choices.pop_first() else {
-            ohno::bail!("missing planned compiler job for {}", artifact.target.name);
         };
         let test_harness = capture.args.iter().any(|arg| arg == "--test");
         let configured_harness = manifest_harness(packages.package(&artifact.package_id)?, &job.consumer.target)?;
@@ -661,7 +660,7 @@ fn bind(
                 .into_string()
                 .map_err(|name| ohno::app_err!("invalid compiler invocation token: {name:?}"))?,
             phase,
-            job: job.clone(),
+            job: (*job).clone(),
             test_harness,
             test_compilation,
             lint_unused: capture.unused,
@@ -714,7 +713,7 @@ fn compiler_records<'a>(
         let entry = entry.into_app_err("cannot enumerate compiler captures")?;
         let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
             .into_app_err("cannot decode compiler capture")?;
-        let artifact = bind_output(&capture, artifacts, &index.by_output)?;
+        let artifact = bind_output(&capture, &index.by_output)?;
         if artifact.fresh
             || index
                 .modes
@@ -752,14 +751,14 @@ pub(super) fn audit_compiler_sources(
     Ok(())
 }
 
-fn bind_output<'a>(capture: &Invocation, artifacts: &'a [Artifact], by_output: &BTreeMap<PathBuf, &'a Artifact>) -> Result<&'a Artifact> {
-    let mut matching = BTreeSet::new();
+fn bind_output<'a>(capture: &Invocation, by_output: &BTreeMap<PathBuf, &'a Artifact>) -> Result<&'a Artifact> {
+    let mut matching = BTreeMap::new();
     for path in &capture.outputs {
         let Ok(path) = normalized(&capture.cwd.join(path)) else {
             continue;
         };
         if let Some(artifact) = by_output.get(&path) {
-            matching.insert(std::ptr::from_ref(*artifact));
+            matching.insert(std::ptr::from_ref(*artifact), *artifact);
             continue;
         }
         // Cargo can copy or hardlink executables to a public name.
@@ -772,20 +771,17 @@ fn bind_output<'a>(capture: &Invocation, artifacts: &'a [Artifact], by_output: &
                 && fs::read(&path).into_app_err("cannot read rustc executable")?
                     == fs::read(reported).into_app_err("cannot read Cargo executable")?
             {
-                matching.insert(std::ptr::from_ref(*artifact));
+                matching.insert(std::ptr::from_ref(*artifact), *artifact);
             }
         }
     }
-    let [artifact] = matching.into_iter().collect::<Vec<_>>()[..] else {
+    let [artifact] = matching.into_values().collect::<Vec<_>>()[..] else {
         ohno::bail!(
             "cannot bind distinct compiler output to a Cargo artifact for {:?}",
             capture.manifest_dir
         );
     };
-    artifacts
-        .iter()
-        .find(|candidate| std::ptr::from_ref(*candidate) == artifact)
-        .ok_or_else(|| ohno::app_err!("invalid compiler artifact reference"))
+    Ok(artifact)
 }
 
 pub(super) fn canonicalize_observations(observed: &mut [Observation]) {
@@ -1110,20 +1106,16 @@ fn read_platforms(records: &str) -> Result<Platforms> {
     if cfg.len() > 2 {
         ohno::bail!("ordinary dependency checking supports at most one explicit Cargo build target");
     }
-    cfg.into_iter()
+    Ok(cfg
+        .into_iter()
         .map(|(key, cfg)| {
-            let tuple = match &key {
-                None => host.clone(),
-                Some(target) if crate::edges::custom_target(target) => Path::new(target)
-                    .file_stem()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .ok_or_else(|| ohno::app_err!("cannot identify the Cargo custom target short name"))?
-                    .to_owned(),
-                Some(target) => target.clone(),
-            };
-            Ok((key, PlatformContext { tuple, cfg }))
+            let tuple = key
+                .as_deref()
+                .map_or(host.as_str(), |target| crate::edges::custom_target(target).unwrap_or(target))
+                .to_owned();
+            (key, PlatformContext { tuple, cfg })
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn ordinary_doctest_job(
@@ -1281,6 +1273,77 @@ mod tests {
     }
 
     #[test]
+    fn custom_target_probes_use_the_stem_of_the_final_json_component() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        for (name, tuple) in [("target.JSON", "target"), ("target.preview.json", "target.preview")] {
+            let path = fixture.path().join(name);
+            fs::write(&path, "{}").unwrap();
+            let target = platform_key(path.to_str()).unwrap();
+            let probes = [
+                attest::PlatformProbe::Host(NATIVE.into()),
+                attest::PlatformProbe::Cfg {
+                    target: None,
+                    lines: vec!["host_only".into()],
+                },
+                attest::PlatformProbe::Cfg {
+                    target,
+                    lines: vec!["custom_only".into()],
+                },
+            ];
+            let log = probes
+                .iter()
+                .map(|probe| serde_json::to_string(probe).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let platforms = read_platforms(&log).unwrap();
+            let context = platform_context(&platforms, path.to_str()).unwrap();
+            assert_eq!(context.tuple, tuple);
+            assert_eq!(context.cfg, ["custom_only".parse::<cargo_platform::Cfg>().unwrap()]);
+            fs::remove_file(&path).unwrap();
+            assert!(
+                platform_context(&platforms, path.to_str())
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("cannot resolve")
+            );
+        }
+        for target in [".json", NATIVE] {
+            assert_eq!(platform_key(Some(target)).unwrap().as_deref(), Some(target));
+        }
+        assert!(platform_key(Some("")).unwrap_err().to_string().contains("empty Cargo target"));
+    }
+
+    #[test]
+    fn portable_paths_normalize_native_separators_without_confusing_unix_file_names() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = fixture.path();
+        #[cfg(windows)]
+        let nested = root.join(r"src\lib.rs");
+        #[cfg(not(windows))]
+        let nested = root.join("src").join("lib.rs");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(&nested, "").unwrap();
+        assert_eq!(portable_path(root, &nested).unwrap(), "src/lib.rs");
+        #[cfg(unix)]
+        {
+            let literal = root.join(r"src\lib.rs");
+            fs::write(&literal, "").unwrap();
+            assert!(portable_path(root, &literal).unwrap_err().to_string().contains("non-portable"));
+            use std::os::unix::ffi::OsStrExt as _;
+            let non_unicode = root.join(std::ffi::OsStr::from_bytes(b"nonunicode-\xff"));
+            fs::write(&non_unicode, "").unwrap();
+            assert!(portable_path(root, &non_unicode).unwrap_err().to_string().contains("non-Unicode"));
+        }
+        assert!(
+            portable_path(root, &root.join("..").join("elsewhere"))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be represented")
+        );
+    }
+
+    #[test]
     fn emitted_kind_disambiguates_only_check_and_build_jobs() {
         for (args, check, build) in [
             (&["--emit=dep-info,metadata"][..], true, false),
@@ -1362,12 +1425,50 @@ fn main() {
     fn assert_missing_artifact_is_rejected(capture: &Invocation) {
         let missing = artifacts(b"{not an artifact}\n").unwrap();
         let index = index_artifacts(&missing).unwrap();
-        let error = bind_output(capture, &missing, &index).err().unwrap();
+        let error = bind_output(capture, &index).err().unwrap();
         assert!(
             error
                 .to_string()
                 .contains("cannot bind distinct compiler output to a Cargo artifact")
         );
+    }
+
+    #[test]
+    fn executable_copy_binding_requires_a_single_cargo_artifact_identity() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = fixture.path();
+        let output = |name| root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let copy = output("compiler-output");
+        let first = output("first");
+        let second = output("second");
+        fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        fs::copy(&copy, &first).unwrap();
+        fs::copy(&copy, &second).unwrap();
+        let capture: Invocation = serde_json::from_value(serde_json::json!({
+            "manifest_dir": root, "cwd": root, "args": [], "outputs": [copy, first], "unused": [], "dep_info": null
+        }))
+        .unwrap();
+        let artifact = |name, filenames: &[&PathBuf]| {
+            serde_json::json!({
+                "reason": "compiler-artifact", "package_id": name, "manifest_path": root.join("Cargo.toml"),
+                "target": {"kind": ["bin"], "name": name, "src_path": root.join("main.rs"), "test": false},
+                "profile": {"test": false}, "features": [], "filenames": filenames, "fresh": false
+            })
+        };
+        let together = artifacts(artifact("fixture", &[&first, &second]).to_string().as_bytes()).unwrap();
+        let index = index_artifacts(&together).unwrap();
+        assert!(std::ptr::eq(
+            std::ptr::from_ref(bind_output(&capture, &index).unwrap()),
+            std::ptr::from_ref(&together[0])
+        ));
+        let split = format!("{}\n{}\n", artifact("fixture", &[&first]), artifact("other", &[&second]));
+        let separate = artifacts(split.as_bytes()).unwrap();
+        let index = index_artifacts(&separate).unwrap();
+        let error = bind_output(&capture, &index).err().unwrap();
+        assert!(error.to_string().contains("cannot bind distinct compiler output"), "{error}");
+        fs::remove_file(second).unwrap();
+        let error = bind_output(&capture, &index).err().unwrap();
+        assert!(error.to_string().contains("cannot read Cargo executable"), "{error}");
     }
 
     #[test]
@@ -1413,7 +1514,7 @@ fn main() {
         let rmeta = output("rmeta");
         let extern_arg = |path: &Path| format!("--extern=helper={}", path.display());
 
-        let (observation, mut compiled) = capture_fixture_compilation(
+        let (observation, compiled) = capture_fixture_compilation(
             command("rustc")
                 .arg("--message-format=json")
                 .args(["--", &extern_arg(rlib), &extern_arg(rmeta)]),
@@ -1428,7 +1529,7 @@ fn main() {
             );
         }
         let by_output = index_artifacts(&compiled).unwrap();
-        let consumer = bind_output(&observation, &compiled, &by_output).unwrap();
+        let consumer = bind_output(&observation, &by_output).unwrap();
         let index = CompilerArtifacts {
             by_output,
             modes: BTreeMap::from([(std::ptr::from_ref(consumer), attest::emit_mode(&observation.args))]),
@@ -1442,38 +1543,74 @@ fn main() {
             platforms: None,
         };
         assert!(job_matches(job, consumer, &observation, &packages, &index, &app).unwrap());
+        assert_extern_artifact_binding(job, root, &packages, &index, &messages, [rlib, rmeta]);
+
+        #[cfg(any(unix, windows))]
+        {
+            let captures = root.join("captures");
+            fs::create_dir(&captures).unwrap();
+            #[cfg(unix)]
+            let filename = {
+                use std::os::unix::ffi::OsStringExt as _;
+                OsString::from_vec(b"rustc-\xff".to_vec())
+            };
+            #[cfg(windows)]
+            let filename = {
+                use std::os::windows::ffi::OsStringExt as _;
+                OsString::from_wide(&[u16::from(b'r'), 0xd800])
+            };
+            fs::write(captures.join(filename), serde_json::to_vec(&observation).unwrap()).unwrap();
+            let (records, index) = compiler_records(&compiled, &captures, &packages, None).unwrap();
+            let error = bind(plan, records, &index, &packages, &app, &selected, Phase::Plain).err().unwrap();
+            assert!(error.to_string().contains("invalid compiler invocation token"), "{error}");
+        }
+    }
+
+    fn assert_extern_artifact_binding(
+        job: &Job,
+        root: &Path,
+        packages: &Packages,
+        index: &CompilerArtifacts<'_>,
+        messages: &[u8],
+        [rlib, rmeta]: [&PathBuf; 2],
+    ) {
+        let extern_arg = |path: &Path| format!("--extern=helper={}", path.display());
         let single = [extern_arg(rlib)];
         let repeat = [extern_arg(rlib), extern_arg(rlib)];
         assert_eq!(attest::externs(&single).unwrap(), attest::externs(&repeat).unwrap());
         let reversed = [extern_arg(rmeta), extern_arg(rlib)];
         for args in [&single[..], &repeat, &reversed] {
-            assert!(extern_matches(job, args, root, &packages, &index).unwrap());
+            assert!(extern_matches(job, args, root, packages, index).unwrap());
         }
-        assert!(!extern_matches(job, &["--extern=helper".into()], root, &packages, &index).unwrap());
+        assert!(!extern_matches(job, &["--extern=helper".into()], root, packages, index).unwrap());
         let forced = [extern_arg(rlib), "--extern=force:helper".into()];
-        assert!(!extern_matches(job, &forced, root, &packages, &index).unwrap());
+        assert!(!extern_matches(job, &forced, root, packages, index).unwrap());
         let unindexed = root.join("unindexed.rmeta");
         fs::copy(rmeta, &unindexed).unwrap();
         let missing = [extern_arg(rlib), extern_arg(&unindexed)];
-        assert!(!extern_matches(job, &missing, root, &packages, &index).unwrap());
+        assert!(!extern_matches(job, &missing, root, packages, index).unwrap());
 
-        let mut other = artifacts(&messages)
+        let mut split_artifacts = artifacts(messages).unwrap();
+        let mut other = artifacts(messages)
             .unwrap()
             .into_iter()
             .find(|artifact| artifact.target.name == "helper")
             .unwrap();
-        let producer = compiled.iter_mut().find(|artifact| artifact.target.name == "helper").unwrap();
+        let producer = split_artifacts
+            .iter_mut()
+            .find(|artifact| artifact.target.name == "helper")
+            .unwrap();
         producer.filenames.retain(|path| path != rmeta);
         other.filenames.retain(|path| path == rmeta);
-        compiled.push(other);
+        split_artifacts.push(other);
         let split = CompilerArtifacts {
-            by_output: index_artifacts(&compiled).unwrap(),
+            by_output: index_artifacts(&split_artifacts).unwrap(),
             modes: BTreeMap::new(),
         };
         for path in [rlib, rmeta] {
-            assert!(extern_matches(job, &[extern_arg(path)], root, &packages, &split).unwrap());
+            assert!(extern_matches(job, &[extern_arg(path)], root, packages, &split).unwrap());
         }
-        assert!(!extern_matches(job, &reversed, root, &packages, &split).unwrap());
+        assert!(!extern_matches(job, &reversed, root, packages, &split).unwrap());
     }
 
     fn published_plan_fixture() -> (Plan, CheckEvidence) {
@@ -1535,6 +1672,39 @@ fn main() {
             observed: vec![observation("0", &bin, false), observation("1", &lib, true)],
         };
         (plan, check)
+    }
+
+    #[test]
+    fn published_observation_rejects_contradictory_roles_and_noncanonical_sets() {
+        let (_, check) = published_plan_fixture();
+        let wire = serde_json::to_value(&check.observed[0]).unwrap();
+        let app = Applicability {
+            declarations: &[],
+            resolve: &[],
+            native: NATIVE,
+            cfg: &[],
+            platforms: None,
+        };
+        for (kind, phase, harness, compilation, expected) in [
+            ("bin", "all-targets", true, false, "is not a test compilation"),
+            ("custom-build", "all-targets", false, true, "is not a test consumer"),
+            ("example", "plain", false, false, "reported in plain phase"),
+        ] {
+            let mut record = wire.clone();
+            record["job"]["consumer"]["target"]["kind"] = serde_json::json!([kind]);
+            record["phase"] = phase.into();
+            record["test_harness"] = harness.into();
+            record["test_compilation"] = compilation.into();
+            let decoded = serde_json::from_value(record).unwrap();
+            let error = app.validate(&decoded).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        for names in [["z", "a"], ["a", "a"]] {
+            let mut record = wire.clone();
+            record["lint_unused"] = serde_json::json!(names);
+            let error = serde_json::from_value::<Observation>(record).unwrap_err();
+            assert!(error.to_string().contains("expected a strictly ordered set"), "{names:?}: {error}");
+        }
     }
 
     #[test]

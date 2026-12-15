@@ -205,10 +205,11 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         .tempfile_in(capture)
         .into_app_err("cannot start doctest compiler attestation")?;
     let (_, start) = start.keep().into_app_err("cannot persist doctest compiler start")?;
-    let id = start
+    let basename = start
         .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| ohno::app_err!("invalid doctest compiler token"))?;
+        .expect("tempfile created a file with a generated basename")
+        .to_string_lossy();
+    let id = basename.as_ref();
     // Rustdoc writes shared cfg, extern and search options to a newline-delimited response file.
     let mut expanded = Vec::new();
     for arg in args {
@@ -804,6 +805,89 @@ mod tests {
             status: std::process::ExitStatus::from_raw((!success).into()),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs() {
+        let start = r#"{"type":"suite","event":"started","test_count":1}"#;
+        let started = r#"{"type":"test","event":"started","name":"src/lib.rs - sample (line 1)"}"#;
+        let ended = r#"{"type":"test","event":"ok","name":"src/lib.rs - sample (line 1)"}"#;
+        let finish = r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#;
+        for (events, expected) in [
+            (vec![start, "{"], "invalid rustdoc test event"),
+            (
+                vec![start, r#"{"type":"suite","event":"ok","passed":false}"#],
+                "invalid rustdoc test counts",
+            ),
+            (vec![start, r#"{"type":"test","event":"started"}"#], "missing its name"),
+            (vec![start, ended, finish], "incomplete or duplicated"),
+            (vec![start, started, started, ended, finish], "incomplete or duplicated"),
+            (
+                vec![start, started, r#"{"type":"test","event":"failed","name":"fixture"}"#],
+                "unexpected rustdoc test event",
+            ),
+            (vec![start, started], "did not report complete"),
+            (vec![start, started, finish], "inconsistent rustdoc test coverage"),
+        ] {
+            let error = super::suite_counts(events.join("\n").as_bytes()).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let complete = [start, started, ended, finish].join("\n");
+        assert_eq!(super::suite_counts(complete.as_bytes()).unwrap().0, 1);
+    }
+
+    #[test]
+    fn rustdoc_capture_reader_validates_external_file_names_and_completion_identity() {
+        use std::fs;
+
+        let scope = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = scope.path();
+        let failure = || super::rustdoc_results(root).err().unwrap().to_string();
+        assert!(failure().contains("missing rustdoc completion"));
+        let results = concat!(
+            "{\"type\":\"suite\",\"event\":\"started\",\"test_count\":0}\n",
+            "{\"type\":\"suite\",\"event\":\"ok\",\"passed\":0,\"failed\":0,\"ignored\":0,\"measured\":0,\"filtered_out\":0}\n",
+        );
+        fs::write(root.join("rustdoc-completed"), results).unwrap();
+        assert!(failure().contains("missing rustdoc start"));
+        fs::write(root.join("rustdoc-start"), "").unwrap();
+        let path = root.join("done-start-case");
+        fs::create_dir(&path).unwrap();
+        assert!(failure().contains("cannot read doctest capture"));
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "invalid json").unwrap();
+        assert!(failure().contains("invalid doctest compiler completion"));
+        fs::write(
+            &path,
+            r#"{"id":"start-unrelated","cwd":".","args":[],"unused":[],"success":true,"dep_info":null}"#,
+        )
+        .unwrap();
+        assert!(failure().contains("mislabeled doctest compiler completion"));
+        fs::remove_file(&path).unwrap();
+        for (name, expected) in [
+            ("unrelated", "unexpected doctest record"),
+            ("start-unpaired", "incomplete doctest compiler capture"),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, "").unwrap();
+            assert!(failure().contains(expected));
+            fs::remove_file(&path).unwrap();
+        }
+        #[cfg(any(unix, windows))]
+        {
+            #[cfg(unix)]
+            let name = {
+                use std::os::unix::ffi::OsStringExt as _;
+                std::ffi::OsString::from_vec(b"start-\xff".to_vec())
+            };
+            #[cfg(windows)]
+            let name = {
+                use std::os::windows::ffi::OsStringExt as _;
+                std::ffi::OsString::from_wide(&[u16::from(b's'), 0xd800])
+            };
+            fs::write(root.join(name), "").unwrap();
+            assert!(failure().contains("invalid doctest capture name"));
         }
     }
 

@@ -126,7 +126,7 @@ impl DepInfo {
     }
 
     pub(super) fn prerequisites(&self, cwd: &Path, primary: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
-        let rules = dep_info_rules(&self.text)?;
+        let rules = dep_info_rules(ValidatedDepInfo::parse(&self.text)?)?;
         let source_rule = rules
             .iter()
             .filter(|(output, _)| dunce::simplified(&cwd.join(output)) == dunce::simplified(&cwd.join(&self.output)))
@@ -151,20 +151,35 @@ impl DepInfo {
         let uses_environment = !dependencies.is_empty();
         let version = package.version.to_string();
         for (key, value) in dependencies {
-            let expected = match key {
-                "CARGO_PKG_NAME" => Some(package.name.as_str()),
-                "CARGO_PKG_VERSION" => Some(version.as_str()),
-                _ => ohno::bail!("{ENVIRONMENT_REJECTED}"),
+            let (name, expected) = match key {
+                EnvKey::Name => ("CARGO_PKG_NAME", package.name.as_str()),
+                EnvKey::Version => ("CARGO_PKG_VERSION", version.as_str()),
             };
-            if expected.is_none() || value.as_deref() != expected {
-                ohno::bail!("rustc environment dependency {key} does not match locked Cargo package metadata");
+            if value.as_deref() != Some(expected) {
+                ohno::bail!("rustc environment dependency {name} does not match locked Cargo package metadata");
             }
         }
         Ok(uses_environment)
     }
 }
 
-fn environment_dependencies(text: &str) -> Result<BTreeMap<&str, Option<String>>> {
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EnvKey {
+    Name,
+    Version,
+}
+
+impl EnvKey {
+    fn parse(key: &str) -> Result<Self> {
+        match key {
+            "CARGO_PKG_NAME" => Ok(Self::Name),
+            "CARGO_PKG_VERSION" => Ok(Self::Version),
+            _ => ohno::bail!("{ENVIRONMENT_REJECTED}"),
+        }
+    }
+}
+
+fn environment_dependencies(text: &str) -> Result<BTreeMap<EnvKey, Option<String>>> {
     let mut dependencies = BTreeMap::new();
     let mut continued = false;
     for line in text.lines() {
@@ -190,12 +205,9 @@ fn environment_dependencies(text: &str) -> Result<BTreeMap<&str, Option<String>>
                 _ => {}
             }
         }
-        let key = assignment.map_or(record, |index| &record[..index]);
-        if !matches!(key, "CARGO_PKG_NAME" | "CARGO_PKG_VERSION") {
-            ohno::bail!("{ENVIRONMENT_REJECTED}");
-        }
+        let key = EnvKey::parse(assignment.map_or(record, |index| &record[..index]))?;
         let value = assignment.map(|index| decode_environment_value(&record[index + 1..])).transpose()?;
-        if let Some(prior) = dependencies.get(key) {
+        if let Some(prior) = dependencies.get(&key) {
             if *prior != value {
                 ohno::bail!("{ENVIRONMENT_REJECTED}");
             }
@@ -225,14 +237,20 @@ fn decode_environment_value(encoded: &str) -> Result<String> {
     Ok(decoded)
 }
 
-fn dep_info_rules(text: &str) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
+struct ValidatedDepInfo<'a>(&'a str);
+
+impl<'a> ValidatedDepInfo<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        environment_dependencies(text)?;
+        Ok(Self(text))
+    }
+}
+
+fn dep_info_rules(ValidatedDepInfo(text): ValidatedDepInfo<'_>) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
     let mut rules = Vec::new();
     let mut logical = String::new();
     for line in text.lines() {
         if line.starts_with("# env-dep:") {
-            if !logical.is_empty() {
-                ohno::bail!("{ENVIRONMENT_REJECTED}");
-            }
             continue;
         }
         if logical.is_empty() && line.trim().is_empty() {
@@ -342,7 +360,7 @@ pub(super) fn panic_option(args: &[String]) -> Result<Option<PanicStrategy>> {
             .strip_prefix('-')
             .and_then(|short| short.trim_start_matches(['g', 'O', 'V', 'h', 'v']).strip_prefix('C'))
         {
-            // rustc accepts short option groups such as -gOCpanic=abort.
+            // rustc accepts grouped short options before a codegen option.
             (if spec.is_empty() { args.next() } else { Some(spec) }, true)
         } else {
             continue;
@@ -670,10 +688,11 @@ mod tests {
 
     #[test]
     fn reads_rustc_dep_info_without_treating_drive_colons_or_targets_as_sources() {
-        let rules = dep_info_rules(
+        let parse = |text| dep_info_rules(ValidatedDepInfo::parse(text)?);
+        let rules = parse(
             "C:\\out\\a.d: C:\\my\\ source\\lib.rs \\\r\n  include\\ file.txt\r\n\
              C:\\out\\a.rmeta: C:\\my\\ source\\lib.rs\r\n\
-             include\\ file.txt:\r\n# env-dep:VALUE=x y\r\n",
+             include\\ file.txt:\r\n# env-dep:CARGO_PKG_NAME=fixture\r\n",
         )
         .unwrap();
         assert_eq!(
@@ -684,22 +703,17 @@ mod tests {
                 ("include file.txt".into(), vec![]),
             ]
         );
-        assert!(
-            dep_info_rules("foo.d: lib.rs \\\r\n")
-                .unwrap_err()
-                .to_string()
-                .contains("incomplete")
-        );
-        assert!(dep_info_rules("foo.d lib.rs").unwrap_err().to_string().contains("malformed"));
+        assert!(parse("foo.d: lib.rs \\\r\n").unwrap_err().to_string().contains("incomplete"));
+        assert!(parse("foo.d lib.rs").unwrap_err().to_string().contains("malformed"));
     }
 
     #[test]
     fn environment_records_distinguish_unset_empty_and_escaped_values() {
         let records = environment_dependencies("# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_VERSION=\n").unwrap();
-        assert_eq!(records["CARGO_PKG_NAME"], None);
-        assert_eq!(records["CARGO_PKG_VERSION"].as_deref(), Some(""));
+        assert_eq!(records[&EnvKey::Name], None);
+        assert_eq!(records[&EnvKey::Version].as_deref(), Some(""));
         let escaped = environment_dependencies("# env-dep:CARGO_PKG_NAME=C:\\\\pkg=a\\nnext\\rreturn\n").unwrap();
-        assert_eq!(escaped["CARGO_PKG_NAME"].as_deref(), Some("C:\\pkg=a\nnext\rreturn"));
+        assert_eq!(escaped[&EnvKey::Name].as_deref(), Some("C:\\pkg=a\nnext\rreturn"));
 
         for malformed in [
             "# env-dep:CARGO_PKG_NAME\n# env-dep:CARGO_PKG_NAME=",
@@ -724,6 +738,86 @@ mod tests {
             let error = environment_dependencies(record).unwrap_err().to_string();
             assert!(error.contains(ENVIRONMENT_REJECTED) && !error.contains("SENTINEL"), "{error}");
         }
+    }
+
+    #[test]
+    fn continued_dep_info_cannot_hide_environment_values_in_fresh_or_replayed_evidence() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let output = PathBuf::from("fixture.d");
+        let text = "malformed rule\nfixture.d: lib.rs \\\r\n# env-dep:CARGO_PKG_NAME=sentinel-secret\r\n";
+        std::fs::write(fixture.path().join(&output), text).unwrap();
+        let fresh = DepInfo::read(std::slice::from_ref(&output), fixture.path()).unwrap_err();
+        let replayed: DepInfo = serde_json::from_value(serde_json::json!({ "output": output, "text": text })).unwrap();
+        let replayed = replayed.prerequisites(fixture.path(), None).unwrap_err();
+        for error in [fresh, replayed] {
+            let message = error.to_string();
+            assert!(
+                message.contains(ENVIRONMENT_REJECTED) && !message.contains("sentinel-secret"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_probes_reject_incomplete_or_invalid_external_responses() {
+        let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let log = fixture.path().join("platforms.jsonl");
+        for output in [b"host: x86_64\nhost: aarch64\n".as_slice(), b"host: invalid host\n", b"host: \n"] {
+            assert!(
+                record_probe(&["-vV".into()], output, b"", &log)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("host")
+            );
+        }
+        let args = ["-", "--crate-name=___", "--print=cfg"].map(str::to_owned);
+        assert!(
+            record_probe(&args, b"", b"", &log)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported Cargo target-info")
+        );
+        let mut args = [
+            "-",
+            "--crate-name=___",
+            "--print=file-names",
+            "--print=sysroot",
+            "--print=split-debuginfo",
+            "--print=crate-name",
+            "--print=cfg",
+            "--crate-type=bin",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for (output, diagnostic) in [
+            ("wrong filename\n/toolchain\n___\nunix\n", "missing a filename"),
+            ("___\n\n___\nunix\n", "missing its sysroot"),
+        ] {
+            assert!(
+                record_probe(&args, output.as_bytes(), b"", &log)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(diagnostic)
+            );
+        }
+        args.extend([
+            "--target=x86_64-unknown-linux-gnu".to_owned(),
+            "--target=aarch64-unknown-linux-gnu".to_owned(),
+        ]);
+        assert!(
+            record_probe(&args, b"", b"", &log)
+                .unwrap_err()
+                .to_string()
+                .contains("multiple --target")
+        );
+        assert!(!log.exists());
+        std::fs::create_dir(&log).unwrap();
+        assert!(
+            record_probe(&["-vV".into()], b"host: x86_64-unknown-linux-gnu\n", b"", &log)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot retain")
+        );
     }
 
     #[test]

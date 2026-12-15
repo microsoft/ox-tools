@@ -154,24 +154,33 @@ pub(super) struct Observation {
 
 impl Observation {
     pub(super) fn role(&self) -> Result<Role> {
-        let target = &self.job.consumer.target;
+        let name = &self.job.consumer.target.name;
         if self.test_harness && !self.test_compilation {
-            ohno::bail!("test harness {} is not a test compilation", target.name);
+            ohno::bail!("test harness {name} is not a test compilation");
         }
-        if target.kind.iter().any(|kind| kind == "custom-build") {
-            if self.phase == Phase::Doctests || self.test_compilation {
-                ohno::bail!("build script {} is not a test consumer", target.name);
+        let role = self.classify_role();
+        match role {
+            Role::Build if self.phase == Phase::Doctests || self.test_compilation => {
+                ohno::bail!("build script {name} is not a test consumer");
             }
-            return Ok(Role::Build);
+            Role::Development if self.phase == Phase::Plain => {
+                ohno::bail!("development consumer {name} reported in plain phase");
+            }
+            _ => Ok(role),
         }
-        if self.phase == Phase::Doctests {
-            return Ok(Role::Doctest);
+    }
+
+    pub(super) fn classify_role(&self) -> Role {
+        let kinds = &self.job.consumer.target.kind;
+        if kinds.iter().any(|kind| kind == "custom-build") {
+            Role::Build
+        } else if self.phase == Phase::Doctests {
+            Role::Doctest
+        } else if self.test_compilation || kinds.iter().any(|kind| matches!(kind.as_str(), "test" | "example" | "bench")) {
+            Role::Development
+        } else {
+            Role::Ordinary
         }
-        let development = self.test_compilation || target.kind.iter().any(|kind| matches!(kind.as_str(), "test" | "example" | "bench"));
-        if development && self.phase == Phase::Plain {
-            ohno::bail!("development consumer {} reported in plain phase", target.name);
-        }
-        Ok(if development { Role::Development } else { Role::Ordinary })
     }
 }
 
@@ -182,16 +191,16 @@ pub(super) struct PlatformContext {
 
 pub(super) type Platforms = BTreeMap<Option<String>, PlatformContext>;
 
-pub(super) fn custom_target(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+pub(super) fn custom_target(path: &str) -> Option<&str> {
+    let path = std::path::Path::new(path);
+    path.extension().filter(|extension| extension.eq_ignore_ascii_case("json"))?;
+    path.file_stem().and_then(std::ffi::OsStr::to_str)
 }
 
 pub(super) fn platform_key(target: Option<&str>) -> Result<Option<String>> {
     target
         .map(|target| {
-            if custom_target(target) {
+            if custom_target(target).is_some() {
                 let path = dunce::canonicalize(target).into_app_err("cannot resolve Cargo custom target specification")?;
                 path.into_os_string()
                     .into_string()

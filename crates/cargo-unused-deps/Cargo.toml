@@ -40,6 +40,9 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 toml_edit = { workspace = true, features = ["parse", "display"] }
 
+[package.metadata.coverage-gate]
+min-lines-percent = 95.0
+
 # >>> anvil-managed: anvil-lints
 [lints]
 workspace = true

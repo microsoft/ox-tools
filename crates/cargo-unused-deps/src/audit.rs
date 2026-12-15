@@ -312,13 +312,6 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn canonical_bytes(bytes: Vec<u8>) -> Vec<u8> {
-    match String::from_utf8(bytes) {
-        Ok(text) => text.replace("\r\n", "\n").into_bytes(),
-        Err(error) => error.into_bytes(),
-    }
-}
-
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     plan::run(Command::new("git").current_dir(root).args(args), "Git input inventory")
 }
@@ -475,21 +468,21 @@ fn checkout_inputs(
     excluded.sort();
     excluded.dedup();
     let checker_source = [
-        include_bytes!("attest.rs").as_slice(),
-        include_bytes!("audit.rs"),
-        include_bytes!("detect.rs"),
-        include_bytes!("doctests.rs"),
-        include_bytes!("edges.rs"),
-        include_bytes!("evidence.rs"),
-        include_bytes!("fix.rs"),
-        include_bytes!("lib.rs"),
-        include_bytes!("main.rs"),
-        include_bytes!("plan.rs"),
-        include_bytes!("verdict.rs"),
-        include_bytes!("../Cargo.toml"),
+        include_str!("attest.rs"),
+        include_str!("audit.rs"),
+        include_str!("detect.rs"),
+        include_str!("doctests.rs"),
+        include_str!("edges.rs"),
+        include_str!("evidence.rs"),
+        include_str!("fix.rs"),
+        include_str!("lib.rs"),
+        include_str!("main.rs"),
+        include_str!("plan.rs"),
+        include_str!("verdict.rs"),
+        include_str!("../Cargo.toml"),
     ]
     .into_iter()
-    .map(|source| sha(&canonical_bytes(source.to_vec())))
+    .map(|source| sha(source.replace("\r\n", "\n").as_bytes()))
     .collect::<Vec<_>>()
     .join("\n");
     let checks = [("unused", Check::Unused), ("misplaced", Check::Misplaced)]
@@ -1207,6 +1200,58 @@ fn verify_plan(recipe: &plan::Recipe<'_>, packages: &Packages<'_>, inputs: &Inpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_version_evidence_requires_a_hash_release_and_host() {
+        let fields = "\nrelease: 1.99.0-nightly\nhost: x86_64-pc-windows-msvc\n";
+        for (version, hash) in [
+            ("rustc 1.99.0-nightly (fixture)\ncommit-hash: abcdef0123", "abcdef0123"),
+            ("rustc 1.99.0-nightly (fixture-ms-1.0+abcdef0123)", "ms-1.0+abcdef0123"),
+        ] {
+            let (tool, host) = read_tool_version(format!("{version}{fields}").as_bytes()).unwrap();
+            assert_eq!(tool.commit, hash);
+            assert_eq!(tool.release, "1.99.0-nightly");
+            assert_eq!(host, "x86_64-pc-windows-msvc");
+        }
+        for (version, missing) in [
+            ("rustc nightly (fixture-ms-1.0+bad)\nrelease: nightly\nhost: fixture", "commit-hash"),
+            ("rustc nightly\ncommit-hash: 123456789\nhost: fixture", "release"),
+            ("rustc nightly\ncommit-hash: 123456789\nrelease: nightly", "host"),
+        ] {
+            assert!(read_tool_version(version.as_bytes()).unwrap_err().to_string().contains(missing));
+        }
+        assert!(read_tool_version(b"\xff").unwrap_err().to_string().contains("not Unicode"));
+    }
+
+    #[test]
+    fn portable_native_policy_refuses_noncanonical_cfg_and_rule_changing_flags() {
+        for cfg in [
+            vec![],
+            vec!["unix".into(), "unix".into()],
+            vec!["unix".into(), "debug_assertions".into()],
+        ] {
+            assert!(parse_cfg(&cfg).unwrap_err().to_string().contains("noncanonical native cfg"));
+        }
+        assert!(parse_probe_cfg(&[]).unwrap_err().to_string().contains("returned no cfg"));
+        let cfg = ["debug_assertions".into(), "target_os=\"windows\"".into()];
+        assert_eq!(parse_cfg(&cfg).unwrap().len(), 2);
+        for flags in [
+            vec!["-C".into()],
+            vec!["-Ctarget-cpu=native".into()],
+            vec!["-Ctarget-cpu=".into()],
+            vec!["-Ctarget-cpu=local,cpu".into()],
+            vec!["--cfg".into(), "unix".into()],
+        ] {
+            assert!(validate_flags(&flags).unwrap_err().to_string().contains("rule-changing rustflags"));
+        }
+        validate_flags(&["-C".into(), "target-cpu=x86-64-v3".into()]).unwrap();
+        assert!(
+            compiler_cfg("../target.json", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported native compiler triple")
+        );
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "publishes a real file and checks its destination length")]
