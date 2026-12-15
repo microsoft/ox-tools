@@ -43,6 +43,10 @@ mod tests {
     use crate::cli::Cli;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native built-in catalog identity clones every embedded template; small catalog identity and artifact tests remain interpreted"
+    )]
     fn anvil_catalog_has_identity_and_artifacts() {
         let catalog = Catalog::anvil();
         assert_eq!(catalog.cli().subcommand, "anvil");

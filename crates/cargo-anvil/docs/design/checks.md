@@ -279,10 +279,12 @@ Dependabot's large merge-policy and formatting matrices also remain native/
 BOM/Unicode/CRLF preservation, malformed input, alias cycles and completed-lookup
 cache cleanup stay in Miri. Catalog-builder tests use a small nonempty catalog
 instead of repeatedly cloning and hashing every embedded workflow; native tests
-still verify the full built-in catalog. No Miri profile or workspace unsafe/
-concurrency test is removed. The scheduled job target is under two hours on each
-supported platform, measured across the complete job rather than interpreter-
-reported per-test time.
+still verify the full built-in catalog. Built-in source replacement, container
+inventory and composed-host inventory tests also remain native: smaller catalog
+replacement and region construction tests exercise their memory behavior.
+No Miri profile or workspace unsafe/concurrency test is removed. The combined
+four-profile Miri budget is under one hour on each supported platform, measured
+with an external wall clock rather than interpreter-reported per-test time.
 
 ### `scheduled-exhaustive`
 

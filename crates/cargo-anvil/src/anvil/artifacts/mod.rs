@@ -240,6 +240,10 @@ mod tests {
     /// against the built-in set rather than a live catalog, so a fork that adds
     /// its own region does not fail this.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native built-in inventory clones all embedded templates; focused region construction remains interpreted"
+    )]
     fn every_composed_host_declares_the_regions_that_target_it() {
         let artifacts = anvil_artifacts();
         for host in composed_hosts() {

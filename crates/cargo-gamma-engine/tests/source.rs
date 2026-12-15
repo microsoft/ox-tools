@@ -193,6 +193,10 @@ fn enum_valued_static_arrays_retain_promotion_without_hiding_runtime_calls() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native import-shadowing matrix; small borrowed-field and closure cases retain interpreter coverage"
+)]
 fn inner_variant_imports_shadow_bindings_without_hiding_runtime_calls() {
     let file = SourceFile::parse(
         "subject.rs",
@@ -330,6 +334,10 @@ fn trait_parameters_shadow_primitive_returns_without_leaking_to_later_functions(
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native cross-source namespace fixture; small source and borrowed-field cases retain interpreter coverage"
+)]
 fn absolute_self_crate_constructors_resolve_enums_from_other_sources() {
     let file = SourceFile::parse(
         "lib.rs",
@@ -528,6 +536,10 @@ fn borrowed_enum_arrays_resolve_variants_from_other_source_modules() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native same-source/cross-source constructor matrix; small source and borrowed-field cases retain interpreter coverage"
+)]
 fn self_constructors_resolve_in_the_impl_declaration_scope() {
     let declarations = "pub enum Arity { Between(u8, u8) }
         pub mod other { pub enum Arity { build(u8, u8) } }";
@@ -587,6 +599,10 @@ fn self_constructors_resolve_in_the_impl_declaration_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native nested-namespace matrix; small associated-type and borrowed-field cases retain interpreter coverage"
+)]
 fn nested_traits_keep_self_and_type_parameters_in_their_own_scope() {
     let file = SourceFile::parse(
         "lib.rs",
@@ -636,6 +652,10 @@ fn nested_traits_keep_self_and_type_parameters_in_their_own_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native qualified-owner matrix; small associated-type and borrowed-field cases retain interpreter coverage"
+)]
 fn qualified_impl_owners_are_not_shadowed_by_their_type_parameters() {
     for (owner, parameter) in [("::current::Arity", "current"), ("crate::Arity", "Arity")] {
         let file = SourceFile::parse(
@@ -680,6 +700,10 @@ fn nested_traits_restore_the_enclosing_impl_associated_types() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "native shebang instrumentation matrix reparses generated Rust; small BOM/shebang and closure instrumentation cases remain interpreted"
+)]
 fn shebang_spans_and_instrumentation_preserve_the_interpreter_line() {
     for prefix in ["#!/x\n", "#!/usr/bin/env -S cargo +nightly -Zscript\n", "#!/é\r\n"] {
         let file = SourceFile::parse("script.rs", format!("{prefix}fn f(v: u8) -> bool {{ 1 < 2 }}")).unwrap();

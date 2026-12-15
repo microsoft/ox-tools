@@ -281,6 +281,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native container inventory clones embedded recipes; small region construction and replacement remain interpreted"
+    )]
     fn group_is_one_owned_file_one_just_section_and_five_dockerfile_regions() {
         let all = all();
         let owned: Vec<_> = all
@@ -313,6 +317,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native container inventory clones embedded recipes; small region construction and replacement remain interpreted"
+    )]
     fn every_dockerfile_region_targets_the_one_composed_host() {
         for artifact in all() {
             if let Artifact::Region(spec) = artifact {

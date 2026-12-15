@@ -630,6 +630,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native full-catalog replacement validates embedded templates; small catalog replacement and section helpers remain interpreted"
+    )]
     fn source_sections_are_replaceable_without_affecting_neighbors() {
         let tools = setup::tools();
         let Artifact::OwnedFileSection(section) = &tools else {

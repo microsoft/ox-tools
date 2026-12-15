@@ -317,8 +317,10 @@ to the implementation itself.
 
 Miri retains small source and schema cases, including borrowed values, closure
 instrumentation, and bounded parser inputs. Large namespace-resolution matrices
-run natively: their assertions concern candidate identity and generated text in
-safe code, rather than additional ownership or aliasing behavior. Individual
+and repeated shebang instrumentation matrices run natively: their assertions
+concern candidate identity and generated text in safe code, rather than
+additional ownership or aliasing behavior. Small BOM/shebang normalization
+and closure instrumentation cases remain interpreted. Individual
 tests carry the interpreter exclusion and its reason; native assertions and
 mutation coverage remain unchanged.
 
