@@ -4,8 +4,7 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 # Mutation-test code changed from the selected base branch.
-[env("ANVIL_MUTANTS_DIFF_FILE", anvil_mutants_diff_file)]
-[env("ANVIL_MUTANTS_DIFF_BASE", anvil_base_ref)]
-[env("ANVIL_MUTANTS_DIFF_TOOLCHAIN", anvil_stable_toolchain_arg)]
 anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
-    {{ anvil_mutants_diff_skip_prefix }}cargo each --json-lines '{}' --remove-file-after {{ if os() == "windows" { replace(quote(anvil_mutants_diff_file), "'\\''", "''") } else { quote(anvil_mutants_diff_file) } }} -- {{ if os() == "windows" { replace(quote(just_executable()), "'\\''", "''") } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { replace(quote(justfile()), "'\\''", "''") } else { quote(justfile()) } }} _anvil-mutants-diff-run
+    {{ anvil_mutants_diff_skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- . ":(exclude)scripts/publish-gh-release.rs"
+    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ anvil_mutants_diff_file_arg }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    {{ anvil_mutants_diff_skip_prefix }}rm {{ anvil_mutants_diff_file_arg }}

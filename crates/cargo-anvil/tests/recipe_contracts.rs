@@ -87,14 +87,9 @@ fn install_mutation_recipe_probes(root: &Path) {
     write(
         &source,
         r#"
-use std::{env, fs, process::{self, Command}};
+use std::{env, fs, process};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args[0] == "each" {
-        let status = Command::new(env::var_os("ANVIL_TEST_CARGO_EACH").unwrap())
-            .args(&args).status().unwrap();
-        process::exit(status.code().unwrap_or(1));
-    }
     if args[0] == "diff" {
         fs::write("git-args", args.join("\n")).unwrap();
         let file = args.iter().find_map(|arg| arg.strip_prefix("--output=")).unwrap();
@@ -106,10 +101,6 @@ fn main() {
     fs::write("gamma-args", args.join("\n")).unwrap();
     let file = &args[args.iter().position(|arg| arg == "--in-diff").unwrap() + 1];
     assert_eq!(fs::read_to_string(file).unwrap(), "diff payload");
-    if env::var("PROBE_CLEANUP_FAILURE").unwrap() == "true" {
-        fs::remove_file(file).unwrap();
-        fs::create_dir(file).unwrap();
-    }
     eprintln!("gamma campaign diagnostic");
     process::exit(env::var("PROBE_GAMMA_EXIT").unwrap().parse().unwrap());
 }
@@ -127,17 +118,7 @@ fn main() {
 }
 
 #[test]
-fn mutants_diff_finalizes_real_child_failures_and_preserves_arguments() {
-    let cargo_each = std::env::var_os("ANVIL_TEST_CARGO_EACH").unwrap_or_else(|| "cargo-each".into());
-    let available = Command::new(&cargo_each)
-        .args(["each", "--help"])
-        .output()
-        .is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).contains("--remove-file-after"));
-    if !available {
-        eprintln!("skipping mutation recipe execution: set ANVIL_TEST_CARGO_EACH to a built cargo-each with --remove-file-after");
-        return;
-    }
-
+fn mutants_diff_preserves_arguments_and_failures() {
     let temp = tempfile::Builder::new().prefix("anvil O'Brien & $diff ").tempdir().unwrap();
     let root = temp.path();
     install_mutation_recipe_probes(root);
@@ -148,7 +129,7 @@ fn mutants_diff_finalizes_real_child_failures_and_preserves_arguments() {
         "set windows-shell := [\"pwsh\", \"-NoProfile\", \"-NonInteractive\", \"-Command\"]\n\
          anvil_impact_mode := \"off\"\n\
          anvil_impact_input_dir := \"impact\"\n\
-         anvil_base_ref := \"base' & $ref\"\n\
+         anvil_base_ref := \"base'&$ref\"\n\
          anvil_stable_toolchain_arg := \"+stable\"\n\
          {}\n{}\n\
          anvil-mutants-diff-validate-prereqs:\n\
@@ -158,11 +139,11 @@ fn mutants_diff_finalizes_real_child_failures_and_preserves_arguments() {
     );
     write(&root.join("Justfile"), &recipes);
     write(&root.join("impact/affected.packages"), "");
-    for (git_exit, gamma_exit, cleanup_failure, skip, success) in [
+    for (git_exit, gamma_exit, skip, github, success) in [
         ("0", "0", false, false, true),
         ("0", "37", false, false, false),
         ("23", "0", false, false, false),
-        ("0", "0", true, false, false),
+        ("0", "0", true, false, true),
         ("0", "0", false, true, true),
     ] {
         let output = Command::new("just")
@@ -176,27 +157,22 @@ fn mutants_diff_finalizes_real_child_failures_and_preserves_arguments() {
                 "anvil-mutants-diff",
             ])
             .env("PATH", &path)
-            .env("ANVIL_TEST_CARGO_EACH", &cargo_each)
             .env("PROBE_GIT_EXIT", git_exit)
             .env("PROBE_GAMMA_EXIT", gamma_exit)
-            .env("PROBE_CLEANUP_FAILURE", cleanup_failure.to_string())
-            .env_remove("GITHUB_ACTIONS")
+            .env("GITHUB_ACTIONS", github.to_string())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), success, "{stderr}");
-        if cleanup_failure {
-            assert!(diff.is_dir());
-            assert!(stderr.contains("failed to remove cleanup file"), "{stderr}");
-            std::fs::remove_dir(&diff).unwrap();
-        } else {
-            assert!(!diff.exists(), "{stderr}");
+        assert_eq!(diff.exists(), !success, "{stderr}");
+        if diff.exists() {
+            std::fs::remove_file(&diff).unwrap();
         }
         if skip {
             assert!(!root.join("git-args").exists());
         } else {
             let git_args = std::fs::read_to_string(root.join("git-args")).unwrap();
-            assert!(git_args.contains("base' & $ref\n"), "{git_args}");
+            assert!(git_args.contains("base'&$ref\n"), "{git_args}");
             assert!(git_args.contains(":(exclude)scripts/publish-gh-release.rs"), "{git_args}");
             std::fs::remove_file(root.join("git-args")).unwrap();
             if git_exit == "0" {
@@ -204,6 +180,7 @@ fn mutants_diff_finalizes_real_child_failures_and_preserves_arguments() {
                 for flag in ["--workspace\n", "--min-score\n100\n", "--max-flaky\n0\n", "--update-hints"] {
                     assert!(gamma_args.contains(flag), "{gamma_args}");
                 }
+                assert_eq!(gamma_args.contains("--artifact-dir\ntarget/cargo-gamma"), github, "{gamma_args}");
                 assert!(stderr.contains("gamma campaign diagnostic"), "{stderr}");
                 assert!(!stderr.contains("NativeCommandExitException"), "{stderr}");
                 std::fs::remove_file(root.join("gamma-args")).unwrap();
@@ -432,7 +409,7 @@ fn released_domain_tool_versions_are_pinned() {
         "cargo_aprz_version := \"1.2.2\"",
         "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.1\"",
-        "cargo_each_version := \"0.10.0\"",
+        "cargo_each_version := \"0.9.0\"",
         "cargo_gamma_version := \"0.9.2\"",
         "cargo_unused_deps_version := \"0.3.4\"",
     ] {

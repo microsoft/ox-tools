@@ -161,15 +161,6 @@ descendants.
 `--chdir` runs each per-package or per-target command from that member crate
 root; `--dry-run` prints commands without running them.
 
-`--remove-file-after <PATH>` removes one explicitly named transient file
-after the complete request, including selection, setup, launch, and child
-failures and empty selections. The path is relative to cargo-each’s initial
-working directory, not a child’s working directory. A missing file is already
-clean; other cleanup errors are reported and fail an otherwise successful
-request. An earlier failure retains its status and diagnostics. Dry runs do
-not remove files. Cleanup is not guaranteed if cargo-each is forcibly
-terminated or the process aborts.
-
 ### Placeholders
 
 Substituted inside each command argument:

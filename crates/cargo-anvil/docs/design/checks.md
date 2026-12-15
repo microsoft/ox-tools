@@ -156,9 +156,10 @@ metadata, or harness discovery fail.
 `mutants-diff` tests changed-line mutation sites against the resolved base,
 including working-tree edits. It requires a locally available base ref.
 When impact analysis selects no affected packages, it skips the campaign.
-The transient diff is removed after successful or failed Git/gamma execution.
+The transient diff is removed after a successful campaign. A failed Git or
+gamma command stops the recipe and leaves the diff available for diagnosis.
 Git, launch, campaign, and cleanup errors fail the check; gamma's diagnostics
-remain visible. Forced process termination can prevent cleanup.
+remain visible.
 Both mutation recipes require a 100% assertion-killed score and zero unresolved
 flaky outcomes, then merge learned hints even after a failed campaign.
 See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-gamma).

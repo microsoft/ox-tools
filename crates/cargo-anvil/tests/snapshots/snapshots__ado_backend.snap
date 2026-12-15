@@ -1060,11 +1060,10 @@ anvil-msrv-test: anvil-msrv-test-validate-prereqs anvil-impact
     cargo each {{ anvil_msrv_selection }} --once -- cargo '+{workspace-rust-version}' test '{cargo-specs}' --tests --locked
 
 # Mutation-test code changed from the selected base branch.
-[env("ANVIL_MUTANTS_DIFF_FILE", anvil_mutants_diff_file)]
-[env("ANVIL_MUTANTS_DIFF_BASE", anvil_base_ref)]
-[env("ANVIL_MUTANTS_DIFF_TOOLCHAIN", anvil_stable_toolchain_arg)]
 anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
-    {{ anvil_mutants_diff_skip_prefix }}cargo each --json-lines '{}' --remove-file-after {{ if os() == "windows" { replace(quote(anvil_mutants_diff_file), "'\\''", "''") } else { quote(anvil_mutants_diff_file) } }} -- {{ if os() == "windows" { replace(quote(just_executable()), "'\\''", "''") } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { replace(quote(justfile()), "'\\''", "''") } else { quote(justfile()) } }} _anvil-mutants-diff-run
+    {{ anvil_mutants_diff_skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- . ":(exclude)scripts/publish-gh-release.rs"
+    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ anvil_mutants_diff_file_arg }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    {{ anvil_mutants_diff_skip_prefix }}rm {{ anvil_mutants_diff_file_arg }}
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
@@ -2701,14 +2700,10 @@ _anvil-miri-test-run profile package="" test_filter="" example="" selection=(if 
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
 anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + just_pid() + ".diff")
+anvil_mutants_diff_base_arg := if os() == "windows" { "'" + replace(anvil_base_ref, "'", "''") + "'" } else { quote(anvil_base_ref) }
+anvil_mutants_diff_file_arg := if os() == "windows" { "'" + replace(anvil_mutants_diff_file, "'", "''") + "'" } else { quote(anvil_mutants_diff_file) }
 # Comment out campaign commands when impact selected no packages.
 anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
-
-# The outer cargo-each invocation owns cleanup even when this child fails.
-[private]
-_anvil-mutants-diff-run:
-    git diff --src-prefix=a/ --dst-prefix=b/ {{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_BASE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_BASE")) } }} --output={{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_FILE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_FILE")) } }} -- . ":(exclude)scripts/publish-gh-release.rs"
-    cargo {{ env("ANVIL_MUTANTS_DIFF_TOOLCHAIN") }} gamma run --workspace --in-diff {{ if os() == "windows" { replace(quote(env("ANVIL_MUTANTS_DIFF_FILE")), "'\\''", "''") } else { quote(env("ANVIL_MUTANTS_DIFF_FILE")) } }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
 
 anvil_pr_title := env("PR_TITLE", "")
 anvil_pr_title_pattern := '^(?i:feat|fix|chore|docs|refactor|test|build|ci|perf|revert)(?:\([^)]+\))?!?: .+$'
@@ -3110,7 +3105,7 @@ cargo_coverage_gate_version := "0.7.6"
 cargo_delta_version := "0.5.1"
 cargo_deny_version := "0.20.2"
 cargo_doc2readme_version := "0.7.3"
-cargo_each_version := "0.10.0"
+cargo_each_version := "0.9.0"
 cargo_ensure_no_cyclic_deps_version := "0.2.0"
 cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
