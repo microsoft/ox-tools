@@ -1737,6 +1737,7 @@ mod tests {
         use super::super::verdict::{BinaryRun, ReachObservation, Verdict, with_shared_runner};
 
         for (resume, saved_choice) in [
+            (false, None),
             (false, Some(false)),
             (false, Some(true)),
             (true, Some(false)),
@@ -1781,13 +1782,15 @@ mod tests {
                     if resume {
                         resume_testing(state, work, &mut Recorder::default())
                     } else {
-                        let config = Config {
+                        let mut config = Config {
                             jobs: 1,
-                            settle_on_timeout: saved_choice.unwrap(),
                             whole_test_binaries: true,
                             incremental: super::super::incremental_mode::IncrementalMode::No,
                             ..Config::default()
                         };
+                        if let Some(enabled) = saved_choice {
+                            config.settle_on_timeout = enabled;
+                        }
                         let measured = Measured {
                             plan: state.plan,
                             built: Some(Built {
