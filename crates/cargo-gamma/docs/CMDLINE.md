@@ -236,6 +236,10 @@ test binaries with a nightly toolchain that supports these options (for example,
 invoke `cargo +nightly gamma run --unstable-libtest-fail-fast`); Gamma itself may
 be stable-built. Selected binaries are checked before any mutant is scored,
 even with `--no-baseline`. Custom and compiler-unproven harnesses are rejected.
+Custom harnesses can be excluded with `--exclude-test`, or library harnesses
+selected with `--test-lib`. Compiler wrappers (including `sccache`), response-file
+arguments, unsupported crate-root attributes, or missing compiler captures can
+leave ordinary tests unproven; rebuild without these blockers before retrying.
 Baselines remain complete, nextest behavior is unchanged, and passing subprocess
 tests cannot become kills merely by printing failure-shaped output. Process-tree
 cleanup and configured memory enforcement still apply, including on macOS.

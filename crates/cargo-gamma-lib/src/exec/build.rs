@@ -9,7 +9,9 @@ use tick::{SimpleClock, Stopwatch};
 
 use super::cargo_options::BuildLimits;
 use super::events::Events;
-use super::test_binary::{TestBinary, retain_linked_to_population, test_binaries_with_linkage};
+#[cfg(test)]
+use super::test_binary::test_binaries_with_linkage;
+use super::test_binary::{TestBinary, retain_linked_to_population};
 use super::workspace::Workspace;
 use crate::discover::Plan;
 use crate::error::{Error, error};
@@ -2104,7 +2106,7 @@ impl Converger {
         }
 
         let captures = work.rustc_captures();
-        let mut binaries = test_binaries_with_linkage(&stdout, &work.root, captures.as_deref());
+        let mut binaries = super::test_binary::provenance::inventory(&stdout, &work.root, captures.as_deref(), &work.target)?;
         retain_linked_to_population(&mut binaries, plan);
         let packages = roots.map(|roots| roots.iter().map(|package| plan.spec(&work.root, package)).collect());
 

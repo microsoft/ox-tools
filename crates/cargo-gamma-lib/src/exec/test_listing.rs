@@ -35,10 +35,17 @@ const LIST_DRAIN_BUDGET: Duration = Duration::from_millis(100);
 pub(super) fn validate_libtest_fail_fast(work: &Workspace, binaries: &[TestBinary], request: MemoryRequest) -> Result<()> {
     for binary in binaries {
         if binary.libtest != Some(true) {
+            work.settle();
+            let detail = if binary.libtest == Some(false) {
+                "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+            } else {
+                "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+            };
             return Err(error!(
                 "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
-                 `{}` has a custom or unproven harness",
-                binary.path
+                 `{}` {detail}",
+                binary.path,
             ));
         }
         let mut command = listing_command(work, binary, false, false);
@@ -432,7 +439,16 @@ mod tests {
                 |_, _, _| panic!("unproven or custom harnesses must not be executed"),
                 || {
                     let error = validate_libtest_fail_fast(&work, &[binary], MemoryRequest::default()).unwrap_err();
-                    assert!(error.to_string().contains("custom or unproven harness"), "{error}");
+                    let detail = if provenance == Some(false) {
+                        "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+                    } else {
+                        "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                         or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+                    };
+                    assert_eq!(
+                        error.to_string(),
+                        format!("`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; `unused-binary` {detail}")
+                    );
                 },
             );
         }
@@ -492,8 +508,24 @@ mod tests {
             || {
                 let error = validate_libtest_fail_fast(&work, &[binary], MemoryRequest::default()).unwrap_err();
                 let text = error.to_string();
-                assert!(text.contains("build the test binaries with a nightly toolchain"), "{text}");
-                assert!(text.contains("scripted listing failed"), "{text}");
+                #[cfg(windows)]
+                let retry = "Set-Location -LiteralPath 'unsupported-fail-fast'; & 'unsupported-binary'";
+                #[cfg(not(windows))]
+                let retry = "cd -- 'unsupported-fail-fast' && 'unsupported-binary'";
+                assert_eq!(
+                    text,
+                    format!(
+                        "`--unstable-libtest-fail-fast` is not supported by `unsupported-binary`; \
+                         build the test binaries with a nightly toolchain supporting \
+                         `-Z unstable-options --fail-fast`.\n\n\
+                         test enumeration failed: the scripted listing failed\n\nTest Stderr\n(no output)\n\n\
+                         Retry command:\n{retry} '--list' '--format=terse' '--fail-fast' '-Z' \
+                         'unstable-options' '--' '--literal'\n\n\
+                         The workspace at `unsupported-fail-fast` and build artifacts at \
+                         `unsupported-fail-fast/target` have been retained for diagnosis. \
+                         Retry before starting another campaign, which may replace them. Use the same configured test environment."
+                    )
+                );
             },
         );
     }

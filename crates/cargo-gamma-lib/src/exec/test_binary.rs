@@ -14,6 +14,8 @@ use super::rustc_wrapper::RustcInvocation;
 use crate::discover::{Glob, Killer, Plan};
 use crate::model::{Mutant, Outcome};
 
+pub(super) mod provenance;
+
 /// A test executable and the package that produced it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TestBinary {

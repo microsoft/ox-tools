@@ -359,8 +359,15 @@ Gamma itself may be stable-built. Custom or unproven harnesses are rejected.
 Compiler `--test` alone is not proof: custom-framework enablement in crate
 attributes and `no_main` entry-point overrides are rejected, including
 conditional enablement and raw identifiers. User compiler wrappers, response files,
-injected crate attributes, unreadable source, and legacy captures without source proof cannot
+injected crate attributes, unreadable source, and captures without source proof cannot
 authorize the capability probe.
+Raw compiler captures are reset per build sequence. For Cargo-fresh test artifacts,
+Gamma can recover separately retained harness and linkage proof only after matching
+the canonical executable path, BLAKE3 executable bytes, target source, and proof schema.
+Rebuilt artifacts invalidate the previous record even if their bytes are unchanged;
+the completed build atomically records current proof. Unknown or mismatched proof
+still refuses fail-fast before scoring. Refusal retains build artifacts for diagnosis,
+with separate guidance for custom harnesses and missing compiler proof.
 Unevaluated conditional attributes remain unknown, not proven custom harnesses,
 so resource marker discovery continues when fail-fast is disabled.
 Existing user-supplied `-Z unstable-options` (including `-Zunstable-options`)

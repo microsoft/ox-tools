@@ -29,7 +29,7 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   source must parse without custom-test-framework, custom-inner-attribute
   enablement, or a `no_main` entry-point override, including raw identifiers.
   User compiler wrappers, response-file arguments, injected crate attributes,
-  and legacy captures without that proof remain unproven. Conditional custom-framework
+  and captures without that proof remain unproven. Conditional custom-framework
   attributes are conservatively unproven rather than executing an unknown runner
   during the capability probe. Unknown provenance still permits ordinary resource
   marker discovery; only a proven custom harness is excluded from that discovery.
@@ -37,6 +37,13 @@ Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
   unchanged. Existing user-supplied unstable-options and fail-fast flags are
   reused rather than injected twice. The setting is retained in prepared testing
   state for resume.
+  Raw compiler captures are reset each build sequence. Separately retained harness
+  and source-linkage proof may cover a Cargo-fresh artifact only when its canonical
+  executable path, BLAKE3 executable-byte digest, target source, and proof schema match.
+  Rebuilt artifacts invalidate older proof, including those emitted before a failed
+  build; a completed build atomically publishes its current proof. Missing or
+  mismatched proof never authorizes fail-fast. Provenance refusal retains the built
+  workspace for diagnosis and distinguishes custom harnesses from unknown provenance.
   Verdicts still depend on process exit, never failure-shaped output, and native
   process-tree cleanup and memory enforcement remain in force on every platform.
 - Rust parsing and instrumentation are delegated to `cargo-gamma-engine`.

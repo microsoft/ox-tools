@@ -2773,7 +2773,13 @@ mod tests {
             });
             if unstable_libtest_fail_fast {
                 let error = measured.expect_err("the synthetic compiler artifact has no proven libtest provenance");
-                assert!(error.to_string().contains("requires compiler-proven libtest harnesses"), "{error}");
+                assert_eq!(
+                    error.to_string(),
+                    "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                     `/synthetic/alpha-test-bin` has unproven harness provenance; compiler wrappers, response files, \
+                     crate-root attributes, or missing compiler captures can prevent proof; \
+                     rebuild the test binaries without these blockers"
+                );
                 assert!(
                     !failed
                         .plan
@@ -2964,10 +2970,18 @@ mod tests {
                     || arm_libtest_fail_fast(&mut work, &[binary], &config, MemoryRequest::default()),
                 )
                 .unwrap_err();
+                let detail = if provenance == Some(false) {
+                    "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+                } else {
+                    "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                     or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+                };
                 assert_eq!(
                     failure.to_string(),
-                    "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
-                     `unproven-test-binary` has a custom or unproven harness"
+                    format!(
+                        "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                         `unproven-test-binary` {detail}"
+                    )
                 );
                 assert!(!work.unstable_libtest_fail_fast);
             }

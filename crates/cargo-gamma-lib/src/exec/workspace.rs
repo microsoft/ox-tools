@@ -4002,6 +4002,36 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn fail_fast_provenance_refusal_retains_workspace_without_launching_an_unproven_binary() {
+        for libtest in [Some(false), None] {
+            let work = Workspace::adopt("never-created-proof-root".into(), "never-created-proof-target".into());
+            work.settled.store(false, Ordering::Relaxed);
+            let mut binary = crate::testing::test_binary("never-launched-proof-binary");
+            binary.libtest = libtest;
+            let failure = crate::exec::test_listing::with_listing_runner(
+                |_, _, _| panic!("compiler proof must precede any probe"),
+                || crate::exec::test_listing::validate_libtest_fail_fast(&work, &[binary], cargo_gamma_process::MemoryRequest::default()),
+            )
+            .unwrap_err();
+            let detail = if libtest == Some(false) {
+                "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+            } else {
+                "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers"
+            };
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                     `never-launched-proof-binary` {detail}"
+                )
+            );
+            assert!(work.settled.load(Ordering::Relaxed));
+            assert!(!work.unstable_libtest_fail_fast);
+        }
+    }
+
     use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt as _;

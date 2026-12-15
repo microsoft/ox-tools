@@ -1225,7 +1225,13 @@ mod tests {
         };
         assert!(super::super::run::run_config(&args, crate::report::Styler::new(false)).unstable_libtest_fail_fast);
         assert!(!RunArgs::default().unstable_libtest_fail_fast);
-        Cli::try_parse_from(["cargo-gamma", "build", "--unstable-libtest-fail-fast"]).unwrap_err();
+        for argv in [
+            ["cargo-gamma", "list", "mutants", "--unstable-libtest-fail-fast"].as_slice(),
+            ["cargo-gamma", "hints", "--unstable-libtest-fail-fast"].as_slice(),
+        ] {
+            let error = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{argv:?}: {error}");
+        }
     }
 
     #[test]
