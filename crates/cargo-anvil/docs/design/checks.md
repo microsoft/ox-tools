@@ -296,6 +296,8 @@ instead of repeatedly cloning and hashing every embedded workflow; native tests
 still verify the full built-in catalog. Built-in source replacement, container
 inventory and composed-host inventory tests also remain native: smaller catalog
 replacement and region construction tests exercise their memory behavior.
+Repeated catalog checksum/selector-removal and planner identity, validation-order
+and retirement-disambiguation policies also run natively rather than under Miri.
 No Miri profile or workspace unsafe/concurrency test is removed. The combined
 four-profile Miri budget targets under one hour on each supported platform, measured
 with an external wall clock rather than interpreter-reported per-test time.

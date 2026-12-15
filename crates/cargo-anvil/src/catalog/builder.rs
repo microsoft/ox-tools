@@ -766,6 +766,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog selector-removal/checksum policy")]
     fn without_array_artifact_removes_only_its_selector_and_checksum_contribution() {
         let array = |host: &str, id: &'static str| TomlArrayRegionSpec {
             region: RegionSpec {
@@ -805,6 +806,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog selector-removal/checksum policy")]
     fn without_json_array_artifact_removes_its_selector_and_checksum_contribution() {
         let array = JsonArrayRegionSpec {
             region: RegionSpec {
@@ -832,6 +834,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog selector-removal/checksum policy")]
     fn without_json_array_artifact_preserves_other_selector_identities() {
         let array = |host: &str, id: &'static str| JsonArrayRegionSpec {
             region: RegionSpec {
@@ -861,6 +864,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog selector-removal/checksum policy")]
     fn without_owned_file_preserves_array_selector_and_checksum_contribution() {
         let array = TomlArrayRegionSpec {
             region: RegionSpec {
@@ -898,6 +902,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog ordering/checksum policy")]
     fn checksum_is_independent_of_insertion_order() {
         let a = Artifact::owned_file("a", "1");
         let b = Artifact::owned_file("b", "2");
@@ -916,6 +921,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog ordering/checksum policy")]
     fn owned_file_section_order_changes_the_catalog_checksum() {
         let first = Artifact::owned_file_section(".anvil/composed", "first", "one");
         let second = Artifact::owned_file_section(".anvil/composed", "second", "two");
@@ -938,6 +944,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native catalog ownership-conflict policy")]
     fn owned_file_sections_reject_conflicting_ownership_models() {
         let whole_file = Catalog::builder(CliMeta::new("t"))
             .with_artifact(Artifact::owned_file(".anvil/composed", "whole"))

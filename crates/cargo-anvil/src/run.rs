@@ -2516,6 +2516,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format validation-order policy")]
     fn toml_array_validation_does_not_resolve_json_placement_metadata() {
         thread_local! {
             static READING_TOML: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2773,6 +2774,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format validation-order policy")]
     fn regression_json_validation_checks_in_sync_requirements_after_ignored_plan_items() {
         let spec = crate::JsonArrayRegionSpec {
             region: RegionSpec {
@@ -2840,6 +2842,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format validation-order policy")]
     fn regression_json_declared_paths_and_marker_only_writes_keep_validation_order() {
         let spec = crate::JsonArrayRegionSpec {
             region: RegionSpec {
@@ -4120,6 +4123,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native planner ownership/error-routing policy")]
     fn survivor_array_host_errors_require_either_current_ownership_or_any_retired_owner() {
         let root = Path::new("in-memory-array-ownership");
         let workspace = Workspace {
@@ -4297,6 +4301,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native planner ownership/input-selection policy")]
     fn owned_file_planning_reads_injected_disk_text_instead_of_composed_region_text() {
         let catalog = Catalog::builder(test_cli())
             .with_artifact(Artifact::owned_file("owned.txt", "generated\n"))
@@ -6469,6 +6474,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format preflight policy")]
     fn toml_array_preflight_leaves_live_ordinary_hosts_alone() {
         let catalog = Catalog::builder(test_cli())
             .with_artifact(Artifact::region(RegionSpec {
@@ -6501,6 +6507,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format preflight policy")]
     fn toml_array_invalid_retirement_refuses_before_producing_a_plan() {
         let source = "[plugins]\ndefault = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n";
         let mut manifest = Manifest::default();
@@ -6520,6 +6527,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format preflight policy")]
     fn toml_array_dotfile_retirement_runs_structural_preflight() {
         let source = "[plugins]\ndefault = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n";
         let mut manifest = Manifest::default();
@@ -6730,6 +6738,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native planner ownership-conflict policy")]
     fn toml_array_plan_refuses_existing_whole_file_ownership() {
         let mut manifest = Manifest::default();
         manifest
@@ -6915,6 +6924,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native planner selector-identity policy")]
     fn toml_array_plan_rejects_resolved_identity_aliases_before_planning() {
         for (selector, workspace) in [
             (
@@ -7096,6 +7106,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native planner selector-identity policy")]
     fn toml_array_plan_rejects_absent_case_aliases() {
         let mut builder = Catalog::builder(test_cli());
         for (host, id) in [("config.toml", "one"), ("CONFIG.toml", "two")] {
@@ -8182,6 +8193,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native cross-format region-placement policy")]
     fn xml_region_ids_that_match_toml_special_cases_still_insert_inside_root() {
         for id in ["anvil-rust-lints", "anvil-delta"] {
             assert_eq!(
@@ -8321,6 +8333,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native retirement checksum/syntax-disambiguation policy")]
     fn retirement_uses_recorded_checksum_to_disambiguate_marker_syntax() {
         let host = "# >>> anvil-managed: retired\nhash body\n# <<< anvil-managed: retired\n\
                     // >>> anvil-managed: retired\nslash body\n// <<< anvil-managed: retired\n";
@@ -8348,6 +8361,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native retirement checksum/syntax-disambiguation policy")]
     fn retirement_refuses_complete_and_malformed_evidence_in_different_syntaxes() {
         for malformed in [
             "// >>> anvil-managed: retired\n// >>> anvil-managed: retired\nowned body\n// <<< anvil-managed: retired\n",
@@ -8424,6 +8438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "native retirement checksum/syntax-disambiguation policy")]
     fn retirement_refuses_multiple_checksum_matching_syntaxes() {
         let host = "# >>> anvil-managed: retired\nsame body\n# <<< anvil-managed: retired\n\
                     // >>> anvil-managed: retired\nsame body\n// <<< anvil-managed: retired\n";
