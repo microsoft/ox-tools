@@ -42,14 +42,7 @@ fn step(directive: &str) -> Option<i32> {
         }
         "exit" => Some(payload.parse().unwrap_or(0)),
         "connect" | "connect-pid" => {
-            use std::io::Write as _;
-            let mut connection = std::net::TcpStream::connect(payload).expect("the test listener accepts the helper");
-            if name == "connect-pid" {
-                connection
-                    .write_all(&std::process::id().to_le_bytes())
-                    .expect("the readiness listener reads the helper's PID");
-            }
-            CONNECTIONS.with(|connections| connections.borrow_mut().push(connection));
+            connect(payload, name == "connect-pid");
             None
         }
         "thread-sleep" => {
@@ -104,12 +97,8 @@ fn step(directive: &str) -> Option<i32> {
             }
             None
         }
-        "spawn" => {
-            launch(payload, None);
-            None
-        }
-        "flee" => {
-            launch(payload, Some(0));
+        "spawn" | "flee" => {
+            launch(payload, (name == "flee").then_some(0));
             None
         }
         "thread-flee" => {
@@ -141,6 +130,18 @@ fn step(directive: &str) -> Option<i32> {
         }
         _ => Some(97),
     }
+}
+
+fn connect(address: &str, send_pid: bool) {
+    use std::io::Write as _;
+
+    let mut connection = std::net::TcpStream::connect(address).expect("the test listener accepts the helper");
+    if send_pid {
+        connection
+            .write_all(&std::process::id().to_le_bytes())
+            .expect("the readiness listener reads the helper's PID");
+    }
+    CONNECTIONS.with(|connections| connections.borrow_mut().push(connection));
 }
 
 fn launch(payload: &str, group: Option<i32>) {

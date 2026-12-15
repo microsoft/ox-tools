@@ -28,6 +28,13 @@ therefore covers the complete descendant tree.
   boundary's readings are reported. An unmetered Linux launch may fall back to
   its process group only when the host has no supported cgroup facility, after
   that host-wide limitation has been reported.
+- When a per-launch cgroup is unavailable, Linux cleanup freezes the owned
+  process group and discovers descendants through procfs parentage, terminating
+  escaped descendants through retained process identities before returning
+  capacity. This best-effort path requires readable procfs and Linux 5.1+
+  `pidfd_send_signal`; discovery, stop, signal, and exit-confirmation failures
+  remain cleanup errors. It cannot recover descendants already orphaned before
+  the sweep begins.
 - On Linux, a process tree's cgroup keeps its own interrupt registration for as
   long as the cgroup exists, covering descendants that leave the process group.
   Handing the process-group slot back when the leader is reaped does not retract

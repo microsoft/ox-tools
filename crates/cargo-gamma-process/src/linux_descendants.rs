@@ -4,11 +4,11 @@
 //! Best-effort unsealed cleanup, including nextest's separate process groups.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
-use cargo_gamma_unsafe::{group, process::Process};
+use cargo_gamma_unsafe::group;
+use cargo_gamma_unsafe::process::Process;
 
 // These bound failed suspension/exit observations, not test execution. Ordinary SIGSTOP/SIGKILL
 // completes promptly; a task stuck in the kernel must fail cleanup rather than release capacity.
@@ -284,10 +284,12 @@ mod tests {
         children: BTreeMap<i32, Vec<Handle>>,
         members: Vec<Handle>,
         current_groups: BTreeMap<i32, i32>,
+        gone: BTreeSet<i32>,
         stopped: BTreeSet<i32>,
         killed: Vec<i32>,
         resumed_group: bool,
         fail: Option<(&'static str, i32)>,
+        stop_delay: Duration,
     }
 
     impl Table {
@@ -313,7 +315,7 @@ mod tests {
 
         fn group(&mut self, handle: &Handle) -> io::Result<Option<i32>> {
             self.operation("group", handle.0)?;
-            Ok(Some(self.current_groups.get(&handle.0).copied().unwrap_or(handle.1)))
+            Ok((!self.gone.contains(&handle.0)).then(|| self.current_groups.get(&handle.0).copied().unwrap_or(handle.1)))
         }
 
         fn members(&mut self, group: i32) -> io::Result<Vec<Handle>> {
@@ -338,6 +340,7 @@ mod tests {
 
         fn stop(&mut self, process: &Handle) -> io::Result<()> {
             self.operation("stop", process.0)?;
+            thread::sleep(self.stop_delay);
             let _ = self.stopped.insert(process.0);
             Ok(())
         }
@@ -407,6 +410,13 @@ mod tests {
             [20],
             "membership must be read after stopping, not cached during discovery"
         );
+
+        let mut gone = Table {
+            gone: BTreeSet::from([20]),
+            ..nextest()
+        };
+        sweep_with(&mut gone, 10, || Ok(())).unwrap();
+        assert_eq!(gone.killed, [21, 30], "an exited identity needs no individual signal");
     }
 
     #[test]
@@ -438,6 +448,9 @@ mod tests {
             if failure.0 != "members" {
                 assert!(table.killed.contains(&30), "{failure:?}: continue other discovered subtrees");
             }
+            if matches!(failure.0, "stop" | "stopped") {
+                assert!(table.killed.contains(&20), "{failure:?}: still kill the known descendant");
+            }
         }
     }
 
@@ -456,5 +469,69 @@ mod tests {
         assert!(panicked.is_err());
         assert!(table.stopped.is_empty(), "unwinding must also resume owned stopped members");
         assert!(table.resumed_group);
+    }
+
+    #[test]
+    fn linux_unsealed_discovery_limits_still_clean_and_resume_known_members() {
+        let mut delayed = Table {
+            members: vec![Handle(10, 10, 5)],
+            stop_delay: OBSERVATION_BUDGET,
+            ..Table::default()
+        };
+        let group_killed = std::cell::Cell::new(false);
+        let error = sweep_with(&mut delayed, 10, || {
+            group_killed.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(group_killed.get());
+        assert!(delayed.stopped.is_empty());
+        assert!(delayed.resumed_group);
+
+        let mut cyclic = Table {
+            members: vec![Handle(10, 10, 20)],
+            children: BTreeMap::from([(10, vec![Handle(20, 20, 10)])]),
+            ..Table::default()
+        };
+        let error = sweep_with(&mut cyclic, 10, || Ok(())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("cyclic cleanup parentage"));
+        assert_eq!(cyclic.killed, [20]);
+        assert!(cyclic.stopped.is_empty());
+        assert!(cyclic.resumed_group);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn linux_unsealed_native_kill_failure_reports_timeout_and_resumes_the_process() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Child, Command};
+
+        struct Guard(Child);
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _killed = self.0.kill();
+                let _reaped = self.0.wait();
+            }
+        }
+
+        let child = Guard(
+            Command::new(crate::testing::helper_binary_path().as_std_path())
+                .arg(crate::testing::directive("sleep:30000"))
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let process = Process::open(i32::try_from(child.0.id()).unwrap()).unwrap();
+        let error = sweep(process.id(), || Err(io::Error::other("injected group kill failure"))).unwrap_err();
+        assert!(error.to_string().contains("injected group kill failure"));
+        assert!(error.to_string().contains("did not exit during cleanup"));
+        wait(process.id(), "resume", || Ok(!process.threads_stopped()?)).unwrap();
+        assert!(
+            !process.threads_exited().unwrap(),
+            "failed cleanup must not strand a stopped live process"
+        );
     }
 }

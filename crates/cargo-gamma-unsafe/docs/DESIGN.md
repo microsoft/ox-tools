@@ -31,6 +31,10 @@ crate's dependency graph and must remain dependency-free.
   running leader still reports `EPERM`;
   group containment remains best-effort
   where descendants can change credentials or leave the group.
+- Linux process handles retain an open procfs process directory and use
+  `pidfd_send_signal` for identity-bound stop, resume, and kill operations.
+  This requires readable procfs and Linux 5.1+; there is no numeric-PID signal
+  fallback. Callers establish process ownership before using these operations.
 - Linux cgroups and Windows job objects provide process-tree memory limits.
   macOS has no such boundary. This crate exposes only the readings a
   supervisor needs to sample one: the members of a process group and the
