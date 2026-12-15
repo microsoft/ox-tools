@@ -41,7 +41,9 @@ credentials, runner pools, and additional checks.
   Explicit check reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
   Repository-wide Git diffs for unsafe-change detection and mutation selection
-  include member files outside the workspace directory.
+  include member files outside the workspace directory. Mutation diffs contain
+  only Rust files, so infrastructure-only changes produce an empty mutation
+  selection instead of unrelated paths that Gamma cannot resolve.
   Repository-owned recipes needing the repository root can set their own
   working-directory attribute.
   Container image bootstrap still requires a root workspace manifest.
