@@ -134,7 +134,7 @@ pub fn find_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
 /// `[workspace] members` glob list can't be resolved.
 #[cfg(test)]
 pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
-    load_workspace_with_io(&crate::io::RepositoryIo { root })
+    load_workspace_with_io(&crate::io::RepositoryIo::new(root))
 }
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
@@ -531,9 +531,10 @@ fn normalize_relpath(relpath: &str) -> String {
     for component in Path::new(relpath).components() {
         match component {
             Component::Normal(s) => {
-                if let Some(s) = s.to_str() {
-                    parts.push(s);
-                }
+                parts.push(
+                    s.to_str()
+                        .expect("ASCII path separators preserve the UTF-8 input's component encoding"),
+                );
             }
             Component::ParentDir => parts.push(".."),
             _ => {}
@@ -555,6 +556,127 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    struct ManifestInventory<'a> {
+        entries: &'a [(&'a str, Option<&'a str>)],
+    }
+
+    impl crate::UpdateIo for ManifestInventory<'_> {
+        fn cargo_manifests(&self) -> Result<Vec<PathBuf>, AppError> {
+            Ok(self.entries.iter().map(|(path, _)| PathBuf::from(path)).collect())
+        }
+
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            if path == Path::new("Cargo.toml") {
+                return Ok(None);
+            }
+            let (_, text) = self
+                .entries
+                .iter()
+                .find(|(name, _)| Path::new(name) == path)
+                .expect("all non-root reads are scripted");
+            Ok(text.map(str::to_owned))
+        }
+
+        fn read_directory(&self, _: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            panic!("manifest parsing does not enumerate directories");
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            panic!("manifest parsing must not mutate files");
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            panic!("manifest parsing must not remove files");
+        }
+    }
+
+    #[test]
+    fn manifest_inventory_rejects_invalid_entries_and_ignores_deleted_or_unrelated_manifests() {
+        for (path, text, expected) in [
+            (
+                "nested/not-a-manifest",
+                None,
+                "invalid repository-relative Cargo manifest path: nested/not-a-manifest",
+            ),
+            (
+                "../Cargo.toml",
+                None,
+                "invalid repository-relative Cargo manifest path: ../Cargo.toml",
+            ),
+            (
+                "deleted/Cargo.toml",
+                None,
+                "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory",
+            ),
+            (
+                "unrelated/Cargo.toml",
+                Some("[metadata]\nvalue = 1\n"),
+                "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory",
+            ),
+        ] {
+            let io = ManifestInventory { entries: &[(path, text)] };
+            let error = discover_manifest(&io).unwrap_err();
+            assert_eq!(error.message().replace('\\', "/"), expected);
+        }
+        let invalid = "not = [valid TOML";
+        let io = ManifestInventory {
+            entries: &[("broken/Cargo.toml", Some(invalid))],
+        };
+        let error = discover_manifest(&io).unwrap_err();
+        assert_eq!(
+            error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+            invalid.parse::<DocumentMut>().unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn dependency_member_loading_reports_missing_or_invalid_member_manifests() {
+        let workspace = "[workspace]\nmembers = [\"member\"]\n".parse::<DocumentMut>().unwrap();
+        for (text, expected) in [
+            (None, Some("workspace member manifest is missing: rust/member/Cargo.toml")),
+            (Some("not = [valid TOML"), None),
+        ] {
+            let io = ManifestInventory {
+                entries: &[("rust/member/Cargo.toml", text)],
+            };
+            let mut members = vec![WorkspaceMember {
+                manifest_relpath: "rust/member/Cargo.toml".to_owned(),
+            }];
+            let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &mut members).unwrap_err();
+            if let Some(expected) = expected {
+                assert_eq!(error.message().replace('\\', "/"), expected);
+            } else {
+                assert_eq!(
+                    error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+                    text.unwrap().parse::<DocumentMut>().unwrap_err().to_string()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_member_loading_preserves_invalid_dependency_errors() {
+        let invalid = "not = [valid TOML";
+        let workspace = "[workspace]\nmembers = [\"member\"]\n".parse::<DocumentMut>().unwrap();
+        let io = ManifestInventory {
+            entries: &[
+                (
+                    "rust/member/Cargo.toml",
+                    Some("[package]\nname = \"member\"\n[dependencies]\nutil = { path = \"../util\" }\n"),
+                ),
+                ("rust/util/Cargo.toml", Some(invalid)),
+            ],
+        };
+        let mut members = vec![WorkspaceMember {
+            manifest_relpath: "rust/member/Cargo.toml".to_owned(),
+        }];
+        let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &mut members).unwrap_err();
+        assert_eq!(
+            error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+            invalid.parse::<DocumentMut>().unwrap_err().to_string()
+        );
+    }
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -798,6 +920,7 @@ members = ["cra*tes"]
 
     #[test]
     fn normalize_relpath_uses_forward_slashes() {
+        assert_eq!(normalize_relpath("../shared/Cargo.toml"), "../shared/Cargo.toml");
         assert_eq!(normalize_relpath("a/b/c"), "a/b/c");
         assert_eq!(normalize_relpath("a\\b\\c"), if cfg!(windows) { "a/b/c" } else { "a\\b\\c" });
         assert_eq!(normalize_relpath("./crates/example/Cargo.toml"), "crates/example/Cargo.toml");

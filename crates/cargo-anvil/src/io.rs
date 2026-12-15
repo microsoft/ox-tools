@@ -99,24 +99,35 @@ fn directory_entry_names(dir: &Path) -> Result<Option<Vec<String>>, AppError> {
 #[derive(Debug)]
 pub(crate) struct RepositoryIo<'a> {
     pub root: &'a Path,
+    git_output: fn(&mut std::process::Command) -> std::io::Result<std::process::Output>,
+}
+
+impl<'a> RepositoryIo<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            git_output: std::process::Command::output,
+        }
+    }
 }
 
 impl crate::UpdateIo for RepositoryIo<'_> {
     fn cargo_manifests(&self) -> Result<Vec<PathBuf>, AppError> {
-        let output = std::process::Command::new("git")
-            .args([
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                "Cargo.toml",
-                ":(glob)**/Cargo.toml",
-            ])
-            .current_dir(self.root)
-            .output()
-            .into_app_err("failed to inventory Cargo manifests with Git")?;
+        let output = (self.git_output)(
+            std::process::Command::new("git")
+                .args([
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    "Cargo.toml",
+                    ":(glob)**/Cargo.toml",
+                ])
+                .current_dir(self.root),
+        )
+        .into_app_err("failed to inventory Cargo manifests with Git")?;
         if !output.status.success() {
             return Err(app_err!(
                 "failed to inventory Cargo manifests with Git: {}",
@@ -302,10 +313,84 @@ fn select_entry_case_insensitive(entries: impl IntoIterator<Item = String>, name
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::cell::Cell;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::UpdateIo as _;
+
+    #[test]
+    fn git_manifest_inventory_uses_tracked_and_nonignored_nul_delimited_paths() {
+        let io = RepositoryIo {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            git_output: |command| {
+                assert_eq!(command.get_program(), "git");
+                assert_eq!(command.get_current_dir(), Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [
+                        "ls-files",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        "Cargo.toml",
+                        ":(glob)**/Cargo.toml",
+                    ]
+                );
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"Cargo.toml\0\0".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        };
+        assert_eq!(io.cargo_manifests().unwrap(), [PathBuf::from("Cargo.toml")]);
+    }
+
+    #[test]
+    fn git_manifest_inventory_preserves_process_and_encoding_failures() {
+        let io = RepositoryIo {
+            root: Path::new("repository"),
+            git_output: |_| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "scripted Git absence")),
+        };
+        let error = io.cargo_manifests().unwrap_err();
+        assert_eq!(error.message(), "scripted Git absence");
+        assert_eq!(error.find_source::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+        let io = RepositoryIo {
+            root: Path::new("repository"),
+            git_output: |_| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![0xff],
+                    stderr: Vec::new(),
+                })
+            },
+        };
+        let error = io.cargo_manifests().unwrap_err();
+        let source = error.find_source::<std::string::FromUtf8Error>().unwrap().utf8_error();
+        assert_eq!(source.valid_up_to(), 0);
+        assert_eq!(source.error_len(), Some(1));
+        let io = RepositoryIo {
+            root: Path::new("repository"),
+            git_output: |_| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1),
+                    stdout: Vec::new(),
+                    stderr: b"scripted refusal".to_vec(),
+                })
+            },
+        };
+        assert_eq!(
+            io.cargo_manifests().unwrap_err().message(),
+            "failed to inventory Cargo manifests with Git: scripted refusal"
+        );
+    }
 
     #[test]
     fn repository_directory_absence_and_empty_listing_are_distinct() {

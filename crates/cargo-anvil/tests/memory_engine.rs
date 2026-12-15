@@ -208,9 +208,42 @@ fn nested_repository_git_checks_anchor_diff_collection_at_the_checkout_root() {
 }
 
 #[test]
+fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots() {
+    let mut io = MemoryRepository::default();
+    io.insert("sources/Rust workspace/Cargo.toml", CARGO);
+    io.insert("sources/Rust workspace/Justfile", "repository-owned:\n    echo own recipe\n");
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&Catalog::anvil(), &options, &mut io).unwrap();
+    let setup = &io.files[".anvil/github/actions/setup/action.yml"];
+    for step in ["Install checkout Rust toolchain", "Install just"] {
+        let body = setup.split_once(&format!("    - name: {step}\n")).unwrap().1;
+        let body = body.split("\n    - name:").next().unwrap();
+        assert!(body.contains("working-directory: \"sources/Rust workspace\""), "{body}");
+    }
+    let setup = &io.files[".anvil/setup.just"];
+    for target in [
+        "anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
+        "anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs",
+        "_install-tool cargo-bolero",
+        "_check-tool cargo-bolero",
+    ] {
+        let command = setup.lines().find(|line| line.contains(target)).unwrap();
+        assert!(command.contains("--justfile {{ quote(justfile()) }}"), "{command}");
+    }
+    assert!(
+        io.files[".anvil/groups.just"].contains("-{{ just_executable() }} --justfile {{ quote(justfile()) }} anvil-release-dependencies")
+    );
+    assert_eq!(
+        io.files["sources/Rust workspace/Justfile"],
+        "repository-owned:\n    echo own recipe\n"
+    );
+}
+
+#[test]
 fn nested_workspace_includes_automatic_path_dependency_members() {
     for (workspace_dependencies, dependencies) in [
-        ("", "[dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[dependencies]\nserde = \"1\"\nutil = { path = \"../util\" }\n"),
         ("", "[build-dependencies]\nutil = { path = \"../util\" }\n"),
         ("", "[dev-dependencies]\nutil = { path = \"../util\" }\n"),
         ("", "[target.'cfg(unix)'.dependencies]\nutil = { path = \"../util\" }\n"),
@@ -314,6 +347,130 @@ fn nested_workspace_members_cannot_escape_the_repository() {
     );
     assert_eq!(io.files, before);
     assert_eq!(io.mutations, Vec::<String>::new());
+}
+
+#[test]
+fn nested_workspace_dependency_and_exclusion_errors_do_not_mutate() {
+    for (workspace, member, dependency, expected) in [
+        (
+            "exclude = false\n",
+            CARGO.to_owned(),
+            None,
+            Some("[workspace] `exclude` must be an array"),
+        ),
+        (
+            "exclude = [false]\n",
+            CARGO.to_owned(),
+            None,
+            Some("`exclude` entries must be strings"),
+        ),
+        ("exclude = [\"[\"]\n", CARGO.to_owned(), None, None),
+        ("", "not = [valid TOML".to_owned(), None, None),
+        (
+            "",
+            format!("{CARGO}\n[dependencies]\nutil = {{ path = \"../util\" }}\n"),
+            None,
+            Some("path dependency manifest is missing: rust/util/Cargo.toml"),
+        ),
+        (
+            "",
+            format!("{CARGO}\n[dependencies]\nutil = {{ path = \"../util\" }}\n"),
+            Some("not = [valid TOML"),
+            None,
+        ),
+        (
+            "",
+            format!("{CARGO}\n[dependencies]\nutil.workspace = true\n"),
+            None,
+            Some("inherited dependency 'util' is missing from [workspace.dependencies]"),
+        ),
+    ] {
+        let mut io = MemoryRepository::default();
+        io.insert("rust/Cargo.toml", &format!("[workspace]\nmembers = [\"member\"]\n{workspace}"));
+        io.insert("rust/member/Cargo.toml", &member);
+        if let Some(dependency) = dependency {
+            io.insert("rust/util/Cargo.toml", dependency);
+        }
+        let before = io.files.clone();
+        let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+        if let Some(expected) = expected {
+            assert_eq!(error.message().replace('\\', "/"), expected);
+        } else if workspace == "exclude = [\"[\"]\n" {
+            assert_eq!(
+                error.find_source::<glob::PatternError>().unwrap().to_string(),
+                glob::Pattern::new("rust/[/Cargo.toml").unwrap_err().to_string()
+            );
+        } else {
+            assert_eq!(
+                error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+                dependency
+                    .unwrap_or(&member)
+                    .parse::<toml_edit::DocumentMut>()
+                    .unwrap_err()
+                    .to_string()
+            );
+        }
+        assert_eq!(io.files, before);
+        assert_eq!(io.mutations, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn external_path_dependencies_do_not_become_members() {
+    let mut io = MemoryRepository::default();
+    io.insert("rust/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n");
+    io.insert(
+        "rust/member/Cargo.toml",
+        &format!("{CARGO}\n[dependencies]\noutside = {{ path = \"../../../outside\" }}\n"),
+    );
+    let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert_eq!(
+        io.files["rust/member/Cargo.toml"].parse::<toml_edit::DocumentMut>().unwrap()["lints"]["workspace"].as_bool(),
+        Some(true)
+    );
+    assert!(!io.files.keys().any(|path| path.contains("outside")));
+}
+
+#[test]
+fn automatic_path_members_respect_explicit_workspace_ownership() {
+    for (owner, belongs) in [("..", true), ("../other", false)] {
+        let mut io = MemoryRepository::default();
+        io.insert("rust/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n");
+        io.insert(
+            "rust/member/Cargo.toml",
+            &format!("{CARGO}\n[dependencies]\nutil = {{ path = \"../util\" }}\n"),
+        );
+        io.insert("rust/util/Cargo.toml", &format!("{CARGO}workspace = \"{owner}\"\n"));
+        let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io);
+        if belongs {
+            assert_eq!(result.unwrap().refusals, Vec::<String>::new());
+            assert_eq!(
+                io.files["rust/util/Cargo.toml"].parse::<toml_edit::DocumentMut>().unwrap()["lints"]["workspace"].as_bool(),
+                Some(true)
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string().replace('\\', "/"),
+                "multiple Cargo workspaces found; refusing to choose between: rust/Cargo.toml, rust/util/Cargo.toml"
+            );
+            assert_eq!(io.mutations, Vec::<String>::new());
+        }
+    }
+}
+
+#[test]
+fn root_only_io_defaults_do_not_discover_nested_packages() {
+    let mut io = FailingIo::default();
+    io.repository.insert("nested/Cargo.toml", CARGO);
+    let before = io.repository.files.clone();
+    let error = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory"
+    );
+    assert_eq!(io.repository.files, before);
+    assert_eq!(io.repository.mutations, Vec::<String>::new());
 }
 
 #[test]

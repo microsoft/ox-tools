@@ -75,7 +75,7 @@ fn run_with_current_dir(catalog: &Catalog, cli: &Cli, current_dir: io::Result<Pa
 /// I/O, emitter, plan application).
 pub fn run_update(catalog: &Catalog, args: &Cli, start_dir: &Path) -> Result<RunOutcome, AppError> {
     let root = workspace::find_repository_root(start_dir)?;
-    let mut io = crate::io::RepositoryIo { root: &root };
+    let mut io = crate::io::RepositoryIo::new(&root);
     update_with_backend_resolution(catalog, args, &mut io, || {
         let backends = backend::resolve(&args.backends, args.no_backends, &root)?;
         info!(

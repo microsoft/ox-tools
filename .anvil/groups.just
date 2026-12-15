@@ -69,7 +69,7 @@ anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact _anvil-pr-miri-run
 # Observe release checks without failing pull-request validation.
 [group("anvil")]
 anvil-pr-release:
-    -just anvil-release-dependencies
+    -{{ just_executable() }} --justfile {{ quote(justfile()) }} anvil-release-dependencies
 
 # Run full-workspace tests, coverage, doctests, and examples.
 [group("anvil")]

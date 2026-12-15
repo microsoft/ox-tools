@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: anchor shared mutation diff paths
   - cargo-anvil: preserve repository diffs and root package members
   - cargo-anvil: resolve effective nested workspace members
   - cargo-anvil: refuse duplicate nested predecessor installations

@@ -134,10 +134,12 @@ runs:
     # toolchain first so rustup shims can service those calls on cold runners.
     - name: Install checkout Rust toolchain
       shell: bash
+      working-directory: @ANVIL_WORKSPACE_DIR_JSON@
       run: rustup toolchain install --profile minimal
 
     - name: Install just
       shell: pwsh -NoProfile -Command ". '{0}'"
+      working-directory: @ANVIL_WORKSPACE_DIR_JSON@
       env:
         # cargo-binstall uses GitHub Releases; authenticate its API requests.
         GITHUB_TOKEN: ${{ github.token }}
