@@ -849,6 +849,14 @@ steps:
         $(HOME)/.cargo/.crates2.json
     displayName: anvil setup (cache cargo home)
 
+  # Cargo inventory and source installs run before group-specific setup.
+  # Bootstrap the workspace-selected compiler before either can invoke Cargo.
+  - pwsh: |
+      & rustup toolchain install --profile minimal
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    workingDirectory: "$(Build.SourcesDirectory)/."
+    displayName: anvil setup (install checkout Rust toolchain)
+
   - pwsh: |
       $minimum = [version]'1.53.0'
       $installed = if (Get-Command just -ErrorAction SilentlyContinue) {
@@ -866,6 +874,7 @@ steps:
         Write-Error "cargo-anvil requires just >= $minimum; found '$installed'. Install with: cargo install --locked --version '>=$minimum' just"
         exit 1
       }
+    workingDirectory: "$(Build.SourcesDirectory)/."
     displayName: anvil setup (install just)
 
   # Hand everything else off to the catalog recipe. Idempotent. ADO

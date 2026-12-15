@@ -38,8 +38,9 @@ credentials, runner pools, and additional checks.
   the pinned Gamma release refuses source files outside the Cargo workspace root
   because they cannot be placed safely inside its scratch copy. Other nested
   layouts with members beneath the workspace root do not have this limitation.
-  The root Justfile runs recipes from the selected workspace. GitHub bootstrap
-  uses that workspace's toolchain; recursive Anvil recipes keep selecting
+  The root Justfile runs recipes from the selected workspace. GitHub and Azure
+  DevOps bootstrap install that workspace's toolchain before Cargo inventory
+  or tool installation; recursive Anvil recipes keep selecting
   the generated root Justfile even if the workspace has its own Justfile.
   Impact analysis treats Cargo configuration, toolchain, Clippy, and formatting
   inputs beneath the selected workspace as trip wires alongside root-level inputs.

@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve nested impact and explicit members
   - cargo-anvil: preserve excluded workspace subtrees
   - cargo-anvil: exclude non-Rust changes from mutation diffs
   - cargo-anvil: preserve nested setup roots and cover workspace discovery
@@ -17,6 +18,14 @@
   - cargo-anvil: anchor downstream pipeline execution to the checkout
   - cargo-anvil: run generated checks in the discovered workspace
   - cargo-anvil: discover nested workspaces from the repository root
+
+- 📚 Documentation
+
+  - cargo-anvil: disclose nested Gamma report locations
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: reuse validated member prefix discovery
 
 - Merge
 

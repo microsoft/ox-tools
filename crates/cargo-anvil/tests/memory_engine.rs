@@ -213,7 +213,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     io.insert("sources/Rust workspace/Cargo.toml", CARGO);
     io.insert("sources/Rust workspace/Justfile", "repository-owned:\n    echo own recipe\n");
     let mut options = UpdateOptions::default();
-    options.backends = vec![Backend::GitHub];
+    options.backends = vec![Backend::GitHub, Backend::Ado];
     update(&Catalog::anvil(), &options, &mut io).unwrap();
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     for step in ["Install checkout Rust toolchain", "Install just"] {
@@ -221,6 +221,20 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         let body = body.split("\n    - name:").next().unwrap();
         assert!(body.contains("working-directory: \"sources/Rust workspace\""), "{body}");
     }
+    let setup = &io.files[".anvil/ado/steps/setup.yml"];
+    let (bootstrap, tools) = setup.split_once("  # Hand everything else off").unwrap();
+    let (toolchain, just) = bootstrap
+        .split_once("    displayName: anvil setup (install checkout Rust toolchain)")
+        .unwrap();
+    assert!(toolchain.contains("rustup toolchain install --profile minimal"), "{toolchain}");
+    for step in [toolchain, just] {
+        assert!(
+            step.contains("workingDirectory: \"$(Build.SourcesDirectory)/sources/Rust workspace\""),
+            "{step}"
+        );
+    }
+    assert!(just.contains("cargo install --locked"), "{just}");
+    assert!(tools.contains("pwsh: just anvil-setup"), "{tools}");
     let setup = &io.files[".anvil/setup.just"];
     for target in [
         "anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
