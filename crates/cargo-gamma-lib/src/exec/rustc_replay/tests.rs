@@ -232,6 +232,7 @@ fn fixture(name: &str) -> (MemoryFiles, OwnedUnit) {
         crate_name: name.to_owned(),
         crate_types: vec!["lib".into()],
         test: false,
+        libtest: Some(false),
         source: source.clone(),
         out_dir: target.clone(),
         extra_filename: "-hash".into(),

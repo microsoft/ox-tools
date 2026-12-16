@@ -39,7 +39,7 @@ use crate::{HashMap, HashSet};
 const VERSION: u32 = 12;
 
 /// Increment when attribution, isolation, or schema repairs change which exclusions can be trusted.
-const COMPILER_EVIDENCE_POLICY_EPOCH: u32 = 6;
+const COMPILER_EVIDENCE_POLICY_EPOCH: u32 = 7;
 
 /// The file name under the gamma scratch base.
 const FILE: &str = "last-gamma-run.json";
@@ -2351,6 +2351,9 @@ pub struct Context<'a> {
     /// Whether to run test binaries through `cargo nextest`.
     pub nextest: bool,
 
+    /// Whether direct mutant attempts use nightly libtest's native fail-fast.
+    pub unstable_libtest_fail_fast: bool,
+
     /// Arguments added to every test binary with `--cargo-test-arg`.
     pub cargo_test_args: &'a [String],
 
@@ -2485,6 +2488,7 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         u8::from(of.test_lib),
         u8::from(of.whole_test_binaries),
         u8::from(of.nextest),
+        u8::from(of.unstable_libtest_fail_fast),
     ];
     test_parts.push(&test_flags);
 
@@ -3948,8 +3952,20 @@ mod tests {
     }
 
     #[test]
-    fn compiler_policy_epoch_distinguishes_same_version_compiler_evidence() {
-        let current = context_in(&plain(), None, &[]).expect("the controlled context supplies a compiler identity");
+    fn compiler_policy_epoch_rejects_same_profile_cached_unviability() {
+        let current = ContextDigest {
+            config: Some("controlled".to_owned()),
+            ..context_in(
+                &Context {
+                    profile: Some("test"),
+                    ..plain()
+                },
+                None,
+                &[],
+            )
+            .expect("the controlled context supplies a compiler identity")
+        };
+        assert!(Tier::Unviability.admits(&current, &current));
         for tool in [
             term(
                 Term::Tool,
@@ -3964,9 +3980,20 @@ mod tests {
                     &5_u32.to_le_bytes(),
                 ],
             ),
+            term(
+                Term::Tool,
+                &[
+                    env!("CARGO_PKG_VERSION").as_bytes(),
+                    &MUTANT_ID_VERSION.to_le_bytes(),
+                    b"compiler-evidence-policy",
+                    &6_u32.to_le_bytes(),
+                ],
+            ),
         ] {
             let legacy = ContextDigest { tool, ..current.clone() };
+            assert!(!Tier::Unviability.admits(&legacy, &current));
             assert_eq!(legacy.differences(&current), [Term::Tool]);
+            assert!(Tier::Ordering.admits(&legacy, &current));
         }
     }
 
@@ -5091,6 +5118,7 @@ mod tests {
             test_workspace: _tw,
             whole_test_binaries: _wtb,
             nextest: _nx,
+            unstable_libtest_fail_fast: _ulff,
             cargo_test_args: _cta,
             test_args: _ta,
             baseline: _b,
@@ -5200,6 +5228,13 @@ mod tests {
                 },
             ),
             ("nextest", Context { nextest: true, ..plain() }),
+            (
+                "unstable libtest fail-fast",
+                Context {
+                    unstable_libtest_fail_fast: true,
+                    ..plain()
+                },
+            ),
             (
                 "cargo test arguments",
                 Context {

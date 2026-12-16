@@ -11,6 +11,26 @@ use syn::{Attribute, Expr, Lit, Meta, Token};
 
 use crate::HashSet;
 
+/// Returns the attributes written on an expression, shared by discovery and collection.
+#[doc(hidden)]
+#[must_use]
+pub fn expression_attributes(expression: &Expr) -> &[Attribute] {
+    macro_rules! attrs_of {
+        ($($variant:ident),+ $(,)?) => {
+            match expression {
+                $(Expr::$variant(node) => &node.attrs,)+
+                _ => &[],
+            }
+        };
+    }
+
+    attrs_of!(
+        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const, Continue, Field, ForLoop, Group, If, Index, Infer,
+        Let, Lit, Loop, Macro, Match, MethodCall, Paren, Path, Range, RawAddr, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple,
+        Unary, Unsafe, While, Yield,
+    )
+}
+
 /// The configuration predicates that hold for a build.
 ///
 /// Construct one with [`CfgSet::parse`] from captured `rustc` output or

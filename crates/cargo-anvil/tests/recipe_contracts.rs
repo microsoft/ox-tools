@@ -299,7 +299,8 @@ fn released_domain_tool_versions_are_pinned() {
         "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.1\"",
         "cargo_each_version := \"0.9.0\"",
-        "cargo_gamma_version := \"0.9.0\"",
+        "cargo_gamma_version := \"0.9.2\"",
+        "cargo_unused_deps_version := \"0.3.4\"",
     ] {
         assert!(recipes.contains(pin), "missing released tool pin: {pin}");
     }
@@ -425,9 +426,13 @@ fn miri_profiles_set_their_distinct_environment() {
     for inherited in [r#"env("MIRIFLAGS", "")"#, r#"env("RUSTFLAGS", "")"#] {
         assert!(checks.contains(inherited), "{checks}");
     }
-    let miri_recipe = checks.lines().find(|line| line.starts_with("_anvil-miri-test ")).unwrap();
-    for variable in ["MIRIFLAGS", "RUSTFLAGS"] {
-        assert!(miri_recipe.contains(&format!("${variable}=(trim(")), "{miri_recipe}");
+    let miri_run = checks.lines().find(|line| line.starts_with("_anvil-miri-test-run ")).unwrap();
+    assert!(miri_run.contains("$MIRIFLAGS=(trim("), "{miri_run}");
+    let rustflags = checks.lines().find(|line| line.starts_with("_anvil-miri-test-rustflags ")).unwrap();
+    assert!(rustflags.contains("$RUSTFLAGS=(trim("), "{rustflags}");
+    let encoded = checks.lines().find(|line| line.starts_with("_anvil-miri-test-encoded ")).unwrap();
+    assert!(encoded.contains("$CARGO_ENCODED_RUSTFLAGS=("), "{encoded}");
+    for variable in ["MIRIFLAGS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
         assert!(!checks.contains(&format!("env.{variable}.")), "{checks}");
     }
     assert!(checks.contains("anvil_miri_race_seed_window"), "{checks}");

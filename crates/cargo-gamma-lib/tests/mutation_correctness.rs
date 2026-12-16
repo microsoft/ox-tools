@@ -7,11 +7,11 @@
 
 //! Compiler-backed regression contracts for mutation generation, with no child processes.
 
-extern crate gamma_rt as runtime;
+extern crate gamma_runtime as runtime;
 extern crate self as gamma_rt;
 
-// An older Gamma can substitute its own runtime while testing this release. The checkout
-// agreement test pins this distributable oracle to the helpers this release actually generates.
+// Compiled fixtures retain the generated helpers' bodies. The checkout agreement test
+// pins this distributable oracle to the helpers this release actually generates.
 #[path = "fixtures/correctness/runtime_mutation.rs"]
 mod mutation_runtime;
 
@@ -207,6 +207,60 @@ mod std_enums;
 )]
 #[path = "fixtures/correctness/cold_campaign.expected.rs"]
 mod cold_campaign;
+
+#[test]
+fn function_entry_schema_matches_the_compiled_fixture() {
+    use cargo_gamma_engine::schema::{AssignedMutant, Ordinal};
+
+    let source = include_str!("fixtures/correctness/function_entries.rs");
+    let file = syn::parse_file(source).unwrap();
+    let bodies = file
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            syn::Item::Fn(function) => vec![&*function.block],
+            syn::Item::Impl(item) => item
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::ImplItem::Fn(function) => Some(&function.block),
+                    _ => None,
+                })
+                .collect(),
+            syn::Item::Trait(item) => item
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::TraitItem::Fn(function) => function.default.as_ref(),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .map(|body| body.brace_token.span.join().byte_range())
+        .collect::<Vec<_>>();
+    let replacements = ["false", "false", "&[]", "values", "false", "false"];
+    assert_eq!(bodies.len(), replacements.len());
+    let mut sites = bodies
+        .iter()
+        .zip(replacements)
+        .enumerate()
+        .map(|(index, (span, replacement))| {
+            AssignedMutant::from_parts(Ordinal::new(u32::try_from(index + 1).unwrap()), span, replacement, Shape::Block)
+        })
+        .collect::<Vec<_>>();
+    let literal = source.find("[7, 9]").unwrap() + 1;
+    let literal = literal..literal + 1;
+    sites.push(AssignedMutant::from_parts(Ordinal::new(7), &literal, "8", Shape::Expr));
+    let (rendered, guards, groups) = cargo_gamma_engine::schema::instrument_with_function_guards(source, &sites).unwrap();
+    assert_eq!(
+        tokens(&rendered),
+        tokens(include_str!("fixtures/correctness/function_entries.expected.rs")),
+        "generated schema:\n{rendered}"
+    );
+    assert_eq!(guards.len(), 7);
+    assert_eq!(groups, (1..=6).map(|id| (id, id)).chain([(7, 3)]).collect());
+}
 
 #[test]
 fn cold_campaign_encodings_compile_and_preserve_inactive_behavior() {

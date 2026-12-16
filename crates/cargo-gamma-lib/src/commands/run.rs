@@ -385,18 +385,33 @@ fn broken_expectations(mutants: &[Mutant]) -> Vec<(&Mutant, &'static str)> {
 
 /// Fails a nonempty run whose gate never got a population to judge.
 ///
-/// Empty selections succeed before reaching this check. Entirely ungradeable nonempty
-/// populations cannot establish a requested score or flaky gate.
+/// Empty selections succeed before reaching this check. This check receives which configured
+/// gates actually lacked the evidence required to evaluate them and identifies unresolved
+/// `notbuilt` outcomes when they account for the missing flaky-gate population.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn ungraded<H: Host>(host: &mut H, args: &RunArgs, styler: Styler, flaky_outcomes: bool, expectations: bool) -> i32 {
-    let score_unevaluated = args.min_score.is_some();
-    let flaky_unevaluated = args.max_flaky.is_some() && !flaky_outcomes;
-    let gate = if score_unevaluated && flaky_unevaluated {
-        "the `--min-score` and `--max-flaky` gates"
-    } else if score_unevaluated {
+fn ungraded<H: Host>(host: &mut H, styler: Styler, score_unevaluated: bool, flaky_unevaluated: bool, expectations: bool) -> i32 {
+    if flaky_unevaluated {
+        let _ = if score_unevaluated {
+            writeln!(
+                host.error(),
+                "{} unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; \
+                 check why those mutants were not built",
+                styler.error("error:")
+            )
+        } else {
+            writeln!(
+                host.error(),
+                "{} unresolved `notbuilt` outcomes left no scored population to verify the `--max-flaky` gate; \
+                 check why those mutants were not built",
+                styler.error("error:")
+            )
+        };
+
+        return EXIT_GATE_FAILED;
+    }
+
+    let gate = if score_unevaluated {
         "the `--min-score` gate"
-    } else if flaky_unevaluated {
-        "the `--max-flaky` gate"
     } else if expectations {
         "the expectations this run carried"
     } else {
@@ -529,15 +544,19 @@ fn finish_run<H: Host>(host: &mut H, args: &RunArgs, styler: Styler, executed: E
         return EXIT_GATE_FAILED;
     }
 
-    // Every mutant was suppressed, unviable, or never built, so the score is a ratio with nothing
-    // in its denominator. That prints as 100%, which is the right answer to "how much of what ran
-    // was caught" and the wrong one to hand a threshold.
+    // Excluded outcomes can make the score denominator zero. Gates pass vacuously only when the
+    // excluded population contains no unresolved work or explicit expectations.
     let Some(score) = summary.scored() else {
+        // In-budget flakes were already checked against `--max-flaky`, so they provide that
+        // gate's evidence without contributing to the score. `notbuilt` leaves both populations
+        // incomplete because those mutants still represent unresolved work.
+        let score_unevaluated = args.min_score.is_some() && !summary.has_only_unviable_or_ignored();
+        let flaky_unevaluated = args.max_flaky.is_some() && summary.not_built > 0;
         return ungraded(
             host,
-            args,
             styler,
-            summary.flaky > 0,
+            score_unevaluated,
+            flaky_unevaluated,
             plan.mutants.iter().any(|mutant| mutant.expectation.is_some()),
         );
     };
@@ -669,7 +688,7 @@ fn report_cache<H: Host>(host: &mut H, adopted: usize, styler: Styler) -> crate:
 /// the cache is then neither read nor written. That costs the run the time it would have saved,
 /// which is the right side to fail on for a cache whose entries are believed rather than re-checked.
 // #[gamma::skip(all, reason = "process toolchain and rustflags discovery is process-global and cannot be replaced safely in parallel tests; record-context hashing is tested independently with injected values")]
-fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
+fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::discover::ContextDigest> {
     let features = &args.select.features;
     let toolchain = crate::discover::toolchain();
     let rustflags = crate::discover::rustflags();
@@ -678,8 +697,8 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         features: &features.features,
         all_features: features.all_features,
         no_default_features: features.no_default_features,
-        profile: args.measure.profile.as_deref(),
-        extra: &args.measure.cargo_args,
+        profile: cargo.effective_profile(),
+        extra: &cargo.effective_extra(),
         rustflags: rustflags.as_deref(),
         toolchain: toolchain.as_deref(),
         test_packages: &args.measure.test_packages,
@@ -689,6 +708,7 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         test_workspace: args.measure.test_workspace,
         whole_test_binaries: args.measure.whole_test_binaries,
         nextest: args.measure.nextest,
+        unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         cargo_test_args: &args.measure.cargo_test_args,
         test_args: &args.measure.test_args,
         baseline: !args.no_baseline,
@@ -743,7 +763,9 @@ fn incremental_enabled(args: &RunArgs) -> bool {
 
 #[cfg(test)]
 fn incremental_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
-    incremental_enabled(args).then(|| cache_context(args)).flatten()
+    incremental_enabled(args)
+        .then(|| cache_context(args, &run_config(args, Styler::new(false)).cargo))
+        .flatten()
 }
 
 fn postprocessing_contexts(
@@ -871,10 +893,12 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         cargo: exec::CargoOptions {
             features: args.select.features.to_cargo_args(),
             profile: args.measure.profile.clone(),
+            profile_config: None,
             extra: args.measure.cargo_args.clone(),
             test_args: test_arguments(args),
             color: styler.enabled(),
-        },
+        }
+        .with_default_profile(),
         memory: memory_policy(args),
         build: exec::BuildLimits {
             timeout: args.limits.build_timeout.map(Duration::from_secs_f64),
@@ -891,6 +915,7 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         test_workspace: args.measure.test_workspace,
         whole_test_binaries: args.measure.whole_test_binaries,
         nextest: args.measure.nextest,
+        unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         resources: args.measure.resource_concurrency.clone(),
         incremental: args.incremental.unwrap_or(exec::IncrementalMode::Build),
         timeout_floor: args
@@ -1031,7 +1056,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     // describing different builds — a dry run included, since its listing is a claim about what a
     // real run would do.
     let config = run_config(args, styler);
-    let observed_context = incremental_enabled(args).then(|| cache_context(args)).flatten();
+    let observed_context = incremental_enabled(args).then(|| cache_context(args, &config.cargo)).flatten();
     let contexts = postprocessing_contexts(args, observed_context);
     let requested = (!args.mutants.is_empty()).then(|| requested_mutants(&args.mutants)).transpose()?;
     let mut survey =
@@ -1482,7 +1507,7 @@ fn resumed_publication(
 fn resumed_profile<'a>(work: Option<&'a exec::Workspace>, state: &'a exec::TestingState) -> Option<&'a str> {
     match work {
         Some(work) => work.reporting_profile(),
-        None => resumed_saved_profile(&state.workspace),
+        None => state.session.profile.as_deref().or_else(|| resumed_saved_profile(&state.workspace)),
     }
 }
 
@@ -2014,7 +2039,14 @@ fn write_diag_bundle_to(
     path: &Utf8Path,
 ) -> crate::Result<()> {
     let jobs = exec::resolve_jobs(args.measure.jobs);
+    let cargo = exec::CargoOptions {
+        profile: args.measure.profile.clone(),
+        extra: args.measure.cargo_args.clone(),
+        ..exec::CargoOptions::default()
+    }
+    .with_default_profile();
     let context = crate::diag::Context {
+        cargo_profile: cargo.effective_profile(),
         cores: exec::available_parallelism(),
         jobs,
         wall: started.elapsed(),
@@ -2073,7 +2105,12 @@ fn advice_markdown(args: &RunArgs, plan: &Plan, session: &exec::Session, wall: D
         jobs: exec::resolve_jobs(args.measure.jobs),
     };
 
-    let findings = crate::advise::analyze_run(&plan.mutants, &timing, args.measure.profile.as_deref(), &session.binaries);
+    let findings = crate::advise::analyze_run(
+        &plan.mutants,
+        &timing,
+        session.profile.as_deref().or(args.measure.profile.as_deref()),
+        &session.binaries,
+    );
 
     let summary = crate::model::Summary::of(&plan.mutants);
 
@@ -2084,6 +2121,8 @@ fn advice_markdown(args: &RunArgs, plan: &Plan, session: &exec::Session, wall: D
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod miri_tests {
     use super::*;
+    use crate::fixtures;
+    use crate::testing::Sink;
 
     #[test]
     fn oct29_name_filtered_run_metadata_cannot_withdraw_unmatched_historical_mutants() {
@@ -2271,51 +2310,55 @@ mod miri_tests {
         }
     }
 
-    #[test]
-    fn flaky_gate_is_independent_of_the_score_gate() {
-        let mut args = RunArgs {
-            min_score: Some(100.0),
-            max_flaky: Some(0),
-            ..RunArgs::default()
-        };
+    /// Replaces only the shared selection-advice suffix so policy assertions retain every other diagnostic detail.
+    fn normalize_ungraded_advice(stderr: &str) -> String {
+        const ERROR_PREFIX: &str = "error: no mutant counted toward ";
+        const ADVICE_PREFIX: &str = "; check that the selection — ";
+        const ADVICE_SUFFIX: &str = " — leaves something to test";
 
-        assert_eq!(flaky_excess(&args, 1), Some(0));
-        assert_eq!(flaky_excess(&args, 0), None);
-
-        args.max_flaky = Some(2);
-        assert_eq!(flaky_excess(&args, 2), None);
-        assert_eq!(flaky_excess(&args, 3), Some(2));
+        let mut normalized = String::with_capacity(stderr.len());
+        for line in stderr.split_inclusive('\n') {
+            if line.starts_with(ERROR_PREFIX)
+                && let Some(advice_start) = line.find(ADVICE_PREFIX)
+                && let Some(advice_suffix_start) = line[advice_start + ADVICE_PREFIX.len()..].find(ADVICE_SUFFIX)
+            {
+                let advice_end = advice_start + ADVICE_PREFIX.len() + advice_suffix_start + ADVICE_SUFFIX.len();
+                normalized.push_str(&line[..advice_start]);
+                normalized.push_str("; <selection-advice>");
+                normalized.push_str(&line[advice_end..]);
+            } else {
+                normalized.push_str(line);
+            }
+        }
+        normalized
     }
 
-    #[test]
-    fn a_flaky_only_gate_requires_a_complete_population() {
-        let args = RunArgs {
-            max_flaky: Some(0),
-            ..RunArgs::default()
-        };
-
-        assert!(pending_fails_gate(&args, 1));
-        assert!(!pending_fails_gate(&args, 0));
+    /// Builds the in-memory mutant shared by gate-policy scenarios.
+    fn mutant(start: usize, outcome: Outcome, elapsed_ms: u64) -> Mutant {
+        Mutant {
+            id: format!("m{elapsed_ms}").into(),
+            span: start..start + 5,
+            column: start + 1,
+            item_path: ("subject::less".to_owned()).into(),
+            original: "a < b".to_owned().into(),
+            replacement: "a <= b".to_owned().into(),
+            outcome,
+            elapsed_ms,
+            ..fixtures::mutant()
+        }
     }
-}
 
-#[cfg(test)]
-#[cfg(not(miri))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    #[cfg(all(unix, feature = "system-tests"))]
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use serde_json::{Value, from_str, json, to_value};
-    #[cfg(feature = "system-tests")]
-    use serde_json::{from_slice, to_vec};
-
-    use super::super::cli::MeasureArgs;
-    use super::*;
-    use crate::discover::{RunRecord, Survey, TargetFile};
-    use crate::exec::Session;
-    use crate::testing::{Broken, Sink, fails_at_every_line, private_system_tempdir, workdir};
-    use crate::{HashMap, fixtures};
+    /// Adds an explicit expectation to the in-memory gate-policy mutant.
+    fn expecting(outcome: Outcome, killed: bool) -> Mutant {
+        Mutant {
+            expectation: Some(crate::model::Expectation {
+                killed,
+                line: 3,
+                reason: None,
+            }),
+            ..mutant(0, outcome, 1)
+        }
+    }
 
     #[test]
     fn oct29_pending_run_diagnostics_name_exactly_the_requested_gates() {
@@ -2373,7 +2416,7 @@ mod tests {
                 vec![mutant(0, Outcome::Ignored, 1), expecting(Outcome::NotBuilt, true)],
                 RunArgs::default(),
                 EXIT_GATE_FAILED,
-                "error: no mutant counted toward the expectations this run carried, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n",
+                "error: no mutant counted toward the expectations this run carried, so it was never evaluated; <selection-advice>\n",
             ),
             (Vec::new(), RunArgs::default(), EXIT_OK, ""),
         ] {
@@ -2390,10 +2433,347 @@ mod tests {
                 ),
                 expected
             );
+            assert_eq!(normalize_ungraded_advice(&host.err()), diagnostic);
+            assert_eq!(host.out(), "");
+        }
+    }
+
+    #[test]
+    fn an_in_budget_flake_with_a_score_gate_only_reports_the_score_gate_as_ungraded() {
+        let args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(1),
+            ..RunArgs::default()
+        };
+        let mut host = Sink::default();
+
+        let code = finish_run(
+            &mut host,
+            &args,
+            Styler::new(false),
+            Executed {
+                plan: Some(fixtures::plan(vec![mutant(0, Outcome::Flaky, 1)])),
+                stuck: Vec::new(),
+            },
+        );
+
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert_eq!(
+            normalize_ungraded_advice(&host.err()),
+            "error: no mutant counted toward the `--min-score` gate, so it was never evaluated; <selection-advice>\n"
+        );
+        assert_eq!(host.out(), "");
+    }
+
+    #[test]
+    fn survivor_ungraded_gate_matrix_names_only_the_gates_that_were_not_evaluated() {
+        for (score, flaky, expectations, diagnostic) in [
+            (false, false, false, ""),
+            (
+                true,
+                false,
+                false,
+                "error: no mutant counted toward the `--min-score` gate, so it was never evaluated; <selection-advice>\n",
+            ),
+            (
+                false,
+                true,
+                false,
+                "error: unresolved `notbuilt` outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants were not built\n",
+            ),
+            (
+                true,
+                true,
+                false,
+                "error: unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; check why those mutants were not built\n",
+            ),
+            (
+                false,
+                false,
+                true,
+                "error: no mutant counted toward the expectations this run carried, so it was never evaluated; <selection-advice>\n",
+            ),
+        ] {
+            let mut host = Sink::default();
+            assert_eq!(
+                ungraded(&mut host, Styler::new(false), score, flaky, expectations),
+                if diagnostic.is_empty() { EXIT_OK } else { EXIT_GATE_FAILED }
+            );
+            assert_eq!(host.out(), "");
+            assert_eq!(normalize_ungraded_advice(&host.err()), diagnostic);
+        }
+    }
+
+    #[test]
+    fn empty_selections_succeed_with_any_gate_combination() {
+        for in_diff in [false, true] {
+            for min_score in [None, Some(100.0)] {
+                for max_flaky in [None, Some(0)] {
+                    let mut args = RunArgs {
+                        min_score,
+                        max_flaky,
+                        ..RunArgs::default()
+                    };
+                    args.select.in_diff = in_diff.then(|| "changes.patch".into());
+                    for plan in [None, Some(fixtures::plan(Vec::new()))] {
+                        let mut host = Sink::default();
+                        let code = finish_run(&mut host, &args, Styler::new(false), Executed { plan, stuck: Vec::new() });
+                        assert_eq!(code, EXIT_OK, "{}", host.err());
+                        assert_eq!(host.err(), "");
+                        assert_eq!(host.out(), "");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_selections_do_not_hide_build_failures() {
+        for in_diff in [false, true] {
+            let mut args = RunArgs {
+                min_score: Some(100.0),
+                max_flaky: Some(0),
+                ..RunArgs::default()
+            };
+            args.select.in_diff = in_diff.then(|| "changes.patch".into());
+            let mut host = Sink::default();
+            assert_eq!(
+                finish_run(
+                    &mut host,
+                    &args,
+                    Styler::new(false),
+                    Executed {
+                        plan: None,
+                        stuck: vec!["instrumented build failed".into()],
+                    },
+                ),
+                EXIT_CANNOT_PROCEED
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_diff_selections_still_enforce_gates_and_expectations() {
+        const UNGRADED: &str = "error: unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; check why those mutants were not built\n";
+        let mut args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            ..RunArgs::default()
+        };
+        args.select.in_diff = Some("changes.patch".into());
+        for (mutant, expected, diagnostic) in [
+            (mutant(0, Outcome::Killed, 1), EXIT_OK, ""),
+            (
+                mutant(0, Outcome::Survived, 1),
+                EXIT_GATE_FAILED,
+                "error: mutation score 0.0% is below the required 100.0%\n",
+            ),
+            (
+                mutant(0, Outcome::Pending, 1),
+                EXIT_GATE_FAILED,
+                "error: 1 mutant is still pending, so the `--min-score` and `--max-flaky` gates cannot evaluate the complete population\n",
+            ),
+            (
+                mutant(0, Outcome::Flaky, 1),
+                EXIT_GATE_FAILED,
+                concat!(
+                    "error: src/lib.rs:1:1: replace a < b with a <= b [relational.lt_to_le] [m1]: a test failed with and without the mutant active\n",
+                    "error: 1 unresolved flaky outcome exceed the configured maximum of 0\n",
+                ),
+            ),
+            (mutant(0, Outcome::Ignored, 1), EXIT_OK, ""),
+            (mutant(0, Outcome::CompileError, 1), EXIT_OK, ""),
+            (mutant(0, Outcome::NotBuilt, 1), EXIT_GATE_FAILED, UNGRADED),
+            (
+                expecting(Outcome::Killed, false),
+                EXIT_GATE_FAILED,
+                concat!(
+                    "error: src/lib.rs:3: `relational.lt_to_le` expected survived, but this mutant was killed\n",
+                    "error: 1 expectation did not hold\n",
+                ),
+            ),
+        ] {
+            let mut host = Sink::default();
+            let code = finish_run(
+                &mut host,
+                &args,
+                Styler::new(false),
+                Executed {
+                    plan: Some(fixtures::plan(vec![mutant])),
+                    stuck: Vec::new(),
+                },
+            );
+            assert_eq!(code, expected, "{}", host.err());
             assert_eq!(host.err(), diagnostic);
             assert_eq!(host.out(), "");
         }
     }
+
+    #[test]
+    fn vacuous_run_gates_accept_unviable_and_ignored_populations() {
+        let args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            ..RunArgs::default()
+        };
+        let mut host = Sink::default();
+        let code = finish_run(
+            &mut host,
+            &args,
+            Styler::new(false),
+            Executed {
+                plan: Some(fixtures::plan(vec![
+                    mutant(0, Outcome::CompileError, 1),
+                    mutant(1, Outcome::Ignored, 2),
+                ])),
+                stuck: Vec::new(),
+            },
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert_eq!(host.err(), "");
+        assert_eq!(host.out(), "");
+    }
+
+    #[test]
+    fn not_built_keeps_run_gates_ungraded_even_beside_vacuous_outcomes() {
+        let args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            ..RunArgs::default()
+        };
+        let mut host = Sink::default();
+        let code = finish_run(
+            &mut host,
+            &args,
+            Styler::new(false),
+            Executed {
+                plan: Some(fixtures::plan(vec![
+                    mutant(0, Outcome::CompileError, 1),
+                    mutant(1, Outcome::NotBuilt, 2),
+                ])),
+                stuck: Vec::new(),
+            },
+        );
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert_eq!(
+            host.err(),
+            "error: unresolved `notbuilt` outcomes left no scored population to verify the `--min-score` and `--max-flaky` gates; check why those mutants were not built\n"
+        );
+        assert_eq!(host.out(), "");
+    }
+
+    #[test]
+    fn an_in_budget_flake_does_not_mask_not_built_for_the_run_flaky_gate() {
+        let args = RunArgs {
+            max_flaky: Some(1),
+            ..RunArgs::default()
+        };
+        for (outcomes, expected) in [
+            (&[Outcome::Flaky][..], EXIT_OK),
+            (&[Outcome::Flaky, Outcome::NotBuilt][..], EXIT_GATE_FAILED),
+        ] {
+            let mutants = outcomes
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, outcome)| mutant(index, outcome, index as u64 + 1))
+                .collect();
+            let mut host = Sink::default();
+            let code = finish_run(
+                &mut host,
+                &args,
+                Styler::new(false),
+                Executed {
+                    plan: Some(fixtures::plan(mutants)),
+                    stuck: Vec::new(),
+                },
+            );
+            assert_eq!(code, expected, "{}", host.err());
+            if expected == EXIT_GATE_FAILED {
+                assert_eq!(
+                    host.err(),
+                    "error: unresolved `notbuilt` outcomes left no scored population to verify the `--max-flaky` gate; check why those mutants were not built\n"
+                );
+            } else {
+                assert_eq!(host.err(), "");
+            }
+            assert_eq!(host.out(), "");
+        }
+    }
+
+    #[test]
+    fn explicit_expectations_keep_vacuous_run_populations_from_passing() {
+        for outcome in [Outcome::CompileError, Outcome::Ignored] {
+            for killed in [false, true] {
+                let args = RunArgs {
+                    min_score: Some(100.0),
+                    ..RunArgs::default()
+                };
+                let mut host = Sink::default();
+                let code = finish_run(
+                    &mut host,
+                    &args,
+                    Styler::new(false),
+                    Executed {
+                        plan: Some(fixtures::plan(vec![expecting(outcome, killed)])),
+                        stuck: Vec::new(),
+                    },
+                );
+                assert_eq!(code, EXIT_GATE_FAILED);
+                assert_eq!(
+                    normalize_ungraded_advice(&host.err()),
+                    "error: no mutant counted toward the expectations this run carried, so it was never evaluated; <selection-advice>\n"
+                );
+                assert_eq!(host.out(), "");
+            }
+        }
+    }
+
+    #[test]
+    fn flaky_gate_is_independent_of_the_score_gate() {
+        let mut args = RunArgs {
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            ..RunArgs::default()
+        };
+
+        assert_eq!(flaky_excess(&args, 1), Some(0));
+        assert_eq!(flaky_excess(&args, 0), None);
+
+        args.max_flaky = Some(2);
+        assert_eq!(flaky_excess(&args, 2), None);
+        assert_eq!(flaky_excess(&args, 3), Some(2));
+    }
+
+    #[test]
+    fn a_flaky_only_gate_requires_a_complete_population() {
+        let args = RunArgs {
+            max_flaky: Some(0),
+            ..RunArgs::default()
+        };
+
+        assert!(pending_fails_gate(&args, 1));
+        assert!(!pending_fails_gate(&args, 0));
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    #[cfg(all(unix, feature = "system-tests"))]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use serde_json::{Value, from_str, json, to_value};
+    #[cfg(feature = "system-tests")]
+    use serde_json::{from_slice, to_vec};
+
+    use super::super::cli::MeasureArgs;
+    use super::*;
+    use crate::discover::{RunRecord, Survey, TargetFile};
+    use crate::exec::Session;
+    use crate::testing::{Broken, Sink, fails_at_every_line, private_system_tempdir, workdir};
+    use crate::{HashMap, fixtures};
 
     #[test]
     fn oct25_resume_forwards_exact_committed_bytes_to_workspace_recovery() {
@@ -2900,139 +3280,6 @@ mod tests {
     }
 
     #[test]
-    fn survivor_ungraded_gate_matrix_names_only_the_gates_that_were_not_evaluated() {
-        for (score, flaky, observed_flaky, expectations, expected) in [
-            (false, false, false, false, None),
-            (true, false, false, false, Some("the `--min-score` gate")),
-            (false, true, false, false, Some("the `--max-flaky` gate")),
-            (true, true, false, false, Some("the `--min-score` and `--max-flaky` gates")),
-            (true, true, true, false, Some("the `--min-score` gate")),
-            (false, true, true, false, None),
-            (false, false, false, true, Some("the expectations this run carried")),
-        ] {
-            let args = RunArgs {
-                min_score: score.then_some(80.0),
-                max_flaky: flaky.then_some(0),
-                ..RunArgs::default()
-            };
-            let mut host = Sink::default();
-            assert_eq!(
-                ungraded(&mut host, &args, Styler::new(false), observed_flaky, expectations),
-                if expected.is_some() { EXIT_GATE_FAILED } else { EXIT_OK }
-            );
-            assert_eq!(host.out(), "");
-            assert_eq!(host.err(), expected.map_or_else(String::new, |gate| format!(
-                "error: no mutant counted toward {gate}, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n"
-            )));
-        }
-    }
-
-    #[test]
-    fn empty_selections_succeed_with_any_gate_combination() {
-        for in_diff in [false, true] {
-            for min_score in [None, Some(100.0)] {
-                for max_flaky in [None, Some(0)] {
-                    let mut args = RunArgs {
-                        min_score,
-                        max_flaky,
-                        ..RunArgs::default()
-                    };
-                    args.select.in_diff = in_diff.then(|| "changes.patch".into());
-                    for plan in [None, Some(fixtures::plan(Vec::new()))] {
-                        let mut host = Sink::default();
-                        let code = finish_run(&mut host, &args, Styler::new(false), Executed { plan, stuck: Vec::new() });
-                        assert_eq!(code, EXIT_OK, "{}", host.err());
-                        assert_eq!(host.err(), "");
-                        assert_eq!(host.out(), "");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn empty_selections_do_not_hide_build_failures() {
-        for in_diff in [false, true] {
-            let mut args = RunArgs {
-                min_score: Some(100.0),
-                max_flaky: Some(0),
-                ..RunArgs::default()
-            };
-            args.select.in_diff = in_diff.then(|| "changes.patch".into());
-            let mut host = Sink::default();
-            assert_eq!(
-                finish_run(
-                    &mut host,
-                    &args,
-                    Styler::new(false),
-                    Executed {
-                        plan: None,
-                        stuck: vec!["instrumented build failed".into()],
-                    },
-                ),
-                EXIT_CANNOT_PROCEED
-            );
-        }
-    }
-
-    #[test]
-    fn nonempty_diff_selections_still_enforce_gates_and_expectations() {
-        const UNGRADED: &str = "error: no mutant counted toward the `--min-score` and `--max-flaky` gates, so it was never evaluated; check that the selection — `--in-diff`, `--exclude-file`, `--re`, `--shard-count`/`--shard-index`, `--incremental` — leaves something to test\n";
-        let mut args = RunArgs {
-            min_score: Some(100.0),
-            max_flaky: Some(0),
-            ..RunArgs::default()
-        };
-        args.select.in_diff = Some("changes.patch".into());
-        for (mutant, expected, diagnostic) in [
-            (mutant(0, Outcome::Killed, 1), EXIT_OK, ""),
-            (
-                mutant(0, Outcome::Survived, 1),
-                EXIT_GATE_FAILED,
-                "error: mutation score 0.0% is below the required 100.0%\n",
-            ),
-            (
-                mutant(0, Outcome::Pending, 1),
-                EXIT_GATE_FAILED,
-                "error: 1 mutant is still pending, so the `--min-score` and `--max-flaky` gates cannot evaluate the complete population\n",
-            ),
-            (
-                mutant(0, Outcome::Flaky, 1),
-                EXIT_GATE_FAILED,
-                concat!(
-                    "error: src/lib.rs:1:1: replace a < b with a <= b [relational.lt_to_le] [m1]: a test failed with and without the mutant active\n",
-                    "error: 1 unresolved flaky outcome exceed the configured maximum of 0\n",
-                ),
-            ),
-            (mutant(0, Outcome::Ignored, 1), EXIT_GATE_FAILED, UNGRADED),
-            (mutant(0, Outcome::CompileError, 1), EXIT_GATE_FAILED, UNGRADED),
-            (mutant(0, Outcome::NotBuilt, 1), EXIT_GATE_FAILED, UNGRADED),
-            (
-                expecting(Outcome::Killed, false),
-                EXIT_GATE_FAILED,
-                concat!(
-                    "error: src/lib.rs:3: `relational.lt_to_le` expected survived, but this mutant was killed\n",
-                    "error: 1 expectation did not hold\n",
-                ),
-            ),
-        ] {
-            let mut host = Sink::default();
-            let code = finish_run(
-                &mut host,
-                &args,
-                Styler::new(false),
-                Executed {
-                    plan: Some(fixtures::plan(vec![mutant])),
-                    stuck: Vec::new(),
-                },
-            );
-            assert_eq!(code, expected, "{}", host.err());
-            assert_eq!(host.err(), diagnostic);
-            assert_eq!(host.out(), "");
-        }
-    }
-
-    #[test]
     fn survivor_expectation_scan_continues_past_unexpected_and_pending_entries() {
         let mutants = [
             mutant(0, Outcome::Survived, 0),
@@ -3065,6 +3312,29 @@ mod tests {
         assert_eq!(stats.binaries, session.binaries.len());
         assert_eq!(stats.launches, 0);
         assert_eq!(stats.successful_hints, 0);
+    }
+
+    #[test]
+    fn diagnostic_bundle_reports_the_effective_requested_cargo_profile() {
+        let directory = workdir("diagnostic-profile-");
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).unwrap();
+        let plan = plan_at(root.clone());
+        let mut args = RunArgs {
+            diag_names: crate::diag::Redaction::Names,
+            ..RunArgs::default()
+        };
+        let path = root.join("diag.json");
+        for (profile, extra, expected) in [
+            (None, vec!["--profile".into(), "custom-profile".into()], "custom-profile"),
+            (Some("selected-profile".into()), Vec::new(), "selected-profile"),
+            (None, Vec::new(), "gamma-default"),
+        ] {
+            args.measure.profile = profile;
+            args.measure.cargo_args = extra;
+            write_diag_bundle_to(&args, &plan, None, Instant::now(), &path).unwrap();
+            let bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(bundle["config"]["cargoProfile"], expected);
+        }
     }
 
     #[test]
@@ -3853,7 +4123,7 @@ mod tests {
                 5 => emit_advice(&mut host, &args, &plan, &session, Duration::from_secs(1), styler).unwrap(),
                 6 => {
                     args.min_score = Some(80.0);
-                    assert_eq!(ungraded(&mut host, &args, styler, false, false), EXIT_GATE_FAILED);
+                    assert_eq!(ungraded(&mut host, styler, true, false, false), EXIT_GATE_FAILED);
                 }
                 _ => {
                     args.diag = true;
@@ -4177,29 +4447,10 @@ mod tests {
     }
 
     #[test]
-    fn a_flaky_only_gate_is_evaluated_by_an_in_budget_flaky_outcome() {
-        let args = RunArgs {
-            max_flaky: Some(1),
-            ..RunArgs::default()
-        };
-        let mut host = Sink::default();
-
-        let code = ungraded(&mut host, &args, Styler::new(false), true, false);
-
-        assert_eq!(code, EXIT_OK, "{}", host.err());
-        assert!(host.err().is_empty(), "{}", host.err());
-    }
-
-    #[test]
     fn ungraded_gate_diagnostics_identify_name_filters() {
-        let args = RunArgs {
-            // Any valid threshold enables the gate; its value is illustrative.
-            min_score: Some(80.0),
-            ..RunArgs::default()
-        };
         let mut host = Sink::default();
 
-        let code = ungraded(&mut host, &args, Styler::new(false), false, false);
+        let code = ungraded(&mut host, Styler::new(false), true, false, false);
 
         assert_eq!(code, EXIT_GATE_FAILED);
         assert!(host.err().contains("`--re`"), "{}", host.err());
@@ -4226,22 +4477,28 @@ mod tests {
 
     #[test]
     fn cache_context_distinguishes_stop_on_timeout_and_max_confirmations() {
-        let default = cache_context(&RunArgs::default()).expect("default run has cache context");
-        let stop_on_timeout = cache_context(&RunArgs {
-            measure: MeasureArgs {
-                stop_on_timeout: true,
-                ..MeasureArgs::default()
+        let default = cache_context(&RunArgs::default(), &exec::CargoOptions::default()).expect("default run has cache context");
+        let stop_on_timeout = cache_context(
+            &RunArgs {
+                measure: MeasureArgs {
+                    stop_on_timeout: true,
+                    ..MeasureArgs::default()
+                },
+                ..RunArgs::default()
             },
-            ..RunArgs::default()
-        })
+            &exec::CargoOptions::default(),
+        )
         .expect("stop_on_timeout run has cache context");
-        let max_confirmations = cache_context(&RunArgs {
-            measure: MeasureArgs {
-                max_confirmations: Some(0),
-                ..MeasureArgs::default()
+        let max_confirmations = cache_context(
+            &RunArgs {
+                measure: MeasureArgs {
+                    max_confirmations: Some(0),
+                    ..MeasureArgs::default()
+                },
+                ..RunArgs::default()
             },
-            ..RunArgs::default()
-        })
+            &exec::CargoOptions::default(),
+        )
         .expect("max_confirmations run has cache context");
 
         assert_ne!(
@@ -4854,6 +5111,8 @@ mod tests {
 
     fn session() -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: Vec::new(),
             baseline: Duration::from_millis(20),
             baseline_wall: Duration::from_millis(20),
@@ -5826,6 +6085,71 @@ mod tests {
         assert!(host.err().contains("is below the required 100.0%"), "{}", host.err());
     }
 
+    /// A diff selection that reaches only an unviable mutant is nonempty: both gates pass
+    /// vacuously, and the report preserves the compiler-confirmed population.
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn a_diff_selected_unviable_mutant_passes_gates_and_is_reported() {
+        let dir = workdir("run-in-diff-unviable-");
+        let root = subject_root(&dir);
+        fs::write(
+            root.join("src/lib.rs"),
+            "macro_rules! define_value {\n\
+             \x20\x20\x20\x20() => {\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20pub struct Value;\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20impl core::ops::AddAssign for Value {\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20fn add_assign(&mut self, _: Self) {}\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20}\n\
+             \x20\x20\x20\x20};\n\
+             }\n\
+             define_value!();\n\
+             pub fn combine(value: &mut Value, delta: Value) { *value += delta; }\n",
+        )
+        .expect("lib");
+        fs::write(
+            root.join("change.patch"),
+            "diff --git a/src/lib.rs b/src/lib.rs\n\
+             --- a/src/lib.rs\n\
+             +++ b/src/lib.rs\n\
+             @@ -9,1 +9,2 @@\n\
+             \x20define_value!();\n\
+             +pub fn combine(value: &mut Value, delta: Value) { *value += delta; }\n",
+        )
+        .expect("patch");
+
+        let args = RunArgs {
+            select: crate::commands::SelectArgs {
+                in_diff: Some(root.join("change.patch")),
+                dir: root.clone(),
+                mutators: Some("assign.add_to_mul".to_owned()),
+                ..crate::commands::SelectArgs::default()
+            },
+            min_score: Some(100.0),
+            max_flaky: Some(0),
+            ..Default::default()
+        };
+        let mut host = Sink::default();
+
+        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+
+        assert_eq!(code, EXIT_OK, "stdout:\n{}\nstderr:\n{}", host.out(), host.err());
+        let documents = Documents::resolve(&args, &root);
+        let report: crate::elements::Report = from_str(&fs::read_to_string(&documents.json).expect("JSON report")).expect("valid report");
+        let mutant = report.files["src/lib.rs"]
+            .mutants
+            .iter()
+            .find(|mutant| mutant.mutator_name == "assign.add_to_mul")
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected unviable mutant, got: {:?}\nstdout:\n{}\nstderr:\n{}",
+                    report.files["src/lib.rs"].mutants,
+                    host.out(),
+                    host.err()
+                )
+            });
+        assert_eq!(mutant.status, "CompileError");
+    }
+
     /// A run whose every mutant is suppressed never builds anything, and the summary must still
     /// account for them all; if the summary were skipped along with the build, a fully suppressed
     /// package would look like a run that simply found nothing, hiding the fact that everything in
@@ -6011,9 +6335,9 @@ mod tests {
         });
     }
 
-    /// A nonempty population of excluded mutants cannot establish a mutation score.
+    /// An entirely suppressed population satisfies both gates vacuously.
     #[test]
-    fn a_gated_run_whose_population_is_entirely_suppressed_fails() {
+    fn a_gated_run_whose_population_is_entirely_suppressed_passes() {
         let dir = workdir("run-suppressed-gated-");
         let root = subject_root(&dir);
         fs::write(
@@ -6030,14 +6354,15 @@ mod tests {
                 ..crate::commands::SelectArgs::default()
             },
             min_score: Some(100.0),
+            max_flaky: Some(0),
             ..Default::default()
         };
         let mut host = Sink::default();
 
         let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
 
-        assert_eq!(code, EXIT_GATE_FAILED);
-        assert!(host.err().contains("never evaluated"), "{}", host.err());
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(!host.err().contains("never evaluated"), "{}", host.err());
     }
 
     /// A run whose build cannot be made to compile still reports, and still fails.

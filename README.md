@@ -103,7 +103,7 @@ commit and push the crate to crates.io.
 ### GitHub Release Notes
 
 The `Publish GitHub Release` workflow runs once per pushed crate-version tag.
-Immediately before creating the GitHub release, `scripts\publish-gh-release.rs`
+Immediately before creating the GitHub release, the workspace's `cargo-ark`
 generates its notes from Git commit messages. It does not read or update `CHANGELOG.md`.
 The PowerShell release-preparation script still generates changelogs independently.
 
@@ -112,10 +112,10 @@ The PowerShell release-preparation script still generates changelogs independent
 Run from the repository root with an existing crate-version tag:
 
 ```powershell
-cargo +nightly -Zscript .\scripts\publish-gh-release.rs --dry-run sample-v1.3.0
+cargo run --locked --package cargo-ark -- publish-github-release sample-v1.3.0 --dry-run
 ```
 
-Replace `sample-v1.3.0` with the tag to preview. The script prints the release title
+Replace `sample-v1.3.0` with the tag to preview. Ark prints the release title
 and generated Markdown, followed by a notice that release creation was skipped,
 without invoking `gh`. `--repo` is not required for a dry run; publishing still
 requires `--repo <owner/name>`.
@@ -162,6 +162,8 @@ The generated Markdown is:
 
   - reject invalid configuration
 
+    > invalid configurations now return an error instead of using defaults.
+
 - ✨ Features
 
   - add configuration files (#123)
@@ -170,8 +172,9 @@ The generated Markdown is:
 These are illustrative commit messages and a PR number, not an actual release.
 `git-conventional` parses full messages. Both a header `!`, such as
 `fix(sample)!: reject invalid configuration`, and a `BREAKING CHANGE` footer select
-the Breaking category. Only the description becomes bullet text;
-scopes, commit bodies, and footer explanations are not copied into the notes.
+the Breaking category. The description becomes the bullet text, and explicit
+`BREAKING CHANGE:` and `BREAKING-CHANGE:` footers are quoted beneath it as
+separate paragraphs. Scopes and other commit-body text are not copied into the notes.
 
 #### Categories and Filtering
 

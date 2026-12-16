@@ -42,14 +42,14 @@ use crate::report::{encode_controls, encode_preserving_color};
 use crate::{Result, notes};
 
 mod binary_kills;
-mod named_kills;
+mod case_timings;
 #[cfg(feature = "internals")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod native_smoke;
 mod staged;
 
-use binary_kills::BinaryKills;
-use named_kills::NamedKills;
+use binary_kills::{BinaryKills, BinaryLocality, BinaryPreference, TargetCounts};
+use case_timings::CaseTimings;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use native_smoke::run_scheduler_native_smoke;
@@ -1492,8 +1492,9 @@ fn insert_head(state: &mut SchedulerState, package: usize) {
 /// What a sweep spent, tallied across its workers as they run.
 #[derive(Debug, Default)]
 struct Tally {
+    functions: crate::HashMap<u32, u32>,
     binary_kills: Mutex<BinaryKills>,
-    named_kills: Mutex<NamedKills>,
+    case_timings: CaseTimings,
     accounting: Mutex<super::session::SweepAccounting>,
     confirmed_initial_killers: Mutex<BTreeSet<crate::model::MutantId>>,
     /// Legacy requested binary runs, excluding additional confirmation attempts.
@@ -1977,7 +1978,8 @@ fn test_all_with_clock_and_control(
 
     let captured = (!work.has_testing_journal()).then(|| super::session::InitialHints::capture(plan, killers));
     let initial = work.initial_hints().or(captured.as_ref());
-    let tally = tally_for_sweep(plan, killers, initial, work.prior_initial_confirmations());
+    let mut tally = tally_for_sweep(plan, killers, initial, work.prior_initial_confirmations());
+    tally.functions.clone_from(&reach.functions);
     let abandoned: OnceLock<String> = OnceLock::new();
     let negative = NegativeLearning::default();
 
@@ -2241,13 +2243,6 @@ fn test_all_with_clock_and_control(
                                 let _sent = sender.send(SweepEvent::Activity(false));
                                 continue;
                             };
-                            // Restored judgements bypass staged execution; live kills are deduplicated by ordinal.
-                            tally
-                                .named_kills
-                                .lock()
-                                .expect("a kill-count panic can leave counts and credited mutants inconsistent")
-                                .record(active, &judged);
-
                             let (outcome, killer, note) = match judged {
                                 Judgement::Reached(outcome, killer, note) => (outcome, killer, note),
                                 Judgement::Abandoned(reason) => {
@@ -2358,7 +2353,6 @@ fn tally_for_sweep(
     accounting.initial_killer_confirmed = initial.map(|_| confirmed_initial_killers.len());
     Tally {
         binary_kills: Mutex::new(BinaryKills::new(plan, killers)),
-        named_kills: Mutex::new(NamedKills::new(plan, killers)),
         accounting: Mutex::new(accounting),
         confirmed_initial_killers: Mutex::new(confirmed_initial_killers),
         ..Tally::default()
@@ -2945,10 +2939,9 @@ fn judge_learning_step(
     let active = ordinal;
     let exact = if deterministic_reach { hint } else { None };
     let mut candidates = Vec::new();
-    if
-    // #[gamma::skip(logical.and_remove_right, reason = "Removing stage gate only supplies extra cloned candidates to Exact/Fallback. staged::judge counts candidates solely during Inferred/Binaries; Exact ignores candidate slice. Fallback initially derives order from candidates but immediately overwrites it unconditionally from binary_kills.order before any candidate execution. No tally/ranking/verdict changes, only unused allocation/work.", tag = "equivalent")]
-    deterministic_reach && matches!(stage, Stage::Inferred | Stage::Binaries) {
-        candidates.extend(observed.select_candidates(item_path));
+    // #[gamma::skip(logical.and_remove_right, reason = "Exact probes do not read candidates, and fallback probes ignore inferred candidates when choosing binaries. Collecting candidates in those phases changes no verdict.", tag = "equivalent")]
+    if deterministic_reach && matches!(stage, Stage::Inferred | Stage::Binaries) {
+        candidates.extend(observed.select_candidates(item_path, &tally.case_timings));
         candidates.extend_from_slice(promoted);
     }
     let judged = staged::judge_with_enumeration_control(
@@ -3135,6 +3128,77 @@ struct FileLearning {
 }
 
 impl FileLearning {
+    fn binary_preferences(&self, item_path: &str, binaries: &[&TestBinary]) -> Vec<BinaryPreference> {
+        // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "An empty binary slice also collects no preferences after indexing; returning early only avoids locking and indexing unused evidence.")]
+        if binaries.is_empty() {
+            return Vec::new();
+        }
+        let state = self.locked();
+        let item = state.items.get(item_path);
+        let mut exact = TargetCounts::<u64>::default();
+        for candidate in item.into_iter().flat_map(|item| &item.exact) {
+            *exact.entry(&candidate.identity.package, &candidate.identity.target) += u64::from(candidate.seeds) + u64::from(candidate.hits);
+        }
+        let indexes = [
+            (item.map_or(&[][..], |item| item.reached.as_slice()), false),
+            (state.binaries.as_slice(), false),
+            (state.reached_file.as_slice(), true),
+        ]
+        .map(|(candidates, sampled_only)| {
+            let mut index = TargetCounts::<Option<_>>::default();
+            for (position, candidate) in candidates.iter().enumerate() {
+                if !sampled_only || candidate.samples > 0 {
+                    index
+                        .entry(&candidate.identity.package, &candidate.identity.target)
+                        .get_or_insert((position, candidate));
+                }
+            }
+            index
+        });
+        binaries
+            .iter()
+            .map(|binary| {
+                let [reached, file, reach_file] = indexes.each_ref().map(|index| {
+                    index
+                        .for_binary(binary)
+                        .filter_map(|entry| *entry)
+                        .min_by_key(|(position, _)| *position)
+                        .map(|(_, candidate)| candidate)
+                });
+                let item_kills = exact
+                    .for_binary(binary)
+                    .copied()
+                    .sum::<u64>()
+                    .max(reached.map_or(0, |candidate| u64::from(candidate.hits)));
+                let file_kills = file.map_or(0, |candidate| u64::from(candidate.seeds) + u64::from(candidate.hits));
+                let mut preference = BinaryPreference::new(binary.baseline);
+                let evidence = if item_kills > 0 {
+                    preference.locality = BinaryLocality::Item;
+                    preference.kills = item_kills;
+                    reached.or(file)
+                } else if file_kills > 0 {
+                    preference.locality = BinaryLocality::File;
+                    preference.kills = file_kills;
+                    file
+                } else {
+                    reached.or(file)
+                };
+                if let Some(evidence) = evidence {
+                    // Inferred whole-binary passes also contribute canonical-pass evidence.
+                    preference.passes = u64::from(evidence.canonical_passes.max(evidence.misses));
+                }
+                if let Some(measured) = reached
+                    .filter(|candidate| candidate.samples > 0)
+                    .or_else(|| file.filter(|candidate| candidate.samples > 0))
+                    .or(reach_file)
+                {
+                    preference.cost = measured.measured / measured.samples;
+                }
+                preference
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     fn new() -> Self {
         Self {
@@ -3214,7 +3278,7 @@ impl FileLearning {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn select_candidates(&self, item_path: &str) -> Vec<Candidate> {
+    fn select_candidates(&self, item_path: &str, timings: &CaseTimings) -> Vec<Candidate> {
         let (mut exact, mut reached, mut reached_file, mut binaries) = {
             let state = self.locked();
             let (exact, reached) = state
@@ -3225,7 +3289,13 @@ impl FileLearning {
             (exact, reached, state.reached_file.clone(), state.binaries.clone())
         };
 
-        exact.sort_by_key(RankedCandidate::score);
+        exact.sort_by_cached_key(|candidate| {
+            let mut score = candidate.score();
+            if let Some(minimum) = timings.minimum(&candidate.identity) {
+                score.2 = minimum;
+            }
+            score
+        });
         reached.sort_by_key(RankedCandidate::score);
         reached_file.sort_by_key(RankedCandidate::score);
         binaries.sort_by_key(RankedCandidate::score);
@@ -3254,7 +3324,7 @@ impl FileLearning {
 
     #[cfg(test)]
     fn candidates(&self, item_path: &str) -> Vec<Candidate> {
-        self.select_candidates(item_path)
+        self.select_candidates(item_path, &CaseTimings::default())
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -3484,7 +3554,7 @@ mod learning_order_tests {
                     None,
                 ),
             );
-            let selected = learning.select_candidates("item");
+            let selected = learning.candidates("item");
             let identities: Vec<&str> = selected
                 .iter()
                 .filter_map(|candidate| match candidate {
@@ -3713,18 +3783,11 @@ mod tests {
             .binary_kills
             .lock()
             .expect("ranking has no user callbacks or assertions")
-            .order(0, &[&binaries[0], &binaries[1]]);
+            .order(0, &[&binaries[0], &binaries[1]], None);
         assert_eq!(confirmed, prior);
         assert_eq!(accounting.initial_killer_confirmed, Some(1));
         assert_eq!(accounting.initial_exact_hints, Some(1));
         assert_eq!(binary_order, [1, 0]);
-        let mut selections = [(0, "absent"), (1, "retained")];
-        tally
-            .named_kills
-            .lock()
-            .unwrap()
-            .rank(&mut selections, &[&binaries[0], &binaries[1]]);
-        assert_eq!(selections, [(1, "retained"), (0, "absent")]);
         let without_initial = tally_for_sweep(&plan, &killers, None, prior);
         let confirmed = without_initial
             .accounting
@@ -4672,13 +4735,147 @@ mod tests {
         });
         learning.reached("item", &binaries[0], Duration::from_millis(30));
         learning.reached("item", &binaries[1], Duration::from_millis(2));
-        let selected = learning.select_candidates("item");
+        let selected = learning.candidates("item");
         assert!(matches!(&selected[0], Candidate::ItemBinary(identity) if identity.target == "fast"));
-        let selected = learning.select_candidates("other-item");
+        let selected = learning.candidates("other-item");
         assert!(matches!(&selected[0], Candidate::ReachFileBinary(identity) if identity.target == "fast"));
         let mut persisted = GeneralizedHints::empty_supported();
         learning.persist(Utf8Path::new("src/subject.rs"), &mut persisted);
         assert!(persisted.items.is_empty(), "reached binaries are not learned named-test killers");
+    }
+
+    #[test]
+    fn cross_item_binary_preferences_reuse_file_reach_timings() {
+        let learning = FileLearning::new();
+        let binaries = ["slow", "fast"].map(|target| TestBinary {
+            target: target.into(),
+            baseline: Duration::from_secs(10),
+            ..crate::testing::test_binary("unused")
+        });
+        for (binary, milliseconds) in binaries.iter().zip([30, 2]) {
+            learning.reached("first", binary, Duration::from_millis(milliseconds));
+            learning.publish("first", &killed_by(staged::killer_for(binary, "killer")));
+        }
+        let preferences = learning.binary_preferences("second", &[&binaries[0], &binaries[1]]);
+        assert_eq!(
+            preferences.iter().map(|preference| preference.cost).collect::<Vec<_>>(),
+            [Duration::from_millis(30), Duration::from_millis(2)]
+        );
+        for preference in preferences {
+            assert!(matches!(preference.locality, BinaryLocality::File));
+            assert_eq!(preference.kills, 1);
+            assert_eq!(preference.passes, 0);
+        }
+    }
+
+    #[test]
+    fn binary_preferences_preserve_aliases_package_boundaries_and_first_matching_evidence() {
+        let binaries = [("subject", "test"), ("subject", "lib"), ("other", "")].map(|(package, kind)| TestBinary {
+            package: package.into(),
+            target: "same".into(),
+            target_kind: kind.into(),
+            baseline: Duration::from_millis(50),
+            ..crate::testing::test_binary("unused")
+        });
+        let exact = |package: &str, target: &str| {
+            RankedCandidate::from_hint(
+                &observed_planning_hint(
+                    Killer {
+                        package: package.into(),
+                        target: target.into(),
+                        test: "named".into(),
+                    },
+                    0,
+                ),
+                Clone::clone,
+            )
+        };
+        let candidate = |target: &str, hits, samples, milliseconds, passes| RankedCandidate {
+            identity: BinaryIdentity {
+                package: "subject".into(),
+                target: target.into(),
+            },
+            seeds: 0,
+            hits,
+            misses: 0,
+            canonical_passes: passes,
+            measured: Duration::from_millis(milliseconds),
+            samples,
+            order: 0,
+        };
+        let learning = FileLearning::new();
+        {
+            let mut state = learning.locked();
+            let item = state.items.entry("item".into()).or_default();
+            item.exact = vec![exact("subject", "same"), exact("subject", "test:same"), exact("other", "same")];
+            item.reached = vec![candidate("test:same", 4, 0, 0, 5), candidate("same", 31, 1, 2, 9)];
+            state.binaries = vec![candidate("same", 9, 0, 0, 7), candidate("test:same", 11, 1, 1, 11)];
+            state.reached_file = vec![
+                candidate("same", 0, 0, 0, 0),
+                candidate("test:same", 0, 1, 7, 0),
+                candidate("same", 0, 1, 11, 0),
+            ];
+        }
+        let preferences = learning.binary_preferences("item", &[&binaries[0], &binaries[1], &binaries[2], &binaries[0]]);
+        assert!(
+            preferences
+                .iter()
+                .all(|preference| matches!(preference.locality, BinaryLocality::Item))
+        );
+        assert_eq!(
+            preferences
+                .iter()
+                .map(|preference| (preference.kills, preference.passes, preference.cost))
+                .collect::<Vec<_>>(),
+            [
+                (28, 5, Duration::from_millis(7)),
+                (31, 9, Duration::from_millis(2)),
+                (14, 0, Duration::from_millis(50)),
+                (28, 5, Duration::from_millis(7)),
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_cost_uses_the_first_sampled_item_file_or_reach_tier() {
+        let binary = TestBinary {
+            baseline: Duration::from_millis(13),
+            ..crate::testing::test_binary("unused")
+        };
+        for (item_sampled, file_sampled, reach_sampled, samples, expected) in [
+            (true, true, true, 2, 3),
+            (false, true, true, 2, 7),
+            (false, true, true, 1, 7),
+            (false, false, true, 2, 11),
+            (false, false, false, 2, 13),
+        ] {
+            let candidate = |sampled, milliseconds: u64| RankedCandidate {
+                identity: BinaryIdentity::from_binary(&binary),
+                seeds: 0,
+                hits: 0,
+                misses: 0,
+                canonical_passes: 0,
+                measured: if sampled {
+                    Duration::from_millis(milliseconds * u64::from(samples))
+                } else {
+                    Duration::ZERO
+                },
+                samples: u32::from(sampled) * samples,
+                order: 0,
+            };
+            let learning = FileLearning::new();
+            {
+                let mut state = learning.locked();
+                state.items.entry("item".into()).or_default().reached = vec![candidate(item_sampled, 3)];
+                state.binaries = vec![candidate(file_sampled, 7)];
+                state.reached_file = vec![candidate(reach_sampled, 11)];
+            }
+            assert_eq!(
+                learning.binary_preferences("item", &[&binary])[0].cost,
+                Duration::from_millis(expected),
+                "item={item_sampled}, file={file_sampled}, reach={reach_sampled}"
+            );
+        }
     }
 
     #[test]
@@ -4719,10 +4916,10 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(judged, Judgement::Reached(Outcome::Survived, None, _)));
-        let selected = learning.select_candidates("item");
+        let selected = learning.candidates("item");
         assert_eq!(selected.len(), 1);
         assert!(matches!(&selected[0], Candidate::ItemBinary(identity) if identity.target == binary.killer_target()));
-        let selected = learning.select_candidates("next-item");
+        let selected = learning.candidates("next-item");
         assert_eq!(selected.len(), 1);
         assert!(matches!(&selected[0], Candidate::ReachFileBinary(identity) if identity.target == binary.killer_target()));
     }
@@ -4821,6 +5018,47 @@ mod tests {
                 .unwrap();
             assert_eq!(learned.candidates.len(), 1);
             assert_eq!(learned.candidates[0].candidate.test, format!("killer-{}", index + 1));
+        }
+    }
+
+    #[test]
+    fn real_sweep_excludes_unentered_functions_before_launching_binaries() {
+        let work = Workspace::adopt("unused-function-root".into(), "unused-function-target".into());
+        let binaries = [TestBinary {
+            package: "subject".into(),
+            functions: Some(crate::HashSet::default()),
+            ..crate::testing::test_binary("unused")
+        }];
+        for enabled in [false, true] {
+            let mut plan = plan_over(&["subject"; 2]);
+            let functions = plan.mutants.iter().map(|mutant| (mutant.ordinal, 5)).collect();
+            let reach = Reachability::build(&plan, &binaries, &NARROW).with_functions(&functions, enabled);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let launched = Arc::clone(&calls);
+            let runner: super::super::verdict::SharedRunner = Arc::new(move |_, _| {
+                launched.fetch_add(1, Ordering::Relaxed);
+                super::super::verdict::BinaryRun {
+                    verdict: Verdict::Passed,
+                    reach: super::super::verdict::ReachObservation::Reached,
+                }
+            });
+            super::super::verdict::with_shared_runner(runner, || {
+                test_all_with_hooks(
+                    &work,
+                    &mut plan,
+                    &reach,
+                    ranked_sweep(),
+                    true,
+                    &mut Killers::default(),
+                    &mut crate::testing::Recorder::default(),
+                    (|_, _| Ok(()), |_| None, || panic!("one worker must not wait")),
+                )
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), if enabled { 0 } else { 2 });
+            let expected = if enabled { Outcome::NoCoverage } else { Outcome::Survived };
+            assert!(plan.mutants.iter().all(|mutant| mutant.outcome == expected));
         }
     }
 
@@ -9380,7 +9618,7 @@ mod tests {
                 .map(|(index, target)| ranked(binary(target), index as u64, if index == 2 { 2 } else { 0 }))
                 .collect();
         }
-        let selected = learning.select_candidates("subject::item");
+        let selected = learning.candidates("subject::item");
         assert_eq!(selected.len(), 13);
         assert!(matches!(&selected[0], Candidate::Exact(identity) if identity.test == "first"));
         assert!(matches!(&selected[1], Candidate::Exact(identity) if identity.test == "second"));
@@ -9404,7 +9642,7 @@ mod tests {
                 candidate.misses = 2;
             }
         }
-        assert_eq!(learning.select_candidates("subject::item").len(), 13);
+        assert_eq!(learning.candidates("subject::item").len(), 13);
     }
 
     #[test]
@@ -9961,7 +10199,7 @@ mod tests {
 
     #[test]
     fn exact_site_negative_evidence_skips_a_sibling_replacement() {
-        let directive = format!("write-le:{}|{}", gamma_rt::REACH_VAR, gamma_rt::SEAL);
+        let directive = format!("write-le:{}|{}", gamma_runtime::REACH_VAR, gamma_runtime::SEAL);
         let (_directory, work, mut plan, binaries) = helper_harness(&[&directive]);
         let learned_site = SiteIdentity::from_mutant(&plan.mutants[0]);
         let mut sibling = plan.mutants[0].clone();

@@ -486,19 +486,18 @@ Control how the tree is compiled and how the tests are invoked:
 ```bash
 cargo gamma run --all-features
 cargo gamma run --features serde,rayon --no-default-features
-cargo gamma run --profile gamma           # use an optimized profile defined in Cargo.toml
+cargo gamma run --profile test            # use ordinary Cargo test builds instead of Gamma's optimized default
 cargo gamma run --cargo-arg --offline
 cargo gamma run --cargo-test-arg --skip --cargo-test-arg slow_
 cargo gamma run -- --skip slow_           # the same thing, for arguments that need no escaping
 cargo gamma run --nextest                 # a process per test, for suites that need the isolation
 ```
 
-An optimized profile can be the right trade because code generation is normally paid once for the
-converged binaries and thousands of mutants run against them. Avoid using `release` without
-considering its semantics: it normally turns
-`debug_assertions` and overflow checks off, so mutants those checks would have caught may survive
-instead. [Optimizing compute-heavy suites](#optimizing-compute-heavy-suites) defines a safer
-opt-in profile and explains when it pays.
+Gamma optimizes mutation test binaries by default while retaining debug assertions and overflow checks.
+The build happens once, while the tests run for each mutant.
+Explicit profiles retain their configuration. The `release` profile normally disables those checks,
+so mutants that the checks catch can survive instead.
+[Optimizing compute-heavy suites](#optimizing-compute-heavy-suites) explains the costs and behavior changes.
 
 Three flags pass arguments through, and they go to two different places. `--cargo-arg` is handed to
 **cargo**, so it controls the build: `--offline`, `--locked`, `--frozen` and anything else cargo
@@ -645,11 +644,18 @@ make.
 
 Only a failing assertion increases the numerator. Timeout, out-of-memory, survivor, and
 uncovered verdicts increase only the denominator. An excluded verdict changes neither. If
-there are no scored mutants at all, the displayed ratio is 100%, but `--min-score` treats a
-nonempty population of only excluded outcomes as ungraded. A run that selects no mutants is a
-successful no-op, even with score and flaky gates, whether it is full or uses `--in-diff`.
-`--max-flaky` separately gates recorded flaky outcomes. Ordinary test failures are not rerun
-without the mutant, so this gate does not detect intermittent assertion failures after baseline.
+there are no scored mutants at all, the displayed ratio is 100%. Populations containing only
+unviable and ignored verdicts satisfy `--min-score` and `--max-flaky` vacuously. During `run`,
+a population with no score-bearing outcomes fails a requested gate when it contains never-built
+or pending work. Flaky verdicts fail `--min-score` when nothing was scored and remain subject to
+the `--max-flaky` budget. A score-bearing verdict that contradicts
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` fails the run. Such an expectation is
+unverified on a run with no score-bearing verdicts, which also fails the run. Imported merge
+reports retain `RuntimeError` as a no-score status and represent never-built work as `Ignored`
+with a `not built:` reason. A run that selects no mutants succeeds with these gates; a compatible
+merge does the same after completeness checks pass. See [the full gate
+rules][__link14]. Ordinary test failures are not rerun without the mutant, so
+the flaky gate does not detect intermittent assertion failures after baseline.
 
 Uncovered mutants are in the denominator and never in the numerator, so they cost you exactly what
 a survivor costs you. That is deliberate. *Which* mutants went undetected is a diagnosis, and “no
@@ -657,7 +663,7 @@ test reaches this code” is a different problem from “the tests that ran it d
 report never merges them. But *how much* of the code is defended is one number, and code no test
 reaches is undefended.
 
-The [mutation-testing-elements][__link14]
+The [mutation-testing-elements][__link15]
 schema treats its `Timeout` status as detected. Gamma exports timeout and out-of-memory
 verdicts as schema `Survived` with a reason that preserves the actual outcome, so the standard
 report UI computes this same fail-closed score.
@@ -1123,7 +1129,7 @@ exclude-trait-impls = ["Debug", "Display"]
 count = 30
 ```
 
-**[docs/CONFIG.md][__link15] documents every key.** [docs/gamma.toml][__link16] is a
+**[docs/CONFIG.md][__link16] documents every key.** [docs/gamma.toml][__link17] is a
 file listing all of them with their defaults, commented out — copy it and delete what you do not
 need:
 
@@ -1171,7 +1177,7 @@ Doctests are not built or run, so a mutant whose only coverage is a doctest is r
 Types are analyzed from source rather than fully resolved by the compiler. A generated
 `Default::default()` requires positive evidence that the type supports it; unresolved aliases
 and dependency types receive no guessed default. Independent alternatives such as `None` and
-empty collections remain available. Use [`#[gamma::value(...)]`][__link17]
+empty collections remain available. Use [`#[gamma::value(...)]`][__link18]
 to supply a known replacement when source analysis cannot establish one. The absence of full
 type resolution also means `expr` occasionally perturbs an expression that turns out not to be numeric.
 
@@ -1190,7 +1196,7 @@ Every run writes all three reports without being asked. Normally they are
 original workspace. [`--artifact-dir`](#controlling-a-run) moves the complete set to another
 directory and creates it when necessary. `--cache-dir` only relocates internal reusable state.
 
-The JSON is the [`mutation-testing-elements`][__link18]
+The JSON is the [`mutation-testing-elements`][__link19]
 interchange format, which is what the Azure DevOps and GitHub mutation report extensions consume, so
 no translation step is needed.
 
@@ -1280,36 +1286,37 @@ is stopped only by its timeout, and then re-run to confirm the timeout was real.
 floor under it, so on a fast suite one hang can cost what several thousand judged mutants cost.
 `--minimum-test-timeout` lowers the floor and makes every hang cheaper.
 
-**Instrumented code is not free.** Every mutation site becomes a runtime branch, and tests build
-without optimizations by default, where those branches are real calls rather than something the
-optimizer folds away. A crate whose tests drive a hot path through mutated code pays that on every
-mutant run. If your suite is compute-heavy and your crate builds quickly, this is the case where an
-optimized profile can recover the most time.
+**Instrumented code is not free.** Every mutation site becomes a runtime branch.
+Gamma optimizes test binaries by default to reduce the cost of those branches.
+Compute-heavy suites can benefit because they execute the instrumented code for every mutant.
 
 #### Optimizing compute-heavy suites
 
-Use a custom profile when the diagnostics show that mutant execution, rather than builds or I/O,
-dominates the run. Parser, regex, cryptography, schema, numeric, and transformation suites are
-common candidates. Put this profile in the workspace root `Cargo.toml`:
+Without an explicit profile, Gamma supplies this Cargo configuration for its own invocations:
 
 ```toml
-[profile.gamma]
+[profile.gamma-default]
 inherits = "dev"
 opt-level = 2
 debug-assertions = true
 overflow-checks = true
 ```
 
-Then select it explicitly:
+Gamma does not edit your manifest. Other profile settings retain their inherited values.
+If Cargo already defines `gamma-default`, select that profile or another profile explicitly.
+This also applies to matching `CARGO_PROFILE_GAMMA_DEFAULT_*` environment variables.
+Gamma never silently replaces your profile.
+
+Use an explicit profile to override the default. For ordinary test builds, run:
 
 ```bash
-cargo gamma run --profile gamma
+cargo gamma run --profile test
 ```
 
-The profile keeps development-mode assertions and overflow checks while optimizing the code paid
-once per mutant. It remains opt-in because it is not a universal win: a build-heavy narrow run
-may spend more compiling than it saves, and an I/O-bound suite has little CPU time to recover.
-Compare a representative shard before adopting it for a long campaign.
+The default keeps development-mode assertions and overflow checks while optimizing code that runs for each mutant.
+Optimization increases compilation cost. A narrow, build-heavy run can spend more compiling than it saves.
+An I/O-bound suite has little CPU time to recover.
+Compare a representative shard before choosing a profile for a long campaign.
 
 The active Cargo profile is part of a run’s build context. Changing it invalidates ordinary
 unviability reuse, but not the compiler-exclusion inventory. Changed code generation can change which mutants tests catch even
@@ -1410,7 +1417,7 @@ context and inputs. The separate compiler-exclusion inventory remains authoritat
 modes, until its exact mutant entry is removed. Every other killed, survived, timed-out,
 out-of-memory, flaky, ignored, or uncovered mutant is evaluated again. A previous killer is
 tried first, but its result is checked and the ordinary suite follows when it no longer kills
-the mutant. See [Compiler exclusions][__link19] before retrying a
+the mutant. See [Compiler exclusions][__link20] before retrying a
 repaired identity.
 
 #### Resuming interrupted testing
@@ -1740,13 +1747,14 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
  [__link11]: docs/CMDLINE.md#compiler-exclusions
  [__link12]: docs/CONFIG.md
  [__link13]: docs/CMDLINE.md#full-option-reference
- [__link14]: https://github.com/stryker-mutator/mutation-testing-elements
- [__link15]: docs/CONFIG.md
- [__link16]: docs/gamma.toml
- [__link17]: docs/MUTATORS.md#stating-the-value-yourself
- [__link18]: https://github.com/stryker-mutator/mutation-testing-elements
- [__link19]: docs/CMDLINE.md#compiler-exclusions
+ [__link14]: docs/CMDLINE.md#exit-status
+ [__link15]: https://github.com/stryker-mutator/mutation-testing-elements
+ [__link16]: docs/CONFIG.md
+ [__link17]: docs/gamma.toml
+ [__link18]: docs/MUTATORS.md#stating-the-value-yourself
+ [__link19]: https://github.com/stryker-mutator/mutation-testing-elements
  [__link2]: docs/MIGRATION.md
+ [__link20]: docs/CMDLINE.md#compiler-exclusions
  [__link3]: docs/MUTATORS.md
  [__link4]: docs/DESIGN.md
  [__link5]: docs/gamma.toml

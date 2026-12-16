@@ -67,7 +67,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 | `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
 `unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
-`cargo-unused-deps 0.3.3` pin. Uninherited paths to workspace members are
+`cargo-unused-deps 0.3.4` pin. Uninherited paths to workspace members are
 preserved without an allow-list. The recipe passes the required impact tier directly
 with `--package-file`, or `--workspace` when impact is disabled, without a
 PowerShell wrapper. An empty package file still runs the workspace inheritance
@@ -165,7 +165,8 @@ See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-
 forward from scheduled builds into pull-request validation when a change appears
 relevant to `unsafe` Rust code. It makes no guarantee of catching every
 unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
-backstop.
+backstop. Pull-request runs do not set `cfg(anvil_miri_exhaustive)`, so tests
+can select reduced inputs.
 
 During `anvil-impact`, Anvil inspects `git diff --find-renames=100% -U99999` against
 the merge base for `*.rs` files, strips diff headers and `//...` line comments,
@@ -219,6 +220,22 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 All runtime analysis checks cover the full workspace. Checks run sequentially
 within each platform job; executables within a Miri profile run concurrently.
+The group enables `cfg(anvil_miri_exhaustive)` for adopter tests to use in its
+four Miri profiles. Cargo includes the mode in its fingerprint.
+
+If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+selects it and retains its existing arguments. Otherwise, Anvil selects
+`RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+environment source with `build.rustflags` or `target.*.rustflags`. Adopters
+must put any required extra flags in the selected environment variable. Cargo
+Careful and Loom keep their normal compiler environments. See
+[Cargo's Rust flags precedence](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags).
+
+Generated `Cargo.toml` lint configuration also lists
+`cfg(anvil_miri_exhaustive)` in
+`[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+therefore accept the cfg without an `unexpected_cfgs` warning. An adopter that
+takes ownership of this lint assignment must keep the entry.
 
 | Check | Contract | Per-test exclusion cfg |
 |-------|----------|------------------------|
@@ -233,6 +250,16 @@ For example:
 
 ```rust
 #[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
+```
+
+Adopter tests can keep pull-request Miri inputs representative while restoring
+the full input set for every scheduled Miri profile:
+
+```rust
+#[cfg(any(not(miri), anvil_miri_exhaustive))]
+let inputs = exhaustive_inputs();
+#[cfg(all(miri, not(anvil_miri_exhaustive)))]
+let inputs = representative_inputs();
 ```
 
 See [Miri configuration](./local.md#5-miri-execution-customization) for supported

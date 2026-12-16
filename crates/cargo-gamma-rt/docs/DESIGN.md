@@ -64,17 +64,48 @@ every guard remains false and no guard is recorded. At normal exit the optional
 observation file receives the active ordinal if reached, then `SEAL`, as
 little-endian `u32` records. An unreached active mutant produces only `SEAL`.
 Repeated hits produce no additional records, and all valid active ordinals fit
-without an observation-specific limit. The runtime does not need to emit
-`OVERFLOW`; the constant remains available to the reader to reject invalid
-samples.
+without an observation-specific limit. Active-mutant observations do not emit
+`OVERFLOW`.
 
 Recording leases synchronize first-hit publication with sealing: sealing waits
 for admitted flag updates to finish and permanently closes recording before
-serializing the flag. The observation file is opened only while sealing and uses
-append mode so a reused path or a descendant's second sealed sample remains
-detectable by the reader. Missing or unsealed files are unusable observations,
+serializing the flag. Active-mutant observations open the file only while sealing.
+The file uses append mode so a reused path or a descendant's second sealed sample
+remains detectable by the reader. Missing or unsealed files are unusable observations,
 never evidence of an unreached mutant. Failure to register the exit handler
 does not switch off the selected mutant.
+
+Function entry markers collect coverage only while no mutant is active.
+Before sealing, a bounded atomic bitmap records visited function groups without
+allocation or per-entry file writes. Baseline observations include a function-coverage marker,
+the visited group identifiers, and the final seal. Identifiers outside the
+bitmap's range invalidate function coverage rather than proving absence.
+Mutant observations retain the existing active-guard protocol.
+A first visit after sealing invalidates the observation.
+The runtime appends and flushes `OVERFLOW`, even if the seal is already written.
+A visit racing with sealing either records its group under a lease or invalidates the stream.
+Previously recorded groups need no further writes.
+If the invalidation cannot be persisted, the process reports an error and terminates rather than leaving accepted coverage.
+The baseline writes and flushes its header during startup. Another instrumented
+process appends another header, which invalidates the combined observation.
+Before it publishes the selection, startup attempts fork protection and writes
+the function-coverage header only if protection succeeds.
+Guards remain in the uninstalled state until these steps finish.
+On Unix, a `pthread_atfork` callback invalidates coverage before a fork.
+Before-fork invalidation uses the same lease protocol.
+If sealing wins the race, the callback invalidates the stream.
+This also covers children that exit without flushing their records.
+It then disables function recording before the fork. Earlier-registered child callbacks cannot reach stream I/O.
+Recording stays disabled in the parent because the observation is already invalid.
+The child callback closes its copied recorder state and disables function recording
+without waiting for inherited leases. Threads that held those leases can be absent in the child.
+Closing preserves the lease count so a surviving recorder can still release its lease.
+Loom builds omit the child callback because it cannot safely enter Loom's
+model runtime after a fork. The native-atomic invalidation callback remains registered.
+That callback disables function recording before the fork without accessing modeled state.
+Disabled entries do not resolve the recorder backend.
+If callback registration fails, function coverage remains unavailable.
+These cases retain ordinary test execution.
 
 A variable that is absent and one that could not be read are different answers.
 Absence selects the baseline, or — for `GAMMA_REACH` — disables observation; a

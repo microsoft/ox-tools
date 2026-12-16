@@ -120,9 +120,11 @@ $script:PrReferenceRegex = [regex]'\s*(\(#(\d+)\))$'
 # Release preparation entries superseded by linked release history.
 $script:LinkedReleaseRegex = [regex]'(?:^|:\s*)(Release [a-zA-Z0-9_-]+ \d+\.\d+\.\d+)\s+\(#\d+\)$'
 
-# Changelog-only maintenance commits must not add themselves to the generated
-# release section on every same-version refresh.
-$script:GeneratedReleaseNotesRegex = [regex]'^(?:refresh|finalize|regenerate).*(?:release )?notes(?:\s+\(#\d+\))?$'
+# Release-maintenance commits must not add themselves to the generated section.
+$script:GeneratedReleaseNotesRegex = [regex]'^(?:(?:refresh|finalize|regenerate).*(?:release )?notes|(?:prepare|refresh).*\brelease)(?:\s+\(#\d+\))?$'
+
+# Branch integration history is not a consumer-visible release change.
+$script:MergeCommitRegex = [regex]'^Merge\b'
 
 # Pattern for semantic version format: major.minor.patch
 $script:SemanticVersionRegex = [regex]'^\d+\.\d+\.\d+$'
@@ -132,9 +134,6 @@ $script:CargoVersionRegex = [regex]'(?<=version\s*=\s*")[^"]+'
 
 # Pattern for GitHub repository URL matching
 $script:GitHubRepoRegex = [regex]'github\.com[/:]([\w.-]+/[\w.-]+)'
-
-# Pattern for regex metacharacters that need escaping
-$script:RegexEscapeRegex = [regex]'([\\\.$\^\{\[\(\|\)\*\+\?\/])'
 
 # --- HELPER FUNCTIONS ---
 
@@ -368,6 +367,10 @@ function Format-ConventionalCommits {
     )
 
     foreach ($message in $rawCommitMessages) {
+        if ($script:MergeCommitRegex.IsMatch($message)) {
+            continue
+        }
+
         $type = "miscellaneous"
         $scope = ""
         $description = $message
@@ -387,7 +390,7 @@ function Format-ConventionalCommits {
             continue
         }
 
-        if ($type -eq 'chore' -and $script:GeneratedReleaseNotesRegex.IsMatch($description)) {
+        if (-not $isBreaking -and $type -eq 'chore' -and $script:GeneratedReleaseNotesRegex.IsMatch($description)) {
             continue
         }
 
@@ -447,6 +450,29 @@ function Format-ConventionalCommits {
 
 # --- SCRIPT FUNCTIONS ---
 
+function Update-WorkspaceDependencyVersions {
+    param([string]$Content, [string]$CrateName, [string]$Version)
+
+    $name = [regex]::Escape($CrateName).Replace('_', '[-_]')
+    $crateKey = '(?:' + $name + '|"' + $name + '"|''' + $name + ''')'
+    $aliasKey = '(?:[\w-]+|"[^"\r\n]+"|''[^''\r\n]+'')'
+    $package = '(?:"' + $name + '"|''' + $name + ''')'
+    $packageKey = '(?:package|"package"|''package'')'
+    $versionKey = '(?:version|"version"|''version'')'
+    $quotedString = '(?:"(?:\\.|[^"\\])*"|''[^'']*'')'
+    $fieldPrefix = '(?:\s*|(?:' + $quotedString + '|[^"''{}])*?,\s*)'
+    $entry = '(?:' + $crateKey + '\s*=\s*\{(?!' + $fieldPrefix + $packageKey + '\s*=)|' + $aliasKey + '\s*=\s*\{(?=' + $fieldPrefix + $packageKey + '\s*=\s*' + $package + '))'
+    $pattern = '(?m)^([ \t]*' + $entry + $fieldPrefix + $versionKey + '\s*=\s*["''])(?<pin>=?)[^"'']+'
+    $tablePattern = '(?ms)(^[ \t]*\[[ \t]*(?:workspace|"workspace"|''workspace'')[ \t]*\.[ \t]*(?:dependencies|"dependencies"|''dependencies'')[ \t]*\][^\r\n]*\r?\n)(.*?)(?=^[ \t]*\[|\z)'
+    [regex]::Replace($Content, $tablePattern, {
+        param($table)
+        $table.Groups[1].Value + [regex]::Replace($table.Groups[2].Value, $pattern, {
+            param($match)
+            $match.Groups[1].Value + $match.Groups['pin'].Value + $Version
+        })
+    })
+}
+
 function Update-CrateVersion {
     param(
         [string]$crateName,
@@ -497,18 +523,8 @@ function Update-CrateVersion {
 
     Write-Host "📝 Updating '$rootCargoToml'..."
 
-    function Get-EscapedRegexSpecialChars($str) {
-        # Escape all regex metacharacters: . $ ^ { [ ( | ) * + ? \ /
-        return ($str -replace $script:RegexEscapeRegex, '\\$1')
-    }
-
-    $escapedCrateName = Get-EscapedRegexSpecialChars($crateName)
-    $crateNamePattern = $escapedCrateName.Replace('_', '[-_]')
-    $regex = '(' + $crateNamePattern + '\s*=\s*\{[^\}]*?version\s*=\s*")(?<pin>=?)[^"]+'
-    [regex]::Replace((Get-Content $rootCargoToml -Raw), $regex, {
-        param($match)
-        $match.Groups[1].Value + $match.Groups['pin'].Value + $newVersion
-    }) | Set-Content $rootCargoToml -NoNewline
+    Update-WorkspaceDependencyVersions -Content (Get-Content $rootCargoToml -Raw) -CrateName $crateName -Version $newVersion |
+        Set-Content $rootCargoToml -NoNewline
 
     cargo check -p $crateName --quiet | Write-Host
     if ($LASTEXITCODE -ne 0) {

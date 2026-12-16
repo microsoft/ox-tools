@@ -18,7 +18,7 @@ The timeout controls are four opt-in settings that bound per-binary budgets, cap
 ### Budget bounds (`--maximum-test-timeout` / `maximum-test-timeout`)
 
 - `MeasureArgs::validate_timeouts` (`crates/cargo-gamma-lib/src/commands/cli.rs`) and `Config::validate` (`crates/cargo-gamma-lib/src/config.rs`) reject configurations where `minimum-test-timeout` exceeds `maximum-test-timeout`.
-- `bounded_budget` in `crates/cargo-gamma-lib/src/exec/test_binary.rs` computes `baseline.mul_f64(multiplier).max(floor)`, then clamps with `.min(ceiling)` when `timeout_ceiling` is `Some`. This applies in both `apportion` (initial calibration) and `TestBinary::budget_for` (per-mutant multiplier overrides).
+- `bounded_budget` in `crates/cargo-gamma-lib/src/exec/test_binary.rs` computes `baseline.mul_f64(multiplier).max(floor)`, then clamps with `.min(ceiling)` when `timeout_ceiling` is `Some`. This applies in `apportion` (initial calibration), `TestBinary::budget_for` (per-mutant multiplier overrides), and `CaseTimings::budget` (per-case shortened budgets in `crates/cargo-gamma-lib/src/exec/sweep/case_timings.rs`).
 - When a suspected timeout or stall triggers a confirmation retry in `exec/verdict.rs`, `Suspicion::checking` / `lengthened` multiplies the attempt's `timeout` by `CONFIRM_FACTOR` (`3`), so a timeout confirmation still receives 3x the capped first-attempt budget.
 
 ### Early exit on timeout (`--stop-on-timeout`)

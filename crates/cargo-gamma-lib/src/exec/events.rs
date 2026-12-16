@@ -253,6 +253,8 @@ mod tests {
             specs: crate::HashMap::default(),
         };
         let session = Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: Vec::new(),
             baseline: Duration::ZERO,
             baseline_wall: Duration::ZERO,

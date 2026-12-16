@@ -125,6 +125,12 @@ pub struct Config {
     /// Whether to run test binaries through `cargo nextest`.
     pub nextest: bool,
 
+    /// Use nightly libtest's native fail-fast for direct mutant runs, never for baselines.
+    ///
+    /// Requires compiler-proven libtest binaries that accept the unstable harness options.
+    /// Ignored when `nextest` is enabled.
+    pub unstable_libtest_fail_fast: bool,
+
     /// Shared test-resource capacities, after command-line and file policy are merged.
     pub(crate) resources: Vec<ResourceLimit>,
 
@@ -165,6 +171,7 @@ impl Config {
             test_workspace: false,
             whole_test_binaries: false,
             nextest: false,
+            unstable_libtest_fail_fast: false,
             resources: Vec::new(),
             incremental: IncrementalMode::default(),
         }
@@ -264,6 +271,7 @@ mod tests {
         assert!(!config.test_workspace);
         assert!(!config.whole_test_binaries);
         assert!(!config.nextest);
+        assert!(!config.unstable_libtest_fail_fast);
         assert_eq!(config.resources.len(), 0);
     }
 

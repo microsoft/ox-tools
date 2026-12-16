@@ -293,11 +293,12 @@ struct Frame {
     peak: usize,
     ladders: usize,
     awaiting_else: bool,
+    postfix_group: bool,
     previous: Previous,
 }
 
 impl Frame {
-    fn new(stream: TokenStream, base: usize) -> Self {
+    fn new(stream: TokenStream, base: usize, postfix_group: bool) -> Self {
         Self {
             iter: stream.into_iter(),
             links: base,
@@ -305,6 +306,7 @@ impl Frame {
             peak: base,
             ladders: 0,
             awaiting_else: false,
+            postfix_group,
             previous: Previous::Other,
         }
     }
@@ -323,6 +325,13 @@ impl Frame {
         if mem::take(&mut self.awaiting_else) {
             self.ladders = 0;
         }
+    }
+
+    fn finish_child(&mut self, child: &Self) {
+        let transient = if child.postfix_group { CHAIN_FACTOR } else { 0 };
+        let retained = child.peak.saturating_sub(transient);
+        self.links = self.links.max(retained);
+        self.peak = self.peak.max(retained);
     }
 }
 
@@ -349,7 +358,7 @@ impl Frame {
 #[must_use]
 pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool {
     let chain_limit = limit.saturating_mul(CHAIN_FACTOR);
-    let mut frames = vec![Frame::new(stream.clone(), 0)];
+    let mut frames = vec![Frame::new(stream.clone(), 0, false)];
 
     'walk: while let Some(mut frame) = frames.pop() {
         while let Some(tree) = frame.iter.next() {
@@ -384,7 +393,7 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                     frame.awaiting_else = group.delimiter() == Delimiter::Brace;
                     frame.previous = Previous::Expression;
                     frames.push(frame);
-                    frames.push(Frame::new(group.stream(), inherited));
+                    frames.push(Frame::new(group.stream(), inherited, postfix));
                     continue 'walk;
                 }
 
@@ -475,8 +484,7 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
             }
         }
         if let Some(parent) = frames.last_mut() {
-            parent.links = parent.links.max(frame.peak);
-            parent.peak = parent.peak.max(frame.peak);
+            parent.finish_child(&frame);
         }
     }
 
@@ -1022,6 +1030,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_validation_conditions_do_not_accumulate_closed_call_delimiters() {
+        for count in [32, 40] {
+            let condition = std::iter::repeat_n("!sheet.values.is_empty()", count)
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let text = format!("fn check(sheet: &Sheet) -> bool {{ if {condition} {{ return false; }} true }}");
+            assert!(!exceeds_nesting_limit(&stream(&text), NESTING_LIMIT), "{count} conditions");
+        }
+    }
+
+    #[test]
     fn inner_attributes_reset_siblings_but_other_hash_punctuation_keeps_prefix_depth() {
         for attribute in ["#![a]", "# ![a]", "# /* gap */ ![a]", "# // gap\n ![a]"] {
             assert!(!exceeds_nesting_limit(&stream(&attribute.repeat(8)), 2), "{attribute}");
@@ -1148,13 +1167,8 @@ mod tests {
                 "resource name must start with an ASCII letter and contain only ASCII letters, digits, `.`, `_`, or `-`",
             ),
         ] {
-            let output = resource(stream(arguments), stream("#[test] fn fixture() {}"));
-            let syntax = syn::parse2::<syn::File>(output).expect("diagnostic output is valid Rust items");
-            let syn::Item::Macro(error) = &syntax.items[0] else {
-                panic!("the invalid resource starts with compile_error");
-            };
-            let message = syn::parse2::<syn::LitStr>(error.mac.tokens.clone()).expect("compile_error contains one literal");
-            assert_eq!(message.value(), format!("#[gamma::resource]: {expected}"));
+            let item = stream("#[test] fn fixture() {}");
+            assert_diagnostic_payload(resource(stream(arguments), item.clone()), "resource", expected, &item);
         }
     }
 
@@ -1240,6 +1254,19 @@ mod tests {
         source.parse().expect("test input is valid Rust tokens")
     }
 
+    #[track_caller]
+    fn assert_diagnostic_payload(output: TokenStream, name: &str, reason: &str, item: &TokenStream) {
+        let syntax = syn::parse2::<syn::File>(output).expect("diagnostic output is valid Rust items");
+        let [syn::Item::Macro(error), preserved] = syntax.items.as_slice() else {
+            panic!("the rejected expansion must contain one error and the input item");
+        };
+        let expected_path: syn::Path = syn::parse_quote!(::core::compile_error);
+        assert_eq!(error.mac.path, expected_path);
+        let message = syn::parse2::<syn::LitStr>(error.mac.tokens.clone()).expect("compile_error contains one literal");
+        assert_eq!(message.value(), format!("#[gamma::{name}]: {reason}"));
+        assert_eq!(preserved.to_token_stream().to_string(), item.to_string());
+    }
+
     /// The overwhelmingly common case: a well-formed attribute must expand to the item and to
     /// nothing else. Anything extra would show up in every annotated crate in the world.
     #[test]
@@ -1282,20 +1309,24 @@ mod tests {
 
     #[test]
     fn a_resource_attribute_rejects_non_functions() {
-        let out = resource(stream("\"cargo\""), stream("struct Fixture;")).to_string();
-
-        assert!(out.contains("compile_error"));
-        assert!(out.contains("resource annotations may only be applied to test functions or test modules"));
-        assert!(out.ends_with("struct Fixture ;"));
+        let item = stream("struct Fixture;");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations may only be applied to test functions or test modules",
+            &item,
+        );
     }
 
     #[test]
     fn a_function_resource_requires_a_test_attribute() {
-        let out = resource(stream("\"cargo\""), stream("fn helper() {}")).to_string();
-
-        assert!(out.contains("compile_error"));
-        assert!(out.contains("resource annotations on functions require a test attribute"));
-        assert!(out.contains("fn helper"));
+        let item = stream("fn helper() {}");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations on functions require a test attribute such as `#[test]` or `#[tokio::test]`",
+            &item,
+        );
     }
 
     #[test]
@@ -1324,11 +1355,13 @@ mod tests {
 
     #[test]
     fn a_resource_module_requires_an_inline_body() {
-        let out = resource(stream("\"cargo\""), stream("mod external;")).to_string();
-
-        assert!(out.contains("compile_error"));
-        assert!(out.contains("resource annotations on modules require an inline module body"));
-        assert!(out.contains("mod external"));
+        let item = stream("mod external;");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations on modules require an inline module body",
+            &item,
+        );
     }
 
     /// No arguments at all means every mutator, and is the shortest thing a user can write, so it
@@ -1362,24 +1395,14 @@ mod tests {
     /// A malformed attribute must still leave the item behind. Swallowing it would turn one
     /// diagnostic about the attribute into a pile of diagnostics about the missing function.
     #[test]
-    fn a_malformed_attribute_keeps_the_item_and_adds_one_error() {
-        let out = inert("skip", stream("reason = performance"), stream("fn f() {}")).to_string();
-
-        assert!(out.contains("compile_error"), "expected a compile_error in `{out}`");
-        assert!(out.ends_with("fn f () { }"), "expected the item to survive in `{out}`");
-    }
-
-    /// The message names the macro that was misused, because a file can carry all three and the
-    /// user needs to know which line to look at.
-    #[test]
-    fn the_message_names_the_macro_that_was_misused() {
-        for name in ["skip", "expect_survived", "expect_killed"] {
-            let out = inert(name, stream("reason = performance"), stream("fn f() {}")).to_string();
-
-            assert!(
-                out.contains(&format!("#[gamma::{name}]")),
-                "expected `{name}` to be named in `{out}`"
-            );
+    fn malformed_inert_attributes_keep_the_item_and_name_the_macro_in_one_error() {
+        let item = stream("fn f() {}");
+        for (name, arguments, reason) in [
+            ("skip", "reason = performance", "`reason` must be a string literal"),
+            ("expect_survived", "tag = 7", "`tag` must be a string literal"),
+            ("expect_killed", "reason = 5", "`reason` must be a string literal"),
+        ] {
+            assert_diagnostic_payload(inert(name, stream(arguments), item.clone()), name, reason, &item);
         }
     }
 
@@ -1892,10 +1915,13 @@ mod tests {
     /// does: one diagnostic about the attribute beats a pile about the missing function.
     #[test]
     fn a_rejected_value_keeps_the_item_and_names_the_macro() {
-        let out = value(stream(""), stream("fn f() -> u32 { 1 }")).to_string();
-
-        assert!(out.contains("#[gamma::value]"), "expected the macro to be named in `{out}`");
-        assert!(out.ends_with("fn f () -> u32 { 1 }"), "expected the item to survive in `{out}`");
+        let item = stream("fn f() -> u32 { 1 }");
+        assert_diagnostic_payload(
+            value(stream(""), item.clone()),
+            "value",
+            "expected one expression, as in `#[gamma::value(0)]`",
+            &item,
+        );
     }
 
     /// An accepted timeout multiplier expands to the item alone, with no `compile_error!` added —
@@ -1915,15 +1941,16 @@ mod tests {
     /// returned the item unchanged from the `Err` arm (dropping the `compile_error!`) would let a
     /// malformed multiplier compile clean.
     #[test]
-    fn a_rejected_timeout_multiplier_keeps_the_item_and_names_the_macro() {
-        let out = inert_timeout("test_timeout_multiplier", &stream("inf"), stream("fn f() {}")).to_string();
-
-        assert!(out.contains("compile_error"), "expected a compile_error in `{out}`");
-        assert!(
-            out.contains("#[gamma::test_timeout_multiplier]"),
-            "expected the macro to be named in `{out}`"
-        );
-        assert!(out.ends_with("fn f () { }"), "expected the item to survive in `{out}`");
+    fn rejected_timeout_multipliers_keep_the_item_and_name_each_alias() {
+        let item = stream("fn f() {}");
+        for name in ["test_timeout_multiplier", "timeout_multiplier", "gamma"] {
+            assert_diagnostic_payload(
+                inert_timeout(name, &stream("\"fast\""), item.clone()),
+                name,
+                "timeout multiplier must be a positive number no greater than 1000000",
+                &item,
+            );
+        }
     }
 
     /// A timeout multiplier must be a positive, bounded number when written with `key = value`.
@@ -2166,6 +2193,7 @@ mod tests {
             peak: 7,
             ladders: 0,
             awaiting_else: false,
+            postfix_group: false,
             previous: Previous::Other,
         };
         let at_ladders_limit = Frame {
@@ -2175,6 +2203,7 @@ mod tests {
             peak: 0,
             ladders: 7,
             awaiting_else: false,
+            postfix_group: false,
             previous: Previous::Other,
         };
 
@@ -2191,6 +2220,7 @@ mod tests {
             peak: 0,
             ladders: 7,
             awaiting_else: true,
+            postfix_group: false,
             previous: Previous::Other,
         };
 
@@ -2202,7 +2232,7 @@ mod tests {
 
     #[test]
     fn survivor_new_frames_preserve_the_callers_state_and_start_no_else_ladder() {
-        let frame = Frame::new(TokenStream::new(), 13);
+        let frame = Frame::new(TokenStream::new(), 13, false);
         assert_eq!((frame.links, frame.base, frame.peak, frame.ladders), (13, 13, 13, 0));
         assert!(!frame.awaiting_else);
         assert!(frame.previous == Previous::Other);
@@ -2212,7 +2242,8 @@ mod tests {
             Err("expression nests too deeply to be safely parsed".to_owned())
         );
         assert!(!exceeds_nesting_limit(&stream("call()"), 2));
-        assert!(exceeds_nesting_limit(&stream("call()()"), 2));
+        assert!(!exceeds_nesting_limit(&stream("call()()()()"), 2));
+        assert!(exceeds_nesting_limit(&stream("call()()()()()"), 2));
         assert!(!exceeds_nesting_limit(&stream(&"else ".repeat(17)), 4));
     }
 
@@ -2313,10 +2344,9 @@ mod tests {
 
     #[test]
     fn survivor_postfix_and_nonprefix_punctuation_have_distinct_exact_budgets() {
-        // Each punctuation/group pair spends two links plus CHAIN_FACTOR for the
-        // group: two pairs fit 4 * CHAIN_FACTOR, while three exceed it.
+        // Each pair retains two links; only the open argument group costs CHAIN_FACTOR.
         for operator in ["?", ">"] {
-            for (groups, expected) in [(2, false), (3, true)] {
+            for (groups, expected) in [(6, false), (7, true)] {
                 let source = format!("value{}", format!("{operator}()").repeat(groups));
                 assert_eq!(exceeds_nesting_limit(&stream(&source), 4), expected, "{source}");
             }
