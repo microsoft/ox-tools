@@ -24,15 +24,20 @@ all-features = true
 # `ohno::AppError` is the error type of the public `dispatch` entry point.
 allowed_external_types = ["ohno::app::error::AppError"]
 
+[package.metadata.coverage-gate]
+min-lines-percent = 95.0
+
 [[bin]]
 name = "cargo-unused-deps"
 path = "src/main.rs"
 
 [dependencies]
+cargo-platform = { workspace = true }
 cargo_metadata = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "color", "help", "error-context", "usage"] }
 dunce = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
+serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 toml_edit = { workspace = true, features = ["parse", "display"] }
