@@ -5167,4 +5167,93 @@ mod tests {
         assert_eq!(state.plan.mutants[0].outcome, Outcome::Timeout);
         assert_eq!(state.plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Hang));
     }
+
+    #[test]
+    fn an_unjudged_recheck_finishes_the_run_and_keeps_an_untagged_timeout() {
+        let (mut state, _, _) = recovered_measured_plan();
+        let mut first = crate::testing::test_binary("first-binary");
+        first.baseline = Duration::from_secs(10);
+        state.session.binaries = vec![first];
+
+        let config = Config {
+            timeout_ceiling: Some(Duration::from_secs(2)),
+            max_confirmations: Some(0),
+            stop_on_timeout: true,
+            recheck_timeouts: Some(Duration::from_secs(4)),
+            stall: false,
+            jobs: 1,
+            ..Config::default()
+        };
+        calibrate(&mut state.session.binaries, &config, &MemoryPolicy::default());
+        assert_eq!(state.session.binaries[0].budget, Some(Duration::from_secs(2)));
+
+        let mut work = Workspace::adopt(state.plan.root.clone(), state.plan.root.join("target"));
+        let (journal, _entries) = super::super::testing_state::TestingJournal::memory_failing_after_for_test(None);
+        work.set_journal_for_test(journal);
+        work.set_live_sweep_publisher_for_test(|_, _| Ok(()));
+
+        let scope = state.oracle.scope();
+        let reach = Reachability::build(&state.plan, &state.session.binaries, &scope);
+        let control = Arc::new(tick::ClockControl::new());
+        let clock = control.to_simple_clock();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner: super::super::verdict::SharedObservationRunner = Arc::new({
+            let calls = Arc::clone(&calls);
+            let control = Arc::clone(&control);
+            move |binary, attempt| {
+                let mut recorded = calls.lock().expect("test lock only records scripted probe calls");
+                let call_index = recorded.len();
+                assert!(
+                    call_index < 2,
+                    "unexpected unscripted observation call #{call_index} for {} with timeout {:?}",
+                    binary.path,
+                    attempt.timeout
+                );
+                recorded.push((binary.path.as_str().to_owned(), attempt.timeout));
+                let verdict = if call_index == 0 {
+                    control.advance(Duration::from_secs(2));
+                    super::super::verdict::Verdict::TimedOut
+                } else {
+                    control.advance(Duration::from_secs(4));
+                    super::super::verdict::Verdict::Unjudged("spawn refused".to_owned())
+                };
+                super::super::verdict::Observation {
+                    verdict,
+                    functions: None,
+                    reach: super::super::verdict::ReachObservation::Reached,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            }
+        });
+
+        let result = super::super::verdict::with_shared_observation_runner(runner, || {
+            sweep_phase_with_clock(
+                &mut work,
+                &state.session,
+                &scope,
+                &mut state.plan,
+                &config,
+                &reach,
+                &mut state.killers,
+                &mut Recorder::default(),
+                &clock,
+            )
+        });
+        assert!(result.is_ok(), "unexpected sweep and recheck failure: {result:?}");
+
+        let recorded = calls.lock().expect("test lock only reads recorded probe calls").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("first-binary".to_owned(), Some(Duration::from_secs(2))),
+                ("first-binary".to_owned(), Some(Duration::from_secs(4))),
+            ]
+        );
+        assert_eq!(state.plan.mutants[0].outcome, Outcome::Timeout);
+        assert_eq!(state.plan.mutants[0].timeout_recheck, None);
+        assert_eq!(state.plan.mutants[0].elapsed_ms, 2_000);
+    }
 }
