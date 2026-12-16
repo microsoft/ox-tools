@@ -23,10 +23,9 @@ From the repository root, run:
 pwsh -NoProfile -File .\scripts\test-anvil-mutants-diff.Tests.ps1
 ```
 
-The `regenerate-check` workflow runs the suite in dedicated Windows and Linux
-jobs after provisioning Just and Rust through the existing Anvil setup action.
-It is not part of `cargo test` or an Anvil check tier. Missing prerequisites
-and failed assertions fail the suite rather than skip it.
+The suite is manually invoked, not part of CI, `cargo test`, or an Anvil check
+tier. Missing prerequisites and failed assertions fail the suite rather than
+skip it.
 
 ## Isolation and budget
 
@@ -37,4 +36,4 @@ The runner removes its directory on success or failure.
 
 The suite compiles two small standard-library-only programs and runs five
 recipe scenarios. Budget 30 seconds per invocation after toolchain provisioning.
-CI limits execution to one minute and the entire provisioning job to 15 minutes.
+The caller is responsible for enforcing a timeout.
