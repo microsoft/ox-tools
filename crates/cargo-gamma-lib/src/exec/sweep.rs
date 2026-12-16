@@ -1690,6 +1690,24 @@ fn restore_or_tag_recheck(mutant: &mut Mutant) {
     }
 }
 
+fn checkpoint_recheck_mutant(
+    work: &Workspace,
+    mutant: &mut Mutant,
+    killers: &Killers,
+    cost: &super::session::SweepCost,
+    prior_elapsed_ms: u64,
+) -> Result<()> {
+    let unjudged = mutant.outcome == Outcome::Pending;
+    restore_or_tag_recheck(mutant);
+    if unjudged {
+        mutant.elapsed_ms = prior_elapsed_ms;
+        work.checkpoint_sweep(cost)
+    } else {
+        mutant.elapsed_ms = mutant.elapsed_ms.saturating_add(prior_elapsed_ms);
+        work.checkpoint_mutant(mutant, killers, cost)
+    }
+}
+
 /// Rechecks every `Timeout` mutant under default probing (no `--stop-on-timeout`, default
 /// confirmations, no `--maximum-test-timeout` ceiling, stall detection disabled) with each
 /// test-binary budget set to at least `recheck_budget`.
@@ -1750,6 +1768,11 @@ pub(super) fn recheck_timeouts_with_clock(
         return Ok(None);
     }
 
+    let prior_elapsed_ms: crate::HashMap<u32, u64> = recheck_positions
+        .iter()
+        .map(|&position| (plan.mutants[position].ordinal, plan.mutants[position].elapsed_ms))
+        .collect();
+
     // Temporarily mask already-pending mutants so `test_all` only sweeps `recheck_positions`.
     let other_pending = pending_positions(plan);
     for &position in &other_pending {
@@ -1785,13 +1808,8 @@ pub(super) fn recheck_timeouts_with_clock(
         events,
         (
             |mutant, killers, cost| {
-                let unjudged = mutant.outcome == Outcome::Pending;
-                restore_or_tag_recheck(mutant);
-                if unjudged {
-                    work.checkpoint_sweep(cost)
-                } else {
-                    work.checkpoint_mutant(mutant, killers, cost)
-                }
+                let prior = prior_elapsed_ms.get(&mutant.ordinal).copied().unwrap_or(0);
+                checkpoint_recheck_mutant(work, mutant, killers, cost, prior)
             },
             |_| None,
             #[cfg_attr(coverage_nightly, coverage(off))]

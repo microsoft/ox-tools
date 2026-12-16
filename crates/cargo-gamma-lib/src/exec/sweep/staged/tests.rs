@@ -2466,7 +2466,7 @@ fn recheck_timeouts_continues_after_timeout_and_kills_on_later_binary() {
     let (work, mut plan, binaries) = scripted_harness(binaries(2));
     plan.mutants[0].outcome = Outcome::Timeout;
     let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new(move |binary, _| BinaryRun {
-        verdict: if binary.target == "target-0" {
+        verdict: if binary.target == "binary-0" {
             Verdict::TimedOut
         } else {
             Verdict::Failed(Some("suite::late_kill".to_owned()))
@@ -2617,6 +2617,64 @@ fn recheck_timeouts_unjudged_recheck_checkpoints_accounting_and_replays_timeout(
     assert!(decoded[0]["mutant"].get("timeout_recheck").is_none());
     assert!(decoded[1..].iter().all(|entry| entry.get("mutant").is_none()));
     assert!(decoded[1..].iter().all(|entry| entry.get("sweep").is_some()));
+}
+
+#[test]
+fn recheck_timeouts_adds_prior_elapsed_ms_to_recheck_elapsed_ms() {
+    use std::time::Duration;
+
+    let (work, mut plan, binaries, entries) = prepared_recheck_workspace();
+    plan.mutants[0].outcome = Outcome::Timeout;
+    plan.mutants[0].elapsed_ms = 5_000;
+
+    let control = std::sync::Arc::new(tick::ClockControl::new());
+    let clock = control.to_simple_clock();
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let control = std::sync::Arc::clone(&control);
+        move |_, _| {
+            control.advance(Duration::from_secs(30));
+            BinaryRun {
+                verdict: Verdict::Passed,
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let (mut killers, mut events) = (Killers::default(), crate::testing::Recorder::default());
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts_with_clock(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+            &clock,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(plan.mutants[0].outcome, Outcome::Survived);
+    assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Slow));
+    assert_eq!(plan.mutants[0].elapsed_ms, 35_000);
+
+    let captured = entries.lock().expect("journal capture lock");
+    let decoded: Vec<serde_json::Value> = captured
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).expect("valid journal json"))
+        .collect();
+    let checkpointed = decoded
+        .iter()
+        .find_map(|entry| entry.get("mutant"))
+        .expect("recheck checkpoints mutant verdict");
+    assert_eq!(checkpointed["elapsed_ms"], 35_000);
 }
 
 #[test]
