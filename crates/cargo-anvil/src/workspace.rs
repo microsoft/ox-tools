@@ -5,8 +5,6 @@
 //!
 //! Generation stays at the repository root. Cargo manifest discovery separately
 //! locates the workspace whose root and member manifests receive managed regions.
-//!
-//! See the [design doc](../../docs/design/README.md) for the file layout.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -26,12 +24,10 @@ pub struct Workspace {
     pub members: Vec<WorkspaceMember>,
     /// Whether the root `Cargo.toml` carries a `[workspace]` table.
     ///
-    /// Used by the emitter (see the [design doc]): multi-crate workspaces get
+    /// Multi-crate workspaces get
     /// `[workspace.lints]` with the catalog plus `[lints] workspace = true`
     /// in each member; single-crate repos get the catalog directly in
     /// `[lints]`.
-    ///
-    /// [design doc]: ../../docs/design/README.md
     pub has_workspace_table: bool,
 }
 
@@ -61,11 +57,20 @@ impl Workspace {
             .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{directory}/{path}"))))
             .concat()
         };
+        let cargo_inputs = if directory == "." {
+            String::new()
+        } else {
+            // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "The hashFiles inputs form an unordered set; reversing their emitted order does not change the cache fingerprint.")]
+            [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"]
+                .map(|path| format!(", '{}/{path}'", directory.replace('\'', "''")))
+                .concat()
+        };
         body.replace(
             "@ANVIL_WORKSPACE_DIR_JSON@",
             &serde_json::Value::String(directory.to_owned()).to_string(),
         )
         .replace("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", &trip_wires)
+        .replace("@ANVIL_WORKSPACE_CARGO_INPUTS@", &cargo_inputs)
         .replace(
             "@ANVIL_WORKSPACE_DIR_ADO_JSON@",
             &serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string(),
@@ -161,8 +166,7 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
 }
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
-    let (manifest, text) = discover_manifest(io)?;
-    load_manifest_with_io(io, &manifest, &text)
+    discover_workspace(io)
 }
 
 fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) -> Result<Workspace, AppError> {
@@ -363,9 +367,9 @@ fn workspace_path(path: &Path) -> Result<PathBuf, AppError> {
     normalize_repository_path(path).ok_or_else(|| app_err!("workspace path escapes the repository: {}", path.display()))
 }
 
-fn discover_manifest(io: &dyn crate::UpdateIo) -> Result<(PathBuf, String), AppError> {
+fn discover_workspace(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
     if let Some(text) = io.read_file(Path::new("Cargo.toml"))? {
-        return Ok((PathBuf::from("Cargo.toml"), text));
+        return load_manifest_with_io(io, Path::new("Cargo.toml"), &text);
     }
     let mut manifests = io.cargo_manifests()?;
     manifests.sort();
@@ -393,13 +397,17 @@ fn discover_manifest(io: &dyn crate::UpdateIo) -> Result<(PathBuf, String), AppE
     if let [(manifest, text)] = workspaces.as_slice() {
         let workspace = load_manifest_with_io(io, manifest, text)?;
         packages.retain(|(path, _)| !workspace.members.iter().any(|member| Path::new(&member.manifest_relpath) == path));
+        if packages.is_empty() {
+            return Ok(workspace);
+        }
         workspaces.extend(packages);
     } else if workspaces.is_empty() {
         workspaces = packages;
     }
     let mut candidates = workspaces;
     if candidates.len() == 1 {
-        return Ok(candidates.remove(0));
+        let (manifest, text) = candidates.remove(0);
+        return load_manifest_with_io(io, &manifest, &text);
     }
     if candidates.is_empty() {
         bail!("no Cargo.toml at the repository root or in the repository's Cargo manifest inventory");
@@ -462,10 +470,12 @@ fn resolve_workspace_members_with(
     doc: &DocumentMut,
     mut expand: impl FnMut(&str, &mut Vec<WorkspaceMember>) -> Result<(), AppError>,
 ) -> Result<Vec<WorkspaceMember>, AppError> {
-    let members_item = doc
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .ok_or_else(|| app_err!("[workspace] is missing the `members` array"))?;
+    let Some(members_item) = doc.get("workspace").and_then(|w| w.get("members")) else {
+        if doc.get("package").is_some() {
+            return Ok(Vec::new());
+        }
+        bail!("[workspace] is missing the `members` array");
+    };
 
     let array = members_item
         .as_array()
@@ -843,14 +853,14 @@ mod tests {
             ),
         ] {
             let io = ManifestInventory { entries: &[(path, text)] };
-            let error = discover_manifest(&io).unwrap_err();
+            let error = discover_workspace(&io).unwrap_err();
             assert_eq!(error.message().replace('\\', "/"), expected);
         }
         let invalid = "not = [valid TOML";
         let io = ManifestInventory {
             entries: &[("broken/Cargo.toml", Some(invalid))],
         };
-        let error = discover_manifest(&io).unwrap_err();
+        let error = discover_workspace(&io).unwrap_err();
         assert_eq!(
             error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
             invalid.parse::<DocumentMut>().unwrap_err().to_string()
@@ -1081,6 +1091,10 @@ members = ["cra*tes"]
             ("[workspace]\n", "missing the `members` array"),
             ("[workspace]\nmembers = \"alpha\"\n", "`members` must be an array"),
             ("[workspace]\nmembers = [1]\n", "`members` entries must be strings"),
+            (
+                "[package]\nname = 'root'\n[workspace]\nmembers = 'alpha'\n",
+                "`members` must be an array",
+            ),
         ] {
             let tmp = TempDir::new().unwrap();
             write(&tmp.path().join("Cargo.toml"), manifest);

@@ -29,7 +29,8 @@ credentials, runner pools, and additional checks.
   selected workspace's members, are rejected rather than selected arbitrarily.
   Member discovery respects workspace exclusions and follows local path
   dependencies, including inherited and target-specific dependencies.
-  A workspace's root package is a member even without an explicit `"."` entry.
+  A workspace's root package is a member even without an explicit `"."` entry
+  or a `members` key. Virtual workspaces still require a nonempty member selection.
   Excluded directories also keep their descendant path dependencies out of
   automatic membership and lint edits, unless an explicitly listed member
   prefix selects them.
@@ -56,8 +57,11 @@ credentials, runner pools, and additional checks.
   Root-level report placement does not correct this known reporting limitation.
   Repository-wide Git diffs for unsafe-change detection and mutation selection
   include member files outside the workspace directory. Mutation diffs contain
-  only Rust files, so infrastructure-only changes produce an empty mutation
-  selection instead of unrelated paths that Gamma cannot resolve.
+  only Rust files, so changes without Rust files produce an empty mutation
+  selection. A diff containing a standalone Rust file outside a nested workspace
+  can still fail as an unmatched path in the pinned Gamma release. This is a
+  known limitation; Anvil does not discard outside-workspace Rust paths because
+  they can also belong to workspace members or modules.
   Repository-owned recipes needing the repository root can set their own
   working-directory attribute.
   Container image bootstrap still requires a root workspace manifest.

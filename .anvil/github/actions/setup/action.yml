@@ -85,9 +85,9 @@ runs:
       with:
         # The job suffix avoids concurrent saves; the prefix shares completed
         # caches across sibling jobs without crossing catalog/toolchain changes.
-        key: anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}
+        key: anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}
         restore-keys: |
-          anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-
+          anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-
         # Cargo's install ledgers make cached binaries visible to
         # `cargo install --list`. Build output is deliberately excluded.
         path: |

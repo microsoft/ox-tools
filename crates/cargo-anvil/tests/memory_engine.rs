@@ -193,6 +193,43 @@ fn nested_workspace_root_package_seeds_path_dependency_members() {
 }
 
 #[test]
+fn workspace_root_package_without_explicit_members_receives_lints() {
+    for manifest in ["Cargo.toml", "rust/Cargo.toml"] {
+        let mut io = MemoryRepository::default();
+        let dependency = manifest.replace("Cargo.toml", "util/Cargo.toml");
+        io.insert(
+            manifest,
+            &format!("{CARGO}\n[workspace]\n[dependencies]\nutil = {{ path = 'util' }}\n"),
+        );
+        io.insert(&dependency, "[package]\nname = 'util'\nversion = '0.1.0'\n");
+        let result = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap();
+        assert!(result.refusals.is_empty(), "{}", result.summary);
+        assert!(io.files[manifest].contains("[lints]\nworkspace = true\n"));
+        assert!(io.files[&dependency].contains("[lints]\nworkspace = true\n"));
+        assert!(update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    }
+}
+
+#[test]
+fn nested_workspace_discovery_does_not_repeat_member_traversal() {
+    let mut io = FailingIo {
+        manifests: Some(vec!["rust/Cargo.toml".into(), "rust/app/Cargo.toml".into()]),
+        read: Some("rust/app/Cargo.toml".to_owned()),
+        read_skip: Cell::new(3),
+        ..FailingIo::default()
+    };
+    io.repository.insert("rust/Cargo.toml", "[workspace]\nmembers = ['app']\n");
+    io.repository.insert("rust/app/Cargo.toml", CARGO);
+    let result = update(&catalog(""), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert_eq!(
+        io.read_skip.get(),
+        0,
+        "inventory, member expansion, and dependency traversal each read the member once"
+    );
+}
+
+#[test]
 fn nested_repository_git_checks_anchor_diff_collection_at_the_checkout_root() {
     let mut io = MemoryRepository::default();
     io.insert("nested workspace/Cargo.toml", CARGO);
@@ -249,6 +286,17 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         .unwrap();
     update(&catalog, &options, &mut io).unwrap();
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
+    let cache = setup.split_once("    - name: Restore cargo cache\n").unwrap().1;
+    let cache = cache.split("\n    - name:").next().unwrap();
+    assert_eq!(cache.matches("hashFiles(").count(), 2);
+    for expression in cache.split("hashFiles(").skip(1) {
+        let inputs = expression.split_once(')').unwrap().0;
+        for root in ["", "sources/Rust workspace/"] {
+            for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
+                assert!(inputs.contains(&format!("'{root}{name}'")), "{inputs}");
+            }
+        }
+    }
     for step in ["Install checkout Rust toolchain", "Install just"] {
         let body = setup.split_once(&format!("    - name: {step}\n")).unwrap().1;
         let body = body.split("\n    - name:").next().unwrap();
@@ -309,6 +357,24 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         io.files["sources/Rust workspace/Justfile"],
         "repository-owned:\n    echo own recipe\n"
     );
+}
+
+#[test]
+fn nested_workspace_cache_inputs_escape_github_expression_strings() {
+    let mut io = MemoryRepository::default();
+    io.insert("Rust's workspace/Cargo.toml", CARGO);
+    let catalog = workspace_catalog()
+        .into_builder()
+        .with_artifact(github::setup_action())
+        .build()
+        .unwrap();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&catalog, &options, &mut io).unwrap();
+    let setup = &io.files[".anvil/github/actions/setup/action.yml"];
+    for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
+        assert_eq!(setup.matches(&format!("'Rust''s workspace/{name}'")).count(), 2);
+    }
 }
 
 #[test]
