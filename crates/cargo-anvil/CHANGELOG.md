@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: remove obsolete dependency and redundant fallback
   - cargo-anvil: honor Cargo membership and ancestor inputs
   - quote Anvil mutation diff arguments correctly on Windows ([#497](https://github.com/microsoft/ox-tools/pull/497))
   - cargo-anvil: preserve adopter Just directory settings at root
