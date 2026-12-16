@@ -36,7 +36,6 @@ test-util = []
 
 [dependencies]
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
-glob.workspace = true
 jsonc-parser.workspace = true
 ohno = { workspace = true, features = ["app-err"] }
 saphyr-parser = { workspace = true }

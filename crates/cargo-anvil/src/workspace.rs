@@ -348,13 +348,13 @@ fn path_dependencies(doc: &DocumentMut, workspace: &DocumentMut, directory: &Pat
     for package in std::iter::once(doc.as_table() as &dyn toml_edit::TableLike).chain(targets) {
         // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Every dependency section contributes to the same deduplicated member set; section order changes neither membership nor generated manifest contents.")]
         for (kind, legacy) in [
-            ("dependencies", "dependencies"),
-            ("dev-dependencies", "dev_dependencies"),
-            ("build-dependencies", "build_dependencies"),
+            ("dependencies", None),
+            ("dev-dependencies", Some("dev_dependencies")),
+            ("build-dependencies", Some("build_dependencies")),
         ] {
             let Some(dependencies) = package
                 .get(kind)
-                .or_else(|| package.get(legacy))
+                .or_else(|| legacy.and_then(|legacy| package.get(legacy)))
                 .and_then(toml_edit::Item::as_table_like)
             else {
                 continue;

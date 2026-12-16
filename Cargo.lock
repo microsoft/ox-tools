@@ -478,7 +478,6 @@ version = "0.35.3"
 dependencies = [
  "assert_cmd",
  "clap",
- "glob",
  "insta",
  "jsonc-parser",
  "ohno",
