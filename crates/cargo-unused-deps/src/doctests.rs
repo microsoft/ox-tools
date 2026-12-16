@@ -191,8 +191,10 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         .into_app_err("doctest compiler output is not UTF-8")?
         .lines()
     {
-        let diagnostic: serde_json::Value = serde_json::from_str(line).into_app_err("malformed doctest compiler diagnostic")?;
-        if let Some(rendered) = diagnostic["rendered"].as_str() {
+        if let Some(diagnostic) = crate::attest::RecordStream::Compiler.record(line)?
+            && diagnostic["$message_type"] == "diagnostic"
+            && let Some(rendered) = diagnostic["rendered"].as_str()
+        {
             stderr
                 .write_all(rendered.as_bytes())
                 .into_app_err("cannot forward doctest compiler diagnostics")?;
@@ -278,12 +280,19 @@ fn suite_counts(results: &[u8]) -> Result<(usize, Suite)> {
         .into_app_err("invalid rustdoc test results encoding")?
         .lines()
     {
-        let event: serde_json::Value = serde_json::from_str(line).into_app_err("invalid rustdoc test event")?;
+        let Some(event) = crate::attest::RecordStream::Suite.record(line)? else {
+            continue;
+        };
         match (event["type"].as_str(), event["event"].as_str()) {
-            (Some("suite"), Some("started")) if listed.is_none() => {
-                listed = event["test_count"].as_u64().and_then(|count| usize::try_from(count).ok());
+            (Some("suite"), Some("started")) if listed.is_none() && suite.is_none() => {
+                listed = Some(
+                    event["test_count"]
+                        .as_u64()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .ok_or_else(|| ohno::app_err!("invalid rustdoc test count at suite start"))?,
+                );
             }
-            (Some("suite"), Some("ok")) if suite.is_none() => {
+            (Some("suite"), Some("ok")) if listed.is_some() && suite.is_none() => {
                 suite = Some(serde_json::from_value::<Suite>(event).into_app_err("invalid rustdoc test counts")?);
             }
             (Some("test"), Some("started" | "ok" | "ignored")) if listed.is_some() && suite.is_none() => {
@@ -395,7 +404,7 @@ pub(super) fn collect(
             .join(owner.cargo_spec().replace(['[', ']'], "_"));
         let capture = target.join("captures");
         std::fs::create_dir_all(&capture).into_app_err("cannot create doctest capture directory")?;
-        let command = || {
+        let command = || -> Result<Command> {
             let mut command = doctest_command(
                 recipe.manifest,
                 &owner.cargo_spec(),
@@ -404,19 +413,19 @@ pub(super) fn collect(
                 cargo.clone(),
                 rustdoc.clone(),
                 &capture,
-            );
+            )?;
             if pending.is_none() {
                 command.arg("--locked");
             }
             recipe.pin_profile(&mut command);
-            command
+            Ok(command)
         };
         let (job, platforms) = if pending.is_some() {
-            let (job, platforms) = crate::plan::ordinary_doctest_job(&mut command(), &capture, packages, package_id)?;
+            let (job, platforms) = crate::plan::ordinary_doctest_job(&mut command()?, &capture, packages, package_id)?;
             (job, Some(platforms))
         } else {
             let graph = crate::plan::run(
-                command().args(["-Z", "unstable-options", "--unit-graph"]),
+                command()?.args(["-Z", "unstable-options", "--unit-graph"]),
                 "Cargo doctest unit graph",
             )?;
             (crate::plan::doctest_job(&graph, packages, package_id)?, None)
@@ -443,7 +452,7 @@ pub(super) fn collect(
                 continue;
             }
         }
-        let artifacts = compile_doctests(command(), &target, packages, sources)
+        let artifacts = compile_doctests(command()?, &target, packages, sources)
             .into_app_err(format!("failed while collecting doctest evidence for {}", package.name))?;
         let (listed, suite, completed) = rustdoc_results(&capture).into_app_err(format!("doctest results for {}", package.name))?;
         let mut observed = Vec::new();
@@ -485,7 +494,7 @@ fn doctest_command(
     cargo: OsString,
     rustdoc: OsString,
     capture: &Path,
-) -> Command {
+) -> Result<Command> {
     let mut command = Command::new(cargo);
     command
         .arg("test")
@@ -495,14 +504,13 @@ fn doctest_command(
         .arg("--package")
         .arg(package_spec)
         .arg("--all-features")
-        .arg("--target-dir")
-        .arg(dunce::simplified(target_dir))
         .env("RUSTDOC", shim_path)
         .env(INNER_RUSTDOC_VAR, rustdoc)
         .env(CAPTURE_VAR, capture);
     // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "dispatch observes only var_os(...).is_some() for this marker and never reads its value")]
     command.env(RUSTDOC_WRAPPER_VAR, "1");
-    command
+    crate::plan::isolate_cargo_build(&mut command, target_dir)?;
+    Ok(command)
 }
 
 /// Resolve the rustdoc that ships with the active rustc before replacing it.

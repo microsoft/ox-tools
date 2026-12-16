@@ -903,7 +903,6 @@ fn validate_leg(
         platforms: None,
     };
     for check in &leg.checks {
-        check.validate(&app)?;
         if check
             .observed
             .iter()
@@ -911,15 +910,6 @@ fn validate_leg(
         {
             ohno::bail!("unexpected compiler package in {}", leg.native.triple);
         }
-    }
-    let plain_packages: BTreeSet<_> = leg.checks[0]
-        .observed
-        .iter()
-        .filter(|job| job.role().is_ok_and(|role| role == crate::edges::Role::Ordinary))
-        .map(|job| &job.job.consumer.target.package)
-        .collect();
-    if !plain_packages.into_iter().eq(inputs.selected.iter()) {
-        ohno::bail!("plain phase did not cover the requested packages for {}", leg.native.triple);
     }
     for coverage in &leg.doctests {
         coverage.validate(&app)?;
@@ -1188,8 +1178,8 @@ fn verify_plan(recipe: &plan::Recipe<'_>, packages: &Packages<'_>, inputs: &Inpu
         platforms: None,
     };
     let recipe = recipe.for_strict_target(published.native)?;
-    for check in &leg.checks {
-        recipe.verify(check, packages, &inputs.selected, &host, &published)?;
+    for (phase, check) in [Phase::Plain, Phase::AllTargets].into_iter().zip(&leg.checks) {
+        recipe.verify(phase, check, packages, &inputs.selected, &host, &published)?;
     }
     for docs in &leg.doctests {
         recipe.verify_doctest(&docs.job, packages, &host, &published)?;

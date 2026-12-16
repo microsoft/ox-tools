@@ -6,6 +6,31 @@ use crate::edges::{Declaration, Kind, Resolution};
 
 const NATIVE: &str = "aarch64-pc-windows-msvc";
 
+#[test]
+fn check_build_directories_are_isolated_by_phase() {
+    let root = Path::new(r#"evidence "quoted"\separator"#);
+    let recipe = Recipe {
+        manifest: Path::new("Cargo.toml"),
+        selectors: &[],
+        locked: false,
+        split_debuginfo: None,
+    };
+    for (phase, name) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
+        let target = root.join(name);
+        let mut command = recipe.command(phase);
+        isolate_cargo_build(&mut command, &target).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        let [.., target_flag, target_arg, config_flag, config] = args.as_slice() else {
+            panic!("expected target and config arguments: {args:?}");
+        };
+        assert_eq!(*target_flag, "--target-dir");
+        assert_eq!(*target_arg, target.as_os_str());
+        assert_eq!(*config_flag, "--config");
+        let config = config.to_str().unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(config["build"]["build-dir"].as_str(), root.join(name).join("build").to_str());
+    }
+}
+
 #[cfg(all(windows, not(miri)))]
 #[test]
 fn compile_evidence_uses_safe_windows_cargo_path_spellings() {
@@ -310,7 +335,8 @@ fn repeated_externs_bind_only_to_one_cargo_artifact_record() {
     let packages = Packages::new(&metadata, false).unwrap();
     let owner = &packages.ids[&metadata.root_package().unwrap().id.repr];
     let selected = BTreeSet::from([owner.clone()]);
-    let graph = unit_graph(command("build").env("RUSTC_BOOTSTRAP", "1")).unwrap();
+    let mut graph = unit_graph(command("build").env("RUSTC_BOOTSTRAP", "1")).unwrap();
+    assert_invalid_plain_graphs(&mut graph, &packages, &selected);
     let plan = Plan::parse(graph, &packages, &selected, Phase::Plain).unwrap();
     let [job] = plan.jobs.as_slice() else {
         panic!("expected one planned fixture job");
@@ -380,6 +406,23 @@ fn repeated_externs_bind_only_to_one_cargo_artifact_record() {
         let error = bind(plan, records, &index, &packages, &app, &selected, Phase::Plain).err().unwrap();
         assert!(error.to_string().contains("invalid compiler invocation token"), "{error}");
     }
+}
+
+fn assert_invalid_plain_graphs(graph: &mut Graph, packages: &Packages<'_>, selected: &BTreeSet<String>) {
+    let empty = Graph {
+        version: graph.version,
+        units: Vec::new(),
+        roots: Vec::new(),
+    };
+    let error = Plan::parse(empty, packages, selected, Phase::Plain).err().unwrap();
+    assert!(error.to_string().contains("missing eligible production target"), "{error}");
+    let roots = std::mem::replace(&mut graph.roots, vec![graph.units.len()]);
+    let error = plain_roots(graph, packages, selected, &BTreeMap::new()).unwrap_err();
+    assert!(error.to_string().contains("unknown Cargo plain unit index"), "{error}");
+    graph.roots.clear();
+    let error = plain_roots(graph, packages, selected, &BTreeMap::new()).unwrap_err();
+    assert!(error.to_string().contains("orphan units"), "{error}");
+    graph.roots = roots;
 }
 
 fn assert_extern_artifact_binding(
@@ -480,6 +523,8 @@ fn published_plan_fixture() -> (Plan, CheckEvidence) {
         expected: expected(),
         harnesses: harnesses(),
         harness_jobs: BTreeMap::from([(lib.consumer.target.clone(), BTreeSet::from([lib.clone()]))]),
+        plain_roots: BTreeSet::new(),
+        empty_plain: false,
     };
     let check = CheckEvidence {
         phase: Phase::AllTargets,
@@ -533,13 +578,13 @@ fn independent_plan_rejects_self_consistent_target_omission() {
         cfg: &[],
         platforms: None,
     };
-    check.validate(&app).unwrap();
+    check.validate(&app, false).unwrap();
     plan.verify_published(&check, NATIVE).unwrap();
 
     assert_eq!(check.expected.remove(0).job.consumer.target.kind, ["bin"]);
     assert!(!check.observed.remove(0).test_harness);
     check.observed[0].id = "0".into();
-    check.validate(&app).unwrap();
+    check.validate(&app, false).unwrap();
 
     let error = plan.verify_published(&check, NATIVE).unwrap_err();
     assert!(
@@ -548,6 +593,28 @@ fn independent_plan_rejects_self_consistent_target_omission() {
         )),
         "{error}"
     );
+}
+
+#[test]
+fn each_plain_root_requires_a_matching_ordinary_consumer() {
+    let (mut plan, mut check) = published_plan_fixture();
+    plan.plain_roots = plan.jobs.iter().cloned().collect();
+    plan.harness_jobs.clear();
+    check.phase = Phase::Plain;
+    for observation in &mut check.observed {
+        observation.phase = Phase::Plain;
+        observation.test_compilation = false;
+        observation.test_harness = false;
+    }
+    plan.verify_observations(&check.observed).unwrap();
+
+    let mut library = check.observed.pop().unwrap();
+    let error = plan.verify_observations(&check.observed).unwrap_err();
+    assert!(error.to_string().contains("requested production target app"), "{error}");
+    library.test_compilation = true;
+    check.observed.push(library);
+    let error = plan.verify_observations(&check.observed).unwrap_err();
+    assert!(error.to_string().contains("requested production target"), "{error}");
 }
 
 #[test]
@@ -751,7 +818,8 @@ fn foreign_plan_pins_leg_target_capability_and_checks_complete_build_profile() {
         harnesses: plan.harnesses,
         observed: vec![],
     };
-    recipe.verify(&check, &packages, &selected, &host, &leg).unwrap();
+    let error = recipe.verify(Phase::Plain, &check, &packages, &selected, &host, &leg).unwrap_err();
+    assert!(error.to_string().contains("compiler jobs do not cover"), "{error}");
     let build = check
         .expected
         .iter_mut()
@@ -762,7 +830,7 @@ fn foreign_plan_pins_leg_target_capability_and_checks_complete_build_profile() {
     assert_eq!(profile["split_debuginfo"], "off");
     profile["split_debuginfo"] = host_recipe.split_debuginfo.unwrap().into();
     build.job.consumer.plan_profile = serde_json::to_string(&profile).unwrap();
-    let error = recipe.verify(&check, &packages, &selected, &host, &leg).unwrap_err();
+    let error = recipe.verify(Phase::Plain, &check, &packages, &selected, &host, &leg).unwrap_err();
     assert!(
         error
             .to_string()
@@ -935,8 +1003,8 @@ fn a_valid_positive_does_not_cover_incomplete_or_replayed_jobs() {
         }],
         observed,
     };
-    evidence(vec![positive.clone(), harness.clone()]).validate(&app).unwrap();
-    let error = evidence(vec![positive.clone()]).validate(&app).unwrap_err();
+    evidence(vec![positive.clone(), harness.clone()]).validate(&app, false).unwrap();
+    let error = evidence(vec![positive.clone()]).validate(&app, false).unwrap_err();
     assert!(error.to_string().contains("compiler jobs do not cover"), "{error}");
     for (damaged, expected) in [
         (
@@ -982,7 +1050,7 @@ fn a_valid_positive_does_not_cover_incomplete_or_replayed_jobs() {
             "is not a test compilation",
         ),
     ] {
-        let error = evidence(vec![positive.clone(), damaged]).validate(&app).unwrap_err();
+        let error = evidence(vec![positive.clone(), damaged]).validate(&app, false).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
 }

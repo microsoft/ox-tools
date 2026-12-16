@@ -34,6 +34,15 @@ without a top-level `reason` of `"compiler-artifact"`. Messages identified as
 compiler artifacts must decode successfully, and missing artifact joins still
 fail evidence collection.
 
+Rustc stderr and rustdoc suite stdout are separate line-oriented protocols.
+The former recognizes top-level `$message_type` records; the latter recognizes
+top-level `suite` and `test` types and validates any record with both `type` and
+`event`. Other lines, including procedural macro output and unrelated JSON,
+provide no evidence. Malformed lines whose first key canonically identifies a
+protocol record still fail, as do missing artifact joins or suite completions.
+The checker does not recover records spliced onto a noise line, or authenticate
+protocol records that procedural macros could emit indistinguishably.
+
 Repeated `--extern` options for one alias describe one local compiler slot.
 Every distinct explicit path must resolve to an output of the same Cargo
 artifact record, which must match the planned producer. Pathless occurrences
@@ -65,6 +74,18 @@ which declaration was necessary. The independent plain build observes only the
 normal obligation in its own configuration; an ordinary build from the
 all-targets phase cannot substitute for it. Inactive declarations do not vote.
 Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
+
+Both Cargo checks still run for packages with only integration tests or
+examples. Plain coverage follows the selected production roots in the
+independently generated Cargo plan rather than requiring one production
+consumer per selected package. Only a valid plain graph with zero roots and
+units, consistent with selected targets and feature requirements, permits
+empty evidence, and only with zero jobs, observations and harness rows.
+Collection and reconciliation use their local Cargo recipe, not an empty
+published phase, as authority. All-targets coverage is still required. A
+development dependency used by an integration test or example counts as used;
+an all-targets ordinary compile does not substitute for plain or development
+evidence.
 
 Ordinary checking uses Cargo's own target-info probes from the unit-graph
 planning invocation, rather than assembling rustflags or fingerprinting the
@@ -313,12 +334,17 @@ The tool reads the stable Cargo configuration hierarchy for the caller's working
 directory and refuses to replace a file-configured workspace wrapper whose executable
 cannot be chained safely. Each analysis gets a fresh temporary directory under
 Cargo's configured target directory, with separate `--target-dir` subdirectories
-for plain checks, all-targets checks, and doctests. Cargo does not replay lint
-diagnostics for cached artifacts; ordinary builds stay silent and stale evidence
-cannot cross invocations.
+for plain checks, all-targets checks, and each package's doctests. For each of
+these roots, the checker also sets Cargo's `build.build-dir` to its `build`
+subdirectory, overriding both file configuration and `CARGO_BUILD_BUILD_DIR`.
+Collection unit graphs use the same directories as compilation; independent
+reconciliation queries do not collect compiler evidence. Cargo does not replay
+lint diagnostics for cached artifacts, so isolating intermediates as well as
+final artifacts keeps stale evidence from crossing phases or invocations and
+leaves ordinary builds silent.
 
 On Windows, the checker removes a verbatim (`\\?\`) prefix from `--manifest-path`
-and the finished `--target-dir` argument only where it can preserve the path's
+and the finished target and build directory paths only where it can preserve their
 meaning. This keeps Cargo metadata and build messages consistent for evidence
 matching and avoids passing needless prefixes to native build tools. Filesystem
 identity, symlink and write checks, and private capture paths are unchanged.

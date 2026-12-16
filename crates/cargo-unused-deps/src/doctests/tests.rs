@@ -17,7 +17,20 @@ fn rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs() {
     let ended = r#"{"type":"test","event":"ok","name":"src/lib.rs - sample (line 1)"}"#;
     let finish = r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#;
     for (events, expected) in [
-        (vec![start, "{"], "invalid rustdoc test event"),
+        (
+            vec![start, started, r#" { "type" : "test", "event":"ok","#, ended, finish],
+            "invalid rustdoc test event",
+        ),
+        (
+            vec![r#"{"type":"suite","event":"started"}"#, start, started, ended, finish],
+            "invalid rustdoc test count at suite start",
+        ),
+        (vec![finish, start], "unexpected rustdoc test event"),
+        (
+            vec![r#"{"type":"progress","event":"started"}"#, start, started, ended, finish],
+            "unexpected rustdoc test event",
+        ),
+        (vec![start, r#"{"type":"test"}"#], "unexpected rustdoc test event"),
         (
             vec![start, r#"{"type":"suite","event":"ok","passed":false}"#],
             "invalid rustdoc test counts",
@@ -29,14 +42,30 @@ fn rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs() {
             vec![start, started, r#"{"type":"test","event":"failed","name":"fixture"}"#],
             "unexpected rustdoc test event",
         ),
-        (vec![start, started], "did not report complete"),
+        (
+            vec![start, started, ended, r#"{"type":"progress"}"#, "{macro noise"],
+            "did not report complete",
+        ),
         (vec![start, started, finish], "inconsistent rustdoc test coverage"),
     ] {
         let error = super::suite_counts(events.join("\n").as_bytes()).err().unwrap();
         assert!(error.to_string().contains(expected), "{error}");
     }
-    let complete = [start, started, ended, finish].join("\n");
-    assert_eq!(super::suite_counts(complete.as_bytes()).unwrap().0, 1);
+    let complete = [
+        "",
+        "{macro extraction",
+        start,
+        r#"{"nested":{"type":"test","event":"ok"}}"#,
+        started,
+        r#"["suite","started"]"#,
+        "macro progress",
+        r#"{"type":"progress"}"#,
+        ended,
+        finish,
+    ]
+    .join("\r\n");
+    let (listed, suite) = super::suite_counts(complete.as_bytes()).unwrap();
+    assert_eq!((listed, suite.passed, suite.ignored), (1, 1, 0));
 }
 
 #[test]
@@ -140,8 +169,8 @@ fn selected_tools_use_exact_environment_keys_and_conventional_defaults() {
 
 #[test]
 fn doctest_collection_forwards_every_argument() {
-    let target = Path::new("evidence").join("target");
-    let capture = target.join("doctests-fixture");
+    let target = Path::new("evidence").join("doctests").join("_f_ixture");
+    let capture = target.join("captures");
     let command = doctest_command(
         Path::new("Cargo.toml"),
         "[f]ixture",
@@ -150,7 +179,8 @@ fn doctest_collection_forwards_every_argument() {
         "custom-cargo".into(),
         "selected-rustdoc".into(),
         &capture,
-    );
+    )
+    .unwrap();
     assert_eq!(command.get_program(), "custom-cargo");
     let expected: Vec<_> = [
         "test",
@@ -166,7 +196,9 @@ fn doctest_collection_forwards_every_argument() {
     .map(OsStr::new)
     .chain([target.as_os_str()])
     .collect();
-    assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(&args[..expected.len()], expected);
+    assert_doctest_build_directory(&args[expected.len()..], &target);
     let environment = command.get_envs().collect::<BTreeMap<_, _>>();
     assert_eq!(environment.get(OsStr::new("RUSTDOC")), Some(&Some(OsStr::new("shim"))));
     assert_eq!(
@@ -175,6 +207,15 @@ fn doctest_collection_forwards_every_argument() {
     );
     assert!(environment.get(OsStr::new(RUSTDOC_WRAPPER_VAR)).is_some_and(Option::is_some));
     assert_eq!(environment.get(OsStr::new(CAPTURE_VAR)), Some(&Some(capture.as_os_str())));
+}
+
+fn assert_doctest_build_directory(args: &[&OsStr], target: &Path) {
+    let [flag, config] = args else {
+        panic!("expected one Cargo build directory override: {args:?}");
+    };
+    assert_eq!(*flag, "--config");
+    let config = config.to_str().unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(config["build"]["build-dir"].as_str(), target.join("build").to_str());
 }
 
 #[cfg(windows)]
@@ -192,7 +233,8 @@ fn doctest_collection_simplifies_windows_cargo_paths_without_changing_capture_pa
         "cargo".into(),
         "rustdoc".into(),
         &capture,
-    );
+    )
+    .unwrap();
     let args: Vec<_> = command.get_args().collect();
     assert!(
         args.windows(2)
@@ -202,6 +244,7 @@ fn doctest_collection_simplifies_windows_cargo_paths_without_changing_capture_pa
         args.windows(2)
             .any(|pair| pair == [OsStr::new("--target-dir"), ordinary_target.as_os_str()])
     );
+    assert_doctest_build_directory(&args[args.len() - 2..], ordinary_target);
     assert_eq!(
         command.get_envs().find(|(key, _)| *key == OsStr::new(CAPTURE_VAR)),
         Some((OsStr::new(CAPTURE_VAR), Some(capture.as_os_str())))

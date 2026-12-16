@@ -460,13 +460,57 @@ pub(super) struct DiagnosticStream {
     pub dep_info: Vec<PathBuf>,
 }
 
+pub(super) enum RecordStream {
+    Compiler,
+    Suite,
+}
+
+impl RecordStream {
+    pub(super) fn record(&self, line: &str) -> Result<Option<serde_json::Value>> {
+        let json_space = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
+        let opening = line
+            .trim_start_matches(json_space)
+            .strip_prefix('{')
+            .map(|rest| rest.trim_start_matches(json_space));
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(value) => {
+                let recognized = match self {
+                    Self::Compiler => value.get("$message_type").is_some(),
+                    Self::Suite => {
+                        matches!(value["type"].as_str(), Some("suite" | "test"))
+                            || value.get("type").is_some() && value.get("event").is_some()
+                    }
+                };
+                Ok(recognized.then_some(value))
+            }
+            Err(error) => match self {
+                Self::Compiler if opening.is_some_and(|rest| rest.starts_with(r#""$message_type""#)) => {
+                    Err(error).into_app_err("invalid rustc JSON diagnostic stream")
+                }
+                Self::Suite
+                    if opening
+                        .and_then(|rest| rest.strip_prefix(r#""type""#))
+                        .and_then(|rest| rest.trim_start_matches(json_space).strip_prefix(':'))
+                        .map(|rest| rest.trim_start_matches(json_space))
+                        .is_some_and(|rest| rest.starts_with(r#""suite""#) || rest.starts_with(r#""test""#)) =>
+                {
+                    Err(error).into_app_err("invalid rustdoc test event")
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+}
+
 pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
     let mut stream = DiagnosticStream::default();
     let mut forced = false;
     let mut saw_unused_summary = false;
     let mut saw_unused_diagnostic = false;
     for line in std::str::from_utf8(stderr).into_app_err("rustc diagnostics are not UTF-8")?.lines() {
-        let message: serde_json::Value = serde_json::from_str(line).into_app_err("invalid rustc JSON diagnostic stream")?;
+        let Some(message) = RecordStream::Compiler.record(line)? else {
+            continue;
+        };
         match message["$message_type"].as_str() {
             Some("artifact") => {
                 let path = message["artifact"]

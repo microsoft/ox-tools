@@ -216,8 +216,11 @@ pub(super) struct CheckEvidence {
 }
 
 impl CheckEvidence {
-    pub(super) fn validate(&self, app: &Applicability<'_>) -> Result<()> {
-        if self.phase == Phase::Doctests || self.expected.is_empty() {
+    fn validate(&self, app: &Applicability<'_>, empty_plain: bool) -> Result<()> {
+        if empty_plain && (!self.observed.is_empty() || !self.harnesses.is_empty() || !self.expected.is_empty()) {
+            ohno::bail!("unexpected compiler observations or rows for empty Cargo plain plan");
+        }
+        if self.phase == Phase::Doctests || self.expected.is_empty() && !(empty_plain && self.phase == Phase::Plain) {
             ohno::bail!("missing or invalid check plan for {:?}", self.phase);
         }
         let mut counts = BTreeMap::new();
@@ -278,11 +281,14 @@ struct Plan {
     expected: Vec<Bucket>,
     harnesses: Vec<Harnesses>,
     harness_jobs: BTreeMap<Target, BTreeSet<Job>>,
+    plain_roots: BTreeSet<Job>,
+    empty_plain: bool,
 }
 
 impl Plan {
     fn parse(graph: Graph, packages: &Packages<'_>, selected: &BTreeSet<String>, phase: Phase) -> Result<Self> {
-        if graph.version != 1 || graph.roots.is_empty() {
+        let empty_plain = phase == Phase::Plain && graph.roots.is_empty() && graph.units.is_empty();
+        if graph.version != 1 || graph.roots.is_empty() && !empty_plain {
             ohno::bail!("missing or unsupported Cargo unit graph");
         }
         let variants: Vec<_> = graph
@@ -337,6 +343,11 @@ impl Plan {
         }
         let mut harnesses = BTreeMap::new();
         let mut harness_jobs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        let plain_roots = if phase == Phase::Plain {
+            plain_roots(&graph, packages, selected, &jobs)?
+        } else {
+            BTreeSet::new()
+        };
         if phase == Phase::AllTargets {
             for index in graph.roots {
                 let unit = graph.units.get(index).ok_or_else(|| ohno::app_err!("unknown Cargo root unit"))?;
@@ -360,6 +371,8 @@ impl Plan {
             expected: buckets.into_iter().map(|(job, count)| Bucket { job, count }).collect(),
             harnesses: harnesses.into_iter().map(|(target, count)| Harnesses { target, count }).collect(),
             harness_jobs,
+            plain_roots,
+            empty_plain,
         })
     }
 
@@ -374,7 +387,20 @@ impl Plan {
         Ok(())
     }
 
-    fn verify_harness_jobs(&self, observed: &[Observation]) -> Result<()> {
+    fn verify_observations(&self, observed: &[Observation]) -> Result<()> {
+        if !self.plain_roots.is_empty() {
+            let ordinary: BTreeSet<_> = observed
+                .iter()
+                .filter(|job| job.role().is_ok_and(|role| role == Role::Ordinary))
+                .map(|job| &job.job)
+                .collect();
+            if let Some(job) = self.plain_roots.iter().find(|job| !ordinary.contains(job)) {
+                ohno::bail!(
+                    "plain phase did not cover the requested production target {}",
+                    job.consumer.target.name
+                );
+            }
+        }
         for job in observed.iter().filter(|job| job.test_harness) {
             let target = &job.job.consumer.target;
             if self.harness_jobs.get(target).is_none_or(|buckets| !buckets.contains(&job.job)) {
@@ -425,6 +451,84 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+fn production_kind(kind: &str) -> bool {
+    matches!(kind, "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")
+}
+
+fn plain_roots(graph: &Graph, packages: &Packages<'_>, selected: &BTreeSet<String>, jobs: &BTreeMap<usize, Job>) -> Result<BTreeSet<Job>> {
+    let mut pending = graph.roots.clone();
+    let mut reachable = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if reachable.insert(index) {
+            let unit = graph
+                .units
+                .get(index)
+                .ok_or_else(|| ohno::app_err!("unknown Cargo plain unit index"))?;
+            pending.extend(unit.dependencies.iter().map(|edge| edge.index));
+        }
+    }
+    if reachable.len() != graph.units.len() {
+        ohno::bail!("orphan units in Cargo plain plan");
+    }
+
+    let mut targets = BTreeSet::new();
+    let mut roots = BTreeSet::new();
+    for &index in &graph.roots {
+        let unit = &graph.units[index];
+        let job = jobs.get(&index).ok_or_else(|| ohno::app_err!("unexpected Cargo plain root"))?;
+        if !matches!(unit.mode.as_str(), "check" | "build") {
+            ohno::bail!("unexpected Cargo plain root mode {}", unit.mode);
+        }
+        targets.insert(&job.consumer.target);
+        roots.insert(job.clone());
+    }
+    let mut metadata_roots = BTreeSet::new();
+    for package in packages.metadata.workspace_packages() {
+        let id = &package.id.repr;
+        if !selected.contains(&packages.ids[id]) {
+            continue;
+        }
+        for target in &package.targets {
+            let kind: Vec<_> = target.kind.iter().map(ToString::to_string).collect();
+            if !kind.iter().any(|kind| production_kind(kind)) {
+                continue;
+            }
+            let binary = kind.iter().any(|kind| kind == "bin");
+            // The recipe enables every local feature. Dependency feature requirements
+            // depend on Cargo's exact selection and compile platforms, not the unified
+            // features in cargo metadata, so Cargo's root list decides those.
+            if binary
+                && target
+                    .required_features
+                    .iter()
+                    .any(|feature| !feature.contains('/') && !package.features.contains_key(feature))
+            {
+                continue;
+            }
+            if targets
+                .iter()
+                .any(|root| root.package == packages.ids[id] && root.kind == kind && root.name == target.name)
+            {
+                metadata_roots.insert(packages.target(
+                    id,
+                    &CargoTarget {
+                        kind,
+                        name: target.name.clone(),
+                        src_path: target.src_path.clone().into_std_path_buf(),
+                        test: target.test,
+                    },
+                )?);
+            } else if !binary || target.required_features.iter().all(|feature| !feature.contains('/')) {
+                ohno::bail!("Cargo plain plan is missing eligible production target {}", target.name);
+            }
+        }
+    }
+    if targets.iter().any(|target| !metadata_roots.contains(*target)) {
+        ohno::bail!("Cargo plain roots disagree with selected production targets in resolved metadata");
+    }
+    Ok(roots)
 }
 
 fn manifest_harness(package: &Package, target: &Target) -> Result<bool> {
@@ -670,14 +774,14 @@ fn bind(
         observed.push(observation);
     }
     canonicalize_observations(&mut observed);
-    plan.verify_harness_jobs(&observed)?;
+    plan.verify_observations(&observed)?;
     let evidence = CheckEvidence {
         phase,
         expected: plan.expected,
         harnesses: plan.harnesses,
         observed,
     };
-    evidence.validate(app)?;
+    evidence.validate(app, plan.empty_plain)?;
     Ok(evidence)
 }
 
@@ -931,12 +1035,16 @@ impl Recipe<'_> {
 
     pub(super) fn verify(
         &self,
+        phase: Phase,
         check: &CheckEvidence,
         packages: &Packages<'_>,
         selected: &BTreeSet<String>,
         host: &Applicability<'_>,
         leg: &Applicability<'_>,
     ) -> Result<()> {
+        if check.phase != phase {
+            ohno::bail!("wrong published phase for independent Cargo {phase:?} plan");
+        }
         let read_graph = |mut command: Command| -> Result<Graph> {
             if host.native != leg.native {
                 command.args(["--target", leg.native]);
@@ -945,14 +1053,15 @@ impl Recipe<'_> {
             project_native(&mut graph, packages, host, leg)?;
             Ok(graph)
         };
-        let graph = read_graph(self.command(check.phase))?;
-        let mut plan = Plan::parse(graph, packages, selected, check.phase)?;
+        let graph = read_graph(self.command(phase))?;
+        let mut plan = Plan::parse(graph, packages, selected, phase)?;
         plan.verify_published(check, leg.native)?;
         plan.refine_harness_jobs(leg, || {
             let graph = read_graph(self.check_command(&["--tests", "--benches"]))?;
-            Plan::parse(graph, packages, selected, check.phase)
+            Plan::parse(graph, packages, selected, phase)
         })?;
-        plan.verify_harness_jobs(&check.observed)
+        check.validate(leg, plan.empty_plain)?;
+        plan.verify_observations(&check.observed)
     }
 
     pub(super) fn verify_doctest(
@@ -1128,6 +1237,21 @@ pub(super) fn ordinary_doctest_job(
     Ok((project_doctest(graph, packages, package)?, platforms))
 }
 
+pub(crate) fn isolate_cargo_build(command: &mut Command, target: &Path) -> Result<()> {
+    let build = target.join("build");
+    let build_dir = dunce::simplified(&build)
+        .to_str()
+        .ok_or_else(|| ohno::app_err!("Cargo build directory path is not valid UTF-8: {build:?}"))?;
+    let value = toml_edit::Value::from(build_dir);
+    // Cargo can cache intermediates outside --target-dir unless both paths are pinned.
+    command
+        .arg("--target-dir")
+        .arg(dunce::simplified(target))
+        .arg("--config")
+        .arg(format!("build.build-dir={value}"));
+    Ok(())
+}
+
 pub(super) fn check(
     recipe: &Recipe<'_>,
     target: &Path,
@@ -1140,7 +1264,7 @@ pub(super) fn check(
     let captures = target.join("captures");
     fs::create_dir_all(&captures).into_app_err("cannot create compiler capture directory")?;
     let command = |mut command: Command| -> Result<Command> {
-        command.arg("--target-dir").arg(dunce::simplified(target));
+        isolate_cargo_build(&mut command, target)?;
         if sources.is_some() {
             install_source_wrapper(&mut command, &captures)?;
         } else {
@@ -1168,6 +1292,9 @@ pub(super) fn check(
     };
     let artifacts = artifacts(&messages)?;
     let (records, index) = compiler_records(&artifacts, &captures, packages, sources)?;
+    if plan.empty_plain && (!artifacts.is_empty() || !records.is_empty()) {
+        ohno::bail!("unexpected compiler records for empty Cargo plain plan");
+    }
     let evidence = bind(plan, records, &index, packages, &app, selected, phase)?;
     Ok((evidence, platforms))
 }

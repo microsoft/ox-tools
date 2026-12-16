@@ -130,7 +130,11 @@ fn wrapper_records_only_successful_compilations_with_bound_outputs() {
     assert_eq!(failed.status.code(), Some(7));
     for (args, diagnostic, expected) in [
         (&["--crate-name", "fixture", "@flags"][..], artifact, "opaque rustc response file"),
-        (&["--crate-name", "fixture"], "", "lacks an output attestation"),
+        (
+            &["--crate-name", "fixture"],
+            "macro progress\n{brace noise\n{\"artifact\":\"fixture.rmeta\",\"emit\":\"metadata\"}",
+            "lacks an output attestation",
+        ),
         (&["--crate-name", "fixture"], artifact, "missing CARGO_MANIFEST_DIR"),
     ] {
         let output = invocation().args(args).env("FIXTURE_DIAGNOSTIC", diagnostic).output().unwrap();
@@ -173,6 +177,195 @@ fn with_isolated_cargo(mut command: Command, home: &Path) -> Command {
     command
 }
 
+fn targetless_plain_fixture(root: &Path) {
+    for (path, content) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"integration-only\", \"example-only\", \"mixed\", \"gated\", \"helper\", \"dead\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "integration-only/Cargo.toml",
+            "[package]\nname = \"integration-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dev-dependencies]\nused_test = { package = \"helper\", path = \"../helper\" }\n\
+             unused_test = { package = \"dead\", path = \"../dead\" }\n\
+             [[test]]\nname = \"integration\"\npath = \"integration.rs\"\n",
+        ),
+        ("integration-only/integration.rs", "#[test] fn integration() { used_test::f(); }\n"),
+        (
+            "example-only/Cargo.toml",
+            "[package]\nname = \"example-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dev-dependencies]\nused_example = { package = \"helper\", path = \"../helper\" }\n\
+             [[example]]\nname = \"demo\"\npath = \"demo.rs\"\n",
+        ),
+        ("example-only/demo.rs", "fn main() { used_example::f(); }\n"),
+        (
+            "mixed/Cargo.toml",
+            "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\ndoctest = false\n[features]\ncli = []\n\
+             [[bin]]\nname = \"cli\"\npath = \"cli.rs\"\nrequired-features = [\"cli\"]\n",
+        ),
+        ("mixed/src/lib.rs", "pub fn f() {}\n"),
+        ("mixed/cli.rs", "fn main() {}\n"),
+        (
+            "gated/Cargo.toml",
+            "[package]\nname = \"gated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nhelper = { path = \"../helper\" }\n\
+             [[bin]]\nname = \"inactive\"\npath = \"inactive.rs\"\nrequired-features = [\"helper/off\"]\n\
+             [[example]]\nname = \"active\"\npath = \"active.rs\"\n",
+        ),
+        ("gated/inactive.rs", "compile_error!(\"the feature-gated binary was selected\");\n"),
+        ("gated/active.rs", "fn main() { helper::f(); }\n"),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\noff = []\n",
+        ),
+        ("helper/src/lib.rs", "pub fn f() {}\n"),
+        (
+            "dead/Cargo.toml",
+            "[package]\nname = \"dead\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("dead/src/lib.rs", "pub fn f() {}\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn targetless_plain_phases_collect_and_reconcile_without_losing_all_targets_evidence() {
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = parent.path().join("fixture");
+    targetless_plain_fixture(&root);
+    let cargo_home = parent.path().join("cargo-home");
+    let check = |command, selection: &[&str]| {
+        let mut command = with_isolated_cargo(command, &cargo_home);
+        command
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", parent.path().join("build"))
+            .args(["unused-deps"])
+            .args(selection);
+        command
+    };
+    let assert_findings = |output: &std::process::Output, unused, misplaced| {
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(i32::from(unused || misplaced)), "{report}");
+        assert_eq!(report.contains("unused_test: no compiled unit loaded it"), unused, "{report}");
+        assert_eq!(report.contains("helper: only development units load it"), misplaced, "{report}");
+        assert!(!report.contains(" used_test:") && !report.contains(" used_example:"), "{report}");
+    };
+    let mixed = ["--workspace", "--exclude", "helper", "--exclude", "dead"];
+    for (selection, unused, misplaced) in [
+        (&["--package", "integration-only"][..], true, false),
+        (&["--package", "example-only"][..], false, false),
+        (&["--package", "gated"][..], false, true),
+        (&mixed[..], true, true),
+    ] {
+        assert_findings(&check(command(), selection).output().unwrap(), unused, misplaced);
+    }
+    eprintln!("targetless plain ordinary fixture verified integration-only, example-only, feature-gated, and mixed selections");
+
+    // Coverage wraps the compiler; strict legs require the unwrapped nightly.
+    let Some(host) = nightly_host().filter(|_| !cfg!(coverage_nightly)) else {
+        return;
+    };
+    initialize_strict_fixture(&root);
+    let artifact = parent.path().join("leg.json");
+    let restricted = |name| {
+        let mut selection = vec!["--workspace"];
+        for package in ["integration-only", "example-only", "mixed", "gated", "helper", "dead"] {
+            if package != name {
+                selection.extend(["--exclude", package]);
+            }
+        }
+        selection
+    };
+    for (selection, unused, misplaced, empty) in [
+        (restricted("integration-only"), true, false, true),
+        (restricted("example-only"), false, false, true),
+        (restricted("gated"), false, true, true),
+        (mixed.to_vec(), true, true, false),
+    ] {
+        let strict = || {
+            let mut command = check(Command::new(binary()), &selection);
+            command
+                .env_remove("RUSTDOC")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTFLAGS")
+                .args(["--evidence-run", "targetless-plain"]);
+            command
+        };
+        let collected = collect_fixture(strict(), &artifact);
+        assert!(collected.status.success(), "{}", String::from_utf8_lossy(&collected.stderr));
+        let bytes = fs::read(&artifact).unwrap();
+        let leg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let [plain, all] = leg["checks"].as_array().unwrap().as_slice() else {
+            panic!("both phases must be published");
+        };
+        assert_eq!(plain["phase"], "plain");
+        for field in ["expected", "observed", "harnesses"] {
+            assert_eq!(plain[field].as_array().unwrap().is_empty(), empty || field == "harnesses");
+        }
+        assert_eq!(all["phase"], "all-targets");
+        assert_ne!(all["observed"].as_array().unwrap().len(), 0);
+        assert_findings(
+            &reconcile_command(strict(), &host, &artifact, &bytes).output().unwrap(),
+            unused,
+            misplaced,
+        );
+
+        if !empty {
+            let buckets = plain["expected"].as_array().unwrap();
+            assert_eq!(buckets.len(), 2);
+            assert!(buckets.iter().any(|bucket| bucket["job"]["consumer"]["target"]["name"] == "cli"));
+        }
+        reject_targetless_leg_changes(strict, &host, &artifact, &leg, empty);
+        fs::remove_file(&artifact).unwrap();
+    }
+    eprintln!("targetless plain native evidence fixture verified independent reconciliation and tamper rejection");
+}
+
+fn reject_targetless_leg_changes(strict: impl Fn() -> Command, host: &str, artifact: &Path, leg: &serde_json::Value, empty: bool) {
+    let reject = |damaged: serde_json::Value, diagnostic| {
+        let bytes = serde_json::to_vec(&damaged).unwrap();
+        fs::write(artifact, &bytes).unwrap();
+        let result = reconcile_command(strict(), host, artifact, &bytes).output().unwrap();
+        let report = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{report}");
+        assert!(report.contains(diagnostic), "{report}");
+    };
+    let mut damaged = leg.clone();
+    if empty {
+        damaged["checks"][0]["observed"] = serde_json::json!([leg["checks"][1]["observed"][0]]);
+        damaged["checks"][0]["observed"][0]["phase"] = "plain".into();
+        reject(damaged, "empty Cargo plain plan");
+        return;
+    }
+
+    damaged["checks"][0]["expected"] = serde_json::json!([]);
+    damaged["checks"][0]["observed"] = serde_json::json!([]);
+    reject(damaged, "published Plain plan differs from independent Cargo target/job coverage");
+
+    let mut damaged = leg.clone();
+    damaged["checks"].as_array_mut().unwrap().pop().unwrap();
+    reject(damaged, "missing or unexpected compiler phase");
+
+    let mut damaged = leg.clone();
+    damaged["checks"][1]["observed"].as_array_mut().unwrap().pop().unwrap();
+    reject(damaged, "compiler jobs do not cover the AllTargets Cargo plan multiset");
+
+    let mut damaged = leg.clone();
+    damaged["checks"][1]["harnesses"].as_array_mut().unwrap().pop().unwrap();
+    reject(
+        damaged,
+        "published AllTargets plan differs from independent Cargo target/job coverage",
+    );
+}
+
 #[test]
 fn reconciliation_rejects_self_consistent_target_omissions() {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
@@ -193,21 +386,22 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     let artifacts = parent.path().join("artifacts");
     fs::create_dir(&fixture).unwrap();
     fs::create_dir(&artifacts).unwrap();
-    strict_fixture(&fixture, triple);
-    fs::write(fixture.join("build.rs"), "fn main() {}\n").unwrap();
-    let manifest = fixture.join("Cargo.toml");
-    let contents = fs::read_to_string(&manifest).unwrap();
-    fs::write(
-        &manifest,
-        format!(
-            "{contents}\n[profile.dev.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n\
-             [profile.test.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n",
-        ),
-    )
-    .unwrap();
+    shared_build_fixture(&fixture, triple);
+    if nightly {
+        let ordinary = command()
+            .current_dir(&fixture)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", parent.path().join("ordinary-target"))
+            .env("CARGO_BUILD_BUILD_DIR", parent.path().join("environment-build"))
+            .args(["unused-deps", "--workspace", "--exclude", "helper"])
+            .output()
+            .unwrap();
+        assert_eq!(ordinary.status.code(), Some(0), "{}", String::from_utf8_lossy(&ordinary.stderr));
+        assert!(String::from_utf8_lossy(&ordinary.stdout).contains("No selected dependency problems"));
+    }
     let artifact = artifacts.join("leg.json");
     let mut command = strict_command(&fixture);
-    command.env_remove("RUSTC_WRAPPER");
+    command.env_remove("RUSTC_WRAPPER").env_remove("CARGO_BUILD_BUILD_DIR");
     if !nightly {
         // Let Cargo report its configuration without changing rustc's stable identity.
         command.env("RUSTC_BOOTSTRAP", "1");
@@ -229,6 +423,8 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
     reconcile_fixture(&fixture, triple, &artifact, &original, 0, "No selected dependency problems");
 
     let evidence: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_library_jobs_in_both_phases(&evidence);
+    eprintln!("shared Cargo build directory fixture verified ordinary verdict and both strict library job multisets");
     reject_incompatible_checker_source(&fixture, triple, &artifact, evidence.clone());
 
     assert_native_build_script_profile(&evidence, triple);
@@ -270,6 +466,63 @@ fn reconciliation_rejects_self_consistent_target_omissions() {
 
     reject_missing_phases(&fixture, triple, &artifact, evidence);
     eprintln!("strict reconciliation fixture completed all assertions");
+}
+
+fn shared_build_fixture(fixture: &Path, triple: &str) {
+    fs::create_dir(fixture.join(".cargo")).unwrap();
+    fs::write(fixture.join(".cargo/config.toml"), "[build]\nbuild-dir = \"../configured-build\"\n").unwrap();
+    strict_fixture(fixture, triple);
+    fs::write(fixture.join("build.rs"), "fn main() {}\n").unwrap();
+    let manifest = fixture.join("Cargo.toml");
+    // Keep the normal library unit identical when the dev dependency activates.
+    let contents = fs::read_to_string(&manifest).unwrap().replace(
+        "alias = { package = \"helper\", path = \"helper\" }\n",
+        "alias = { package = \"helper\", path = \"helper\", features = [\"dev\"] }\n",
+    );
+    fs::write(
+        &manifest,
+        format!(
+            "{contents}\n[profile.dev.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n\
+             [profile.test.build-override]\ndebug = 2\nsplit-debuginfo = \"unpacked\"\n",
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_library_jobs_in_both_phases(evidence: &serde_json::Value) {
+    let library_jobs = evidence["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| {
+            let library = |row: &&serde_json::Value| has_target(&row["job"]["consumer"]["target"], "lib");
+            let mut expected = Vec::new();
+            for bucket in check["expected"].as_array().unwrap().iter().filter(library) {
+                let job = bucket["job"].to_string();
+                for _ in 0..bucket["count"].as_u64().unwrap() {
+                    expected.push(job.clone());
+                }
+            }
+            let mut observed = check["observed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(library)
+                .map(|row| row["job"].to_string())
+                .collect::<Vec<_>>();
+            observed.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(observed, expected);
+            observed
+        })
+        .collect::<Vec<_>>();
+    let [plain, all_targets] = library_jobs.as_slice() else {
+        panic!("expected exactly two check phases");
+    };
+    assert!(
+        plain.iter().any(|job| all_targets.contains(job)),
+        "expected the same library job to be captured in both phases"
+    );
 }
 
 #[test]
@@ -2886,74 +3139,9 @@ fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
 #[test]
 fn a_proc_macro_doctest_can_spare_a_dependency() {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("failed to create temp dir");
-    fs::write(
-        dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"macro-fixture\", \"doctestdep\", \"printer\"]\nresolver = \"2\"\n",
-    )
-    .expect("failed to write workspace manifest");
-
-    let dependency = dir.path().join("doctestdep");
-    fs::create_dir_all(dependency.join("src")).expect("failed to create dependency source dir");
-    fs::write(
-        dependency.join("Cargo.toml"),
-        "[package]\nname = \"doctestdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .expect("failed to write dependency manifest");
-    fs::write(dependency.join("src/lib.rs"), "pub fn used() {}\n").expect("failed to write dependency source");
-
-    let printer = dir.path().join("printer");
-    fs::create_dir_all(printer.join("src")).unwrap();
-    fs::write(
-        printer.join("Cargo.toml"),
-        "[package]\nname = \"printer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
-    )
-    .unwrap();
-    fs::write(
-        printer.join("src/lib.rs"),
-        "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\
-         #[proc_macro]\npub fn print(_: TokenStream) -> TokenStream {\n\
-         println!(\"macro stdout marker\"); println!(\"{{brace-leading macro stdout\"); TokenStream::new()\n}\n",
-    )
-    .unwrap();
-
-    let proc_macro = dir.path().join("macro-fixture");
-    fs::create_dir_all(proc_macro.join("src")).expect("failed to create proc-macro source dir");
-    fs::write(
-        proc_macro.join("Cargo.toml"),
-        concat!(
-            "[package]\nname = \"macro-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n",
-            "[lib]\nproc-macro = true\n\n",
-            "[dependencies]\ndoctestdep = { path = \"../doctestdep\" }\nprinter = { path = \"../printer\" }\n",
-        ),
-    )
-    .expect("failed to write proc-macro manifest");
-    fs::write(
-        proc_macro.join("src/lib.rs"),
-        concat!(
-            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n",
-            "#[cfg(not(doc))]\nprinter::print!();\n",
-            "/// ```rust\n/// doctestdep::used();\n/// ```\n",
-            "#[proc_macro]\npub fn fixture(_input: TokenStream) -> TokenStream { TokenStream::new() }\n",
-        ),
-    )
-    .expect("failed to write proc-macro source");
-
+    proc_macro_doctest_fixture(dir.path());
     let cargo_home = dir.path().join("cargo-home");
-    let cargo = rustdoc().with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-    for (phase, args) in [("check", &["check"][..]), ("docs", &["test", "--doc"][..])] {
-        let output = with_isolated_cargo(Command::new(&cargo), &cargo_home)
-            .current_dir(dir.path())
-            .args(args)
-            .args(["--package", "macro-fixture", "--message-format=json", "--target-dir"])
-            .arg(dir.path().join(phase))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{phase}: {}", String::from_utf8_lossy(&output.stderr));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for marker in ["macro stdout marker", "{brace-leading macro stdout"] {
-            assert!(stdout.lines().any(|line| line == marker), "{phase}: {stdout}");
-        }
-    }
+    assert_macro_streams(dir.path(), &cargo_home);
 
     let output = with_isolated_cargo(command(), &cargo_home)
         .current_dir(dir.path())
@@ -2975,6 +3163,116 @@ fn a_proc_macro_doctest_can_spare_a_dependency() {
         !stderr.contains("doctestdep: no compiled unit loaded it"),
         "the proc-macro doctest used it: {stderr}"
     );
+    assert!(stderr.contains("unused_alias: no compiled unit loaded it"), "{stderr}");
+    assert!(!stderr.contains(" printer:"), "{stderr}");
+    eprintln!("procedural macro stream fixture verified compiler noise, rustdoc extraction, and checker findings");
+}
+
+fn proc_macro_doctest_fixture(root: &Path) {
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"macro-fixture\", \"doctestdep\", \"printer\", \"unused-provider\"]\nresolver = \"2\"\n",
+    )
+    .expect("failed to write workspace manifest");
+
+    let dependency = root.join("doctestdep");
+    fs::create_dir_all(dependency.join("src")).expect("failed to create dependency source dir");
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"doctestdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("failed to write dependency manifest");
+    fs::write(dependency.join("src/lib.rs"), "pub fn used() {}\n").expect("failed to write dependency source");
+
+    let unused = root.join("unused-provider");
+    fs::create_dir_all(unused.join("src")).unwrap();
+    fs::write(
+        unused.join("Cargo.toml"),
+        "[package]\nname = \"unused-provider\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(unused.join("src/lib.rs"), "pub fn unused() {}\n").unwrap();
+
+    let printer = root.join("printer");
+    fs::create_dir_all(printer.join("src")).unwrap();
+    fs::write(
+        printer.join("Cargo.toml"),
+        "[package]\nname = \"printer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(
+        printer.join("src/lib.rs"),
+        r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro_attribute]
+pub fn print(context: TokenStream, item: TokenStream) -> TokenStream {
+    println!("macro stdout {context}");
+    println!("{{brace-leading macro stdout {context}");
+    eprintln!("macro stderr {context}");
+    eprintln!("{{brace-leading macro stderr {context}");
+    item
+}
+"#,
+    )
+    .unwrap();
+
+    let proc_macro = root.join("macro-fixture");
+    fs::create_dir_all(proc_macro.join("src")).expect("failed to create proc-macro source dir");
+    fs::write(
+        proc_macro.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"macro-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n",
+            "[lib]\nproc-macro = true\n\n",
+            "[dependencies]\ndoctestdep = { path = \"../doctestdep\" }\nprinter = { path = \"../printer\" }\n",
+            "unused_alias = { package = \"unused-provider\", path = \"../unused-provider\" }\n",
+        ),
+    )
+    .expect("failed to write proc-macro manifest");
+    fs::write(
+        proc_macro.join("src/lib.rs"),
+        concat!(
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n",
+            "#[cfg_attr(doc, printer::print(extraction))]\n#[cfg_attr(not(doc), printer::print(library))]\n",
+            "/// ```rust\n/// #[printer::print(snippet)] fn local() { doctestdep::used(); }\n/// local();\n/// ```\n",
+            "#[proc_macro]\npub fn fixture(_input: TokenStream) -> TokenStream { TokenStream::new() }\n",
+        ),
+    )
+    .expect("failed to write proc-macro source");
+}
+
+fn assert_macro_streams(root: &Path, cargo_home: &Path) {
+    let cargo = rustdoc().with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    for (phase, args) in [("check", &["check"][..]), ("docs", &["test", "--doc"][..])] {
+        let mut command = with_isolated_cargo(Command::new(&cargo), cargo_home);
+        command
+            .current_dir(root)
+            .args(args)
+            .args(["--package", "macro-fixture", "--message-format=json", "--target-dir"])
+            .arg(root.join(phase));
+        if phase == "docs" {
+            command
+                .env("RUSTC_BOOTSTRAP", "1")
+                .args(["--", "-Z", "unstable-options", "--format=json"]);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{phase}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let context = if phase == "docs" { "extraction" } else { "library" };
+        for marker in ["macro stdout", "{brace-leading macro stdout"] {
+            assert!(
+                stdout.lines().any(|line| line == format!("{marker} {context}")),
+                "{phase}: {stdout}"
+            );
+        }
+        if phase == "docs" {
+            assert!(
+                stdout.lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| value["type"] == "suite" && value["event"] == "ok")
+                }),
+                "{stdout}"
+            );
+        }
+    }
 }
 
 #[test]

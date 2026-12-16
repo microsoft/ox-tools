@@ -284,20 +284,74 @@ fn unused_extern_summaries_keep_artifacts_and_attest_only_listed_aliases() {
 
 #[test]
 fn rejects_invalid_unused_extern_summaries_and_unknown_messages() {
-    for input in [
-        r#"{"$message_type":"unused_extern","unused_extern_names":[]}"#,
-        r#"{"$message_type":"unused_extern","lint_level":1,"unused_extern_names":[]}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"allow","unused_extern_names":[]}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"warn"}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":"alias"}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[1]}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["a-b"]}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["alias","alias"]}"#,
-        r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["alias"]}"#,
-        r#"{"$message_type":"unused_externs","lint_level":"force-warn","unused_extern_names":[]}"#,
+    let level = "invalid lint level in rustc unused_extern summary";
+    let list = "rustc unused_extern summary did not identify its alias list";
+    let alias = "invalid alias in rustc unused_extern summary";
+    let unsupported = "unsupported message in rustc diagnostic stream";
+    for (input, expected) in [
+        (r#"{"$message_type":"unused_extern","unused_extern_names":[]}"#, level),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":1,"unused_extern_names":[]}"#,
+            level,
+        ),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":"allow","unused_extern_names":[]}"#,
+            level,
+        ),
+        (r#"{"$message_type":"unused_extern","lint_level":"warn"}"#, list),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":"alias"}"#,
+            list,
+        ),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[1]}"#,
+            alias,
+        ),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["a-b"]}"#,
+            alias,
+        ),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["alias","alias"]}"#,
+            "duplicate alias in rustc unused_extern summary",
+        ),
+        (
+            r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":["alias"]}"#,
+            "missing forced-lint diagnostic attestation for unused_crate_dependencies",
+        ),
+        (
+            r#"{"$message_type":"unused_externs","lint_level":"force-warn","unused_extern_names":[]}"#,
+            unsupported,
+        ),
+        (r#"{"message":"macro","$message_type":null}"#, unsupported),
     ] {
-        assert!(diagnostic_stream(input.as_bytes()).is_err(), "{input}");
+        let error = diagnostic_stream(input.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains(expected), "{input}: {error}");
     }
+}
+
+#[test]
+fn compiler_stream_ignores_noise_but_rejects_truncated_protocol_records() {
+    let artifact = r#"{"$message_type":"artifact","artifact":"consumer.d","emit":"dep-info"}"#;
+    let summary = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["unused_alias"]}"#;
+    let noise = [
+        "",
+        "macro progress",
+        "{macro progress",
+        r#"{"payload":{"$message_type":"unused_extern"}}"#,
+        r#"{"artifact":"forged.d","emit":"dep-info"}"#,
+        r#""$message_type""#,
+        r#"[{"$message_type":"artifact"}]"#,
+    ]
+    .join("\r\n");
+    let stream = diagnostic_stream(format!("{noise}\r\n{artifact}\n{noise}\n{summary}").as_bytes()).unwrap();
+    assert_eq!(stream.unused, BTreeSet::from(["unused_alias".into()]));
+    assert_eq!(stream.artifacts, BTreeSet::from(["consumer.d".into()]));
+    assert_eq!(stream.dep_info, [PathBuf::from("consumer.d")]);
+    let error = diagnostic_stream(format!("{artifact}\n \t{{ \"$message_type\":\"unused_extern\",\n{summary}").as_bytes()).unwrap_err();
+    assert!(error.to_string().contains("invalid rustc JSON diagnostic stream"), "{error}");
+    let stream = diagnostic_stream(format!("{noise}\n{summary}").as_bytes()).unwrap();
+    assert!(stream.artifacts.is_empty());
 }
 
 #[test]
