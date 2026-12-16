@@ -176,9 +176,9 @@ anvil-msrv-test: anvil-msrv-test-validate-prereqs anvil-impact
 
 # Mutation-test code changed from the selected base branch.
 anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
-    {{ anvil_mutants_diff_skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- '*.rs' ":(exclude)scripts/publish-gh-release.rs"
-    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ quote(anvil_mutants_diff_file) }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}
-    {{ anvil_mutants_diff_skip_prefix }}rm {{ quote(anvil_mutants_diff_file) }}
+    {{ anvil_mutants_diff_skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- '*.rs' ":(exclude)scripts/publish-gh-release.rs"
+    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ anvil_mutants_diff_file_arg }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}
+    {{ anvil_mutants_diff_skip_prefix }}rm {{ anvil_mutants_diff_file_arg }}
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
@@ -1819,6 +1819,8 @@ _anvil-miri-test-run profile package="" test_filter="" example="" selection=(if 
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
 anvil_mutants_diff_file := absolute_path(join(justfile_directory(), anvil_mutants_diff_dir)) / ("anvil-mutants-diff-" + just_pid() + ".diff")
+anvil_mutants_diff_base_arg := if os() == "windows" { "'" + replace(anvil_base_ref, "'", "''") + "'" } else { quote(anvil_base_ref) }
+anvil_mutants_diff_file_arg := if os() == "windows" { "'" + replace(anvil_mutants_diff_file, "'", "''") + "'" } else { quote(anvil_mutants_diff_file) }
 # Comment out campaign commands when impact selected no packages.
 anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
 

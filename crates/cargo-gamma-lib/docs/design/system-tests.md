@@ -39,6 +39,11 @@ The boundary comprises:
   `discover::survey` require `system-tests` and platform link support. Their
   native filename cases use private system-temporary storage rather than a
   checkout mount, which can translate unrepresentable Unix filenames.
+- The native provenance-store case in `exec::test_binary::provenance` requires
+  `system-tests`. It exercises atomic record publication, canonical regular-file
+  identity, byte hashing and removal in private temporary output, without
+  subprocesses or privileged filesystem features. Scripted tests independently
+  cover unavailable identities, filesystem errors and proof admission policy.
 - The native cache-generation acceptance case in `tests/discovery/source_generations.rs`
   requires `system-tests` because it invokes Cargo metadata. Its supplied-source
   generation checks remain ordinary tests.
@@ -131,6 +136,36 @@ consumers use a usable hint or fall back to runtime compilation. The native
 parity and paused-copy tests instead skip only when the hint is absent and
 fail when the configured path does not name a file. Normal library runtime
 does not resolve or launch the helper.
+
+## Opt-in nightly libtest acceptance
+
+The ignored
+`exec::verdict::tests::nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output`
+case additionally requires `system-tests`, rustup, and installed `stable` and
+`nightly` toolchains. Nightly must support libtest
+`-Z unstable-options --fail-fast`; no toolchain is installed by the test.
+Run it explicitly after provisioning:
+
+```powershell
+cargo test --offline --locked -p cargo-gamma-lib --features system-tests --lib nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output -- --ignored --exact exec::verdict::tests::nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output
+```
+
+Its purpose is real harness acceptance, which scripted status and output cannot
+prove: nightly stops after a genuine failure, a passing parent is not convicted
+by its failing child's inherited output, unmutated baselines retain complete
+diagnostics, and stable libtest is rejected before mutation scoring.
+Ordinary command/arming policy coverage uses synthetic workspaces and scripted
+listing results, without invoking compilers or test binaries.
+
+This case owns a temporary workspace, generated source, stable/nightly test
+binaries, cache and diagnostic markers. Only its child commands receive test
+arguments; it does not change global environment or working directory.
+Compilation and process failures fail the test explicitly. Gamma's contained
+listing and execution paths supervise the test processes and descendants.
+The finite scenario uses two compilations and a fixed number of listings and
+executions, targeting seconds after provisioning, with the job timeout as the
+outer safety bound. Marker presence, exit verdicts and diagnostic contents
+determine correctness, never elapsed host time.
 
 ## Immutable inputs and owned outputs
 

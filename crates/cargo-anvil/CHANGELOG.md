@@ -2,10 +2,11 @@
 
 ## [Unreleased]
 
-## [0.35.2] - 2026-12-16
+## [0.35.3] - 2026-12-16
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve adopter Just directory settings at root
   - cargo-anvil: preserve implicit workspace members and cache inputs
   - cargo-anvil: preserve nested workspace shared inputs
   - cargo-anvil: bootstrap nested ADO workspace toolchains
@@ -33,6 +34,12 @@
 - Merge
 
   - reconcile nested workspace support with current main
+
+## [0.35.2] - 2026-12-15
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: quote mutation diff arguments correctly on Windows
 
 ## [0.35.1] - 2026-12-14
 

@@ -1,0 +1,19 @@
+[
+  {
+    "name": "widget",
+    "classification": "compatible",
+    "old_version": "1.2.3",
+    "paths": { "manifest": "crates/widget/Cargo.toml" }
+  },
+  {
+    "name": "new-crate",
+    "classification": "new",
+    "old_version": null
+  },
+  {
+    "name": "peer",
+    "classification": "compatible",
+    "old_version": "0.1.0",
+    "paths": { "manifest": "crates/peer/Cargo.toml" }
+  }
+]

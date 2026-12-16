@@ -11,7 +11,7 @@ use cargo_metadata::TargetKind;
 
 use crate::error::{ChdirConflictsWithOnceError, EachError, JsonRecordWorkDirError, MissingTargetPerPackageError};
 use crate::filter::{TargetPredicate, lookup_fields};
-use crate::json_lines::JsonRecord;
+use crate::json_records::JsonRecord;
 use crate::substitute::{Placeholders, substitute, substitute_json_prevalidated, validate_json_placeholders, validate_placeholders};
 use crate::workspace::Member;
 
@@ -98,7 +98,7 @@ impl Plan {
             .map(|record| {
                 Ok(Invocation {
                     label: Some(record.label()),
-                    argv: substitute_json_prevalidated(command, &record.fields, &record.source, record.line)?,
+                    argv: substitute_json_prevalidated(command, &record.fields, &record.source, record.position)?,
                     work_dir: work_dir.map(|work_dir| resolve_json_work_dir(record, work_dir)).transpose()?,
                 })
             })
@@ -257,7 +257,7 @@ fn resolve_json_work_dir(record: &JsonRecord, work_dir: JsonWorkDir<'_>) -> Resu
     let Some(value) = lookup_fields(&record.fields, path) else {
         return Err(JsonRecordWorkDirError::new(
             record.source.to_string(),
-            record.line,
+            record.position,
             path.to_owned(),
             "field is missing".to_owned(),
         )
@@ -266,21 +266,25 @@ fn resolve_json_work_dir(record: &JsonRecord, work_dir: JsonWorkDir<'_>) -> Resu
     let Some(value) = value.as_str() else {
         return Err(JsonRecordWorkDirError::new(
             record.source.to_string(),
-            record.line,
+            record.position,
             path.to_owned(),
             "field is not a string".to_owned(),
         )
         .into());
     };
     if value.is_empty() {
-        return Err(
-            JsonRecordWorkDirError::new(record.source.to_string(), record.line, path.to_owned(), "field is empty".to_owned()).into(),
-        );
+        return Err(JsonRecordWorkDirError::new(
+            record.source.to_string(),
+            record.position,
+            path.to_owned(),
+            "field is empty".to_owned(),
+        )
+        .into());
     }
     if value.contains('\0') {
         return Err(JsonRecordWorkDirError::new(
             record.source.to_string(),
-            record.line,
+            record.position,
             path.to_owned(),
             "field contains a NUL byte, which cannot be used as a process working directory".to_owned(),
         )
@@ -296,7 +300,7 @@ fn resolve_json_work_dir(record: &JsonRecord, work_dir: JsonWorkDir<'_>) -> Resu
             .ok_or_else(|| {
                 JsonRecordWorkDirError::new(
                     record.source.to_string(),
-                    record.line,
+                    record.position,
                     path.to_owned(),
                     "path has no parent directory".to_owned(),
                 )
@@ -426,7 +430,7 @@ mod tests {
         let record = |source: &str, line: usize, value: &str| JsonRecord {
             fields: serde_json::json!({"value": value}).as_object().expect("object").clone(),
             source: std::sync::Arc::from(source),
-            line,
+            position: crate::json_records::RecordPosition::Line(line),
         };
         let records = [
             record("inline", 1, "alpha"),
@@ -456,7 +460,7 @@ mod tests {
             .expect("object")
             .clone(),
             source: std::sync::Arc::from("cargo.jsonl"),
-            line: 4,
+            position: crate::json_records::RecordPosition::Line(4),
         };
         let command = cmd(&["runner", "{json:target.name}"]);
         let direct = Plan::build_json(std::slice::from_ref(&record), &command, Some(JsonWorkDir::Field("paths.package")))
@@ -487,7 +491,7 @@ mod tests {
             .expect("object")
             .clone(),
             source: std::sync::Arc::from("records.jsonl"),
-            line: 2,
+            position: crate::json_records::RecordPosition::Line(2),
         };
         for (work_dir, expected) in [
             (

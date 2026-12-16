@@ -17,6 +17,8 @@
 //!
 //! [`Display`]: std::fmt::Display
 
+use crate::json_records::RecordPosition;
+
 /// Top-level error returned from every fallible function in the
 /// `cargo-each` crate.
 ///
@@ -43,7 +45,9 @@
     JsonInputRequiredError,
     JsonLinesFileReadError,
     JsonLinesFileUtf8Error,
-    JsonLineParseError,
+    JsonArrayFileReadError,
+    JsonArrayShapeError,
+    JsonParseError,
     JsonRecordShapeError,
     JsonRecordFieldError,
     JsonRecordWorkDirError,
@@ -154,7 +158,7 @@ pub(crate) struct JsonInputConflictError {
 
 /// A JSON-only control was supplied without any JSON record input.
 #[ohno::error]
-#[display("`{option}` requires `--json-lines` or `--json-lines-file`")]
+#[display("`{option}` requires `--json-lines`, `--json-lines-file`, or `--json-array-file`")]
 pub(crate) struct JsonInputRequiredError {
     pub(crate) option: String,
 }
@@ -175,40 +179,55 @@ pub(crate) struct JsonLinesFileUtf8Error {
     pub(crate) path: String,
 }
 
-/// A nonempty JSON Lines record could not be parsed.
+/// A `--json-array-file` could not be read as UTF-8 text.
+#[ohno::error]
+#[display("could not read JSON array file `{path}`")]
+#[from(std::io::Error)]
+pub(crate) struct JsonArrayFileReadError {
+    pub(crate) path: String,
+}
+
+/// A `--json-array-file` contained a different kind of JSON value.
+#[ohno::error]
+#[display("JSON input in {source} must be an array")]
+pub(crate) struct JsonArrayShapeError {
+    pub(crate) source: String,
+}
+
+/// JSON Lines or JSON array input could not be parsed.
 #[ohno::error]
 #[display("invalid JSON in {source} at line {line}, column {column}: {reason}")]
-pub(crate) struct JsonLineParseError {
+pub(crate) struct JsonParseError {
     pub(crate) source: String,
     pub(crate) line: usize,
     pub(crate) column: usize,
     pub(crate) reason: String,
 }
 
-/// A JSON Lines record was valid JSON but not an object.
+/// A record was valid JSON but not an object.
 #[ohno::error]
-#[display("JSON record in {source} at line {line} must be an object")]
+#[display("JSON record in {source} at {position} must be an object")]
 pub(crate) struct JsonRecordShapeError {
     pub(crate) source: String,
-    pub(crate) line: usize,
+    pub(crate) position: RecordPosition,
 }
 
 /// A JSON placeholder referenced a missing or non-string field.
 #[ohno::error]
-#[display("cannot expand `{{json:{key}}}` for {source} line {line}: {reason}")]
+#[display("cannot expand `{{json:{key}}}` for {source} {position}: {reason}")]
 pub(crate) struct JsonRecordFieldError {
     pub(crate) source: String,
-    pub(crate) line: usize,
+    pub(crate) position: RecordPosition,
     pub(crate) key: String,
     pub(crate) reason: String,
 }
 
 /// A selected JSON record could not provide its requested working directory.
 #[ohno::error]
-#[display("cannot derive JSON working directory from `{path}` for {source} line {line}: {reason}")]
+#[display("cannot derive JSON working directory from `{path}` for {source} {position}: {reason}")]
 pub(crate) struct JsonRecordWorkDirError {
     pub(crate) source: String,
-    pub(crate) line: usize,
+    pub(crate) position: RecordPosition,
     pub(crate) path: String,
     pub(crate) reason: String,
 }

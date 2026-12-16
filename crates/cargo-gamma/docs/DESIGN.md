@@ -349,6 +349,37 @@ toolchain, working-directory, and loader environment. Nextest reuses the built
 binaries rather than invoking Cargo for each mutant. Its runner-specific
 environment remains nextest's responsibility.
 
+`run --unstable-libtest-fail-fast` optionally adds nightly libtest's native
+`-Z unstable-options --fail-fast` to direct mutant attempts only. Selected
+binaries must have compiler-proven libtest provenance and pass a time-bounded,
+process-contained capability listing before any mutant is scored, even without
+a baseline. Listing memory is capped only when `--baseline-memory-limit` is set.
+The caller must build them with a supporting nightly toolchain;
+Gamma itself may be stable-built. Custom or unproven harnesses are rejected.
+Compiler `--test` alone is not proof: custom-framework enablement in crate
+attributes and `no_main` entry-point overrides are rejected, including
+conditional enablement and raw identifiers. User compiler wrappers, response files,
+injected crate attributes, unreadable source, and captures without source proof cannot
+authorize the capability probe.
+Raw compiler captures are reset per build sequence. For Cargo-fresh test artifacts,
+Gamma can recover separately retained harness and linkage proof only after matching
+the canonical executable path, BLAKE3 executable bytes, target source, and proof schema.
+Rebuilt artifacts invalidate the previous record even if their bytes are unchanged;
+the completed build atomically records current proof. Unknown or mismatched proof
+still refuses fail-fast before scoring. Malformed or incompatible optional records
+are discarded without aborting ordinary campaigns; filesystem errors still propagate.
+Refusal retains and reports workspace and artifact paths for diagnosis, with separate
+guidance for custom harnesses and missing compiler proof. If removing a compiler-proof
+blocker leaves cached binaries fresh, the user clears the cache before rebuilding.
+Unevaluated conditional attributes remain unknown, not proven custom harnesses,
+so resource marker discovery continues when fail-fast is disabled.
+Existing user-supplied `-Z unstable-options` (including `-Zunstable-options`)
+and `--fail-fast` are reused rather than injected twice.
+Gamma does not inject these flags into baselines or unmutated controls;
+user-forwarded harness flags still apply to those runs. Nextest is unchanged, and process exit remains
+authoritative regardless of failure-shaped stdout from tests or subprocesses.
+Process-tree cleanup and memory enforcement are unchanged on all platforms.
+
 `--no-baseline` deliberately weakens attribution: an already-red test can be
 credited as a kill, and there is no baseline-derived timeout, stall threshold,
 or memory ceiling. Explicit memory enforcement then requires an explicit limit.
