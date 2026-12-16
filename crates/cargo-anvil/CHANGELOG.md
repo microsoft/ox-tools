@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-16
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: align test-review template with contract-based testing guidelines
+
 ## [0.35.1] - 2026-12-14
 
 - 🐛 Bug Fixes
