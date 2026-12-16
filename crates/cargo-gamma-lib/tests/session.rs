@@ -1162,9 +1162,9 @@ fn direct_test_launches_reproduce_cargos_runtime_environment() {
 
 #[test]
 fn nextest_profile_applies_to_baseline_and_mutants() {
+    const CHILD_ROOT: &str = "GAMMA_NEXTEST_PROFILE_FIXTURE_ROOT";
     step_aside_if_nested!();
     step_aside_without_nextest!();
-    const CHILD_ROOT: &str = "GAMMA_NEXTEST_PROFILE_FIXTURE_ROOT";
     if let Some(root) = env::var_os(CHILD_ROOT) {
         let root = Path::new(&root);
         let (code, out, err) = session_on_with(
