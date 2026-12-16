@@ -6,6 +6,8 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: honor Cargo membership and ancestor inputs
+  - quote Anvil mutation diff arguments correctly on Windows ([#497](https://github.com/microsoft/ox-tools/pull/497))
   - cargo-anvil: preserve adopter Just directory settings at root
   - cargo-anvil: preserve implicit workspace members and cache inputs
   - cargo-anvil: preserve nested workspace shared inputs
@@ -33,6 +35,7 @@
 
 - Merge
 
+  - preserve nested workspace behavior with current main
   - reconcile nested workspace support with current main
 
 ## [0.35.2] - 2026-12-15
