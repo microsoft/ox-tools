@@ -230,6 +230,206 @@ fn binaries(count: usize) -> Vec<TestBinary> {
         .collect()
 }
 
+#[test]
+fn settle_on_timeout_stops_each_stage_but_default_still_launches_the_later_killer() {
+    for &phase in Stage::sequence() {
+        for stalled in [false, true] {
+            for enabled in [false, true] {
+                let binaries = binaries(2);
+                let hint = killer_for(&binaries[0], "hang");
+                let later = killer_for(&binaries[1], "later_killer");
+                let candidates = match phase {
+                    Stage::Exact => vec![Candidate::Exact(later.clone())],
+                    Stage::Inferred => vec![Candidate::Exact(hint.clone()), Candidate::Exact(later.clone())],
+                    Stage::Binaries => binaries
+                        .iter()
+                        .map(|binary| Candidate::FileBinary(BinaryIdentity::from_binary(binary)))
+                        .collect(),
+                    Stage::Fallback => Vec::new(),
+                };
+                let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let tally = Tally::default();
+                let mut state = ProbeState::default();
+                let judged = with_binary_runner(
+                    {
+                        let calls = std::rc::Rc::clone(&calls);
+                        move |binary, attempt| {
+                            calls.borrow_mut().push((binary.target.clone(), format!("{:?}", attempt.only)));
+                            BinaryRun {
+                                verdict: if binary.target == "binary-0" {
+                                    if stalled {
+                                        Verdict::Stalled(Some("hang".into()))
+                                    } else {
+                                        Verdict::TimedOut
+                                    }
+                                } else {
+                                    Verdict::Failed(Some("later_killer".into()))
+                                },
+                                reach: ReachObservation::Reached,
+                            }
+                        }
+                    },
+                    || {
+                        Stage::sequence()
+                            .iter()
+                            .copied()
+                            .skip_while(|stage| *stage != phase)
+                            .find_map(|stage| {
+                                judge(
+                                    &workspace(),
+                                    7,
+                                    &binaries.iter().collect::<Vec<_>>(),
+                                    Some(&hint),
+                                    &candidates,
+                                    None,
+                                    None,
+                                    None,
+                                    Sweep {
+                                        settle_on_timeout: enabled,
+                                        ..ranked_sweep()
+                                    },
+                                    &tally,
+                                    stage,
+                                    &mut state,
+                                )
+                            })
+                    },
+                );
+                let named = matches!(phase, Stage::Exact | Stage::Inferred);
+                let mut expected = vec![("binary-0".into(), if named { "One(\"hang\")" } else { "All" }.into())];
+                if enabled {
+                    let Some(Judgement::Reached(Outcome::Timeout, None, note)) = judged else {
+                        panic!("an opted-in resource verdict must remain a timeout without a killer");
+                    };
+                    assert_eq!(note, stalled.then(|| stall_note(Some("hang"))));
+                } else {
+                    assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, Some(found), None)) if found == later));
+                    expected.push(("binary-1".into(), if named { "One(\"later_killer\")" } else { "All" }.into()));
+                }
+                assert_eq!(*calls.borrow(), expected, "{phase:?}, stalled={stalled}, enabled={enabled}");
+            }
+        }
+    }
+}
+
+#[test]
+fn settle_on_timeout_preserves_recovered_passes_memory_and_stale_hint_fallback() {
+    for verdict in [
+        Verdict::Passed,
+        Verdict::MemoryLimit { peak: Some(50), limit: 37 },
+        Verdict::Unjudged("stale hint".into()),
+    ] {
+        let mut verdict = Some(verdict);
+        let binaries = binaries(2);
+        let hint = killer_for(&binaries[0], "probe");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let tally = Tally::default();
+        let mut state = ProbeState::default();
+        let judged = with_binary_runner(
+            {
+                let calls = std::rc::Rc::clone(&calls);
+                move |binary, attempt| {
+                    calls.borrow_mut().push((binary.target.clone(), format!("{:?}", attempt.only)));
+                    BinaryRun {
+                        verdict: match attempt.only {
+                            Only::One(_) => verdict.take().expect("the exact probe runs once before fallback"),
+                            Only::All => Verdict::Failed(Some("live_killer".into())),
+                        },
+                        reach: ReachObservation::Reached,
+                    }
+                }
+            },
+            || {
+                [Stage::Exact, Stage::Fallback].into_iter().find_map(|phase| {
+                    judge(
+                        &workspace(),
+                        7,
+                        &binaries.iter().collect::<Vec<_>>(),
+                        Some(&hint),
+                        &[],
+                        None,
+                        None,
+                        None,
+                        Sweep {
+                            settle_on_timeout: true,
+                            ..ranked_sweep()
+                        },
+                        &tally,
+                        phase,
+                        &mut state,
+                    )
+                })
+            },
+        );
+        assert!(matches!(judged, Some(Judgement::Reached(Outcome::Killed, Some(found), None)) if found.test == "live_killer"));
+        assert_eq!(
+            *calls.borrow(),
+            [("binary-0".into(), "One(\"probe\")".into()), ("binary-0".into(), "All".into())]
+        );
+    }
+}
+
+#[test]
+fn settle_on_timeout_finishes_only_the_affected_mutant_across_the_exact_barrier() {
+    let (work, mut plan, binaries) = scripted_harness(ranked_binaries().to_vec());
+    plan.mutants = (1..=2)
+        .map(|ordinal| Mutant {
+            ordinal,
+            id: format!("settlement-{ordinal}").into(),
+            ..plan.mutants[0].clone()
+        })
+        .collect();
+    let mut killers = Killers::default();
+    killers.record(plan.mutants[0].id.clone(), killer_for(&binaries[1], "hang"));
+    let reach = Reachability::build(&plan, &binaries, &NARROW);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    with_shared_runner(
+        Arc::new({
+            let calls = Arc::clone(&calls);
+            move |binary, attempt| {
+                let ordinal = attempt.active.unwrap();
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((ordinal, binary.target.clone(), format!("{:?}", attempt.only)));
+                BinaryRun {
+                    verdict: match ordinal {
+                        1 => Verdict::TimedOut,
+                        2 => Verdict::Failed(Some("healthy_killer".into())),
+                        _ => panic!("only the two scheduled mutants may launch"),
+                    },
+                    reach: ReachObservation::Reached,
+                }
+            }
+        }),
+        || {
+            test_all(
+                &work,
+                &mut plan,
+                &reach,
+                Sweep {
+                    settle_on_timeout: true,
+                    jobs: 1,
+                    ..ranked_sweep()
+                },
+                true,
+                &mut killers,
+                &mut Recorder::default(),
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(1, "later".into(), "One(\"hang\")".into()), (2, "later".into(), "All".into())]
+    );
+    assert_eq!(
+        plan.mutants.iter().map(|mutant| mutant.outcome).collect::<Vec<_>>(),
+        [Outcome::Timeout, Outcome::Killed]
+    );
+    assert!(plan.mutants[0].killer.is_none());
+}
+
 fn learning_probe(
     learning: &FileLearning,
     binary: &TestBinary,

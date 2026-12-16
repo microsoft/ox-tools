@@ -339,6 +339,12 @@ before the worker claims another mutant, so queued siblings can immediately
 benefit from named inference.
 
 A kill settles immediately, regardless of its binary's position.
+With the CLI-only `--settle-on-timeout` option, the first confirmed timeout or
+stall also settles that mutant in any stage, before another selection can
+launch. Resource confirmation and observation bookkeeping still happen first.
+It remains a timeout, not a kill, and other mutants continue. Without the
+option, resource outcomes remain inconclusive during named probes and a later
+test failure still takes precedence.
 Loss of containment aborts the campaign immediately. Without a kill, the first
 non-passing full-binary result in stable reachable order determines the outcome.
 Only passing named probes suppress duplicate cases; inconclusive named probes
