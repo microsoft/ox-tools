@@ -119,13 +119,23 @@ fn generated_recipes_are_split_by_responsibility() {
 
 #[test]
 fn scoped_checks_dispatch_after_impact() {
-    use cargo_anvil::artifacts::justfile::{checks, groups};
+    use cargo_anvil::Artifact;
+    use cargo_anvil::artifacts::justfile::{checks, groups, helpers};
 
-    for (recipe, artifact) in [
-        ("anvil-mutants-diff", checks::mutants_diff()),
-        ("anvil-careful", checks::careful()),
-        ("anvil-pr-miri", groups::pr_miri()),
-    ] {
+    const IMPACT_READ: &str = "read(anvil_impact_input_dir";
+    let cases = [
+        (
+            "anvil-mutants-diff",
+            checks::mutants_diff(),
+            checks::mutants_diff(),
+            "skip_prefix",
+            "",
+        ),
+        ("anvil-careful", checks::careful(), checks::careful(), "skip_prefix", ""),
+        ("anvil-pr-miri", groups::pr_miri(), helpers::groups::pr_miri(), "touched", "true"),
+    ];
+    let expected_reads = cases.len();
+    for (recipe, artifact, runner_artifact, parameter, unscoped_value) in cases {
         let header = format!("{recipe}:");
         let dependencies = artifact
             .body()
@@ -139,8 +149,40 @@ fn scoped_checks_dispatch_after_impact() {
             prior.split_ascii_whitespace().any(|dependency| dependency == "anvil-impact"),
             "{recipe} must run anvil-impact before dispatch: {dependencies}"
         );
-        assert_eq!(subsequent.trim(), format!("_{recipe}-run"), "{recipe} must defer its runner");
+        let runner = format!("_{recipe}-run");
+        assert_eq!(subsequent.trim(), runner, "{recipe} must defer its runner");
+
+        let source = runner_artifact.body().replace("\\\r\n", " ").replace("\\\n", " ");
+        let runner_header = source
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{runner} ")))
+            .unwrap_or_else(|| panic!("missing deferred runner {runner}"));
+        let guard = format!(r#"{parameter}=(if anvil_impact_mode == "off" {{ "{unscoped_value}" }} else "#);
+        let scoped = runner_header
+            .split_once(&guard)
+            .and_then(|(_, scoped)| scoped.strip_prefix("if ").or_else(|| scoped.strip_prefix("{ ")));
+        assert!(
+            scoped.is_some_and(|expression| expression.starts_with(&format!("trim({IMPACT_READ}"))),
+            "{runner} must read impact input only in the scoped branch: {runner_header}"
+        );
     }
+
+    let impact_reads = Catalog::anvil()
+        .artifacts()
+        .iter()
+        .filter_map(|artifact| {
+            let path = match artifact {
+                Artifact::OwnedFile(spec) => spec.path,
+                Artifact::OwnedFileSection(spec) => spec.path,
+                Artifact::Region(_) => return None,
+            };
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("just"))
+                .then(|| artifact.body().matches(IMPACT_READ).count())
+        })
+        .sum::<usize>();
+    assert_eq!(impact_reads, expected_reads, "impact-input reads must stay in deferred runners");
 }
 
 #[test]
