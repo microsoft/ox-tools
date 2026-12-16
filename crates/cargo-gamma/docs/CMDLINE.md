@@ -372,6 +372,17 @@ and executable and dynamic-library search paths.
 With `--nextest`, Gamma supplies the Cargo context.
 Nextest adds runner-specific `NEXTEST_*` variables.
 
+Select nextest's execution settings independently of Cargo's build profile:
+
+```sh
+NEXTEST_PROFILE=mutants cargo gamma run --nextest
+```
+
+Gamma passes the caller's `NEXTEST_PROFILE` as nextest's `--profile` for both
+baseline and mutant tests. If unset, nextest uses its default profile.
+Other inherited `NEXTEST_*` markers are cleared so nextest establishes fresh
+runner context. Gamma's `--profile` still selects only the Cargo build profile.
+
 ## Exit status
 
 The exit status distinguishes invalid usage, failed gates, and inability to
