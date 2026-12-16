@@ -1161,6 +1161,84 @@ fn direct_test_launches_reproduce_cargos_runtime_environment() {
 }
 
 #[test]
+fn nextest_profile_applies_to_baseline_and_mutants() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    const CHILD_ROOT: &str = "GAMMA_NEXTEST_PROFILE_FIXTURE_ROOT";
+    if let Some(root) = env::var_os(CHILD_ROOT) {
+        let root = Path::new(&root);
+        let (code, out, err) = session_on_with(
+            Sink::default(),
+            root,
+            &["--nextest", "--mutators", "arith", "--min-score", "100"],
+            true,
+        );
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        let report = fs::read_to_string(root.join("target/cargo-gamma/gamma-report.json")).expect("the campaign writes its report");
+        let report: serde_json::Value = serde_json::from_str(&report).expect("the report is valid JSON");
+        let mutants = report["files"]["src/lib.rs"]["mutants"]
+            .as_array()
+            .expect("double has arithmetic mutants");
+        assert!(!mutants.is_empty(), "{report}");
+        for mutant in mutants {
+            assert_eq!(mutant["status"], "Killed", "{mutant}");
+            assert_eq!(mutant["killedBy"], serde_json::json!(["tests::slow_but_correct"]), "{mutant}");
+        }
+        return;
+    }
+
+    let dir = workspace(
+        r#"
+pub fn double(x: u32) -> u32 {
+    x * 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::double;
+
+    #[test]
+    fn slow_but_correct() {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert_eq!(std::env::var("NEXTEST_PROFILE").as_deref(), Ok("mutants"));
+        assert!(std::env::var_os("NEXTEST_CONTRACT_MARKER").is_none());
+        assert_ne!(std::env::var("NEXTEST_RUN_ID").expect("nextest sets its run identity"), "outer-run");
+        assert_eq!(std::env::var("NEXTEST_TEST_NAME").as_deref(), Ok("tests::slow_but_correct"));
+        assert_eq!(double(3), 6);
+    }
+}
+"#,
+    );
+    write_fixture(
+        dir.path(),
+        &[(
+            ".config/nextest.toml",
+            r#"[profile.default]
+slow-timeout = { period = "250ms", terminate-after = 2 }
+
+[profile.mutants]
+slow-timeout = { period = "2s", terminate-after = 3 }
+"#,
+        )],
+    );
+    let output = Command::new(env::current_exe().expect("the test harness has a current executable"))
+        .args(["--exact", "nextest_profile_applies_to_baseline_and_mutants", "--nocapture"])
+        .env(CHILD_ROOT, dir.path())
+        .env("NEXTEST_PROFILE", "mutants")
+        .env("NEXTEST_CONTRACT_MARKER", "outer")
+        .env("NEXTEST_RUN_ID", "outer-run")
+        .env("NEXTEST_TEST_NAME", "outer-test")
+        .output()
+        .expect("the profile regression must run in an isolated child process");
+    assert!(
+        output.status.success() && child_test::passed_exactly_one(&output.stdout),
+        "the child harness must execute and pass the profile regression:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn nextest_launches_reproduce_cargos_and_nextests_runtime_environment() {
     step_aside_if_nested!();
     step_aside_without_nextest!();
