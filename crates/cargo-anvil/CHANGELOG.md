@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-15
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: quote mutation diff arguments correctly on Windows
+
 ## [0.35.1] - 2026-12-14
 
 - 🐛 Bug Fixes
