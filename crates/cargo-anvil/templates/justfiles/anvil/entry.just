@@ -6,8 +6,7 @@
 
 export RUSTUP_AUTO_INSTALL := "0"
 
-set working-directory := @ANVIL_WORKSPACE_DIR_JSON@
-anvil_workspace_directory := justfile_directory() / @ANVIL_WORKSPACE_DIR_JSON@
+@ANVIL_WORKSPACE_DIR_JUST_SETTING@anvil_workspace_directory := justfile_directory() / @ANVIL_WORKSPACE_DIR_JSON@
 anvil_target_directory := justfile_directory() / "target"
 
 import 'setup.just'

@@ -62,8 +62,13 @@ credentials, runner pools, and additional checks.
   can still fail as an unmatched path in the pinned Gamma release. This is a
   known limitation; Anvil does not discard outside-workspace Rust paths because
   they can also belong to workspace members or modules.
-  Repository-owned recipes needing the repository root can set their own
-  working-directory attribute.
+  For a nested workspace, Anvil owns the global Just `working-directory`
+  setting. Remove any repository-owned declaration before running Just:
+  duplicate settings fail to parse even when their values match. Mark
+  repository-owned recipes needing the repository root with
+  `[working-directory: justfile_directory()]`; a relative `"."` still resolves
+  under the global workspace directory. Root workspaces need no generated
+  setting and retain any repository-owned declaration.
   Container image bootstrap still requires a root workspace manifest.
 - Supported CI backends are GitHub Actions and Azure DevOps Pipelines.
   macOS is not part of the default CI matrix. See the backend documents for

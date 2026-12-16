@@ -109,6 +109,9 @@ directory, or `.` for a root workspace, before planning. Artifact paths and
 ownership identities stay repository-relative.
 `@ANVIL_WORKSPACE_DIR_ADO_JSON@` instead prefixes the quoted directory with
 `$(Build.SourcesDirectory)/` for absolute Azure Pipelines working directories.
+`@ANVIL_WORKSPACE_DIR_JUST_SETTING@` emits the global Just `working-directory`
+setting and its trailing newline for a nested workspace, or an empty string
+for a root workspace.
 
 The fully composed catalog determines the catalog checksum, including
 artifact identities and bodies. CLI identity determines `tool` and

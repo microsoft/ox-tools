@@ -42,6 +42,11 @@ pub struct WorkspaceMember {
 impl Workspace {
     pub(crate) fn render(&self, body: &str) -> String {
         let directory = self.manifest_relpath.strip_suffix("/Cargo.toml").unwrap_or(".");
+        let just_setting = if directory == "." {
+            ""
+        } else {
+            "set working-directory := @ANVIL_WORKSPACE_DIR_JSON@\n"
+        };
         let trip_wires = if directory == "." {
             String::new()
         } else {
@@ -65,6 +70,7 @@ impl Workspace {
                 .map(|path| format!(", '{}/{path}'", directory.replace('\'', "''")))
                 .concat()
         };
+        let body = body.replace("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting);
         body.replace(
             "@ANVIL_WORKSPACE_DIR_JSON@",
             &serde_json::Value::String(directory.to_owned()).to_string(),

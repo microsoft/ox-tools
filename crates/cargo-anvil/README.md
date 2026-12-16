@@ -115,6 +115,13 @@ The generated command interface uses
 A repository’s `Justfile` imports the `.anvil/anvil.just` hub, which loads
 generated checks, groups, helpers, setup, and container recipe files.
 
+For a nested workspace, Anvil sets Just’s global working directory to that
+workspace. Remove any repository-owned `set working-directory` declaration:
+Just rejects duplicate settings even when their values match. Recipes that
+need the repository root can use `[working-directory: justfile_directory()]`.
+A relative `"."` still resolves under the global workspace directory.
+Root workspaces do not add a global setting.
+
 Run the complete pull-request tier locally:
 
 ```console
@@ -523,7 +530,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQboMA4rpcz7tAbvuPXz3BIzikbGTOs4Ma1NnAbOYRYcBYMI3NhZIGDa2NhcmdvLWFudmlsZjAuMzUuMmtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb1f2DA5fvaEMbHvoiRIsF_30b1pm7Z-K8al0bYFemm22oOaBhZIGDa2NhcmdvLWFudmlsZjAuMzUuMmtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/

@@ -115,6 +115,13 @@
 //! A repository's `Justfile` imports the `.anvil/anvil.just` hub, which loads
 //! generated checks, groups, helpers, setup, and container recipe files.
 //!
+//! For a nested workspace, Anvil sets Just's global working directory to that
+//! workspace. Remove any repository-owned `set working-directory` declaration:
+//! Just rejects duplicate settings even when their values match. Recipes that
+//! need the repository root can use `[working-directory: justfile_directory()]`.
+//! A relative `"."` still resolves under the global workspace directory.
+//! Root workspaces do not add a global setting.
+//!
 //! Run the complete pull-request tier locally:
 //!
 //! ```console

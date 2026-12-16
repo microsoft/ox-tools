@@ -6,7 +6,6 @@
 
 export RUSTUP_AUTO_INSTALL := "0"
 
-set working-directory := "."
 anvil_workspace_directory := justfile_directory() / "."
 anvil_target_directory := justfile_directory() / "target"
 
