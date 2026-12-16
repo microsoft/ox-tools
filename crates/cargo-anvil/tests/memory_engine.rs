@@ -255,6 +255,30 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         assert!(body.contains("working-directory: \"sources/Rust workspace\""), "{body}");
     }
     let setup = &io.files[".anvil/ado/steps/setup.yml"];
+    assert_eq!(
+        setup.lines().find(|line| line.trim_start().starts_with("key:")),
+        Some(
+            "      key: 'anvil-v5 | \"$(Agent.OS)\" | \"$(Agent.OSArchitecture)\" | \"$(anvil_toolchain_fingerprint)\" | .anvil/setup.just'"
+        )
+    );
+    let fingerprint = setup
+        .split("    displayName: anvil setup (fingerprint Cargo inputs)")
+        .next()
+        .unwrap();
+    assert_eq!(
+        fingerprint.lines().last(),
+        Some("    workingDirectory: \"$(Build.SourcesDirectory)/sources/Rust workspace\"")
+    );
+    assert_eq!(
+        fingerprint
+            .lines()
+            .filter(|line| line.trim_start().starts_with("foreach"))
+            .collect::<Vec<_>>(),
+        [
+            "        foreach ($root in @('$(Build.SourcesDirectory)', '.')) {",
+            "          foreach ($name in @('rust-toolchain', 'rust-toolchain.toml', '.cargo/config', '.cargo/config.toml')) {",
+        ]
+    );
     let (bootstrap, tools) = setup.split_once("  # Hand everything else off").unwrap();
     let (toolchain, just) = bootstrap
         .split_once("    displayName: anvil setup (install checkout Rust toolchain)")
@@ -400,8 +424,10 @@ fn nested_workspace_configuration_changes_are_delta_trip_wires() {
     let patterns = delta["trip_wire_patterns"].as_array().unwrap();
     for path in [
         ".cargo/**",
+        "rust-toolchain",
         "rust-toolchain.toml",
         "sources/Rust workspace/.cargo/**",
+        "sources/Rust workspace/rust-toolchain",
         "sources/Rust workspace/rust-toolchain.toml",
         "sources/Rust workspace/clippy.toml",
         "sources/Rust workspace/rustfmt.toml",
@@ -631,6 +657,7 @@ fn repository_scoped_checks_quote_paths_outside_the_nested_workspace() {
         .with_artifact(justfile::checks::release_candidates())
         .with_artifact(justfile::checks::release_dependencies())
         .with_artifact(justfile::checks::spellcheck())
+        .with_artifact(justfile::checks::license_headers())
         .with_artifact(justfile::groups::pr_release())
         .build()
         .unwrap();
@@ -650,6 +677,14 @@ fn repository_scoped_checks_quote_paths_outside_the_nested_workspace() {
             "    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ quote(anvil_release_candidates_file) }} --registry crates-io",
             "    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}",
         ]
+    );
+    assert_eq!(
+        io.files[".anvil/checks.just"]
+            .lines()
+            .find(|line| line.starts_with("    cargo") && line.contains(" heather ")),
+        Some(
+            "    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / \".cargo-heather.toml\") == \"true\" { \"--project-dir \" + quote(justfile_directory()) } else { \"\" } }}"
+        )
     );
 }
 

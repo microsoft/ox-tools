@@ -53,6 +53,7 @@ impl Workspace {
             [
                 ".cargo/**",
                 "clippy.toml",
+                "rust-toolchain",
                 "rust-toolchain.toml",
                 "rustfmt.toml",
                 "unstable-rustfmt.toml",

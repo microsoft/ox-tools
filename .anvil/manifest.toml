@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
 tool_version = "0.35.2"
-catalog_checksum = "sha256:1677c58aaa570e039a22e5c0dcce1041b51903e2a22322dab1cb27b9eabc1c93"
+catalog_checksum = "sha256:9db236d71c7d83e4ad91c1a3a5f7dee5b52cba5ab27f66f05ca011f014202998"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -9,7 +9,7 @@ checksum = "sha256:d7e5f6d5314cf540435f84157f0b193e0157364cfd31d6174e61143b26d2b
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:0aca8020ad4afa4dbd5a551940a6befe987614bc56286984278001ddcf24b85f"
+checksum = "sha256:c22e677314ab4ffe608493078bcff8f202329a49e2b7b8f34f30cab6d672dfb3"
 
 [[file]]
 path = ".anvil/container.just"
@@ -115,7 +115,7 @@ checksum = "sha256:251e51f5ab62cd1c414e1854aafe881ed154b09b153adef60444db2dfa6cf
 [[region]]
 host = ".delta.toml"
 id = "anvil-delta"
-checksum = "sha256:fa4291e213899e4e51fbde8fa29e3deada13774c3c0f87f6f6b8044804f2ab23"
+checksum = "sha256:aef9fccbd7ad3482e923c64f151067d57c5ae68586c7d92767d4843c06932a32"
 
 [[region]]
 host = ".gitattributes"

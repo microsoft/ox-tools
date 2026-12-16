@@ -2,10 +2,11 @@
 
 ## [Unreleased]
 
-## [0.35.2] - 2026-12-15
+## [0.35.2] - 2026-12-16
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: bootstrap nested ADO workspace toolchains
   - cargo-anvil: preserve nested impact and explicit members
   - cargo-anvil: preserve excluded workspace subtrees
   - cargo-anvil: exclude non-Rust changes from mutation diffs

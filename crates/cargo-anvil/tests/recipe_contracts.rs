@@ -221,7 +221,7 @@ fn lightweight_workspace_checks_do_not_require_impact() {
         ),
         (
             include_str!("../templates/justfiles/anvil/checks/license-headers.just"),
-            "cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather",
+            r#"cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / ".cargo-heather.toml") == "true" { "--project-dir " + quote(justfile_directory()) } else { "" } }}"#,
         ),
     ] {
         assert!(recipe.lines().any(|line| line.trim() == command));

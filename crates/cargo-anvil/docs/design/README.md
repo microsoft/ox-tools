@@ -44,6 +44,10 @@ credentials, runner pools, and additional checks.
   the generated root Justfile even if the workspace has its own Justfile.
   Impact analysis treats Cargo configuration, toolchain, Clippy, and formatting
   inputs beneath the selected workspace as trip wires alongside root-level inputs.
+  Both `rust-toolchain` and `rust-toolchain.toml` trigger full impact selection.
+  License-header checks apply a repository-root `.cargo-heather.toml` and its
+  repository-relative exclusions across the checkout; without that policy,
+  Heather retains its workspace Cargo-license fallback.
   Explicit check reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
   The pinned Gamma release still emits workspace-relative source locations in

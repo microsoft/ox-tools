@@ -112,9 +112,10 @@ anvil-fmt fix="false": anvil-fmt-validate-prereqs
     # https://github.com/rust-lang/rustfmt/issues/6934.
     cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}
 
-# Verify source files carry the required license header.
+# Root policy and exclusions apply to the repository; without one, Heather
+# retains its workspace Cargo-license fallback.
 anvil-license-headers: anvil-license-headers-validate-prereqs
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather
+    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / ".cargo-heather.toml") == "true" { "--project-dir " + quote(justfile_directory()) } else { "" } }}
 
 # Run affected tests and enforce coverage policy in supported feature modes.
 anvil-llvm-cov: anvil-llvm-cov-validate-prereqs anvil-impact
