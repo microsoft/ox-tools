@@ -48,13 +48,23 @@ fn scheduled_dispatch_scopes_exhaustive_flags_to_miri() {
         dispatch,
         &[
             "anvil-scheduled-runtime-analysis-validate-prereqs",
-            r#""_anvil-scheduled-miri-encoded-rustflags""#,
-            r#""_anvil-scheduled-miri-rustflags""#,
-            "anvil-careful",
-            "anvil-loom",
+            "anvil-impact",
+            "_anvil-scheduled-runtime-analysis-run",
         ],
     );
-    assert_eq!(dispatch.matches("--set rust_nightly {{ quote(rust_nightly) }}").count(), 3);
+
+    let parallel = recipe_block(&helper, "_anvil-scheduled-runtime-analysis-run:");
+    assert_contains_all(parallel, &["[parallel]", "_anvil-scheduled-miri", "anvil-careful", "anvil-loom"]);
+
+    let scheduled_miri = recipe_block(&helper, "_anvil-scheduled-miri:");
+    assert_contains_all(
+        scheduled_miri,
+        &[
+            "--set rust_nightly {{ quote(rust_nightly) }}",
+            r#""_anvil-scheduled-miri-encoded-rustflags""#,
+            r#""_anvil-scheduled-miri-rustflags""#,
+        ],
+    );
 
     let rustflags = recipe_block(&helper, "_anvil-scheduled-miri-rustflags:");
     assert_contains_all(

@@ -12,7 +12,7 @@ anvil_careful_prefix := if anvil_impact_mode == "off" {
     ""
 }
 anvil_careful_target_dir := if anvil_careful_prefix == "" {
-    "target" / "anvil" / "careful" / sha256(
+    anvil_target_dir / "anvil" / "careful" / sha256(
         shell("rustup run " + rust_nightly + " rustc -vV")
         + "\n"
         + sha256_file(require("cargo-careful"))

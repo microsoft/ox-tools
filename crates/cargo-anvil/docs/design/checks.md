@@ -26,8 +26,9 @@ that floor universally.
 `anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs the
 test, MSRV, fuzzing, mutation, and conditional Miri groups. `anvil-scheduled`
 runs the scheduled groups, and `anvil-full` runs both tiers. Local groups run
-sequentially; CI runs independent groups in parallel. Checks within a required
-group run sequentially and a failure stops the group.
+sequentially; CI runs independent groups in parallel. Checks within most groups
+run sequentially and a failure stops the group; `scheduled-runtime-analysis`
+runs its sequential Miri profiles, Careful, and Loom in parallel.
 
 ### Default CI platforms
 
@@ -218,10 +219,12 @@ which can exhaust GitHub's rate limit and wait for quota renewal.
 
 ### `scheduled-runtime-analysis`
 
-All runtime analysis checks cover the full workspace. Checks run sequentially
-within each platform job; executables within a Miri profile run concurrently.
-The group enables `cfg(anvil_miri_exhaustive)` for adopter tests to use in its
-four Miri profiles. Cargo includes the mode in its fingerprint.
+All runtime analysis checks cover the full workspace. Within each platform job,
+the four Miri profiles run sequentially in one branch while `careful` and `loom`
+run concurrently in parallel branches using isolated target directories under
+`<CARGO_TARGET_DIR or target>/anvil/`. Executables within each Miri profile run
+concurrently. The group enables `cfg(anvil_miri_exhaustive)` for adopter tests
+to use in its four Miri profiles. Cargo includes the mode in its fingerprint.
 
 If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
 selects it and retains its existing arguments. Otherwise, Anvil selects
@@ -243,8 +246,8 @@ takes ownership of this lint assignment must keep the entry.
 | `miri-tree-borrows` | Tree Borrows aliasing checks. | `miri_tree_borrows` |
 | `miri-strict-provenance` | Strict-provenance checks. | `miri_strict_provenance` |
 | `miri-race-coverage` | Two seeds per day, rotated by day of month. | `miri_race_coverage` |
-| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. | — |
-| `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. | — |
+| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its isolated target directory (`<CARGO_TARGET_DIR or target>/anvil/careful/<hash>`) includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean` or contending with sibling checks. | — |
+| `loom` | Runs declared Loom test targets through Nextest in release mode with all features, `cfg(loom)`, and an isolated target directory (`<CARGO_TARGET_DIR or target>/anvil/loom`). Independent tests run concurrently and report individual durations. An empty declared test target fails. | — |
 
 For example:
 
