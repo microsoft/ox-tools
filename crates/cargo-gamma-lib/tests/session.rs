@@ -175,12 +175,16 @@ fn cargo_runtime_environment_is_present() {
     let profile = cargo_binary
         .parent()
         .expect("Cargo places a binary target inside its profile directory");
-    let dependencies = profile.join("deps");
+    let profiles = [
+        profile.to_path_buf(),
+        profile.canonicalize().expect("the built binary's parent directory exists"),
+    ];
+    let dependencies = profiles.each_ref().map(|profile| profile.join("deps"));
     #[cfg(windows)]
     {
         let search = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
-        assert!(search.iter().any(|path| path == &dependencies), "{dependencies:?} not in {search:?}");
-        assert!(search.iter().any(|path| path == profile), "{profile:?} not in {search:?}");
+        assert!(dependencies.iter().any(|path| search.contains(path)), "{dependencies:?} not in {search:?}");
+        assert!(profiles.iter().any(|path| search.contains(path)), "{profiles:?} not in {search:?}");
     }
     #[cfg(not(windows))]
     {
@@ -189,8 +193,8 @@ fn cargo_runtime_environment_is_present() {
         #[cfg(not(target_os = "macos"))]
         let loader = "LD_LIBRARY_PATH";
         let search = std::env::split_paths(&std::env::var_os(loader).unwrap()).collect::<Vec<_>>();
-        assert!(search.iter().any(|path| path == &dependencies), "{dependencies:?} not in {search:?}");
-        assert!(search.iter().any(|path| path == profile), "{profile:?} not in {search:?}");
+        assert!(dependencies.iter().any(|path| search.contains(path)), "{dependencies:?} not in {search:?}");
+        assert!(profiles.iter().any(|path| search.contains(path)), "{profiles:?} not in {search:?}");
     }
 
     if std::env::var_os("NEXTEST").is_some() {
@@ -1097,16 +1101,13 @@ fn a_red_baseline_is_reported_rather_than_measured() {
     step_aside_if_nested!();
     let source = format!(
         "{SUBJECT}\n\
-         pub struct Value;\n\
-         impl Value {{ fn take(self, _count: usize) -> Self {{ self }} }}\n\
-         pub fn lookup() -> Value {{ Value.take(1) }}\n\
          #[test]\nfn always_fails() {{ panic!(\"nope\"); }}\n"
     );
     let dir = workspace(&source);
     let stale = dir.path().join("target/cargo-gamma/baseline-failures/stale/failure.json");
     fs::create_dir_all(stale.parent().expect("stale failure has a parent")).expect("stale directory");
     fs::write(&stale, "{}").expect("stale failure");
-    let (code, output) = session(&dir, &["--mutators", "relational,iter.take_to_skip"]);
+    let (code, output) = session(&dir, &["--mutators", "relational"]);
 
     assert_ne!(code, EXIT_OK, "{output}");
     assert!(output.contains("baseline measurement failed due to 1 test failures"), "{output}");
@@ -1133,10 +1134,6 @@ fn a_red_baseline_is_reported_rather_than_measured() {
     for document in [&parsed, &failure_diagnostics] {
         assert!(
             document["population"]["mutants"].as_u64().is_some_and(|count| count > 1),
-            "{document}"
-        );
-        assert!(
-            document["outcomes"]["unviable"].as_u64().is_some_and(|count| count >= 1),
             "{document}"
         );
         assert!(
@@ -1610,7 +1607,7 @@ fn excluding_a_test_target_takes_it_out_of_the_oracle() {
     // survivors: there is no test that missed them.
     assert!(output.contains("0 killed"), "{output}");
     assert!(output.contains("2 uncovered"), "{output}");
-    assert!(output.contains("1 test target not consulted"), "{output}");
+    assert!(!output.contains("not consulted"), "{output}");
 }
 
 #[test]

@@ -27,6 +27,57 @@ use crate::{HashMap, HashSet};
 const ROOT: ScopePath = Vec::new();
 
 #[test]
+fn primitive_character_range_bounds_reject_integer_unit_edits() {
+    with_collector("use dependency::char as Foreign;", |collector| {
+        for (name, ty, unsupported) in [
+            ("character", parse_quote!(char), true),
+            ("qualified", parse_quote!(::core::primitive::char), true),
+            ("boolean", parse_quote!(bool), true),
+            ("foreign", parse_quote!(Foreign), false),
+            ("integer", parse_quote!(u32), false),
+        ] {
+            collector.bind_type(name.into(), ty);
+            assert_eq!(
+                collector.unsupported_range_unit(&parse_str(name).unwrap(), "+"),
+                unsupported,
+                "{name}"
+            );
+        }
+    });
+}
+
+#[test]
+fn primitive_character_references_have_no_default() {
+    with_collector("", |collector| {
+        for name in ["char", "::core::primitive::char"] {
+            for reference in [format!("&{name}"), format!("&mut {name}")] {
+                assert!(collector.types().lacks_default(&parse_str(&reference).unwrap()), "{reference}");
+            }
+        }
+        assert!(!collector.types().lacks_default(&parse_quote!(char)));
+    });
+}
+
+#[test]
+fn source_method_absence_follows_reference_aliases() {
+    let file = SourceFile::parse(
+        "fixture.rs",
+        "struct Owner; impl Owner { fn present(&self) {} } type Borrowed = &'static Owner;".into(),
+    )
+    .unwrap();
+    let cfg = CfgSet::parse("");
+    let selection = Selection::everything();
+    let mut defaults = Defaults::of_source_in(&file.ast, &cfg, "fixture.rs");
+    defaults.bind_sources(&[("fixture.rs".into(), "fixture.rs".into(), Vec::new())]);
+    let collector = Collector::new(&file, &selection, &[], &cfg, &defaults);
+    for receiver in ["Owner", "&Owner", "&mut Owner", "Borrowed", "&&Owner"] {
+        let ty = parse_str(receiver).unwrap();
+        assert!(collector.types().source_method_absent(&ty, "absent"), "{receiver}");
+        assert!(!collector.types().source_method_absent(&ty, "present"), "{receiver}");
+    }
+}
+
+#[test]
 fn residual_generic_character_factory_keeps_bare_character_evidence_after_reference_alias_resolution() {
     with_collector(
         "type String<char: 'static> = &'static char;
@@ -999,7 +1050,32 @@ fn ci_method_absence_checks_nested_module_lexical_imports() {
 }
 
 #[test]
-fn ci_multiple_source_method_inventory_cannot_prove_a_replacement_absent() {
+fn derived_ordering_keeps_supported_method_replacements() {
+    for declaration in [
+        "#[derive(Eq, PartialEq, Ord, PartialOrd)] struct Rank(u8);",
+        "#[derive(Eq, PartialEq, Ord, PartialOrd)] enum Rank { First, Last }",
+        "#[cfg_attr(all(), derive(Eq, PartialEq, Ord, PartialOrd))] struct Rank(u8);",
+    ] {
+        let file = SourceFile::parse("fixture.rs", format!("{declaration} fn f(a: Rank, b: Rank) -> Rank {{ a.min(b) }}")).unwrap();
+        let cfg = CfgSet::parse("");
+        let selection = Selection::parse("iter.min_to_max").unwrap();
+        for bound in [false, true] {
+            let mut defaults = Defaults::of_source_in(&file.ast, &cfg, "fixture.rs");
+            if bound {
+                defaults.bind_sources(&[("fixture.rs".into(), "fixture.rs".into(), Vec::new())]);
+            }
+            let found = collect_with(&file, &selection, &cfg, &defaults);
+            assert_eq!(
+                found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+                ["a.max(b)"],
+                "{declaration}; bound={bound}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ci_bound_source_method_inventory_can_prove_a_replacement_absent() {
     let source = "struct Owner; impl Owner { fn first(&self) -> bool { true } }";
     let file = SourceFile::parse("fixture.rs", source.into()).unwrap();
     let selection = Selection::everything();
@@ -1018,7 +1094,49 @@ fn ci_multiple_source_method_inventory_cannot_prove_a_replacement_absent() {
             .calls
             .method_absent(&parse_quote!(Owner), "last", &ROOT, collector.current_imports())
     );
-    assert!(!collector.method_substitution_unsupported(&parse_quote!(owner.first()), "last"));
+    assert!(collector.method_substitution_unsupported(&parse_quote!(owner.first()), "last"));
+}
+
+#[test]
+fn transforming_impl_member_attributes_keep_possible_replacement_methods() {
+    let cfg = CfgSet::parse("");
+    let selection = Selection::parse("iter.take_to_skip").unwrap();
+    for (member, expected) in [
+        ("", 0),
+        ("const TOKEN: () = ();", 0),
+        ("#[doc = \"inert\"] const TOKEN: () = ();", 0),
+        ("#[provider::methods] const TOKEN: () = ();", 1),
+        ("#[provider::methods] type Token = ();", 1),
+        ("#[provider::methods] stringify!(tokens);", 1),
+        ("#[cfg(any())] #[provider::methods] const TOKEN: () = ();", 0),
+        ("#[cfg_attr(any(), provider::methods)] const TOKEN: () = ();", 0),
+        ("#[cfg_attr(all(), provider::methods)] const TOKEN: () = ();", 1),
+        ("#[cfg(test)] #[provider::methods] const TOKEN: () = ();", 1),
+    ] {
+        let file = SourceFile::parse(
+            "fixture.rs",
+            format!(
+                "struct Reader; impl Reader {{ fn take(&self, n:usize)->Option<u8>{{None}} {member} }} \
+                 fn f(reader:Reader) {{ reader.take(2); }}"
+            ),
+        )
+        .unwrap();
+        for bound in [true, false] {
+            let mut defaults = Defaults::of_source_in(&file.ast, &cfg, "fixture.rs");
+            if bound {
+                defaults.absorb(Defaults::of_source_in(&parse_file("struct Other;").unwrap(), &cfg, "other.rs"));
+                defaults.bind_sources(&[
+                    ("fixture.rs".into(), "fixture.rs".into(), Vec::new()),
+                    ("other.rs".into(), "other.rs".into(), Vec::new()),
+                ]);
+            }
+            let found = collect_with(&file, &selection, &cfg, &defaults);
+            assert_eq!(found.len(), expected, "bound={bound}, {member}: {found:?}");
+            if expected != 0 {
+                assert_eq!(found[0].replacement, "reader.skip(2)");
+            }
+        }
+    }
 }
 
 #[test]

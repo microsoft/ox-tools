@@ -26,6 +26,7 @@ use cargo_gamma_lib::internals::error::Error;
 use cargo_gamma_lib::internals::exec::native_storage_test_util::*;
 use cargo_gamma_lib::internals::exec::{Config, Events, OrderingHints, Phases, Session, Workspace};
 use cargo_gamma_lib::internals::model::Mutant;
+use rustc_hash::FxHashMap as HashMap;
 use serde_json::{Value, from_slice, json};
 
 fn native_non_utf8_name() -> OsString {
@@ -42,6 +43,8 @@ fn native_non_utf8_name() -> OsString {
 fn frozen_testing_snapshot() -> Value {
     let base = Utf8PathBuf::from("invalid\0campaign");
     let session = Session {
+        functions: HashMap::default(),
+        profile: None,
         baseline: Duration::ZERO,
         baseline_wall: Duration::ZERO,
         tests: None,

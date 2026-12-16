@@ -107,7 +107,8 @@ pub fn scan_with_inactive_declaration(
                 declared: vec![(
                     outside.to_owned(),
                     vec![modules::Declaration {
-                        target: file.absolute.clone(),
+                        kind: modules::DeclarationKind::Module,
+                        target: Some(file.absolute.clone()),
                         excluded: true,
                     }],
                 )],

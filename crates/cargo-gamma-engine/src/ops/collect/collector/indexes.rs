@@ -501,7 +501,9 @@ impl Walk<'_> {
 
     pub(super) fn on_item_macro(&mut self, node: &syn::ItemMacro) {
         if node.ident.is_some() {
-            self.indexes.local_calls.macro_definition(&self.scope_path);
+            self.indexes
+                .local_calls
+                .macro_definition(&self.scope_path, node, self.cfg.guaranteed_for(&node.attrs));
         } else {
             self.on_macro(&node.mac);
         }
@@ -722,6 +724,7 @@ impl Walk<'_> {
             }
 
             UseTree::Glob(_) => {
+                self.indexes.local_calls.imported("*", &self.scope_path);
                 let _previous = self.indexes.imports.insert("*".to_owned(), None);
                 if self.scope_path.is_empty() {
                     let _previous = self.indexes.root_imports.insert("*".to_owned(), None);
@@ -766,7 +769,7 @@ impl Walk<'_> {
     /// costs a withdrawn mutant rather than a wrong score. Importing the same path twice is not a
     /// disagreement and does not demote.
     fn imported(&mut self, name: String, prefix: &[String]) {
-        self.indexes.local_calls.imported(&name);
+        self.indexes.local_calls.imported(&name, &self.scope_path);
         Self::merge_import(&mut self.indexes.imports, name.clone(), prefix);
         if self.scope_path.is_empty() {
             Self::merge_import(&mut self.indexes.root_imports, name, prefix);

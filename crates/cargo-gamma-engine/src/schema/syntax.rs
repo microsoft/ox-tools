@@ -22,6 +22,7 @@ pub(super) struct Syntax<'src> {
     contexts: HashMap<Range<usize>, usize>,
     returns: Vec<Vec<Range<usize>>>,
     forced_inlining: Vec<(Range<usize>, Range<usize>)>,
+    returned_borrows: Vec<Range<usize>>,
     scope: usize,
 }
 
@@ -39,6 +40,87 @@ impl<'src> Syntax<'src> {
             syntax.visit_expr(&expression);
         }
         syntax
+            .returned_borrows
+            .sort_by_key(|span| (span.start, core::cmp::Reverse(span.end)));
+        // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "Recorded borrows follow function, closure, async, or return syntax and never start at byte zero.")]
+        let mut end = 0;
+        syntax.returned_borrows.retain(|span| {
+            // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "Distinct borrow expressions either nest or have intervening Rust tokens, so a borrow never starts at the preceding borrow's end.")]
+            if span.start < end {
+                return false;
+            }
+            end = span.end;
+            true
+        });
+        syntax
+    }
+
+    pub(super) fn returned_borrow(&self, span: &Range<usize>) -> Option<&Range<usize>> {
+        let at = self.returned_borrows.partition_point(|borrow| borrow.start <= span.start);
+        self.returned_borrows
+            .get(at.checked_sub(1)?)
+            .filter(|borrow| span.end <= borrow.end)
+    }
+
+    fn returned(&mut self, expression: &Expr) {
+        match expression {
+            Expr::Reference(reference) if reference.mutability.is_none() => {
+                let mut value = &*reference.expr;
+                loop {
+                    // #[gamma::skip(stmt.delete_assign, loop.break_to_continue, tag = "timeout", reason = "Removing reassignment repeats the same wrapper forever. Replacing the exit with continue repeats the same non-wrapper forever.")]
+                    value = match value {
+                        Expr::Paren(paren) => &paren.expr,
+                        Expr::Group(group) => &group.expr,
+                        _ => break,
+                    };
+                }
+                if matches!(value, Expr::Array(_) | Expr::Tuple(_) | Expr::Struct(_) | Expr::Repeat(_)) && Self::stable_borrow_shape(value)
+                {
+                    self.returned_borrows.push(reference.extent().byte_range());
+                }
+            }
+            Expr::Paren(paren) => self.returned(&paren.expr),
+            Expr::Group(group) => self.returned(&group.expr),
+            Expr::Cast(cast) => self.returned(&cast.expr),
+            Expr::Block(block) => self.returned_block(&block.block),
+            Expr::If(branch) => {
+                self.returned_block(&branch.then_branch);
+                if let Some((_, otherwise)) = &branch.else_branch {
+                    self.returned(otherwise);
+                }
+            }
+            Expr::Match(branch) => {
+                for arm in &branch.arms {
+                    self.returned(&arm.body);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stable_borrow_shape(expression: &Expr) -> bool {
+        match expression {
+            Expr::Lit(_) | Expr::Path(_) => true,
+            Expr::Array(array) => array.elems.iter().all(Self::stable_borrow_shape),
+            Expr::Tuple(tuple) => tuple.elems.iter().all(Self::stable_borrow_shape),
+            Expr::Repeat(repeat) => Self::stable_borrow_shape(&repeat.expr) && Self::stable_borrow_shape(&repeat.len),
+            Expr::Struct(record) => {
+                record.fields.iter().all(|field| Self::stable_borrow_shape(&field.expr))
+                    && record.rest.as_ref().is_none_or(|rest| Self::stable_borrow_shape(rest))
+            }
+            Expr::Reference(reference) => reference.mutability.is_none() && Self::stable_borrow_shape(&reference.expr),
+            Expr::Paren(paren) => Self::stable_borrow_shape(&paren.expr),
+            Expr::Group(group) => Self::stable_borrow_shape(&group.expr),
+            Expr::Unary(unary) => matches!(unary.op, syn::UnOp::Neg(_)) && Self::stable_borrow_shape(&unary.expr),
+            Expr::Call(call) => matches!(&*call.func, Expr::Path(_)) && call.args.iter().all(Self::stable_borrow_shape),
+            _ => false,
+        }
+    }
+
+    fn returned_block(&mut self, block: &syn::Block) {
+        if let Some(syn::Stmt::Expr(expression, None)) = block.stmts.last() {
+            self.returned(expression);
+        }
     }
 
     pub(super) fn without_forced_inlining(&self, sites: &[&AssignedMutant<'_>]) -> Cow<'src, str> {
@@ -171,31 +253,39 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
     fn visit_expr_return(&mut self, i: &'ast syn::ExprReturn) {
         // Record the keyword before its operand so each scope's ranges remain in source order.
         self.returns[self.scope].push(i.return_token.span.byte_range());
+        if let Some(expression) = &i.expr {
+            self.returned(expression);
+        }
         visit::visit_expr_return(self, i);
     }
 
     fn visit_expr_closure(&mut self, i: &'ast syn::ExprClosure) {
         self.record_inlining(&i.attrs, i.body.extent().byte_range());
+        self.returned(&i.body);
         self.nested(|syntax| visit::visit_expr_closure(syntax, i));
     }
 
     fn visit_expr_async(&mut self, i: &'ast syn::ExprAsync) {
+        self.returned_block(&i.block);
         self.nested(|syntax| visit::visit_expr_async(syntax, i));
     }
 
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
         self.record_inlining(&i.attrs, i.block.brace_token.span.join().byte_range());
+        self.returned_block(&i.block);
         self.nested(|syntax| visit::visit_item_fn(syntax, i));
     }
 
     fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
         self.record_inlining(&i.attrs, i.block.brace_token.span.join().byte_range());
+        self.returned_block(&i.block);
         self.nested(|syntax| visit::visit_impl_item_fn(syntax, i));
     }
 
     fn visit_trait_item_fn(&mut self, i: &'ast syn::TraitItemFn) {
         if let Some(body) = &i.default {
             self.record_inlining(&i.attrs, body.brace_token.span.join().byte_range());
+            self.returned_block(body);
         }
         self.nested(|syntax| visit::visit_trait_item_fn(syntax, i));
     }
@@ -205,6 +295,114 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returned_borrow_lifting_requires_every_part_of_the_aggregate_to_be_supported() {
+        for (expression, admitted) in [
+            ("&[1, 2]", true),
+            ("&[1, 1 + 2]", false),
+            ("&(1, 2)", true),
+            ("&(1, 1 + 2)", false),
+            ("&[1; 2]", true),
+            ("&[1 + 2; 2]", false),
+            ("&[1; 1 + 2]", false),
+            ("&Owner { field: 1, ..BASE }", true),
+            ("&Owner { field: 1 + 2, ..BASE }", false),
+            ("&Owner { field: 1, ..(BASE + OTHER) }", false),
+            ("&Owner { first: 1, second: 1 + 2 }", false),
+            ("&Owner {}", true),
+            ("&[&1]", true),
+            ("&[&mut 1]", false),
+            ("&[&(1 + 2)]", false),
+            ("&[-1]", true),
+            ("&[-(1 + 2)]", false),
+            ("&[!1]", false),
+            ("&[Constructor(1)]", true),
+            ("&[Constructor(1, 1 + 2)]", false),
+            ("&[(factory())(1)]", false),
+            ("&mut [1]", false),
+            ("&1", false),
+        ] {
+            let text = format!("fn f() -> &'static Value {{ {expression} }}");
+            let syntax = Syntax::of(&text);
+            let expected = if admitted { vec![expression] } else { Vec::new() };
+            assert_eq!(
+                syntax.returned_borrows.iter().map(|span| &text[span.clone()]).collect::<Vec<_>>(),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn returned_borrows_follow_nested_returns_in_source_order() {
+        for (text, expected) in [
+            ("fn f()->&'static[i32;1]{{&[1]}}", vec!["&[1]"]),
+            ("fn f(flag:bool)->&'static[i32;1]{if flag{return &[1];}&[2]}", vec!["&[1]", "&[2]"]),
+            ("fn f(flag:bool)->&'static[i32;1]{if flag{&[1]}else{&[2]}}", vec!["&[1]", "&[2]"]),
+            ("fn f(){let _=||&[1];}", vec!["&[1]"]),
+            ("fn f(){let _=async{&[1]};}", vec!["&[1]"]),
+            ("trait T{fn f()->&'static[i32;1]{&[1]}}", vec!["&[1]"]),
+        ] {
+            let syntax = Syntax::of(text);
+            assert_eq!(
+                syntax.returned_borrows.iter().map(|span| &text[span.clone()]).collect::<Vec<_>>(),
+                expected,
+                "{text}"
+            );
+            for span in &syntax.returned_borrows {
+                assert_eq!(syntax.returned_borrow(span), Some(span), "{text}");
+                assert_eq!(syntax.returned_borrow(&(span.start - 1..span.end)), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn returned_aggregate_borrows_follow_control_flow_and_transparent_wrappers() {
+        for (text, expected) in [
+            ("fn f()->&'static[i32;1]{&([1])}", vec!["&([1])"]),
+            (
+                "fn f(flag:bool)->&'static[i32]{(match flag {true=>&[1],false=>&[2]}) as &[i32]}",
+                vec!["&[1]", "&[2]"],
+            ),
+            ("fn f()->&'static(i32,i32){&(1,-2)}", vec!["&(1,-2)"]),
+            ("fn f()->&'static[i32;1]{&[(1)]}", vec!["&[(1)]"]),
+            ("fn f()->&'static[i32;2]{&[1;2]}", vec!["&[1;2]"]),
+            ("fn f()->&'static Owner{&Owner{field:1,..BASE}}", vec!["&Owner{field:1,..BASE}"]),
+            ("fn f()->&'static[i32;1]{&[Constructor(1)]}", vec!["&[Constructor(1)]"]),
+            ("fn f()->&'static[i32;1]{&[value.method()]}", vec![]),
+            (
+                "const fn make<const N:usize>()->usize{N} fn f()->&'static[usize;1]{&[make::<{const fn inner()->&'static[usize;1]{&[1]}inner()[0]}>()]}",
+                vec!["&[make::<{const fn inner()->&'static[usize;1]{&[1]}inner()[0]}>()]"],
+            ),
+        ] {
+            let syntax = Syntax::of(text);
+            assert_eq!(
+                syntax.returned_borrows.iter().map(|span| &text[span.clone()]).collect::<Vec<_>>(),
+                expected,
+                "{text}"
+            );
+        }
+        let borrowed: Expr = syn::parse_str("&[1]").unwrap();
+        let grouped = Expr::Group(syn::ExprGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            expr: Box::new(borrowed.clone()),
+        });
+        let mut syntax = Syntax::default();
+        syntax.returned(&grouped);
+        assert_eq!(syntax.returned_borrows, vec![0..4]);
+        let Expr::Reference(mut reference) = borrowed else { unreachable!() };
+        reference.expr = Box::new(Expr::Group(syn::ExprGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            expr: reference.expr,
+        }));
+        syntax.returned_borrows.clear();
+        syntax.returned(&Expr::Reference(reference));
+        assert_eq!(syntax.returned_borrows.len(), 1);
+        assert!(Syntax::stable_borrow_shape(&grouped));
+    }
 
     #[test]
     fn ordinary_inline_hints_are_preserved() {

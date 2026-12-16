@@ -12,6 +12,17 @@ use super::{Binding, Primitive, StableCall, scalar_sources};
 use crate::HashMap;
 use crate::parse::Extent as _;
 
+fn local_import(path: &[String]) -> &[String] {
+    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Canonical imports place crate/self/super only first or immediately after the <absolute> marker; the second-segment check already requires that marker.")]
+    if path.first().is_some_and(|part| part == super::super::indexes::ABSOLUTE_ROOT)
+        && path.get(1).is_some_and(|part| matches!(part.as_str(), "crate" | "self" | "super"))
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
 struct Calls {
     sites: Vec<syn::ExprPath>,
     remaining: usize,
@@ -50,6 +61,76 @@ fn vector_length(expression: &Expr, bindings: &HashMap<String, Binding>) -> bool
 }
 
 impl Collector<'_> {
+    pub(in super::super) fn resource_resolved_helpers(&self, expression: &Expr) -> HashMap<String, syn::ItemFn> {
+        let imports = self.current_imports();
+        let inline = imports
+            .get(super::super::types::LOCAL_MODULE)
+            .and_then(Option::as_ref)
+            .map_or(&[][..], Vec::as_slice);
+        let sources = self.defaults.resource_sources();
+        let mut result = HashMap::default();
+        // #[gamma::skip(cond.always_false, literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "Module-level globs prevent source namespace closure; block-local imports make enclosing_pattern_shadows return None. Both later checks independently withhold every helper.")]
+        if imports.contains_key("*") {
+            return result;
+        }
+        let mut calls = Calls {
+            sites: Vec::new(),
+            remaining: 256,
+        };
+        calls.visit_expr(expression);
+        if calls.remaining == 0 {
+            return result;
+        }
+        let Some(shadows) = super::enclosing_pattern_shadows(&self.file.ast, &expression.extent().byte_range()) else {
+            return result;
+        };
+        for callee in calls.sites {
+            if callee.path.leading_colon.is_some()
+                || callee.qself.is_some()
+                || callee
+                    .path
+                    .segments
+                    .iter()
+                    .any(|part| !matches!(part.arguments, syn::PathArguments::None))
+            {
+                continue;
+            }
+            let mut path = callee.path.segments.iter().map(|part| part.ident.to_string()).collect::<Vec<_>>();
+            let first = path
+                .first()
+                .expect("mapping parsed callee segments preserves their nonempty length");
+            if self.bindings.contains_key(first)
+                || shadows.contains(first)
+                || self.generics.contains(first)
+                || self.defaulted.contains(first)
+            {
+                continue;
+            }
+            if let Some(import) = imports.get(first) {
+                let Some(import) = import else { continue };
+                path = local_import(import).iter().chain(&path[1..]).cloned().collect();
+            }
+            let Some(function) = sources.function(self.file.path.as_ref(), inline, &path) else {
+                continue;
+            };
+            if function.char_constructor
+                || function.syntax.len() > 1024
+                || !sources.numeric_scope(function.root, &function.module)
+                || !sources.closed_methods(function.root, &function.module)
+            {
+                continue;
+            }
+            let Ok(function) = syn::parse_str::<syn::ItemFn>(function.syntax) else {
+                // #[gamma::skip(loop.continue_to_break, tag = "equivalent", reason = "Cached bodies are token renders of parsed functions or fixed constructor snippets; this parse-failure branch cannot run for supported declarations.")]
+                continue;
+            };
+            if super::fixed::helpers::eligible(&function) {
+                let _old = result.insert(callee.to_token_stream().to_string(), function);
+            }
+        }
+        result
+    }
+
     pub(in super::super) fn resource_stable_calls(&self, expression: &Expr) -> HashMap<String, StableCall> {
         let imports = self.current_imports();
         let inline = imports
@@ -60,6 +141,19 @@ impl Collector<'_> {
         let mut result = HashMap::default();
         if imports.contains_key("*") || !sources.closed_methods_for(self.file.path.as_ref(), inline) {
             return result;
+        }
+        if matches!(expression, Expr::While(node) if matches!(&*node.cond, Expr::Let(_)))
+            && sources.primitive_scope_for(self.file.path.as_ref(), inline)
+            && !self.bindings.contains_key("Some")
+        {
+            let _old = result.insert(
+                super::STANDARD_OPTION.into(),
+                StableCall {
+                    parameters: Vec::new(),
+                    output: Binding::Opaque,
+                    char_option: false, // #[gamma::skip(literal.bool_flip, reason = "The standard-Option sentinel is consumed only by contains_key; its StableCall fields are never read.", tag = "equivalent")]
+                },
+            );
         }
         if sources.width_contract_for(self.file.path.as_ref(), inline) {
             let _old = result.insert(
@@ -118,7 +212,7 @@ impl Collector<'_> {
             }
             if let Some(import) = imports.get(first) {
                 let Some(import) = import else { continue };
-                path = import.iter().chain(&path[1..]).cloned().collect();
+                path = local_import(import).iter().chain(&path[1..]).cloned().collect();
             }
             if let Some(function) = sources.function(self.file.path.as_ref(), inline, &path)
                 && let Some(call) = super::certify(sources, function)
@@ -248,6 +342,7 @@ mod tests {
     use syn::PathArguments;
 
     use super::*;
+    use crate::HashSet;
     use crate::cfg::CfgSet;
     use crate::ops::collect::Defaults;
     use crate::ops::collect::collector::indexes::{ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, block_id};
@@ -264,6 +359,14 @@ mod tests {
                      fn run() {{ match input {{ ({pattern}) => {{ while ready {{ helper('x'); }} }} }} }}"
                 ),
                 |collector, expression| {
+                    assert_eq!(
+                        helper_names(collector, expression),
+                        if count == 2 {
+                            HashSet::from_iter(["helper".into()])
+                        } else {
+                            HashSet::default()
+                        }
+                    );
                     assert_eq!(
                         calls(collector, expression),
                         if count == 2 {
@@ -299,6 +402,10 @@ mod tests {
                     "only qualified-self metadata distinguishes the otherwise resolvable helper"
                 );
                 assert_eq!(
+                    helper_names(collector, expression),
+                    HashSet::from_iter(["crate :: implementation :: inspect".into()])
+                );
+                assert_eq!(
                     calls(collector, expression),
                     HashMap::from_iter([(
                         "crate :: implementation :: inspect".into(),
@@ -332,6 +439,10 @@ mod tests {
                     sites.sites[0].path.segments[2].arguments,
                     PathArguments::AngleBracketed(_)
                 ));
+                assert_eq!(
+                    helper_names(collector, expression),
+                    HashSet::from_iter(["crate :: implementation :: inspect".into()])
+                );
                 assert_eq!(
                     calls(collector, expression),
                     HashMap::from_iter([(
@@ -373,12 +484,23 @@ mod tests {
              fn run() { while ready { renamed('x'); inspect::<u8>('x'); <u8>::inspect('x'); other('x'); } }",
             |collector, expression| {
                 assert_eq!(
+                    helper_names(collector, expression),
+                    HashSet::from_iter(["renamed".into(), "other".into()])
+                );
+                assert_eq!(
                     calls(collector, expression),
-                    HashMap::from_iter([("other".into(), (vec![Binding::Char], Binding::Bool, false))])
+                    HashMap::from_iter([
+                        ("renamed".into(), (vec![Binding::Char], Binding::Bool, false)),
+                        ("other".into(), (vec![Binding::Char], Binding::Bool, false)),
+                    ])
                 );
                 collector.scope_imports.entry(collector.scope_path.clone()).or_default().insert(
                     "renamed".into(),
                     Some(vec!["crate".into(), "implementation".into(), "inspect".into()]),
+                );
+                assert_eq!(
+                    helper_names(collector, expression),
+                    HashSet::from_iter(["renamed".into(), "other".into()])
                 );
                 assert_eq!(
                     calls(collector, expression),
@@ -392,6 +514,7 @@ mod tests {
                     .entry(collector.scope_path.clone())
                     .or_default()
                     .insert("renamed".into(), None);
+                assert_eq!(helper_names(collector, expression), HashSet::from_iter(["other".into()]));
                 assert_eq!(
                     calls(collector, expression),
                     HashMap::from_iter([("other".into(), (vec![Binding::Char], Binding::Bool, false)),])
@@ -420,6 +543,7 @@ mod tests {
                         2 => collector.defaulted.push("inspect".into()),
                         _ => unreachable!(),
                     }
+                    assert_eq!(helper_names(collector, expression), HashSet::from_iter(["other".into()]));
                     assert_eq!(
                         calls(collector, expression),
                         HashMap::from_iter([("other".into(), (vec![Binding::Char], Binding::Bool, false)),])
@@ -524,6 +648,53 @@ mod tests {
         with_loop("struct Some(char); fn run(){while ready {Some(&'x');}}", |collector, expression| {
             assert_eq!(calls(collector, expression), HashMap::default());
         });
+        for (declaration, standard) in [("", true), ("struct char;", false)] {
+            with_loop(
+                &format!("{declaration} fn run(bytes: &[u8]) {{ while let Some(value) = bytes.get(0) {{}} }}"),
+                |collector, expression| {
+                    assert_eq!(
+                        collector
+                            .resource_stable_calls(expression)
+                            .contains_key(super::super::STANDARD_OPTION),
+                        standard,
+                        "{declaration}"
+                    );
+                    collector.bind("Some".into(), false);
+                    assert!(
+                        !collector
+                            .resource_stable_calls(expression)
+                            .contains_key(super::super::STANDARD_OPTION)
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn stable_calls_resolve_imports_at_the_alias_search_boundary() {
+        let aliases = (0..31)
+            .map(|index| {
+                if index == 30 {
+                    "pub use crate::implementation::inspect as link30;".to_owned()
+                } else {
+                    format!("pub use self::link{} as link{index};", index + 1)
+                }
+            })
+            .collect::<String>();
+        with_loop(
+            &format!(
+                "mod implementation {{ pub fn inspect(value: char) -> bool {{ true }} }}
+                 mod links {{ {aliases} }}
+                 use crate::links::link0 as renamed;
+                 fn run() {{ while ready {{ renamed('x'); }} }}"
+            ),
+            |collector, expression| {
+                assert_eq!(
+                    calls(collector, expression),
+                    HashMap::from_iter([("renamed".into(), (vec![Binding::Char], Binding::Bool, false))])
+                );
+            },
+        );
     }
 
     #[test]
@@ -607,6 +778,108 @@ mod tests {
             .collect()
     }
 
+    fn helper_names(collector: &Collector<'_>, expression: &Expr) -> HashSet<String> {
+        collector.resource_resolved_helpers(expression).into_keys().collect()
+    }
+
+    #[test]
+    fn resolved_helpers_keep_import_root_identity() {
+        for (root, expected) in [("crate", true), ("self", true), ("", false)] {
+            let path = if root.is_empty() {
+                "::implementation::inspect".into()
+            } else {
+                format!("{root}::implementation::inspect")
+            };
+            with_loop(
+                &format!(
+                    "mod implementation {{ pub fn inspect(value:usize)->usize{{value}} }}
+                     use {path} as renamed;
+                     fn other(value:usize)->usize{{value}}
+                     fn run(){{while ready{{renamed(1);other(1);}}}}"
+                ),
+                |collector, expression| {
+                    assert_eq!(
+                        helper_names(collector, expression),
+                        if expected {
+                            HashSet::from_iter(["renamed".into(), "other".into()])
+                        } else {
+                            HashSet::from_iter(["other".into()])
+                        },
+                        "{path}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn protected_local_aliases_keep_the_crate_root_when_normalized() {
+        with_loop(
+            "fn inspect(value:usize)->usize{value}
+             fn run(){extern crate self as local;while ready{local::inspect(1);}}",
+            |collector, expression| {
+                let imported = collector.current_imports()["local"].as_ref().unwrap();
+                assert_eq!(local_import(imported), &["crate"]);
+                assert!(helper_names(collector, expression).is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn caller_globs_withhold_otherwise_resolvable_qualified_helpers() {
+        with_loop(
+            "mod implementation{pub fn inspect(value:usize)->usize{value}}
+             fn run(){use std::fmt::*;while ready{crate::implementation::inspect(1);}}",
+            |collector, expression| {
+                assert!(collector.current_imports().contains_key("*"));
+                assert!(helper_names(collector, expression).is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn resolved_helpers_reject_large_ineligible_and_synthetic_bodies_without_stopping_the_search() {
+        let template = "fn inspect()->usize{\"\".len()}";
+        let overhead = syn::parse_str::<syn::ItemFn>(template).unwrap().to_token_stream().to_string().len();
+        for (helper, expected) in [
+            ("fn inspect()->usize{1}".into(), true),
+            ("fn inspect()->usize{let value=1;value}".into(), false),
+            ("enum Token{Char(char)}".into(), false),
+            ("mod custom{struct usize;pub fn inspect()->usize{loop{}}}".into(), false),
+        ]
+        .into_iter()
+        .chain((1023..=1025).map(|size| {
+            let helper = format!("fn inspect()->usize{{\"{}\".len()}}", "x".repeat(size - overhead));
+            assert_eq!(
+                syn::parse_str::<syn::ItemFn>(&helper).unwrap().to_token_stream().to_string().len(),
+                size
+            );
+            (helper, size <= 1024)
+        })) {
+            let call = if helper.starts_with("enum") {
+                "Token::Char('x')"
+            } else if helper.starts_with("mod") {
+                "custom::inspect()"
+            } else {
+                "inspect()"
+            };
+            with_loop(
+                &format!("{helper} fn other()->usize{{1}} fn run(){{while ready{{{call};other();}}}}"),
+                |collector, expression| {
+                    assert_eq!(
+                        helper_names(collector, expression),
+                        if expected {
+                            HashSet::from_iter(["inspect".into(), "other".into()])
+                        } else {
+                            HashSet::from_iter(["other".into()])
+                        },
+                        "{helper}"
+                    );
+                },
+            );
+        }
+    }
+
     #[test]
     fn vector_lengths_require_bare_known_vectors_and_unmodified_len_calls() {
         let bindings = HashMap::from_iter([("rows".into(), Binding::Vec)]);
@@ -637,6 +910,10 @@ mod tests {
             "mod implementation { pub fn inspect(value: char) -> bool { matches!(value, 'x') } }
              fn run() { while ready { ::implementation::inspect('x'); Some(&'x'); crate::implementation::inspect('x'); } }",
             |collector, expression| {
+                assert_eq!(
+                    helper_names(collector, expression),
+                    HashSet::from_iter(["crate :: implementation :: inspect".into()])
+                );
                 assert_eq!(
                     calls(collector, expression),
                     HashMap::from_iter([
@@ -680,6 +957,15 @@ mod tests {
                         .stmts
                         .splice(0..0, core::iter::repeat_n(syn::parse_quote!(() ;), padding));
                     assert_eq!(
+                        helper_names(collector, &expression),
+                        if expected {
+                            HashSet::from_iter(["inspect".into()])
+                        } else {
+                            HashSet::default()
+                        },
+                        "{padding} inert expressions before the helper call"
+                    );
+                    assert_eq!(
                         calls(collector, &expression),
                         if expected {
                             HashMap::from_iter([("inspect".into(), (vec![Binding::Char], Binding::Bool, false))])
@@ -708,6 +994,11 @@ mod tests {
              fn run<helper: Api + Default>() { while ready { helper::inspect('x'); other('x'); } }",
         ] {
             with_loop(source, |collector, expression| {
+                assert_eq!(
+                    helper_names(collector, expression),
+                    HashSet::from_iter(["other".into()]),
+                    "{source}"
+                );
                 assert_eq!(
                     calls(collector, expression),
                     HashMap::from_iter([("other".into(), (vec![Binding::Char], Binding::Bool, false))]),
@@ -748,6 +1039,15 @@ mod tests {
             ),
         ] {
             with_loop(source, |collector, expression| {
+                assert_eq!(
+                    helper_names(collector, expression),
+                    if expected {
+                        HashSet::from_iter(["inspect".into()])
+                    } else {
+                        HashSet::default()
+                    },
+                    "{source}"
+                );
                 assert_eq!(
                     calls(collector, expression),
                     if expected {
