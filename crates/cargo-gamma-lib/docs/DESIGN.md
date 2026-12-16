@@ -17,6 +17,23 @@ verdicts, incremental reuse, reporting, and command dispatch.
 Configuration comes from `gamma.toml` or an explicit `--config` path.
 Gamma does not probe for `.cargo/mutants.toml` or emit a hint about it.
 
+## Repository startup diagnostics
+
+The repository's `gamma-startup-diagnostics` workflow measures instrumented
+harness startup on the scheduled Linux and Windows runner labels. It pins the
+investigated source revision and Gamma version, retains full-workspace mutation
+and test-target compilation, and stops its diagnostic campaign after the prepared
+testing checkpoint is published. Baseline execution is disabled; `--list` bounds
+any sweep launches before cancellation. This produces no mutation-score evidence.
+
+The three largest libtest harnesses receive repeated serial `--help` and exact
+nonexistent-test controls in their captured Cargo and loader environment.
+Measurements separate process-start return time, total lifetime, and child CPU
+time. These are unloaded launch costs, not concurrent mutant evaluation costs.
+The first measured launch is not a cold-cache measurement: preparation already
+enumerates harness resources. Per-launch results and preparation logs are
+uploaded on failure as well as success, without the source-bearing checkpoint.
+
 ## Boundaries
 
 - Rust parsing and instrumentation are delegated to `cargo-gamma-engine`.

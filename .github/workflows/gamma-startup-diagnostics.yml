@@ -1,0 +1,87 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+name: Gamma startup diagnostics
+
+on:
+  push:
+    branches: [u/makolnek/scheduled-build-timeout]
+    paths:
+      - .github/workflows/gamma-startup-diagnostics.yml
+      - scripts/measure-gamma-startup.ps1
+  workflow_dispatch:
+    inputs:
+      subject-ref:
+        description: Source revision to instrument (defaults to the investigated scheduled run)
+        default: 1a9f0c3f5336b6b605b2a102ed6318ffdeda4d30
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 130
+    env:
+      CARGO_INCREMENTAL: "0"
+      DIAGNOSTIC_GAMMA_VERSION: "0.9.2"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Cargo cache and toolchain
+        timeout-minutes: 15
+        uses: ./.anvil/github/actions/setup
+        with:
+          group: none
+
+      - name: Check out scheduled workload
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.subject-ref || '1a9f0c3f5336b6b605b2a102ed6318ffdeda4d30' }}
+          path: subject
+          persist-credentials: false
+
+      - name: Install the scheduled Gamma version
+        timeout-minutes: 20
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          & cargo binstall --no-confirm --locked --force --version $env:DIAGNOSTIC_GAMMA_VERSION cargo-gamma
+          if ($LASTEXITCODE -ne 0) {
+            & cargo install --locked --force --version $env:DIAGNOSTIC_GAMMA_VERSION cargo-gamma
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & cargo gamma --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare real harnesses and measure startup
+        timeout-minutes: 85
+        run: |
+          $env:SUBJECT_REVISION = & git -C subject rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = Join-Path $env:RUNNER_TEMP 'gamma-startup'
+          $null = New-Item -ItemType Directory -Force -Path $output
+          Push-Location subject
+          try {
+            & rustc -Vv | Set-Content (Join-Path $output 'rustc.txt')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          & ./scripts/measure-gamma-startup.ps1 -Workspace subject -OutputDirectory $output
+
+      - name: Upload partial or complete diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gamma-startup-${{ matrix.os }}
+          path: ${{ runner.temp }}/gamma-startup/
+          if-no-files-found: warn
+          retention-days: 7
