@@ -820,7 +820,7 @@ steps:
   # Toolchain changes deliberately start a fresh Cargo-home cache. Besides
   # bounding registry growth, this gives repositories a predictable cache
   # reset point without coupling cache identity to routine manifest edits.
-  # Toolchain and Cargo configuration files are optional at either root;
+  # Toolchain and Cargo configuration files are optional along the workspace ancestry;
   # Cache@2 rejects missing file-path key segments.
   - pwsh: |
       $ErrorActionPreference = 'Stop'
@@ -2579,13 +2579,9 @@ workspace_rust_version_line := if anvil_root_msrv == "" {
 workspace_rust_version := replace(workspace_rust_version_line, "workspace-rust-version=", "")
 
 anvil_stable_toolchain_arg := if env("RUSTUP_TOOLCHAIN", "") == "" {
-    if path_exists(anvil_workspace_directory + "/rust-toolchain.toml") == "true" {
+    if path_exists(justfile_directory() / "rust-toolchain.toml") == "true" {
         ""
-    } else if path_exists(anvil_workspace_directory + "/rust-toolchain") == "true" {
-        ""
-    } else if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
-        ""
-    } else if path_exists(justfile_directory() + "/rust-toolchain") == "true" {
+    } else if path_exists(justfile_directory() / "rust-toolchain") == "true" {
         ""
     } else if workspace_rust_version == "" {
         ""

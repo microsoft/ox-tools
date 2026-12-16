@@ -47,29 +47,56 @@ impl Workspace {
         } else {
             "set working-directory := @ANVIL_WORKSPACE_DIR_JSON@\n"
         };
-        let trip_wires = if directory == "." {
-            String::new()
-        } else {
-            // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Delta trip wires are an unordered set of path patterns; reversing their emitted order does not change impact selection.")]
-            [
-                ".cargo/**",
-                "clippy.toml",
-                "rust-toolchain",
-                "rust-toolchain.toml",
-                "rustfmt.toml",
-                "unstable-rustfmt.toml",
-            ]
-            .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{directory}/{path}"))))
-            .concat()
-        };
-        let cargo_inputs = if directory == "." {
-            String::new()
-        } else {
-            // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "The hashFiles inputs form an unordered set; reversing their emitted order does not change the cache fingerprint.")]
-            [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"]
-                .map(|path| format!(", '{}/{path}'", directory.replace('\'', "''")))
-                .concat()
-        };
+        let ancestors: Vec<_> = std::iter::successors(Some(directory), |path| path.rsplit_once('/').map(|(parent, _)| parent))
+            .filter(|path| *path != ".")
+            .collect();
+        let trip_wires: String = ancestors
+            .iter()
+            .flat_map(|directory| {
+                // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Delta trip wires are an unordered set of path patterns; reversing their emitted order does not change impact selection.")]
+                [
+                    ".cargo/**",
+                    "clippy.toml",
+                    "rust-toolchain",
+                    "rust-toolchain.toml",
+                    "rustfmt.toml",
+                    "unstable-rustfmt.toml",
+                ]
+                .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{directory}/{path}"))))
+            })
+            .collect();
+        let cargo_inputs: String = ancestors
+            .iter()
+            .flat_map(|directory| {
+                // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "The hashFiles inputs form an unordered set; reversing their emitted order does not change the cache fingerprint.")]
+                [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"]
+                    .map(|path| format!(", '{}/{path}'", directory.replace('\'', "''")))
+            })
+            .collect();
+        let mut cargo_ancestors_ado = String::new();
+        for directory in ancestors.iter().skip(1) {
+            cargo_ancestors_ado.push_str(", '$(Build.SourcesDirectory)/");
+            cargo_ancestors_ado.push_str(&directory.replace('\'', "''"));
+            cargo_ancestors_ado.push('\'');
+        }
+        let toolchain_checks: String = ancestors
+            .iter()
+            .copied()
+            .chain(std::iter::once(""))
+            .flat_map(|directory| {
+                ["rust-toolchain.toml", "rust-toolchain"].map(move |name| {
+                    let path = if directory.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{directory}/{name}")
+                    };
+                    format!(
+                        "if path_exists(justfile_directory() / {}) == \"true\" {{\n        \"\"\n    }} else ",
+                        serde_json::Value::String(path)
+                    )
+                })
+            })
+            .collect();
         let body = body.replace("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting);
         body.replace(
             "@ANVIL_WORKSPACE_DIR_JSON@",
@@ -77,6 +104,8 @@ impl Workspace {
         )
         .replace("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", &trip_wires)
         .replace("@ANVIL_WORKSPACE_CARGO_INPUTS@", &cargo_inputs)
+        .replace("@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@", &cargo_ancestors_ado)
+        .replace("@ANVIL_WORKSPACE_DIR_TOOLCHAIN_FILE_CHECKS@", &toolchain_checks)
         .replace(
             "@ANVIL_WORKSPACE_DIR_ADO_JSON@",
             &serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string(),
@@ -224,7 +253,7 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
     })
 }
 
-fn workspace_exclusions(doc: &DocumentMut, root: &Path) -> Result<Vec<glob::Pattern>, AppError> {
+fn workspace_exclusions(doc: &DocumentMut, root: &Path) -> Result<Vec<PathBuf>, AppError> {
     let Some(exclude) = doc.get("workspace").and_then(|workspace| workspace.get("exclude")) else {
         return Ok(Vec::new());
     };
@@ -233,38 +262,24 @@ fn workspace_exclusions(doc: &DocumentMut, root: &Path) -> Result<Vec<glob::Patt
         .ok_or_else(|| app_err!("[workspace] `exclude` must be an array"))?
         .iter()
         .map(|entry| {
-            let pattern = entry.as_str().ok_or_else(|| app_err!("`exclude` entries must be strings"))?;
-            let path = workspace_path(&root.join(pattern).join("Cargo.toml"))?;
-            // #[gamma::skip(literal.char_to_nul, tag = "equivalent", reason = "Glob matching accepts native backslash separators on Windows; supported Unix manifest paths already use forward slashes. NUL cannot occur in a filesystem path.")]
-            glob::Pattern::new(&path.to_string_lossy().replace('\\', "/"))
-                .into_app_err_with(|| format!("invalid workspace exclusion pattern: '{pattern}'"))
+            let directory = entry.as_str().ok_or_else(|| app_err!("`exclude` entries must be strings"))?;
+            workspace_path(&root.join(directory))
         })
         .collect()
 }
 
-fn workspace_excludes(exclusions: &[glob::Pattern], explicit_members: &[PathBuf], manifest: &Path) -> bool {
+fn workspace_excludes(exclusions: &[PathBuf], explicit_members: &[PathBuf], manifest: &Path) -> bool {
     if explicit_members.iter().any(|member| manifest.starts_with(member)) {
         return false;
     }
-    exclusions.iter().any(|pattern| {
-        manifest.parent().into_iter().flat_map(Path::ancestors).any(|directory| {
-            pattern.matches_path_with(
-                &directory.join("Cargo.toml"),
-                glob::MatchOptions {
-                    case_sensitive: true,
-                    require_literal_separator: true,
-                    require_literal_leading_dot: false,
-                },
-            )
-        })
-    })
+    exclusions.iter().any(|directory| manifest.starts_with(directory))
 }
 
 fn include_path_dependency_members(
     io: &dyn crate::UpdateIo,
     workspace: &DocumentMut,
     root: &Path,
-    exclusions: &[glob::Pattern],
+    exclusions: &[PathBuf],
     explicit_members: &[PathBuf],
     members: &mut Vec<WorkspaceMember>,
 ) -> Result<(), AppError> {
@@ -332,8 +347,16 @@ fn path_dependencies(doc: &DocumentMut, workspace: &DocumentMut, directory: &Pat
     let mut paths = Vec::new();
     for package in std::iter::once(doc.as_table() as &dyn toml_edit::TableLike).chain(targets) {
         // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Every dependency section contributes to the same deduplicated member set; section order changes neither membership nor generated manifest contents.")]
-        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            let Some(dependencies) = package.get(kind).and_then(toml_edit::Item::as_table_like) else {
+        for (kind, legacy) in [
+            ("dependencies", "dependencies"),
+            ("dev-dependencies", "dev_dependencies"),
+            ("build-dependencies", "build_dependencies"),
+        ] {
+            let Some(dependencies) = package
+                .get(kind)
+                .or_else(|| package.get(legacy))
+                .and_then(toml_edit::Item::as_table_like)
+            else {
                 continue;
             };
             for (name, dependency) in dependencies.iter() {
@@ -750,7 +773,10 @@ mod tests {
         for (exclude, manifest, excluded) in [
             ("vendor/tool", "vendor/TOOL/Cargo.toml", false),
             ("vendor/*/tool", "vendor/a/b/tool/Cargo.toml", false),
-            ("vendor/*", "vendor/.hidden/Cargo.toml", true),
+            ("vendor/*", "vendor/.hidden/Cargo.toml", false),
+            ("vendor", "vendor/.hidden/Cargo.toml", true),
+            ("vendor/[tool]", "vendor/[tool]/Cargo.toml", true),
+            ("vendor/[tool]", "vendor/t/Cargo.toml", false),
             ("vendor/excluded", "vendor/excluded/Cargo.toml", true),
         ] {
             let doc = format!("[workspace]\nexclude = ['{exclude}']\n").parse::<DocumentMut>().unwrap();

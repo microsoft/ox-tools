@@ -346,7 +346,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     assert_eq!(cache.matches("hashFiles(").count(), 2);
     for expression in cache.split("hashFiles(").skip(1) {
         let inputs = expression.split_once(')').unwrap().0;
-        for root in ["", "sources/Rust workspace/"] {
+        for root in ["", "sources/", "sources/Rust workspace/"] {
             for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
                 assert!(inputs.contains(&format!("'{root}{name}'")), "{inputs}");
             }
@@ -378,7 +378,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
             .filter(|line| line.trim_start().starts_with("foreach"))
             .collect::<Vec<_>>(),
         [
-            "        foreach ($root in @('$(Build.SourcesDirectory)', '.')) {",
+            "        foreach ($root in @('$(Build.SourcesDirectory)', '.', '$(Build.SourcesDirectory)/sources')) {",
             "          foreach ($name in @('rust-toolchain', 'rust-toolchain.toml', '.cargo/config', '.cargo/config.toml')) {",
         ]
     );
@@ -417,19 +417,26 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
 #[test]
 fn nested_workspace_cache_inputs_escape_github_expression_strings() {
     let mut io = MemoryRepository::default();
-    io.insert("Rust's workspace/Cargo.toml", CARGO);
+    io.insert("parent's directory/Rust's workspace/Cargo.toml", CARGO);
     let catalog = workspace_catalog()
         .into_builder()
         .with_artifact(github::setup_action())
+        .with_artifact(ado::setup_step())
         .build()
         .unwrap();
     let mut options = UpdateOptions::default();
-    options.backends = vec![Backend::GitHub];
+    options.backends = vec![Backend::GitHub, Backend::Ado];
     update(&catalog, &options, &mut io).unwrap();
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
-        assert_eq!(setup.matches(&format!("'Rust''s workspace/{name}'")).count(), 2);
+        for directory in ["parent''s directory", "parent''s directory/Rust''s workspace"] {
+            assert_eq!(setup.matches(&format!("'{directory}/{name}'")).count(), 2);
+        }
     }
+    assert!(
+        io.files[".anvil/ado/steps/setup.yml"]
+            .contains("@('$(Build.SourcesDirectory)', '.', '$(Build.SourcesDirectory)/parent''s directory')")
+    );
 }
 
 #[test]
@@ -438,7 +445,19 @@ fn nested_workspace_includes_automatic_path_dependency_members() {
         ("", "[dependencies]\nserde = \"1\"\nutil = { path = \"../util\" }\n"),
         ("", "[build-dependencies]\nutil = { path = \"../util\" }\n"),
         ("", "[dev-dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[build_dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[dev_dependencies]\nutil = { path = \"../util\" }\n"),
         ("", "[target.'cfg(unix)'.dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[target.'cfg(unix)'.build_dependencies]\nutil = { path = \"../util\" }\n"),
+        ("", "[target.'cfg(unix)'.dev_dependencies]\nutil = { path = \"../util\" }\n"),
+        (
+            "",
+            "[build-dependencies]\nutil = { path = \"../util\" }\n[build_dependencies]\nignored = { path = \"../missing\" }\n",
+        ),
+        (
+            "",
+            "[target.'cfg(unix)'.dev-dependencies]\nutil = { path = \"../util\" }\n[target.'cfg(unix)'.dev_dependencies]\nignored = { path = \"../missing\" }\n",
+        ),
         (
             "[workspace.dependencies]\nutil = { path = \"util\" }\n",
             "[target.'cfg(unix)'.build-dependencies]\nutil.workspace = true\n",
@@ -451,7 +470,10 @@ fn nested_workspace_includes_automatic_path_dependency_members() {
         );
         io.insert(
             "rust/app/Cargo.toml",
-            &format!("{}\n{dependencies}", CARGO.replace("single-crate-fixture", "app")),
+            &format!(
+                "{}\n{dependencies}",
+                CARGO.replace("single-crate-fixture", "app").replace("2024", "2021")
+            ),
         );
         io.insert(
             "rust/util/Cargo.toml",
@@ -510,7 +532,12 @@ fn workspace_exclusions_do_not_absorb_independent_packages() {
 
 #[test]
 fn workspace_exclusions_preserve_descendant_packages() {
-    for (exclude, excluded) in [("vendor", "vendor/util"), ("vendor/tree", "vendor/tree/nested/util")] {
+    for (exclude, excluded) in [
+        ("vendor", "vendor/util"),
+        ("vendor/tree", "vendor/tree/nested/util"),
+        ("vendor/[tool]", "vendor/[tool]/util"),
+        ("vendor/[", "vendor/[/util"),
+    ] {
         let mut io = MemoryRepository::default();
         io.insert(
             "Cargo.toml",
@@ -536,10 +563,25 @@ fn workspace_exclusions_preserve_descendant_packages() {
 }
 
 #[test]
+fn nested_workspace_directory_names_are_not_exclusion_globs() {
+    let mut io = MemoryRepository::default();
+    io.insert("rust[/Cargo.toml", "[workspace]\nmembers = [\"app\"]\nexclude = [\"vendor/[\"]\n");
+    io.insert("rust[/app/Cargo.toml", CARGO);
+    let result = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files["rust[/app/Cargo.toml"].contains("[lints]\nworkspace = true\n"));
+}
+
+#[test]
 fn nested_workspace_configuration_changes_are_delta_trip_wires() {
     let mut io = MemoryRepository::default();
     io.insert("sources/Rust workspace/Cargo.toml", CARGO);
-    let catalog = workspace_catalog().into_builder().with_artifact(region::delta()).build().unwrap();
+    let catalog = workspace_catalog()
+        .into_builder()
+        .with_artifact(region::delta())
+        .with_artifact(justfile::helpers::impact())
+        .build()
+        .unwrap();
     update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
     let delta = io.files[".delta.toml"].parse::<toml_edit::DocumentMut>().unwrap();
     let patterns = delta["trip_wire_patterns"].as_array().unwrap();
@@ -547,6 +589,9 @@ fn nested_workspace_configuration_changes_are_delta_trip_wires() {
         ".cargo/**",
         "rust-toolchain",
         "rust-toolchain.toml",
+        "sources/.cargo/**",
+        "sources/rust-toolchain",
+        "sources/rust-toolchain.toml",
         "sources/Rust workspace/.cargo/**",
         "sources/Rust workspace/rust-toolchain",
         "sources/Rust workspace/rust-toolchain.toml",
@@ -555,6 +600,13 @@ fn nested_workspace_configuration_changes_are_delta_trip_wires() {
         "sources/Rust workspace/unstable-rustfmt.toml",
     ] {
         assert_eq!(patterns.iter().filter(|value| value.as_str() == Some(path)).count(), 1, "{path}");
+    }
+    let helper = &io.files[".anvil/helpers.just"];
+    for directory in ["sources/Rust workspace/", "sources/", ""] {
+        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+            let check = format!("path_exists(justfile_directory() / \"{directory}{name}\") == \"true\"");
+            assert!(helper.contains(&check), "{check}\n{helper}");
+        }
     }
 }
 
@@ -646,7 +698,6 @@ fn nested_workspace_dependency_and_exclusion_errors_do_not_mutate() {
             None,
             Some("`exclude` entries must be strings"),
         ),
-        ("exclude = [\"[\"]\n", CARGO.to_owned(), None, None),
         ("", "not = [valid TOML".to_owned(), None, None),
         (
             "",
@@ -677,11 +728,6 @@ fn nested_workspace_dependency_and_exclusion_errors_do_not_mutate() {
         let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
         if let Some(expected) = expected {
             assert_eq!(error.message().replace('\\', "/"), expected);
-        } else if workspace == "exclude = [\"[\"]\n" {
-            assert_eq!(
-                error.find_source::<glob::PatternError>().unwrap().to_string(),
-                glob::Pattern::new("rust/[/Cargo.toml").unwrap_err().to_string()
-            );
         } else {
             assert_eq!(
                 error.find_source::<toml_edit::TomlError>().unwrap().to_string(),

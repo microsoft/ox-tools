@@ -1676,13 +1676,9 @@ workspace_rust_version_line := if anvil_root_msrv == "" {
 workspace_rust_version := replace(workspace_rust_version_line, "workspace-rust-version=", "")
 
 anvil_stable_toolchain_arg := if env("RUSTUP_TOOLCHAIN", "") == "" {
-    if path_exists(anvil_workspace_directory + "/rust-toolchain.toml") == "true" {
+    if path_exists(justfile_directory() / "rust-toolchain.toml") == "true" {
         ""
-    } else if path_exists(anvil_workspace_directory + "/rust-toolchain") == "true" {
-        ""
-    } else if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
-        ""
-    } else if path_exists(justfile_directory() + "/rust-toolchain") == "true" {
+    } else if path_exists(justfile_directory() / "rust-toolchain") == "true" {
         ""
     } else if workspace_rust_version == "" {
         ""

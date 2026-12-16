@@ -12,12 +12,12 @@ steps:
   # Toolchain changes deliberately start a fresh Cargo-home cache. Besides
   # bounding registry growth, this gives repositories a predictable cache
   # reset point without coupling cache identity to routine manifest edits.
-  # Toolchain and Cargo configuration files are optional at either root;
+  # Toolchain and Cargo configuration files are optional along the workspace ancestry;
   # Cache@2 rejects missing file-path key segments.
   - pwsh: |
       $ErrorActionPreference = 'Stop'
       $parts = @(
-        foreach ($root in @('$(Build.SourcesDirectory)', '.')) {
+        foreach ($root in @('$(Build.SourcesDirectory)', '.'@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@)) {
           foreach ($name in @('rust-toolchain', 'rust-toolchain.toml', '.cargo/config', '.cargo/config.toml')) {
             $path = Join-Path $root $name
             if (Test-Path -LiteralPath $path -PathType Leaf) {

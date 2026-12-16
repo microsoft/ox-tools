@@ -28,10 +28,13 @@ credentials, runner pools, and additional checks.
   Multiple independent workspaces, including standalone packages outside the
   selected workspace's members, are rejected rather than selected arbitrarily.
   Member discovery respects workspace exclusions and follows local path
-  dependencies, including inherited and target-specific dependencies.
+  dependencies, including inherited and target-specific dependencies and
+  edition-2021 `build_dependencies`/`dev_dependencies` aliases. Hyphenated
+  dependency tables take precedence over their legacy aliases.
   A workspace's root package is a member even without an explicit `"."` entry
   or a `members` key. Virtual workspaces still require a nonempty member selection.
-  Excluded directories also keep their descendant path dependencies out of
+  Exclusions are literal directory prefixes, not glob patterns. Excluded
+  directories also keep their descendant path dependencies out of
   automatic membership and lint edits, unless an explicitly listed member
   prefix selects them.
   Explicit members may be siblings of a nested workspace when their paths
@@ -44,7 +47,10 @@ credentials, runner pools, and additional checks.
   or tool installation; recursive Anvil recipes keep selecting
   the generated root Justfile even if the workspace has its own Justfile.
   Impact analysis treats Cargo configuration, toolchain, Clippy, and formatting
-  inputs beneath the selected workspace as trip wires alongside root-level inputs.
+  inputs at the selected workspace and each in-repository ancestor as trip wires.
+  Cargo-home caches include configuration and toolchain files along the same
+  ancestry. An ancestor toolchain file prevents recipes from overriding the
+  workspace-aware bootstrap with an explicit MSRV toolchain.
   Both `rust-toolchain` and `rust-toolchain.toml` trigger full impact selection.
   License-header checks apply a repository-root `.cargo-heather.toml` and its
   repository-relative exclusions across the checkout; without that policy,
