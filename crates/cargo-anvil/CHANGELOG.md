@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.35.3] - 2026-12-16
+
+- ⚡ Performance
+
+  - cargo-anvil: parallelize scheduled-runtime-analysis with isolated target dirs
+
 ## [0.35.2] - 2026-12-15
 
 - 🐛 Bug Fixes
