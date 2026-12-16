@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve implicit workspace members and cache inputs
   - cargo-anvil: preserve nested workspace shared inputs
   - cargo-anvil: bootstrap nested ADO workspace toolchains
   - cargo-anvil: preserve nested impact and explicit members
