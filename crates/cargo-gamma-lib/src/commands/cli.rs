@@ -466,10 +466,10 @@ pub struct MeasureArgs {
     #[arg(long)]
     pub stop_on_timeout: bool,
 
-    /// Recheck every `Timeout` mutant after the main sweep with full probing and this per-binary
-    /// budget in seconds.
+    /// Recheck every `Timeout` mutant after the main sweep once per binary at this budget in
+    /// seconds.
     ///
-    /// Runs without `--stop-on-timeout`, `--max-confirmations`, or `--maximum-test-timeout`, and
+    /// Runs with no confirmation retries, no stall detection, and no `--stop-on-timeout`, and
     /// classifies each timed-out mutant as `Killed`, `Timeout` (`hang`), or `Survived` (`slow`).
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
     pub recheck_timeouts: Option<f64>,

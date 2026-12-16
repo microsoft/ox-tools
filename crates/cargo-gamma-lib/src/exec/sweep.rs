@@ -1708,9 +1708,9 @@ fn checkpoint_recheck_mutant(
     }
 }
 
-/// Rechecks every `Timeout` mutant under default probing (no `--stop-on-timeout`, default
-/// confirmations, no `--maximum-test-timeout` ceiling, stall detection disabled) with each
-/// test-binary budget set to at least `recheck_budget`.
+/// Rechecks every `Timeout` mutant once per test binary at `recheck_budget`, with no
+/// confirmation retries (enumeration control only), no stall detection, and no
+/// `--stop-on-timeout` short-circuiting.
 #[expect(
     clippy::too_many_arguments,
     reason = "recheck mirrors test_all's borrowed workspace, plan, binaries, and event sink"

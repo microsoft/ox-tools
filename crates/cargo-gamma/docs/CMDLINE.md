@@ -565,7 +565,7 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 | `--maximum-test-timeout` | `<SECONDS>` | Upper bound on a test binary's timeout, however slow the baseline was. |
 | `--max-confirmations` | `<N>` | Upper bound on confirmation launches per mutant. |
 | `--stop-on-timeout` |  | Stop probing a mutant on its first confirmed timeout or stall. |
-| `--recheck-timeouts` | `<SECONDS>` | Recheck every `Timeout` mutant after the main sweep with full probing and this per-binary budget in seconds. |
+| `--recheck-timeouts` | `<SECONDS>` | Recheck every `Timeout` mutant after the main sweep once per binary at this budget in seconds. |
 | `--cargo-test-arg` | `<ARG>` | Pass an argument through to every test binary. |
 | `--test-package` | `<NAME>` | Run the tests of these packages when deciding a verdict. |
 | `--test-lib` |  | Use only library unit-test harnesses as the verdict oracle. |

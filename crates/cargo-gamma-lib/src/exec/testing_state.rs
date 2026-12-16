@@ -2999,42 +2999,36 @@ mod tests {
 
     #[test]
     fn is_settled_requires_recheck_completion_when_recheck_timeouts_configured() {
-        let (_directory, mut state) = fixture();
-        let mut m0_timeout = state.plan.mutants[0].clone();
-        m0_timeout.outcome = Outcome::Timeout;
-        let mut m1_timeout = state.plan.mutants[1].clone();
-        m1_timeout.outcome = Outcome::Timeout;
-
-        let journal = TestingJournal::open(&state.record.base, None).unwrap();
-        journal.publish(&m0_timeout, &state.killers).unwrap();
-        journal.publish(&m1_timeout, &state.killers).unwrap();
+        let m1 = Mutant {
+            id: "m1".into(),
+            ordinal: 1,
+            outcome: Outcome::Timeout,
+            ..fixtures::mutant()
+        };
+        let m2 = Mutant {
+            id: "m2".into(),
+            ordinal: 2,
+            outcome: Outcome::Timeout,
+            ..fixtures::mutant()
+        };
+        let mut state = TestingState::from_test_plan(fixtures::plan(vec![m1, m2]));
 
         // Without recheck_timeouts configured, untagged Timeout mutants are settled.
-        let (unconfigured, _) = TestingState::load(&state.record.base).unwrap();
-        assert!(unconfigured.is_settled());
+        assert!(state.is_settled());
 
-        // With recheck_timeouts configured, interrupting between sweeps is not settled.
+        // With recheck_timeouts configured, untagged Timeout mutants are not settled.
         state.settings.recheck_timeouts = Some(Duration::from_secs(30));
-        fs::write(state.record.base.join(SNAPSHOT), to_vec(&state).unwrap()).unwrap();
-        set_phase(&state.record.base, Phase::Testing).unwrap();
-        let (between_sweeps, _) = TestingState::load(&state.record.base).unwrap();
-        assert!(!between_sweeps.is_settled());
+        assert!(!state.is_settled());
 
-        // Interrupting mid-recheck (one rechecked, one still untagged Timeout) is not settled.
-        let mut m0_rechecked = m0_timeout;
-        m0_rechecked.outcome = Outcome::Killed;
-        m0_rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
-        journal.publish(&m0_rechecked, &state.killers).unwrap();
-        let (during_recheck, _) = TestingState::load(&state.record.base).unwrap();
-        assert!(!during_recheck.is_settled());
+        // With one rechecked and one still untagged Timeout, the state is not settled.
+        state.plan.mutants[0].outcome = Outcome::Killed;
+        state.plan.mutants[0].timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        assert!(!state.is_settled());
 
         // Once the remaining Timeout mutant is rechecked, the state is settled.
-        let mut m1_rechecked = m1_timeout;
-        m1_rechecked.outcome = Outcome::Timeout;
-        m1_rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
-        journal.publish(&m1_rechecked, &state.killers).unwrap();
-        let (finished, _) = TestingState::load(&state.record.base).unwrap();
-        assert!(finished.is_settled());
+        state.plan.mutants[1].outcome = Outcome::Timeout;
+        state.plan.mutants[1].timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        assert!(state.is_settled());
     }
 
     #[test]

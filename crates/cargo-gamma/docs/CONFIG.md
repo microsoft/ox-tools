@@ -340,8 +340,8 @@ A derived timeout budget adapts to the host and each test binary.
 Without that floor, host load can exceed a budget derived from a millisecond
 baseline even without a mutant fault.
 `maximum-test-timeout` caps that first-attempt budget (a timeout confirmation still gets 3× this),
-and `recheck-timeouts` rechecks every `Timeout` mutant after the main sweep under default probing with each
-binary's budget set to the configured seconds.
+and `recheck-timeouts` rechecks every `Timeout` mutant once per binary at the configured seconds
+with no retries, stall detection, or early timeout stop.
 
 `cargo-test-args` corresponds to trailing `-- …` arguments on the command line.
 TOML cannot express that command-line separator.
