@@ -1,0 +1,272 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+
+use super::{
+    CAPTURE_VAR, INNER_RUSTDOC_VAR, RUSTDOC_WRAPPER_VAR, doctest_command, rustdoc_in_sysroot, selected_cargo, selected_rustc,
+    selected_rustdoc_with, stable_diagnostic_args, tool_or_default,
+};
+
+#[test]
+fn rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs() {
+    let start = r#"{"type":"suite","event":"started","test_count":1}"#;
+    let started = r#"{"type":"test","event":"started","name":"src/lib.rs - sample (line 1)"}"#;
+    let ended = r#"{"type":"test","event":"ok","name":"src/lib.rs - sample (line 1)"}"#;
+    let finish = r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#;
+    for (events, expected) in [
+        (vec![start, "{"], "invalid rustdoc test event"),
+        (
+            vec![start, r#"{"type":"suite","event":"ok","passed":false}"#],
+            "invalid rustdoc test counts",
+        ),
+        (vec![start, r#"{"type":"test","event":"started"}"#], "missing its name"),
+        (vec![start, ended, finish], "incomplete or duplicated"),
+        (vec![start, started, started, ended, finish], "incomplete or duplicated"),
+        (
+            vec![start, started, r#"{"type":"test","event":"failed","name":"fixture"}"#],
+            "unexpected rustdoc test event",
+        ),
+        (vec![start, started], "did not report complete"),
+        (vec![start, started, finish], "inconsistent rustdoc test coverage"),
+    ] {
+        let error = super::suite_counts(events.join("\n").as_bytes()).err().unwrap();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    let complete = [start, started, ended, finish].join("\n");
+    assert_eq!(super::suite_counts(complete.as_bytes()).unwrap().0, 1);
+}
+
+#[test]
+fn rustdoc_capture_reader_validates_external_file_names_and_completion_identity() {
+    use std::fs;
+
+    let scope = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = scope.path();
+    let failure = || super::rustdoc_results(root).err().unwrap().to_string();
+    assert!(failure().contains("missing rustdoc completion"));
+    let results = concat!(
+        "{\"type\":\"suite\",\"event\":\"started\",\"test_count\":0}\n",
+        "{\"type\":\"suite\",\"event\":\"ok\",\"passed\":0,\"failed\":0,\"ignored\":0,\"measured\":0,\"filtered_out\":0}\n",
+    );
+    fs::write(root.join("rustdoc-completed"), results).unwrap();
+    assert!(failure().contains("missing rustdoc start"));
+    fs::write(root.join("rustdoc-start"), "").unwrap();
+    let path = root.join("done-start-case");
+    fs::create_dir(&path).unwrap();
+    assert!(failure().contains("cannot read doctest capture"));
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, "invalid json").unwrap();
+    assert!(failure().contains("invalid doctest compiler completion"));
+    fs::write(
+        &path,
+        r#"{"id":"start-unrelated","cwd":".","args":[],"unused":[],"success":true,"dep_info":null}"#,
+    )
+    .unwrap();
+    assert!(failure().contains("mislabeled doctest compiler completion"));
+    fs::remove_file(&path).unwrap();
+    for (name, expected) in [
+        ("unrelated", "unexpected doctest record"),
+        ("start-unpaired", "incomplete doctest compiler capture"),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, "").unwrap();
+        assert!(failure().contains(expected));
+        fs::remove_file(&path).unwrap();
+    }
+    #[cfg(any(unix, windows))]
+    {
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(b"start-\xff".to_vec())
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::ffi::OsString::from_wide(&[u16::from(b's'), 0xd800])
+        };
+        fs::write(root.join(name), "").unwrap();
+        assert!(failure().contains("invalid doctest capture name"));
+    }
+}
+
+#[test]
+fn selected_tools_use_exact_environment_keys_and_conventional_defaults() {
+    assert_eq!(
+        selected_rustc(|key| {
+            assert_eq!(key, "RUSTC");
+            Some("custom-compiler".into())
+        }),
+        "custom-compiler"
+    );
+    assert_eq!(selected_rustc(|_| None), "rustc");
+    assert_eq!(
+        selected_cargo(|key| {
+            assert_eq!(key, "CARGO");
+            Some("custom-cargo".into())
+        }),
+        "custom-cargo"
+    );
+    assert_eq!(selected_cargo(|_| None), "cargo");
+    assert_eq!(
+        selected_rustdoc_with(
+            |key| {
+                assert_eq!(key, "RUSTDOC");
+                Some("custom-doc".into())
+            },
+            |_| panic!("override needs no compiler")
+        )
+        .expect("explicit rustdoc is selected"),
+        "custom-doc",
+    );
+    let error = selected_rustdoc_with(
+        |key| match key {
+            "RUSTDOC" => None,
+            "RUSTC" => Some("custom-compiler".into()),
+            _ => panic!("unexpected environment key: {key}"),
+        },
+        |command| {
+            assert_eq!(command.get_program(), "custom-compiler");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--print", "sysroot"]);
+            Err(std::io::Error::other("compiler unavailable"))
+        },
+    )
+    .expect_err("sysroot discovery failure is returned");
+    assert!(error.to_string().contains("failed to ask rustc for its sysroot"), "{error}");
+}
+
+#[test]
+fn doctest_collection_forwards_every_argument() {
+    let target = Path::new("evidence").join("target");
+    let capture = target.join("doctests-fixture");
+    let command = doctest_command(
+        Path::new("Cargo.toml"),
+        "[f]ixture",
+        &target,
+        Path::new("shim"),
+        "custom-cargo".into(),
+        "selected-rustdoc".into(),
+        &capture,
+    );
+    assert_eq!(command.get_program(), "custom-cargo");
+    let expected: Vec<_> = [
+        "test",
+        "--doc",
+        "--manifest-path",
+        "Cargo.toml",
+        "--package",
+        "[f]ixture",
+        "--all-features",
+        "--target-dir",
+    ]
+    .into_iter()
+    .map(OsStr::new)
+    .chain([target.as_os_str()])
+    .collect();
+    assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    let environment = command.get_envs().collect::<BTreeMap<_, _>>();
+    assert_eq!(environment.get(OsStr::new("RUSTDOC")), Some(&Some(OsStr::new("shim"))));
+    assert_eq!(
+        environment.get(OsStr::new(INNER_RUSTDOC_VAR)),
+        Some(&Some(OsStr::new("selected-rustdoc")))
+    );
+    assert!(environment.get(OsStr::new(RUSTDOC_WRAPPER_VAR)).is_some_and(Option::is_some));
+    assert_eq!(environment.get(OsStr::new(CAPTURE_VAR)), Some(&Some(capture.as_os_str())));
+}
+
+#[cfg(windows)]
+#[test]
+fn doctest_collection_simplifies_windows_cargo_paths_without_changing_capture_path() {
+    let ordinary_target = Path::new(r"C:\ws\evidence\doctests");
+    let verbatim_target = Path::new(r"\\?\C:\ws\evidence\doctests");
+    let capture = verbatim_target.join("doctests-fixture");
+
+    let command = doctest_command(
+        Path::new(r"\\?\C:\ws\Cargo.toml"),
+        "[f]ixture",
+        verbatim_target,
+        Path::new("shim"),
+        "cargo".into(),
+        "rustdoc".into(),
+        &capture,
+    );
+    let args: Vec<_> = command.get_args().collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == [OsStr::new("--manifest-path"), OsStr::new(r"C:\ws\Cargo.toml")])
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == [OsStr::new("--target-dir"), ordinary_target.as_os_str()])
+    );
+    assert_eq!(
+        command.get_envs().find(|(key, _)| *key == OsStr::new(CAPTURE_VAR)),
+        Some((OsStr::new(CAPTURE_VAR), Some(capture.as_os_str())))
+    );
+}
+
+#[test]
+fn diagnostic_flag_forms_are_removed_without_touching_similar_inputs() {
+    let args: Vec<OsString> = [
+        "--color=always",
+        "--color",
+        "never",
+        "--error-format",
+        "json",
+        "--json",
+        "artifacts",
+        "--error-format=human",
+        "--json=diagnostic-short",
+        "contains--color=always",
+        "--colors=always",
+        "input.rs",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    assert_eq!(
+        stable_diagnostic_args(&args),
+        ["contains--color=always", "--colors=always", "input.rs"].map(OsString::from)
+    );
+}
+
+#[test]
+fn diagnostic_flags_are_normalized_without_dropping_compiler_inputs() {
+    let args = [
+        "input.rs".into(),
+        "--error-format=json".into(),
+        "--color".into(),
+        "always".into(),
+        "--json=diagnostic-rendered-ansi".into(),
+        "--cfg".into(),
+        "feature=\"x\"".into(),
+    ];
+
+    assert_eq!(
+        stable_diagnostic_args(&args),
+        [OsString::from("input.rs"), OsString::from("--cfg"), OsString::from("feature=\"x\"")]
+    );
+}
+
+#[test]
+fn tool_selection_honors_an_override_and_has_a_default() {
+    assert_eq!(tool_or_default(Some("custom".into()), "rustc"), "custom");
+    assert_eq!(tool_or_default(None, "rustc"), "rustc");
+}
+
+#[test]
+fn rustdoc_is_found_in_a_nonempty_sysroot() {
+    let failed = rustdoc_in_sysroot(false, b"", b"no toolchain").expect_err("a failed rustc invocation is an error");
+    assert!(failed.to_string().contains("no toolchain"), "unexpected error: {failed}");
+    rustdoc_in_sysroot(true, b"  \n", b"").expect_err("an empty sysroot is an error");
+    assert_eq!(
+        rustdoc_in_sysroot(true, b"toolchain\n", b"").expect("a sysroot is valid"),
+        Path::new("toolchain")
+            .join("bin")
+            .join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX))
+            .into_os_string()
+    );
+}

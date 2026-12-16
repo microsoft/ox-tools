@@ -606,10 +606,12 @@ is manifest-only; the rest need compile evidence.
 | 4 | Is a `[dev-dependencies]` entry unused, doctests included? | compile (`--all-targets` + doctest shim) | udeps' second pass, minus doctests |
 | 5 | Is a dependency declared more broadly than the build ever uses it? | compile (absence) | nothing |
 
-Question 3 is the clearest simplification. Elsewhere it is inferred from the
-*difference* between two whole udeps runs — an encoding so indirect that the invoking
-recipe carries a paragraph explaining it. This tool compares target-level counters from
-the default-target and all-target passes and reports the declaration directly.
+For question 3, the audit plans the default-target and all-target passes
+separately. It binds successful compiler attestations to planned Cargo jobs and
+uses the extern slots of those jobs to distinguish ordinary use from development
+use. When a finding could change based on doctest use, the audit collects
+compile-only doctest evidence for the eligible library and judges the resulting
+observations.
 
 Question 5 is question 2's finding phrased usefully: rather than "unused", the report
 names the declarations Cargo offers — a target table, an optional dependency, a
