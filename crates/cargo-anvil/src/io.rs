@@ -324,6 +324,7 @@ mod tests {
     use crate::UpdateIo as _;
 
     #[test]
+    #[cfg_attr(miri, ignore = "repository containment canonicalizes real filesystem paths")]
     fn git_manifest_inventory_uses_tracked_and_nonignored_nul_delimited_paths() {
         let io = RepositoryIo {
             root: Path::new(env!("CARGO_MANIFEST_DIR")),
@@ -395,6 +396,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "repository containment canonicalizes real filesystem paths")]
     fn git_manifest_inventory_returns_containment_errors() {
         let io = RepositoryIo {
             root: Path::new(env!("CARGO_MANIFEST_DIR")),
