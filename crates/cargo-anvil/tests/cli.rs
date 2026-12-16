@@ -145,60 +145,6 @@ fn apply_writes_files_then_dry_run_is_clean() {
 }
 
 #[test]
-fn root_workspace_preserves_an_adopter_owned_working_directory_setting() {
-    let ws = workspace();
-    git_init_with_origin(ws.path(), "https://github.com/example/repo.git");
-    let recipe = "set working-directory := \".\"\n\nrepo-probe:\n    @git rev-parse --show-prefix\n";
-    write(&ws.path().join("Justfile"), recipe);
-    anvil(ws.path(), &["--no-backends"]).assert().success();
-    assert!(std::fs::read_to_string(ws.path().join("Justfile")).unwrap().starts_with(recipe));
-    Command::new("just")
-        .current_dir(ws.path())
-        .arg("repo-probe")
-        .assert()
-        .success()
-        .stdout("\n");
-    anvil(ws.path(), &["--no-backends", "--dry-run"]).assert().success();
-}
-
-#[test]
-fn nested_workspace_requires_migrating_an_adopter_owned_working_directory_setting() {
-    let ws = TempDir::new().unwrap();
-    write(
-        &ws.path().join("sources/Rust/Cargo.toml"),
-        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    );
-    write(&ws.path().join("sources/Rust/src/lib.rs"), "");
-    git_init_with_origin(ws.path(), "https://github.com/example/repo.git");
-    let setting = "set working-directory := \".\"\n";
-    write(
-        &ws.path().join("Justfile"),
-        &format!(
-            "{setting}\n[working-directory: justfile_directory()]\nrepo-probe:\n    @git rev-parse --show-prefix\n\nworkspace-probe:\n    @git rev-parse --show-prefix\n"
-        ),
-    );
-    anvil(ws.path(), &["--no-backends"]).assert().success();
-    Command::new("just")
-        .current_dir(ws.path())
-        .arg("--list")
-        .assert()
-        .failure()
-        .stderr(contains("working-directory"));
-
-    let justfile = std::fs::read_to_string(ws.path().join("Justfile")).unwrap();
-    write(&ws.path().join("Justfile"), &justfile.replacen(setting, "", 1));
-    for (recipe, prefix) in [("repo-probe", "\n"), ("workspace-probe", "sources/Rust/\n")] {
-        Command::new("just")
-            .current_dir(ws.path())
-            .arg(recipe)
-            .assert()
-            .success()
-            .stdout(prefix);
-    }
-    anvil(ws.path(), &["--no-backends", "--dry-run"]).assert().success();
-}
-
-#[test]
 fn dry_run_fails_when_only_the_lockfile_is_stale() {
     let ws = workspace();
     anvil(ws.path(), &["--no-backends"]).assert().success();

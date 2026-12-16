@@ -172,6 +172,61 @@ fn nested_workspace_keeps_generation_at_repository_root() {
 }
 
 #[test]
+fn workspace_directory_generation_preserves_adopter_settings_and_migration() {
+    let setting = "set working-directory := \".\"\n";
+    let recipes = "\n[working-directory: justfile_directory()]\nrepo-probe:\n    @echo root\n\nworkspace-probe:\n    @echo workspace\n";
+    let imports = "\n# >>> anvil-managed: anvil-imports\nimport '.anvil/anvil.just'\n# <<< anvil-managed: anvil-imports\n";
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .with_artifact(region::justfile_imports())
+        .with_artifact(justfile::entry())
+        .build()
+        .unwrap();
+    for (manifest, directory, settings) in [
+        ("Cargo.toml", ".", vec![]),
+        (
+            "sources/Rust/Cargo.toml",
+            "sources/Rust",
+            vec!["set working-directory := \"sources/Rust\""],
+        ),
+    ] {
+        let mut io = MemoryRepository::default();
+        io.insert(manifest, CARGO);
+        io.insert("Justfile", &format!("{setting}{recipes}"));
+        let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+        assert_eq!(result.refusals, Vec::<String>::new());
+        assert_eq!(io.files["Justfile"], format!("{setting}{recipes}{imports}"));
+        let entry = &io.files[".anvil/anvil.just"];
+        assert_eq!(
+            entry
+                .lines()
+                .filter(|line| line.starts_with("set working-directory"))
+                .collect::<Vec<_>>(),
+            settings
+        );
+        assert_eq!(
+            entry
+                .lines()
+                .filter(|line| line.starts_with("anvil_workspace_directory") || line.starts_with("anvil_target_directory"))
+                .collect::<Vec<_>>(),
+            [
+                format!("anvil_workspace_directory := justfile_directory() / \"{directory}\""),
+                "anvil_target_directory := justfile_directory() / \"target\"".to_owned(),
+            ]
+        );
+        let generated = io.files.clone();
+        assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
+        assert_eq!(io.files, generated);
+
+        if directory != "." {
+            io.insert("Justfile", &format!("{recipes}{imports}"));
+            let migrated = io.files.clone();
+            assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
+            assert_eq!(io.files, migrated);
+        }
+    }
+}
+
+#[test]
 fn nested_workspace_root_package_seeds_path_dependency_members() {
     let mut io = MemoryRepository::default();
     io.insert(
