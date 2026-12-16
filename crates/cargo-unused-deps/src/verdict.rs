@@ -160,14 +160,12 @@ fn findings(
     use crate::edges::Kind;
     let mut findings = Vec::new();
     for (index, declaration) in declarations.iter().enumerate() {
-        let table = crate::dependency_table(
-            declaration.target.as_deref(),
-            crate::dependency_section(match declaration.kind {
-                Kind::Normal => Section::Normal,
-                Kind::Dev => Section::Development,
-                Kind::Build => Section::Build,
-            }),
-        );
+        let section = crate::dependency_section(match declaration.kind {
+            Kind::Normal => Section::Normal,
+            Kind::Dev => Section::Development,
+            Kind::Build => Section::Build,
+        });
+        let table = crate::dependency_table(declaration.target.as_deref(), section);
         let owner = declaration
             .owner
             .rsplit_once('#')
@@ -181,10 +179,11 @@ fn findings(
             println!("{label}: not active in the configuration this run compiled.");
             continue;
         }
+        let platform_hint = platform_hint(declaration.target.as_deref(), section);
         let mut covered = used.iter().filter(|((member, _), _)| *member == index).peekable();
         if covered.peek().is_none() && crate::Check::Unused.wanted(checks) {
             findings.push(format!(
-                "{label}: no applicable compiled consumer loaded it ({}).",
+                "{label}: no applicable compiled consumer loaded it ({}).{platform_hint}",
                 declaration.manifest
             ));
         }
@@ -203,7 +202,7 @@ fn findings(
             match verdict {
                 Some(Verdict::Unused) if crate::Check::Unused.wanted(checks) => {
                     findings.push(format!(
-                        "{label}: no compiled unit loaded it ({}; {producer}); review whether to remove it from {table}.",
+                        "{label}: no compiled unit loaded it ({}; {producer}); review whether to remove it from {table}.{platform_hint}",
                         declaration.manifest
                     ));
                 }
@@ -218,6 +217,18 @@ fn findings(
         }
     }
     findings
+}
+
+/// Remedy for an unconditional declaration that only other platforms may use.
+///
+/// Evidence is never aggregated across hosts, so a dependency some platforms
+/// need belongs in a target-specific table, which the checker then judges only
+/// where its predicate is active.
+fn platform_hint(target: Option<&str>, section: &str) -> String {
+    if target.is_some() {
+        return String::new();
+    }
+    format!(" If only some platforms use it, declare it under [target.'cfg(...)'.{section}] instead.")
 }
 
 /// What the evidence says about one declaration.

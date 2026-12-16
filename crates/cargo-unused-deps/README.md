@@ -98,6 +98,22 @@ even when the target triple equals the host triple. Findings describe the
 host and target platforms that this run compiled; dependencies declared only
 for other platforms are not judged.
 
+### Platform-specific dependencies
+
+Evidence is never combined across hosts. A dependency that only some
+platforms use belongs in a target-specific table, not in an unconditional
+one guarded by an allow-list:
+
+```toml
+[target.'cfg(windows)'.dependencies]
+windows-sys = "0.59"
+```
+
+Each run then judges that declaration only where its predicate is active, so
+the same check passes on every host and still reports the dependency if the
+platform that declares it stops using it. An unconditional declaration that a
+host does not load is reported on that host, with this remedy in the message.
+
 An environment-selected workspace compiler wrapper must invoke the supplied
 compiler with its arguments unchanged. Unset `RUSTC_WORKSPACE_WRAPPER` or
 `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` if it does not forward the compiler, as
@@ -154,8 +170,7 @@ cargo install cargo-unused-deps
 ✅ All 70 workspace dependencies in Cargo.toml are inherited by one of 10 members.
 ❌ Found 1 dependency problem:
 
-  my-crate [dependencies] once_cell: no compiled unit loaded it.
-      remove it from [dependencies], or preserve that scope while narrowing where it is declared.
+  my-crate [dependencies] once_cell: no applicable compiled consumer loaded it (my-crate/Cargo.toml). If only some platforms use it, declare it under [target.'cfg(...)'.dependencies] instead.
 ```
 
 

@@ -202,6 +202,10 @@ fn selected_library_is_checked_and_built_for_a_build_script() {
     let stderr = String::from_utf8_lossy(&unused.stderr);
     assert_eq!(unused.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("[dependencies] dead: no compiled unit loaded it"), "{stderr}");
+    assert!(
+        stderr.contains("If only some platforms use it, declare it under [target.'cfg(...)'.dependencies] instead."),
+        "an unconditional unused declaration must point at target-specific tables: {stderr}"
+    );
     assert!(!stderr.contains("[build-dependencies] helper:"), "{stderr}");
 }
 
@@ -912,6 +916,10 @@ fn target_specific_findings_name_the_manifest_table() {
     assert!(
         stderr.contains("remove it from [target.'cfg(all())'.dependencies]"),
         "the remediation must preserve the target predicate: {stderr}"
+    );
+    assert!(
+        !stderr.contains("If only some platforms use it"),
+        "a target-specific declaration is already platform-scoped: {stderr}"
     );
 }
 

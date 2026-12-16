@@ -941,18 +941,20 @@ the global manifest question would discard the value of impact scoping.
 - Unused entries in a nested workspace's catalog; each workspace root is checked by
   its own invocation.
 - `[patch]`, `[replace]`, and `[profile]` tables.
-- Dependencies used only on uncompiled platforms or feature selections. The allow-list
-  handles intentional cases; exhaustively cross-compiling every target is not a lint.
+- Dependencies used only on uncompiled feature selections. The allow-list handles
+  intentional cases; exhaustively compiling every feature combination is not a lint.
 - Automatically deleting a package dependency or moving a misplaced declaration.
   Compile evidence is sufficient to fail and explain, not to edit uncompiled paths.
+- Cross-host aggregation. Evidence from several hosts is never combined into one
+  verdict; each run judges only the platforms it compiles.
 
-### Future work: cross-host aggregation
+### Platform-specific dependencies
 
-A single run judges only the platforms it compiles, so a dependency used only
-on another host is not judged rather than reported. Aggregating evidence from
-several hosts into one verdict would need a portable evidence format, a way to
-bind each host's evidence to identical sources and compiler configuration, and
-an independent re-planning step on the aggregating host. That design carries
-enough attestation surface that it is deliberately left out of this crate for
-now; until then, run the check on each host whose platform-specific
-dependencies matter.
+The supported answer for a dependency that only some platforms use is a
+target-specific table, for example `[target.'cfg(windows)'.dependencies]`.
+A run judges such a declaration only where its predicate is active, so every
+host passes, and the host that declares it still reports it once its code
+stops using it. An unconditional declaration that a host never loads is
+reported there as unused, and the finding names the target-specific table as
+the remedy. Allow-listing an unconditional declaration to silence other hosts
+is discouraged: it also hides real removals on the platform that uses it.
