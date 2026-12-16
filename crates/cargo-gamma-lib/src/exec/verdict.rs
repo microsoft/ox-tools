@@ -3930,7 +3930,15 @@ mod final_survivor_tests {
         work.set_test_args(vec!["--nocapture".to_owned()]);
         let profile = env::var_os("NEXTEST_PROFILE");
         for active in [None, Some(1)] {
-            let command = configured_launcher(&work, &binary, Attempt { active, ..baseline_attempt() }).unwrap();
+            let command = configured_launcher(
+                &work,
+                &binary,
+                Attempt {
+                    active,
+                    ..baseline_attempt()
+                },
+            )
+            .unwrap();
             let arguments = command.get_args().collect::<Vec<_>>();
             let separator = arguments.iter().position(|argument| *argument == "--").unwrap();
             let selection = arguments.iter().position(|argument| *argument == "--profile");
