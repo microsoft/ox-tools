@@ -157,7 +157,7 @@ metadata, or harness discovery fail.
 including working-tree edits. It requires a locally available base ref.
 When impact analysis selects no affected packages, it skips the campaign.
 The transient diff is removed after a successful campaign. A failed Git or
-gamma command stops the recipe and leaves the diff available for diagnosis.
+gamma command stops the recipe and leaves any diff already written in place.
 Git, launch, campaign, and cleanup errors fail the check; gamma's diagnostics
 remain visible.
 Both mutation recipes require a 100% assertion-killed score and zero unresolved

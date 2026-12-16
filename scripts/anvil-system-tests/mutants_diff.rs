@@ -62,13 +62,14 @@ fn main() {
     std::fs::write(root.join("Justfile"), recipes).unwrap();
     std::fs::create_dir(root.join("impact")).unwrap();
     std::fs::write(root.join("impact/affected.packages"), "").unwrap();
-    for (git_exit, gamma_exit, skip, github, success) in [
-        ("0", "0", false, false, true),
-        ("0", "37", false, false, false),
-        ("23", "0", false, false, false),
-        ("0", "0", true, false, true),
-        ("0", "0", false, true, true),
+    for (name, git_exit, gamma_exit, skip, github, success) in [
+        ("successful campaign", "0", "0", false, false, true),
+        ("gamma failure", "0", "37", false, false, false),
+        ("Git failure", "23", "0", false, false, false),
+        ("empty impact selection", "0", "0", true, false, true),
+        ("GitHub artifacts", "0", "0", false, true, true),
     ] {
+        eprintln!("Scenario: {name}");
         let output = Command::new("just")
             .current_dir(&root)
             .args(["--color", "never", "--set", "anvil_mutants_diff_file"])
@@ -86,14 +87,14 @@ fn main() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.success(), success, "{stderr}");
-        assert_eq!(diff.exists(), !success, "{stderr}");
+        assert_eq!(output.status.success(), success, "{name}: {stderr}");
+        assert_eq!(diff.exists(), !success, "{name}: {stderr}");
         if diff.exists() {
             std::fs::remove_file(&diff).unwrap();
         }
         if skip {
-            assert!(!root.join("git-args").exists());
-            assert!(!root.join("gamma-args").exists());
+            assert!(!root.join("git-args").exists(), "{name}: Git must not run");
+            assert!(!root.join("gamma-args").exists(), "{name}: gamma must not run");
             continue;
         }
         let git_args = std::fs::read_to_string(root.join("git-args")).unwrap();
@@ -109,11 +110,12 @@ fn main() {
                 "--",
                 ".",
                 ":(exclude)scripts/publish-gh-release.rs",
-            ]
+            ],
+            "{name}: Git arguments"
         );
         std::fs::remove_file(root.join("git-args")).unwrap();
         if git_exit != "0" {
-            assert!(!root.join("gamma-args").exists(), "Git failure must stop gamma");
+            assert!(!root.join("gamma-args").exists(), "{name}: Git failure must stop gamma");
             continue;
         }
         let gamma_args = std::fs::read_to_string(root.join("gamma-args")).unwrap();
@@ -133,9 +135,9 @@ fn main() {
         if github {
             expected.extend(["--artifact-dir", "target/cargo-gamma"]);
         }
-        assert_eq!(gamma_args.lines().collect::<Vec<_>>(), expected);
-        assert!(stderr.lines().any(|line| line == "gamma campaign diagnostic"), "{stderr}");
-        assert!(!stderr.contains("NativeCommandExitException"), "{stderr}");
+        assert_eq!(gamma_args.lines().collect::<Vec<_>>(), expected, "{name}: gamma arguments");
+        assert!(stderr.lines().any(|line| line == "gamma campaign diagnostic"), "{name}: {stderr}");
+        assert!(!stderr.contains("NativeCommandExitException"), "{name}: {stderr}");
         std::fs::remove_file(root.join("gamma-args")).unwrap();
     }
 }
