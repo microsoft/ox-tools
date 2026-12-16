@@ -3064,4 +3064,25 @@ mod tests {
         let written = fs::read_to_string(&path).expect("read back");
         assert_eq!(written, expected, "streaming write must produce identical bytes");
     }
+
+    #[test]
+    fn a_timeout_recheck_tag_serializes_in_report_json_and_untagged_omits_it() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut tagged = mutant(Outcome::Timeout, 9..14);
+        tagged.id = "tagged".to_owned().into();
+        tagged.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+
+        let mut untagged = mutant(Outcome::Timeout, 9..14);
+        untagged.id = "untagged".to_owned().into();
+
+        let report = fixtures::report_with(None, 100, vec![render(&tagged, &source), render(&untagged, &source)]);
+        let json: serde_json::Value = from_str(&to_json(&report).expect("serializes")).expect("valid JSON");
+        let mutants = json["files"]["src/lib.rs"]["mutants"].as_array().expect("mutants array");
+
+        assert_eq!(mutants[0]["id"], "tagged");
+        assert_eq!(mutants[0]["timeoutRecheck"], "hang");
+        assert_eq!(mutants[1]["id"], "untagged");
+        assert!(mutants[1].get("timeoutRecheck").is_none());
+    }
 }

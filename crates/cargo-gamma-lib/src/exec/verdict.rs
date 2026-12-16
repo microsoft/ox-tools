@@ -332,11 +332,12 @@ pub(super) fn run_binary_observed(
     }
 
     #[cfg(test)]
-    if OBSERVATION_RUNNER.with_borrow(Option::is_some) {
+    if OBSERVATION_RUNNER.with_borrow(Option::is_some) || SHARED_OBSERVATION_RUNNER.with_borrow(Option::is_some) {
         let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, budget, |attempt| {
-            OBSERVATION_RUNNER.with_borrow_mut(|runner| {
-                runner.as_mut().expect("OBSERVATION_RUNNER is checked is_some() on the line above")(binary, attempt)
-            })
+            OBSERVATION_RUNNER
+                .with_borrow_mut(|runner| runner.as_mut().map(|runner| runner(binary, attempt)))
+                .or_else(|| SHARED_OBSERVATION_RUNNER.with_borrow(|runner| runner.as_ref().map(|runner| runner(binary, attempt))))
+                .expect("guarded by is_some() check on OBSERVATION_RUNNER or SHARED_OBSERVATION_RUNNER above")
         });
         return (finish_binary_run(binary, attempt.only, run), confirmations);
     }
@@ -413,10 +414,37 @@ pub(super) type SharedRunner = Arc<dyn Fn(&TestBinary, Attempt<'_>) -> BinaryRun
 type ObservationRunner = Box<dyn FnMut(&TestBinary, Attempt<'_>) -> Observation>;
 
 #[cfg(test)]
+pub(super) type SharedObservationRunner = Arc<dyn Fn(&TestBinary, Attempt<'_>) -> Observation + Send + Sync>;
+
+#[cfg(test)]
 std::thread_local! {
     static SCRIPTED_RUNNER: std::cell::RefCell<Option<ScriptedRunner>> = const { std::cell::RefCell::new(None) };
     static SHARED_RUNNER: std::cell::RefCell<Option<SharedRunner>> = const { std::cell::RefCell::new(None) };
     static OBSERVATION_RUNNER: std::cell::RefCell<Option<ObservationRunner>> = const { std::cell::RefCell::new(None) };
+    static SHARED_OBSERVATION_RUNNER: std::cell::RefCell<Option<SharedObservationRunner>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn shared_observation_runner() -> Option<SharedObservationRunner> {
+    SHARED_OBSERVATION_RUNNER.with_borrow(Clone::clone)
+}
+
+#[cfg(test)]
+pub(super) fn set_shared_observation_runner(runner: Option<SharedObservationRunner>) {
+    SHARED_OBSERVATION_RUNNER.with_borrow_mut(|slot| *slot = runner);
+}
+
+#[cfg(test)]
+pub(super) fn with_shared_observation_runner<T>(runner: SharedObservationRunner, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<SharedObservationRunner>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_shared_observation_runner(self.0.take());
+        }
+    }
+    let _reset = Reset(shared_observation_runner());
+    set_shared_observation_runner(Some(runner));
+    body()
 }
 
 #[cfg(test)]

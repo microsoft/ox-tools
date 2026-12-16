@@ -2924,4 +2924,47 @@ mod tests {
         assert_eq!(mutant.replacement.as_deref(), Some("baseline-replacement"));
         assert_eq!(mutant.description.as_deref(), Some("baseline description"));
     }
+
+    #[test]
+    fn rebuild_takes_timeout_recheck_from_the_winning_verdict_not_the_presentation() {
+        let baseline_mutant = MutantResult {
+            id: "aaa".into(),
+            mutator_name: "baseline.mutator".into(),
+            location: Location {
+                start: Position { line: 1, column: 1 },
+                end: Position { line: 1, column: 9 },
+            },
+            status: "Pending".into(),
+            replacement: Some("baseline-replacement".into()),
+            description: Some("baseline description".to_owned()),
+            status_reason: None,
+            duration: None,
+            killed_by: None,
+            timeout_recheck: Some(crate::model::TimeoutRecheck::Slow),
+        };
+        let edited_mutant = MutantResult {
+            id: "aaa".into(),
+            mutator_name: "edited.mutator".into(),
+            location: Location {
+                start: Position { line: 5, column: 2 },
+                end: Position { line: 5, column: 10 },
+            },
+            status: "Timeout".into(),
+            replacement: Some("edited-replacement".into()),
+            description: Some("edited description".to_owned()),
+            status_reason: Some("timed out".to_owned()),
+            duration: Some(1.0),
+            killed_by: None,
+            timeout_recheck: Some(crate::model::TimeoutRecheck::Hang),
+        };
+
+        let baseline = report_with_source(None, 200, "fn f() {}\n", vec![baseline_mutant]);
+        let edited = report_with_source(None, 100, "fn edited() {}\n", vec![edited_mutant]);
+
+        let merged = merge(&[("edited".to_owned(), edited), ("baseline".to_owned(), baseline)], 300, None);
+        let document = merged.report.expect("a report");
+        let mutant = &document.files["src/lib.rs"].mutants[0];
+
+        assert_eq!(mutant.timeout_recheck, Some(crate::model::TimeoutRecheck::Hang));
+    }
 }

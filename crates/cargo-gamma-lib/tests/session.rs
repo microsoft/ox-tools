@@ -1910,33 +1910,6 @@ fn a_runaway_mutant_is_reported_as_stalled() {
 }
 
 #[test]
-fn timeout_controls_and_recheck_tag_a_runaway_mutant_as_hang() {
-    step_aside_if_nested!();
-    let dir = workspace(HANGS);
-    let (code, output) = session(
-        &dir,
-        &[
-            "--mutators",
-            "relational.gt_to_ge",
-            "--no-stall-detection",
-            "--maximum-test-timeout",
-            "2",
-            "--stop-on-timeout",
-            "--max-confirmations",
-            "0",
-            "--recheck-timeouts",
-            "4",
-        ],
-    );
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains("0 survived"), "{output}");
-    assert!(output.contains("TIMEOUT"), "{output}");
-    assert!(output.contains("1 timed out,"), "{output}");
-    assert!(output.contains("hang"), "{output}");
-}
-
-#[test]
 fn stall_detection_can_be_turned_off() {
     step_aside_if_nested!();
     let dir = workspace(SUBJECT);

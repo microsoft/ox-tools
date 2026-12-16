@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use camino::Utf8PathBuf;
 use cargo_gamma_process::MemoryRequest;
+use tick::{SimpleClock, Stopwatch};
 
 use super::baseline::{Baseline, measure_baseline};
 use super::build::{Abandoned, Build, Converger};
@@ -201,6 +202,34 @@ fn sweep_phase(
     killers: &mut Killers,
     events: &mut impl Events,
 ) -> Result<Option<SweepCost>> {
+    sweep_phase_with_clock(
+        work,
+        session,
+        scope,
+        plan,
+        config,
+        reach,
+        killers,
+        events,
+        &SimpleClock::new_system(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "clock seam mirrors sweep_phase without duplicating sweep orchestration"
+)]
+fn sweep_phase_with_clock(
+    work: &mut Workspace,
+    session: &Session,
+    scope: &TestScope<'_>,
+    plan: &mut Plan,
+    config: &Config,
+    reach: &Reachability,
+    killers: &mut Killers,
+    events: &mut impl Events,
+    clock: &SimpleClock,
+) -> Result<Option<SweepCost>> {
     let narrowed = !config.whole_test_binaries;
     let sweep = Sweep {
         timeout_floor: config.timeout_floor,
@@ -212,13 +241,28 @@ fn sweep_phase(
         meter: session.metered,
     };
 
-    let sweep_started = Instant::now();
-    let spent = test_all(work, plan, reach, sweep, narrowed, killers, events)?;
+    let sweep_started = Stopwatch::new(clock);
+    let spent = super::sweep::test_all_with_clock(
+        work,
+        plan,
+        reach,
+        sweep,
+        narrowed,
+        killers,
+        events,
+        (
+            |mutant, killers, cost| work.checkpoint_mutant(mutant, killers, cost),
+            |_| None,
+            #[cfg_attr(coverage_nightly, coverage(off))]
+            || {},
+        ),
+        clock,
+    )?;
     let mut combined_cost = sweep_cost(spent, sweep_started.elapsed());
     if let Some(recheck_budget) = config.recheck_timeouts {
         work.retain_sweep_cost(combined_cost.clone());
-        let recheck_started = Instant::now();
-        let recheck_spent = super::sweep::recheck_timeouts(
+        let recheck_started = Stopwatch::new(clock);
+        let recheck_spent = super::sweep::recheck_timeouts_with_clock(
             work,
             plan,
             &session.binaries,
@@ -228,6 +272,7 @@ fn sweep_phase(
             narrowed,
             killers,
             events,
+            clock,
         )?;
         combined_cost = SweepCost::combine(combined_cost, sweep_cost(recheck_spent, recheck_started.elapsed()));
     }
@@ -4949,5 +4994,87 @@ mod tests {
         let entries = entries.lock().expect("journal lock");
         let last: Value = from_slice(entries.last().expect("recheck checkpoint")).unwrap();
         assert_eq!(last["sweep"]["launches"], 2);
+    }
+
+    #[test]
+    fn timeout_controls_and_recheck_tag_a_runaway_mutant_as_hang() {
+        let (mut state, _, _) = recovered_measured_plan();
+        let mut first = crate::testing::test_binary("first-binary");
+        first.baseline = Duration::from_secs(10);
+        let mut second = crate::testing::test_binary("second-binary");
+        second.baseline = Duration::from_secs(11);
+        state.session.binaries = vec![first, second];
+
+        let config = Config {
+            timeout_ceiling: Some(Duration::from_secs(2)),
+            max_confirmations: Some(0),
+            stop_on_timeout: true,
+            recheck_timeouts: Some(Duration::from_secs(4)),
+            stall: false,
+            jobs: 1,
+            ..Config::default()
+        };
+        calibrate(&mut state.session.binaries, &config, &MemoryPolicy::default());
+        assert_eq!(state.session.binaries[0].budget, Some(Duration::from_secs(2)));
+        assert_eq!(state.session.binaries[1].budget, Some(Duration::from_secs(2)));
+
+        let mut work = Workspace::adopt(state.plan.root.clone(), state.plan.root.join("target"));
+        let (journal, _entries) = super::super::testing_state::TestingJournal::memory_failing_after_for_test(None);
+        work.set_journal_for_test(journal);
+        work.set_live_sweep_publisher_for_test(|_, _| Ok(()));
+
+        let scope = state.oracle.scope();
+        let reach = Reachability::build(&state.plan, &state.session.binaries, &scope);
+        let clock = tick::ClockControl::new().to_simple_clock();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner: super::super::verdict::SharedObservationRunner = Arc::new({
+            let calls = Arc::clone(&calls);
+            move |binary, attempt| {
+                let mut recorded = calls.lock().expect("test lock only records scripted probe calls");
+                assert!(
+                    recorded.len() < 3,
+                    "unexpected unscripted observation call #{} for {} with timeout {:?}",
+                    recorded.len(),
+                    binary.path,
+                    attempt.timeout
+                );
+                recorded.push((binary.path.as_str().to_owned(), attempt.timeout));
+                super::super::verdict::Observation {
+                    verdict: super::super::verdict::Verdict::TimedOut,
+                    reach: super::super::verdict::ReachObservation::Reached,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            }
+        });
+
+        super::super::verdict::with_shared_observation_runner(runner, || {
+            sweep_phase_with_clock(
+                &mut work,
+                &state.session,
+                &scope,
+                &mut state.plan,
+                &config,
+                &reach,
+                &mut state.killers,
+                &mut Recorder::default(),
+                &clock,
+            )
+            .expect("scripted sweep and recheck succeed");
+        });
+
+        let recorded = calls.lock().expect("test lock only reads recorded probe calls").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("first-binary".to_owned(), Some(Duration::from_secs(2))),
+                ("first-binary".to_owned(), Some(Duration::from_secs(4))),
+                ("second-binary".to_owned(), Some(Duration::from_secs(4))),
+            ]
+        );
+        assert_eq!(state.plan.mutants[0].outcome, Outcome::Timeout);
+        assert_eq!(state.plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Hang));
     }
 }

@@ -1707,6 +1707,36 @@ pub(super) fn recheck_timeouts(
     killers: &mut Killers,
     events: &mut impl Events,
 ) -> Result<Option<Spent>> {
+    recheck_timeouts_with_clock(
+        work,
+        plan,
+        binaries,
+        scope,
+        sweep,
+        recheck_budget,
+        deterministic_reach,
+        killers,
+        events,
+        &SimpleClock::new_system(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "clock seam mirrors recheck_timeouts without duplicating recheck logic"
+)]
+pub(super) fn recheck_timeouts_with_clock(
+    work: &Workspace,
+    plan: &mut Plan,
+    binaries: &[TestBinary],
+    scope: &TestScope<'_>,
+    sweep: Sweep,
+    recheck_budget: Duration,
+    deterministic_reach: bool,
+    killers: &mut Killers,
+    events: &mut impl Events,
+    clock: &SimpleClock,
+) -> Result<Option<Spent>> {
     let recheck_positions: Vec<usize> = plan
         .mutants
         .iter()
@@ -1766,7 +1796,7 @@ pub(super) fn recheck_timeouts(
             #[cfg_attr(coverage_nightly, coverage(off))]
             || {},
         ),
-        &SimpleClock::new_system(),
+        clock,
         true,
     );
     for &position in &other_pending {
@@ -1893,7 +1923,7 @@ pub(super) fn test_all_with_accounting_hooks(
     clippy::too_many_arguments,
     reason = "the clock and execution adapters keep the same borrowed sweep state"
 )]
-fn test_all_with_clock(
+pub(super) fn test_all_with_clock(
     work: &Workspace,
     plan: &mut Plan,
     reach: &Reachability<'_>,
@@ -2097,6 +2127,8 @@ fn test_all_with_clock_and_control(
     let mut first_scheduler = Some(scheduler);
     #[cfg(test)]
     let shared_runner = super::verdict::shared_runner();
+    #[cfg(test)]
+    let shared_observation_runner = super::verdict::shared_observation_runner();
     // Drain exact hints across the population so their confirmed kills seed live inference and
     // fallback ranking. Later stages stay per-mutant to avoid barriers delaying unrelated work.
     for exact in [true, false] {
@@ -2140,12 +2172,16 @@ fn test_all_with_clock_and_control(
                 let clock = &clock;
                 #[cfg(test)]
                 let shared_runner = shared_runner.clone();
+                #[cfg(test)]
+                let shared_observation_runner = shared_observation_runner.clone();
 
                 thread::Builder::new()
                     .name("gamma-sweep".into())
                     .spawn_scoped(scope, move || {
                         #[cfg(test)]
                         super::verdict::set_shared_runner(shared_runner);
+                        #[cfg(test)]
+                        super::verdict::set_shared_observation_runner(shared_observation_runner);
                         let _notes = notes::enter(notes.as_ref());
                         ACCOUNTING_SENDER.with_borrow_mut(|slot| *slot = Some(sender.clone()));
 
