@@ -283,6 +283,7 @@ mod tests {
     struct Table {
         children: BTreeMap<i32, Vec<Handle>>,
         members: Vec<Handle>,
+        partial_members: bool,
         current_groups: BTreeMap<i32, i32>,
         gone: BTreeSet<i32>,
         stopped: BTreeSet<i32>,
@@ -299,6 +300,7 @@ mod tests {
             Self {
                 children: BTreeMap::new(),
                 members: Vec::new(),
+                partial_members: false,
                 current_groups: BTreeMap::new(),
                 gone: BTreeSet::new(),
                 stopped: BTreeSet::new(),
@@ -345,6 +347,7 @@ mod tests {
         fn members(&mut self, group: i32) -> (Vec<Handle>, io::Result<()>) {
             match self.operation("members", group) {
                 Ok(()) => (self.members.clone(), Ok(())),
+                Err(cause) if self.partial_members => (self.members.clone(), Err(cause)),
                 Err(cause) => (Vec::new(), Err(cause)),
             }
         }
@@ -595,20 +598,41 @@ mod tests {
     }
 
     #[test]
-    fn linux_unsealed_partial_child_discovery_still_ends_retained_descendants() {
-        let mut table = Table {
-            fail: Some(("children", 10)),
-            ..nextest()
-        };
-        let error = sweep_with(&mut table, 10, || Ok(())).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(error.to_string(), "children failed for 10");
-        assert_eq!(
-            table.killed,
-            [21, 30, 20],
-            "a listing failure cannot discard known escaped identities"
-        );
-        assert_eq!(table.resumed_groups, [10]);
-        assert!(table.stopped.is_empty());
+    fn linux_unsealed_partial_discovery_still_ends_retained_descendants() {
+        for listing in ["children", "members"] {
+            let mut table = Table {
+                fail: Some((listing, 10)),
+                partial_members: true,
+                ..nextest()
+            };
+            let effects = Rc::clone(&table.effects);
+            let error = sweep_with(&mut table, 10, || {
+                effects.borrow_mut().push(("kill_group", 10));
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.to_string(), format!("{listing} failed for 10"));
+            assert_eq!(
+                table.killed,
+                [21, 30, 20],
+                "a {listing} listing failure cannot discard known escaped identities"
+            );
+            assert_eq!(
+                *effects.borrow(),
+                [
+                    ("kill", 21),
+                    ("exited", 21),
+                    ("kill", 30),
+                    ("exited", 30),
+                    ("kill", 20),
+                    ("exited", 20),
+                    ("kill_group", 10),
+                    ("exited", 10),
+                ]
+            );
+            assert_eq!(table.resumed_groups, [10]);
+            assert!(table.stopped.is_empty());
+        }
     }
 }
