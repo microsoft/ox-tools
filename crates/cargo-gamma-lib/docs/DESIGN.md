@@ -71,8 +71,13 @@ profile flags in `cargo-args` before comparing a representative shard.
   baselines, and mutant attempts receive Cargo's package, manifest,
   build-script, binary-executable, loader-path, Cargo-home, and selected
   rustup-toolchain variables. Nextest receives that Cargo context and adds its
-  own `NEXTEST_*` runtime contract. This reconstruction happens once rather
-  than invoking Cargo in the per-mutant execution loop. Loader search paths
+  own `NEXTEST_*` runtime contract. The caller's `NEXTEST_PROFILE` is carried as
+  nextest's `--profile` for baseline and mutant launches before inherited
+  nextest markers are cleared; unset selection retains nextest's default.
+  For example, `NEXTEST_PROFILE=mutants cargo gamma run --nextest` selects
+  execution settings independently of Gamma's Cargo build `--profile`.
+  This reconstruction happens once rather than invoking Cargo in the
+  per-mutant execution loop. Loader search paths
   include the selected profile and its `deps` directory for both ordinary
   `deps` executables and Cargo's nested `build/<package>/<hash>/out` executables.
   Profile inference stops at the effective Cargo target directory, including
