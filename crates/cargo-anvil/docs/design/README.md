@@ -50,7 +50,8 @@ credentials, runner pools, and additional checks.
   Impact analysis treats Cargo configuration, toolchain, Clippy, and formatting
   inputs at the selected workspace and each in-repository ancestor as trip wires.
   Cargo-home caches include configuration and toolchain files along the same
-  ancestry. An ancestor toolchain file prevents recipes from overriding the
+  ancestry. Azure cache fingerprints distinguish each file's checkout-relative
+  location as well as its contents. An ancestor toolchain file prevents recipes from overriding the
   workspace-aware bootstrap with an explicit MSRV toolchain.
   Both `rust-toolchain` and `rust-toolchain.toml` trigger full impact selection.
   License-header checks apply a repository-root `.cargo-heather.toml` and its

@@ -117,7 +117,9 @@ is built, before workspace discovery. A bare quoted-value placeholder cannot be
 used as an array entry; use a whole-file artifact when that substitution is needed.
 
 The fully composed catalog determines the catalog checksum, including
-artifact identities and bodies. CLI identity determines `tool` and
+artifact identities and template bodies, before workspace substitution.
+Workspace-specific rendered content is used for planning and per-artifact
+checksums, not the reusable catalog's identity. CLI identity determines `tool` and
 `tool_version`. `--version` reports both the version and checksum so builds
 with different catalogs can be distinguished.
 

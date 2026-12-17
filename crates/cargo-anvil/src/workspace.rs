@@ -51,6 +51,7 @@ impl Workspace {
         let ancestors: Vec<_> = std::iter::successors(Some(directory), |path| path.rsplit_once('/').map(|(parent, _)| parent))
             .filter(|path| *path != ".")
             .collect();
+        let glob_prefix = |directory: &str| directory.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]");
         let trip_wires: String = ancestors
             .iter()
             .flat_map(|directory| {
@@ -63,22 +64,24 @@ impl Workspace {
                     "rustfmt.toml",
                     "unstable-rustfmt.toml",
                 ]
-                .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{directory}/{path}"))))
+                .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{}/{path}", glob_prefix(directory)))))
             })
             .collect();
         let cargo_inputs: String = ancestors
             .iter()
             .flat_map(|directory| {
                 // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "The hashFiles inputs form an unordered set; reversing their emitted order does not change the cache fingerprint.")]
-                [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"]
-                    .map(|path| format!(", '{}/{path}'", directory.replace('\'', "''")))
+                [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"].map(|path| {
+                    let directory = glob_prefix(directory);
+                    format!(", './{}/{path}'", directory.replace('\'', "''"))
+                })
             })
             .collect();
         let mut cargo_ancestors_ado = String::new();
         for directory in ancestors.iter().skip(1) {
-            cargo_ancestors_ado.push_str(", '$(Build.SourcesDirectory)/");
+            cargo_ancestors_ado.push_str(", (Join-Path $env:BUILD_SOURCESDIRECTORY '");
             cargo_ancestors_ado.push_str(&directory.replace('\'', "''"));
-            cargo_ancestors_ado.push('\'');
+            cargo_ancestors_ado.push_str("')");
         }
         let toolchain_checks: String = ancestors
             .iter()

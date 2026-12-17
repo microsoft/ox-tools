@@ -70,7 +70,7 @@ fn cargo_input_only_artifacts_are_rendered_for_the_selected_workspace() {
         .unwrap();
     let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
     assert!(result.refusals.is_empty(), "{}", result.summary);
-    assert!(io.files["cache.txt"].contains("'rust/.cargo/config.toml'"));
+    assert!(io.files["cache.txt"].contains("'./rust/.cargo/config.toml'"));
     assert!(!io.files["cache.txt"].contains("@ANVIL_WORKSPACE_"));
     assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
 }
@@ -384,7 +384,8 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         let inputs = expression.split_once(')').unwrap().0;
         for root in ["", "sources/", "sources/Rust workspace/"] {
             for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
-                assert!(inputs.contains(&format!("'{root}{name}'")), "{inputs}");
+                let prefix = if root.is_empty() { "" } else { "./" };
+                assert!(inputs.contains(&format!("'{prefix}{root}{name}'")), "{inputs}");
             }
         }
     }
@@ -414,14 +415,23 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
             .filter(|line| line.trim_start().starts_with("foreach"))
             .collect::<Vec<_>>(),
         [
-            "        foreach ($root in @('$(Build.SourcesDirectory)', '.', '$(Build.SourcesDirectory)/sources')) {",
+            "        foreach ($root in $roots) {",
             "          foreach ($name in @('rust-toolchain', 'rust-toolchain.toml', '.cargo/config', '.cargo/config.toml')) {",
         ]
     );
-    let (bootstrap, tools) = setup.split_once("  # Hand everything else off").unwrap();
-    let (toolchain, just) = bootstrap
+    let (_, tools) = setup.split_once("  # Hand everything else off").unwrap();
+    let toolchain = setup
+        .split_once("  # Bootstrap the workspace-selected compiler before either can invoke Cargo.\n")
+        .unwrap()
+        .1
         .split_once("    displayName: anvil setup (install checkout Rust toolchain)")
-        .unwrap();
+        .unwrap()
+        .0;
+    let just = setup
+        .split_once("    displayName: anvil setup (install checkout Rust toolchain)")
+        .unwrap()
+        .1;
+    let just = just.split_once("    displayName: anvil setup (install just)").unwrap().0;
     assert!(toolchain.contains("rustup toolchain install --profile minimal"), "{toolchain}");
     for step in [toolchain, just] {
         assert!(
@@ -466,13 +476,36 @@ fn nested_workspace_cache_inputs_escape_github_expression_strings() {
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
         for directory in ["parent''s directory", "parent''s directory/Rust''s workspace"] {
-            assert_eq!(setup.matches(&format!("'{directory}/{name}'")).count(), 2);
+            assert_eq!(setup.matches(&format!("'./{directory}/{name}'")).count(), 2);
         }
     }
     assert!(
         io.files[".anvil/ado/steps/setup.yml"]
-            .contains("@('$(Build.SourcesDirectory)', '.', '$(Build.SourcesDirectory)/parent''s directory')")
+            .contains("@($env:BUILD_SOURCESDIRECTORY, '.', (Join-Path $env:BUILD_SOURCESDIRECTORY 'parent''s directory'))")
     );
+}
+
+#[test]
+fn nested_workspace_globs_match_literal_bracket_components() {
+    let mut io = MemoryRepository::default();
+    io.insert("Rust[team]/Cargo.toml", CARGO);
+    let catalog = workspace_catalog()
+        .into_builder()
+        .with_artifact(region::delta())
+        .with_artifact(github::setup_action())
+        .build()
+        .unwrap();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&catalog, &options, &mut io).unwrap();
+    let config: toml_edit::DocumentMut = io.files[".delta.toml"].parse().unwrap();
+    let patterns = config["trip_wire_patterns"].as_array().unwrap();
+    assert!(
+        patterns
+            .iter()
+            .any(|pattern| pattern.as_str() == Some("Rust[[]team]/rust-toolchain.toml"))
+    );
+    assert!(io.files[".anvil/github/actions/setup/action.yml"].contains("'./Rust[[]team]/rust-toolchain.toml'"));
 }
 
 #[test]

@@ -16,12 +16,15 @@ steps:
   # Cache@2 rejects missing file-path key segments.
   - pwsh: |
       $ErrorActionPreference = 'Stop'
+      $roots = @($env:BUILD_SOURCESDIRECTORY, '.'@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@) |
+        ForEach-Object { [System.IO.Path]::GetFullPath($_, (Get-Location).Path) } | Select-Object -Unique
       $parts = @(
-        foreach ($root in @('$(Build.SourcesDirectory)', '.'@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@)) {
+        foreach ($root in $roots) {
           foreach ($name in @('rust-toolchain', 'rust-toolchain.toml', '.cargo/config', '.cargo/config.toml')) {
             $path = Join-Path $root $name
             if (Test-Path -LiteralPath $path -PathType Leaf) {
-              "$name=$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant())"
+              $relative = [System.IO.Path]::GetRelativePath($env:BUILD_SOURCESDIRECTORY, $path).Replace('\', '/')
+              "$relative=$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant())"
             }
           }
         }

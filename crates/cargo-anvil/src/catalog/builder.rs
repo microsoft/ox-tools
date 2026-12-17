@@ -33,6 +33,8 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Expand bodies for this update's planning only, retaining the reusable
+    /// template catalog's checksum.
     pub(crate) fn for_workspace(&self, workspace: &crate::workspace::Workspace) -> Self {
         let mut catalog = self.clone();
         for artifact in &mut catalog.artifacts {
