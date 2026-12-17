@@ -309,3 +309,181 @@ fn rustdoc_is_found_in_a_nonempty_sysroot() {
             .into_os_string()
     );
 }
+
+#[test]
+fn rustdoc_suites_accept_events_only_in_their_place() {
+    let start = r#"{"type":"suite","event":"started","test_count":1}"#;
+    let started = r#"{"type":"test","event":"started","name":"src/lib.rs - sample (line 1)"}"#;
+    let ended = r#"{"type":"test","event":"ok","name":"src/lib.rs - sample (line 1)"}"#;
+    let finish = r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#;
+    for events in [
+        vec![start, start, started, ended, finish],
+        vec![finish],
+        vec![start, started, ended, finish, finish],
+        vec![started, start, ended, finish],
+        vec![start, started, ended, finish, started],
+    ] {
+        let error = super::suite_counts(events.join("\n").as_bytes()).err().unwrap();
+        assert!(error.to_string().contains("unexpected rustdoc test event"), "{events:?}: {error}");
+    }
+    let error = super::suite_counts(b"\xff").err().unwrap();
+    assert!(error.to_string().contains("invalid rustdoc test results encoding"), "{error}");
+}
+
+#[test]
+fn rustdoc_suites_must_account_for_every_listed_doctest() {
+    let suite = |listed: usize, run: usize, counts: &str| {
+        let mut events = vec![format!(r#"{{"type":"suite","event":"started","test_count":{listed}}}"#)];
+        for index in 0..run {
+            events.push(format!(r#"{{"type":"test","event":"started","name":"t{index}"}}"#));
+            events.push(format!(r#"{{"type":"test","event":"ok","name":"t{index}"}}"#));
+        }
+        events.push(format!(r#"{{"type":"suite","event":"ok",{counts}}}"#));
+        events.join("\n")
+    };
+    let counts = |passed: usize, failed: usize, ignored: usize, measured: usize, filtered_out: usize| {
+        format!(r#""passed":{passed},"failed":{failed},"ignored":{ignored},"measured":{measured},"filtered_out":{filtered_out}"#)
+    };
+    for results in [
+        suite(2, 1, &counts(1, 0, 1, 0, 0)),
+        suite(1, 1, &counts(0, 0, 0, 0, 0)),
+        suite(1, 1, &counts(1, 1, 0, 0, 0)),
+        suite(1, 1, &counts(1, 0, 0, 1, 0)),
+        suite(1, 1, &counts(1, 0, 0, 0, 1)),
+    ] {
+        let error = super::suite_counts(results.as_bytes()).err().unwrap();
+        assert!(
+            error.to_string().contains("inconsistent rustdoc test coverage"),
+            "{results}: {error}"
+        );
+    }
+    let (listed, suite) = super::suite_counts(suite(2, 2, &counts(1, 0, 1, 0, 0)).as_bytes()).unwrap();
+    assert_eq!((listed, suite.passed, suite.ignored), (2, 1, 1));
+}
+
+#[test]
+fn rustdoc_capture_reader_joins_starts_with_completions_and_the_passed_count() {
+    use std::fs;
+
+    let scope = tempfile::tempdir().unwrap();
+    let root = scope.path();
+    let suite = |passed: usize| {
+        format!(
+            "{{\"type\":\"suite\",\"event\":\"started\",\"test_count\":{passed}}}\n{}\
+             {{\"type\":\"suite\",\"event\":\"ok\",\"passed\":{passed},\"failed\":0,\"ignored\":0,\"measured\":0,\"filtered_out\":0}}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"t\"}\n{\"type\":\"test\",\"event\":\"ok\",\"name\":\"t\"}\n"
+                .repeat(passed),
+        )
+    };
+    fs::write(root.join("rustdoc-start"), "").unwrap();
+    fs::write(root.join("rustdoc-completed"), "{\"type\":\"bench\",\"event\":\"ok\"}").unwrap();
+    let error = super::rustdoc_results(root).err().unwrap();
+    assert!(error.to_string().contains("unexpected rustdoc test event"), "{error}");
+
+    fs::write(root.join("start-case"), "").unwrap();
+    fs::write(
+        root.join("done-start-case"),
+        r#"{"id":"start-case","cwd":"work","args":["--edition=2021"],"unused":["alias"],"success":true}"#,
+    )
+    .unwrap();
+    fs::write(root.join("rustdoc-completed"), suite(0)).unwrap();
+    let error = super::rustdoc_results(root).err().unwrap();
+    assert!(error.to_string().contains("incomplete doctest compiler capture"), "{error}");
+    fs::write(root.join("rustdoc-completed"), suite(1)).unwrap();
+    let records: Vec<_> = super::rustdoc_results(root).unwrap().collect();
+    let [record] = records.as_slice() else {
+        panic!("expected one doctest compilation: {records:?}");
+    };
+    assert_eq!(
+        (record.id.as_str(), record.cwd.as_path(), record.args.as_slice(), record.success),
+        ("start-case", Path::new("work"), ["--edition=2021".to_owned()].as_slice(), true)
+    );
+    assert!(record.unused.contains("alias"));
+}
+
+#[cfg(any(unix, windows))]
+fn non_unicode(prefix: &str) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        OsString::from_vec([prefix.as_bytes(), b"\xff"].concat())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        OsString::from_wide(&prefix.encode_utf16().chain([0xD800]).collect::<Vec<_>>())
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn doctest_collection_rejects_a_non_unicode_build_directory() {
+    let target = std::path::PathBuf::from(non_unicode("target"));
+    let error = doctest_command(
+        Path::new("Cargo.toml"),
+        "fixture",
+        &target,
+        Path::new("shim"),
+        "cargo".into(),
+        "rustdoc".into(),
+        Path::new("captures"),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("Cargo build directory path is not valid UTF-8"),
+        "{error}"
+    );
+}
+
+fn capture_entries(capture: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(capture)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn compiler_shim_rejects_unusable_captures_and_response_files() {
+    let scope = tempfile::tempdir().unwrap();
+    let error = super::shim(&[], &scope.path().join("missing")).unwrap_err();
+    assert!(error.to_string().contains("cannot start doctest compiler attestation"), "{error}");
+
+    let nested = scope.path().join("nested.args");
+    std::fs::write(&nested, "--version\n@inner.args\n").unwrap();
+    let missing = scope.path().join("missing.args");
+    for (arg, expected) in [
+        (format!("@{}", missing.display()), "cannot read rustdoc compiler response file"),
+        (format!("@{}", nested.display()), "nested rustdoc compiler response file"),
+    ] {
+        let capture = tempfile::tempdir().unwrap();
+        let error = super::shim(&[arg.into()], capture.path()).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        let [start] = capture_entries(capture.path()).try_into().unwrap();
+        assert!(start.starts_with("start-"), "{start}");
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let capture = tempfile::tempdir().unwrap();
+        let error = super::shim(&[non_unicode("--cfg=")], capture.path()).unwrap_err();
+        assert!(error.to_string().contains("non-Unicode doctest compiler option"), "{error}");
+    }
+}
+
+#[test]
+fn compiler_shim_expands_response_files_and_completes_its_start_record() {
+    let scope = tempfile::tempdir().unwrap();
+    let response = scope.path().join("compiler.args");
+    std::fs::write(&response, "--version\n--color=always\n").unwrap();
+    let capture = scope.path().join("captures");
+    std::fs::create_dir(&capture).unwrap();
+    let status = super::shim(&[format!("@{}", response.display()).into()], &capture).unwrap();
+    assert_eq!(status, std::process::ExitCode::SUCCESS);
+    let [done, start] = capture_entries(&capture).try_into().unwrap();
+    assert_eq!(done, format!("done-{start}"));
+    let record: super::Compilation = serde_json::from_slice(&std::fs::read(capture.join(&done)).unwrap()).unwrap();
+    assert_eq!(record.id, start);
+    assert_eq!(record.args, ["--version"]);
+    assert!(record.success && record.unused.is_empty());
+}
