@@ -4016,6 +4016,72 @@ mod final_survivor_tests {
     }
 
     #[test]
+    fn nextest_profile_survives_cleanup_in_an_isolated_process() {
+        for profile in [Some("mutants"), None] {
+            let mut child = Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "exec::verdict::final_survivor_tests::nextest_profile_environment_helper",
+                    "--nocapture",
+                ])
+                .env("NEXTEST", "1")
+                .env("NEXTEST_CONTRACT_MARKER", "outer")
+                .env_remove("NEXTEST_PROFILE");
+            if let Some(profile) = profile {
+                child.env("NEXTEST_PROFILE", profile);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "profile {profile:?}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated child process for nextest_profile_survives_cleanup_in_an_isolated_process"]
+    fn nextest_profile_environment_helper() {
+        let mut work = policy_workspace();
+        let binary = crate::testing::test_binary("nextest-profile");
+        work.set_runner(nextest::Harness::fake(&[("nextest-profile", "subject")]));
+        work.set_test_args(vec!["--nocapture".to_owned()]);
+        let profile = env::var_os("NEXTEST_PROFILE");
+        for active in [None, Some(1)] {
+            let command = configured_launcher(
+                &work,
+                &binary,
+                Attempt {
+                    active,
+                    ..baseline_attempt()
+                },
+            )
+            .unwrap();
+            let arguments = command.get_args().collect::<Vec<_>>();
+            let separator = arguments.iter().position(|argument| *argument == "--").unwrap();
+            let selection = arguments.iter().position(|argument| *argument == "--profile");
+            if let Some(profile) = &profile {
+                let selection = selection.expect("nextest must receive the caller's execution profile");
+                assert!(selection + 1 < separator, "{arguments:?}");
+                assert_eq!(arguments[selection + 1], profile);
+            } else {
+                assert!(selection.is_none(), "{arguments:?}");
+            }
+            let changes: BTreeMap<_, _> = command.get_envs().collect();
+            for name in ["NEXTEST", "NEXTEST_CONTRACT_MARKER"] {
+                assert_eq!(changes.get(std::ffi::OsStr::new(name)), Some(&None));
+            }
+            if profile.is_some() {
+                assert_eq!(changes.get(std::ffi::OsStr::new("NEXTEST_PROFILE")), Some(&None));
+            }
+        }
+    }
+
+    #[test]
     fn inherited_nextest_and_nocapture_settings_are_checked_in_an_isolated_process() {
         let output = Command::new(env::current_exe().unwrap())
             .args([
