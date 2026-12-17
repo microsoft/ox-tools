@@ -19,7 +19,7 @@ use super::workspace_snapshot::WorkspaceSnapshot;
 use super::{Plan, input};
 use crate::cfg::Build;
 use crate::error::error;
-use crate::model::{MUTANT_ID_VERSION, Mutant, MutantId, Outcome, normalize_site_text};
+use crate::model::{MUTANT_ID_VERSION, Mutant, MutantId, Outcome, TimeoutRecheck, normalize_site_text};
 use crate::{HashMap, HashSet};
 
 /// What the cache format is; a file written by any other version is discarded rather than read.
@@ -1092,6 +1092,12 @@ struct Entry {
     /// Source identity and location needed by commands that promote persisted outcomes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site: Option<RecordedSite>,
+
+    /// Outcome of rechecking a timed-out mutant under `--recheck-timeouts`, when run.
+    ///
+    /// Optional so records written before this field remain readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_recheck: Option<TimeoutRecheck>,
 }
 
 /// Durable source identity for one recorded outcome.
@@ -1123,6 +1129,7 @@ pub(crate) struct RecordedOutcome {
     pub(crate) file_digest: String,
     pub(crate) suppression: Option<crate::model::Suppression>,
     pub(crate) site: Option<RecordedSite>,
+    pub(crate) timeout_recheck: Option<TimeoutRecheck>,
 }
 
 #[derive(Debug)]
@@ -1397,6 +1404,7 @@ impl RunRecord {
                     file_digest: file.digest.clone(),
                     suppression: entry.suppression.clone(),
                     site: entry.site.clone(),
+                    timeout_recheck: entry.timeout_recheck,
                 })
             })
             .collect()
@@ -1855,6 +1863,7 @@ impl RunRecord {
                     end_line: mutant.end_line,
                     column: mutant.column,
                 }),
+                timeout_recheck: mutant.timeout_recheck,
             });
         }
 
@@ -3426,6 +3435,7 @@ mod tests {
             elapsed_ms: 0,
             suppression: None,
             site: None,
+            timeout_recheck: None,
         };
         let file = |path: &str, mutants| RecordedFile {
             path: path.into(),
@@ -3475,6 +3485,7 @@ mod tests {
             elapsed_ms: 7,
             suppression: None,
             site: None,
+            timeout_recheck: None,
         };
         let mut value = serde_json::to_value(&entry).expect("record entry");
         let round_trip: Entry = serde_json::from_value(value.clone()).expect("current record entry");
@@ -4102,6 +4113,7 @@ mod tests {
                         elapsed_ms: 0,
                         suppression: None,
                         site: None,
+                        timeout_recheck: None,
                     })
                     .collect(),
             }],
@@ -4668,6 +4680,57 @@ mod tests {
         assert_eq!(
             site.digest,
             SiteIdentity::from_mutant(&mutant("other-id", "src/lib.rs", Outcome::Survived)).normalized_text
+        );
+    }
+
+    #[test]
+    fn timeout_recheck_round_trips_through_record_and_omits_when_untagged() {
+        let mut hang = mutant("hang", "src/lib.rs", Outcome::Timeout);
+        hang.timeout_recheck = Some(TimeoutRecheck::Hang);
+        let mut slow = mutant("slow", "src/lib.rs", Outcome::Timeout);
+        slow.timeout_recheck = Some(TimeoutRecheck::Slow);
+        let untagged = mutant("untagged", "src/lib.rs", Outcome::Timeout);
+        let inputs: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "complete": true,
+            "files": [{ "path": "src/lib.rs", "digest": "abc", "size": 10 }]
+        }))
+        .expect("the in-memory snapshot supplies a complete source file");
+
+        let record = RunRecord::from_snapshot_with_roots(
+            Utf8Path::new(""),
+            &[hang, slow, untagged],
+            &envelope(),
+            inputs,
+            &Killers::default(),
+            HashMap::default(),
+            false,
+        )
+        .expect("record from in-memory snapshot");
+
+        let serialized = serde_json::to_value(&record).expect("record JSON");
+        let entries = serialized["files"][0]["mutants"].as_array().expect("recorded entries");
+        let hang_json = entries.iter().find(|entry| entry["id"] == "hang").expect("hang entry");
+        let slow_json = entries.iter().find(|entry| entry["id"] == "slow").expect("slow entry");
+        let untagged_json = entries.iter().find(|entry| entry["id"] == "untagged").expect("untagged entry");
+        assert_eq!(hang_json["timeout_recheck"], "hang");
+        assert_eq!(slow_json["timeout_recheck"], "slow");
+        assert!(untagged_json.get("timeout_recheck").is_none());
+        assert!(untagged_json.get("timeoutRecheck").is_none());
+
+        let round_trip: RunRecord = serde_json::from_value(serialized).expect("round-tripped record");
+        let mut tags: Vec<(String, Option<TimeoutRecheck>)> = round_trip
+            .outcomes()
+            .into_iter()
+            .map(|entry| (entry.id.to_string(), entry.timeout_recheck))
+            .collect();
+        tags.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            tags,
+            vec![
+                ("hang".to_owned(), Some(TimeoutRecheck::Hang)),
+                ("slow".to_owned(), Some(TimeoutRecheck::Slow)),
+                ("untagged".to_owned(), None),
+            ]
         );
     }
 
