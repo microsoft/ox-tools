@@ -1,7 +1,7 @@
 version: 4
 tool: cargo-gamma 0.9.0
 context:
-  repo_sha: a87f20f40a67b148d356bf795ccdd569d15bae0f
+  repo_sha: 42a1a1d329cd7e4f6e9eb1da089731a108f6edc1
   generated_on: 2026-12-17
 files:
 - path: crates/cargo-anvil/src/anvil/artifacts/ado.rs
@@ -274391,6 +274391,1196 @@ files:
   mutants:
   - id: 9de522cf440d
     killer: 0
+- path: crates/cargo-unused-deps/src/attest.rs
+  killers:
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::accepted_probes_append_one_record_each_and_other_invocations_are_ignored
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::captures_only_forced_lint_with_supported_shape
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_probes_reject_incomplete_or_invalid_external_responses
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_stream_ignores_noise_but_rejects_truncated_protocol_records
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_wrapper_rejects_non_unicode_arguments
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_wrapper_reports_launch_failures_and_forwards_non_compilations
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::diagnostic_stream_rejects_invalid_aliases_and_ignores_other_lints_mentioning_the_lint
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::diagnostic_stream_requires_forced_recognized_lint_and_identified_artifacts
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::folds_extern_occurrences_without_losing_paths_or_effective_modifiers
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::option_values_accept_both_spellings_and_require_a_value
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::panic_options_require_supported_spelling_and_agreement
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::panic_options_skip_unrelated_arguments_and_name_rejected_spellings
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejected_probes_leave_no_log_and_unwritable_logs_report_failure
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejects_invalid_extern_occurrences_even_when_another_occurrence_is_valid
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejects_invalid_unused_extern_summaries_and_unknown_messages
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejects_repeated_or_mixed_unused_extern_summaries_even_when_empty
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::suite_records_need_a_type_and_reject_only_truncated_suite_or_test_events
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_info_probes_need_the_probe_crate_name_a_cfg_print_and_well_formed_options
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_consumes_no_filename_for_unsupported_or_unknown_crate_types
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_excludes_the_preamble_but_keeps_cfg_after_the_delimiter
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_rejects_missing_delimiters_and_malformed_cfg
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_skips_filenames_only_for_crate_types_rustc_rejected
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::unused_extern_summaries_keep_artifacts_and_attest_only_listed_aliases
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: doctests::tests::rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: plan::tests::binding_propagates_malformed_arguments_declarations_and_manifests
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: plan::tests::compiler_captures_bind_once_to_indexed_artifacts
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: plan::tests::emitted_kind_disambiguates_only_check_and_build_jobs
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: plan::tests::extern_slots_must_match_planned_edge_modifiers_and_producers
+  - package: cargo-unused-deps
+    target: test:evidence_tests
+    test: a_failing_doctest_fails_evidence_collection
+  - package: cargo-unused-deps
+    target: test:evidence_tests
+    test: shared_workspace_scenarios
+  - package: cargo-unused-deps
+    target: test:evidence_tests
+    test: wrapper_records_only_successful_compilations_with_bound_outputs
+  mutants:
+  - id: 0020475e7787
+    killer: 1
+  - id: 003c9ee63fc3
+    killer: 23
+  - id: 009b1c430c82
+    killer: 0
+  - id: 011211cef122
+    killer: 10
+  - id: 013f2c81cc3e
+    killer: 3
+  - id: 014783557b80
+    killer: 1
+  - id: 01526383c82c
+    killer: 8
+  - id: 01ae5024e786
+    killer: 16
+  - id: 01d872fd047f
+    killer: 24
+  - id: 02340e4d5637
+    killer: 7
+  - id: 02b3cda915f2
+    killer: 15
+  - id: 02d6b1fdda87
+    killer: 15
+  - id: 03422af3aad1
+    killer: 23
+  - id: 03a4bcd04390
+    killer: 7
+  - id: 040ae684ca96
+    killer: 23
+  - id: 04cc515deffd
+    killer: 23
+  - id: 04ce9f439758
+    killer: 0
+  - id: 058fe1559186
+    killer: 8
+  - id: 079afb8e4630
+    killer: 1
+  - id: 082a7232efb7
+    killer: 1
+  - id: 08578c41398d
+    killer: 10
+  - id: 0a2dcc7a4235
+    killer: 0
+  - id: 0af5cad2c94f
+    killer: 0
+  - id: 0b03b07646d7
+    killer: 1
+  - id: 0b319cd9be55
+    killer: 30
+  - id: 0b9f03518c28
+    killer: 0
+  - id: 0c610a1e2b18
+    killer: 8
+  - id: 0dba5cf0bb22
+    killer: 0
+  - id: 0de16f5c4ea2
+    killer: 17
+  - id: 0e66cd3c6276
+    killer: 8
+  - id: 0ee7c60599d6
+    killer: 17
+  - id: 0fda337eaef9
+    killer: 1
+  - id: 10def6ae5ba9
+    killer: 1
+  - id: 1120b16986e9
+    killer: 1
+  - id: 114dee35f4da
+    killer: 2
+  - id: 11cfb8ab22e1
+    killer: 21
+  - id: 121ffc39a4b6
+    killer: 0
+  - id: 12a43b0b5a0f
+    killer: 7
+  - id: 12a9d653cce6
+    killer: 10
+  - id: 1360512d3d3e
+    killer: 1
+  - id: 1366f54af7e5
+    killer: 29
+  - id: 13981c9693b3
+    killer: 0
+  - id: 13f0d595f220
+    killer: 28
+  - id: 14225bce87dd
+    killer: 8
+  - id: 14bcd1841332
+    killer: 8
+  - id: 15aa0d7fdde3
+    killer: 27
+  - id: 15af8fc0a9b7
+    killer: 10
+  - id: 16215737f0ef
+    killer: 10
+  - id: 168a2cc2e994
+    killer: 10
+  - id: 17042075648d
+    killer: 14
+  - id: 17488b5f4dc0
+    killer: 10
+  - id: 17a2fae73d70
+    killer: 2
+  - id: 17b904f18bce
+    killer: 1
+  - id: 186ab781ee2c
+    killer: 0
+  - id: 199576f3e67d
+    killer: 1
+  - id: 19975e2b9659
+    killer: 28
+  - id: 1a74d826c2db
+    killer: 1
+  - id: 1b8233e0d44f
+    killer: 1
+  - id: 1baef252eb7b
+    killer: 3
+  - id: 1cee927076d7
+    killer: 0
+  - id: 1d47334f95ab
+    killer: 21
+  - id: 1d9bffbd0a24
+    killer: 3
+  - id: 1e6602be3719
+    killer: 0
+  - id: 1ec12c198307
+    killer: 1
+  - id: 1f376cc1fa7e
+    killer: 3
+  - id: 1f64217d5871
+    killer: 0
+  - id: 1fa320471dab
+    killer: 10
+  - id: 1fd5d60e268e
+    killer: 16
+  - id: 2088694ffe2d
+    killer: 15
+  - id: 212e6c2e2507
+    killer: 10
+  - id: '2183697773e3'
+    killer: 1
+  - id: 22155778395e
+    killer: 30
+  - id: 225294195ba6
+    killer: 10
+  - id: 228e1bdbb3cb
+    killer: 10
+  - id: 22b65b61d479
+    killer: 7
+  - id: 2304fcbb150b
+    killer: 0
+  - id: 23eaafa4b7a9
+    killer: 23
+  - id: 23f14cf4ed2a
+    killer: 28
+  - id: 249f950b70db
+    killer: 10
+  - id: 24c11de251e2
+    killer: 2
+  - id: 24c3db22038f
+    killer: 1
+  - id: 2518d45997aa
+    killer: 25
+  - id: 25211c10f9ce
+    killer: 8
+  - id: 2639d39c199e
+    killer: 7
+  - id: 280ee0690e9f
+    killer: 10
+  - id: 299c033713df
+    killer: 0
+  - id: 29e4243a0a0b
+    killer: 23
+  - id: 2a58abd544a9
+    killer: 10
+  - id: 2a7f2b7f8efe
+    killer: 0
+  - id: 2ab37f2a6a80
+    killer: 29
+  - id: 2bc9e1432db7
+    killer: 0
+  - id: 2be4bb3c899f
+    killer: 1
+  - id: 2cccd323d2c7
+    killer: 8
+  - id: 2cd166a3de7a
+    killer: 29
+  - id: 2d2a134ee784
+    killer: 8
+  - id: 2d9b32aa6ebd
+    killer: 18
+  - id: 2dbd751e699f
+    killer: 0
+  - id: 2dc27e9db037
+    killer: 8
+  - id: 2dee64331c1c
+    killer: 18
+  - id: 2e4020c72196
+    killer: 1
+  - id: 2e67da5625d7
+    killer: 1
+  - id: 2ea74d0474e8
+    killer: 15
+  - id: 2ebfe77e5efb
+    killer: 10
+  - id: 2f36cd038c7a
+    killer: 2
+  - id: 30465e790b47
+    killer: 1
+  - id: 3087ca4874b0
+    killer: 15
+  - id: 3181f6dd8846
+    killer: 0
+  - id: 3253ebf940de
+    killer: 3
+  - id: 347b9a6135cc
+    killer: 0
+  - id: 3499b3b45171
+    killer: 0
+  - id: 34d4736aa212
+    killer: 7
+  - id: 35541c09719c
+    killer: 3
+  - id: 35722f77b00c
+    killer: 1
+  - id: 359f75023c54
+    killer: 1
+  - id: 36b1c0377e52
+    killer: 29
+  - id: 37c720c3b528
+    killer: 29
+  - id: 39c4cca3e605
+    killer: 3
+  - id: 39f926c62552
+    killer: 0
+  - id: 39fe1f13caa1
+    killer: 28
+  - id: 3a14899dd283
+    killer: 1
+  - id: 3ac5660d4ab8
+    killer: 7
+  - id: 3af86ac86700
+    killer: 8
+  - id: 3b0665141890
+    killer: 10
+  - id: 3b69482b549a
+    killer: 0
+  - id: 3bf29077d407
+    killer: 3
+  - id: 3c157ab978ee
+    killer: 7
+  - id: 3c33068257df
+    killer: 7
+  - id: 3c3e6ec14c24
+    killer: 27
+  - id: 3d45953cede3
+    killer: 28
+  - id: 3e96c055dc01
+    killer: 10
+  - id: 3faa9322a7f9
+    killer: 23
+  - id: 403968bbe20d
+    killer: 28
+  - id: 40b132e82165
+    killer: 0
+  - id: 41261754dd3d
+    killer: 1
+  - id: 41909d60e8f5
+    killer: 7
+  - id: 41bb0474a103
+    killer: 15
+  - id: 41e98df7a88a
+    killer: 0
+  - id: 42401800d9b6
+    killer: 0
+  - id: 43193f1cee95
+    killer: 14
+  - id: 4377f0a83176
+    killer: 17
+  - id: 4433ef51ef77
+    killer: 3
+  - id: 45299aaac84b
+    killer: 8
+  - id: 45a15c6c3b45
+    killer: 0
+  - id: 45f059ee5d2c
+    killer: 0
+  - id: 47a7931e459f
+    killer: 1
+  - id: 486c17ab53f8
+    killer: 23
+  - id: 48cec179fd4c
+    killer: 7
+  - id: 48d64322f917
+    killer: 0
+  - id: 49f8cb06bc7b
+    killer: 10
+  - id: 4a150f8b7ee9
+    killer: 10
+  - id: 4a6b05ab49d7
+    killer: 10
+  - id: 4b7a30379634
+    killer: 26
+  - id: 4bdb0f44ebad
+    killer: 29
+  - id: 4c0053796712
+    killer: 8
+  - id: 4c4a4ccde9ed
+    killer: 0
+  - id: 4c72350c38fa
+    killer: 0
+  - id: 4cd102c17de9
+    killer: 15
+  - id: 4d161f9e7b08
+    killer: 0
+  - id: 4d31ad1fceee
+    killer: 10
+  - id: 4d951b9b490f
+    killer: 15
+  - id: 4e40a3ea7abe
+    killer: 7
+  - id: 4e609eedad7a
+    killer: 23
+  - id: 4ef1f0ce4eb1
+    killer: 0
+  - id: 4f896e22ab16
+    killer: 0
+  - id: 4f92ea638626
+    killer: 7
+  - id: 50094a9fb446
+    killer: 24
+  - id: 500cd06eaf1f
+    killer: 25
+  - id: 506260e3d55d
+    killer: 3
+  - id: 50db4172a2b2
+    killer: 0
+  - id: 50e2a22549bf
+    killer: 0
+  - id: 5104bb3fc678
+    killer: 1
+  - id: 51335d3d8382
+    killer: 10
+  - id: 514561ddf6a6
+    killer: 29
+  - id: 533134557b43
+    killer: 1
+  - id: 53acd401f8b8
+    killer: 16
+  - id: 53ad5a9b0747
+    killer: 25
+  - id: 540b8a7a4f47
+    killer: 7
+  - id: 544a5a9da5b4
+    killer: 0
+  - id: 545527edeeea
+    killer: 28
+  - id: 550265c67162
+    killer: 10
+  - id: 555947e771b1
+    killer: 27
+  - id: 558211a31480
+    killer: 0
+  - id: 56319fba13f3
+    killer: 30
+  - id: 5634b597c223
+    killer: 3
+  - id: 569082c7e026
+    killer: 28
+  - id: 57f3391d4d80
+    killer: 21
+  - id: 588b9147577d
+    killer: 1
+  - id: 58a209d085bf
+    killer: 8
+  - id: 58b88df5d1fe
+    killer: 0
+  - id: '5907579003e4'
+    killer: 26
+  - id: 5947c7ddc4ef
+    killer: 3
+  - id: 59bbc960a73c
+    killer: 8
+  - id: 5a84816fba01
+    killer: 7
+  - id: 5aae78b10d85
+    killer: 23
+  - id: 5b179592e0f8
+    killer: 1
+  - id: 5b6452871ef6
+    killer: 28
+  - id: 5c7026b5cc4d
+    killer: 10
+  - id: 5df83d9f6f8c
+    killer: 16
+  - id: 5e275dc2e9b5
+    killer: 0
+  - id: 5e6f06a92226
+    killer: 28
+  - id: 5e9dabc0a4b2
+    killer: 7
+  - id: 5ee339caf579
+    killer: 27
+  - id: 605d399666ea
+    killer: 25
+  - id: 606a3edecd7a
+    killer: 7
+  - id: 60966d610ac7
+    killer: 13
+  - id: 60a189a0865c
+    killer: 21
+  - id: 60f027ccfb7a
+    killer: 1
+  - id: 61297acbb749
+    killer: 7
+  - id: 6152e7b2e549
+    killer: 2
+  - id: 618a6614329c
+    killer: 3
+  - id: 61f1bdd6a3c4
+    killer: 28
+  - id: 632dc631f3f9
+    killer: 25
+  - id: 648c06f19e74
+    killer: 28
+  - id: 6544a216c11e
+    killer: 14
+  - id: 654c5ea2dbdd
+    killer: 28
+  - id: 657fbb5fb71d
+    killer: 10
+  - id: 66c1f84a5b0c
+    killer: 8
+  - id: 66ea7126e6c8
+    killer: 0
+  - id: 672b52d8bb32
+    killer: 8
+  - id: 6730a98b7a1a
+    killer: 8
+  - id: 675bddb1b347
+    killer: 26
+  - id: 679358aacf3f
+    killer: 3
+  - id: 682e13a7b109
+    killer: 8
+  - id: 68aa521a4ebe
+    killer: 8
+  - id: 68b39b5d2e05
+    killer: 7
+  - id: 68db0ba5a9a6
+    killer: 0
+  - id: 68eab277c279
+    killer: 3
+  - id: 69cbd8e8d356
+    killer: 12
+  - id: 6a19f8640ae3
+    killer: 8
+  - id: 6a57fc3a1f4d
+    killer: 10
+  - id: 6ac8ce787117
+    killer: 0
+  - id: 6ba3dfb58254
+    killer: 25
+  - id: 6bb0d0eae701
+    killer: 1
+  - id: 6c3189ff1ee6
+    killer: 29
+  - id: 6c4eeff7faff
+    killer: 26
+  - id: 6e4925604bef
+    killer: 30
+  - id: 6e93632dd0f0
+    killer: 10
+  - id: 6fbe4b763a08
+    killer: 2
+  - id: 6fdc584542ab
+    killer: 23
+  - id: 70782aa994b5
+    killer: 8
+  - id: 710ae98a8dc8
+    killer: 10
+  - id: 716edbd7841f
+    killer: 10
+  - id: '728287860499'
+    killer: 7
+  - id: 72df0be98e5e
+    killer: 10
+  - id: 73670793749a
+    killer: 3
+  - id: '741764897411'
+    killer: 13
+  - id: '74232033e152'
+    killer: 0
+  - id: '749994338899'
+    killer: 0
+  - id: 74ba662e8318
+    killer: 0
+  - id: 7579c0ebcb90
+    killer: 0
+  - id: 761fd36fad0c
+    killer: 19
+  - id: 764b0e915396
+    killer: 10
+  - id: 765c9f890e89
+    killer: 8
+  - id: 77c7b8d25b3f
+    killer: 11
+  - id: 77dcb7aaafe3
+    killer: 8
+  - id: 78b4a79a1301
+    killer: 0
+  - id: 78da565a7b32
+    killer: 7
+  - id: 798ab870a6c0
+    killer: 16
+  - id: 79c9b98cc9e0
+    killer: 7
+  - id: 7abdcb36fd69
+    killer: 1
+  - id: 7aec9f902780
+    killer: 20
+  - id: 7af5aa47d773
+    killer: 10
+  - id: 7b5a2c4bac22
+    killer: 0
+  - id: 7c5293760d1c
+    killer: 30
+  - id: 7ca73c30e381
+    killer: 7
+  - id: 7d19baae13f5
+    killer: 1
+  - id: 7e0cacf2dd4f
+    killer: 1
+  - id: 7e81a4522b0b
+    killer: 1
+  - id: 7ec69166a27b
+    killer: 1
+  - id: 7ecd9fa079f8
+    killer: 10
+  - id: 7f151d9e03fc
+    killer: 10
+  - id: 7f568be4fc09
+    killer: 7
+  - id: 80793ef636d6
+    killer: 0
+  - id: 80b1881ded71
+    killer: 7
+  - id: 80bfa96d6b67
+    killer: 28
+  - id: 80fa5eeaf518
+    killer: 10
+  - id: 81a76307d82e
+    killer: 7
+  - id: 823811619cd0
+    killer: 10
+  - id: 823e3dce1637
+    killer: 10
+  - id: 826a7c3cdd41
+    killer: 1
+  - id: 830803b44097
+    killer: 1
+  - id: 8333d905bf06
+    killer: 1
+  - id: 834928b48a9a
+    killer: 10
+  - id: 846d1d335137
+    killer: 10
+  - id: 84ce9355cc09
+    killer: 1
+  - id: 8534c0d0c2f2
+    killer: 23
+  - id: 857b6569f223
+    killer: 0
+  - id: 862849dc401d
+    killer: 3
+  - id: 868b7ccdcbc0
+    killer: 15
+  - id: 870fd246adcc
+    killer: 17
+  - id: 8710907033d9
+    killer: 4
+  - id: 874ea5907b08
+    killer: 10
+  - id: 8780fb0523b1
+    killer: 10
+  - id: 878d338269a9
+    killer: 2
+  - id: 8879735b72e9
+    killer: 30
+  - id: 8a71ba30c05e
+    killer: 18
+  - id: 8bcc84bfeeab
+    killer: 23
+  - id: 8cba54fffe42
+    killer: 13
+  - id: 8d362c748935
+    killer: 0
+  - id: 8d4ac8e92481
+    killer: 1
+  - id: 8dacb4bd2de7
+    killer: 23
+  - id: 8de0b3986704
+    killer: 0
+  - id: 8dec22491883
+    killer: 3
+  - id: 8ded126cab37
+    killer: 10
+  - id: 8e53629bfc83
+    killer: 3
+  - id: 8e5385fec25a
+    killer: 23
+  - id: 8f50164da0a0
+    killer: 1
+  - id: 905e28e8567e
+    killer: 1
+  - id: 9088b6939265
+    killer: 7
+  - id: 91e554eb77d2
+    killer: 28
+  - id: 9211c9644a3f
+    killer: 2
+  - id: 9266ea397733
+    killer: 26
+  - id: 92b63d7aa25f
+    killer: 8
+  - id: 950b45a5c620
+    killer: 1
+  - id: 9542cda886e3
+    killer: 29
+  - id: 95fa3448f31d
+    killer: 10
+  - id: 96e101776bea
+    killer: 1
+  - id: 97500d45524d
+    killer: 6
+  - id: 977e0d14c9f6
+    killer: 0
+  - id: 97f4350a8f5a
+    killer: 1
+  - id: 982b8832994f
+    killer: 10
+  - id: 99d7f15dd536
+    killer: 3
+  - id: 99ea71e3f232
+    killer: 0
+  - id: 9a6371e0ce18
+    killer: 1
+  - id: 9a6cd006ff37
+    killer: 10
+  - id: 9bd315d54505
+    killer: 29
+  - id: 9c0f82f8781d
+    killer: 0
+  - id: 9d21312cd5cc
+    killer: 17
+  - id: 9de81c3055da
+    killer: 29
+  - id: 9e116ba92f70
+    killer: 8
+  - id: 9e93a7f2e407
+    killer: 23
+  - id: 9f0b92a179a9
+    killer: 0
+  - id: 9f43c9d1eb06
+    killer: 12
+  - id: 9f7ccd26452a
+    killer: 1
+  - id: 9fa8e795ff26
+    killer: 8
+  - id: a00436624941
+    killer: 29
+  - id: a075c59af965
+    killer: 30
+  - id: a0a624ca228e
+    killer: 3
+  - id: a12088baa302
+    killer: 1
+  - id: a165b8d09451
+    killer: 23
+  - id: a1cc5c4171ea
+    killer: 17
+  - id: a1de508c7b45
+    killer: 3
+  - id: a292d68a0a4b
+    killer: 30
+  - id: a2c68e50036f
+    killer: 28
+  - id: a33ad8815aa1
+    killer: 1
+  - id: a39e17567625
+    killer: 0
+  - id: a3c0fd10bdae
+    killer: 10
+  - id: a4118eb44e8e
+    killer: 3
+  - id: a416b9c7cc3f
+    killer: 10
+  - id: a4f805a21b6c
+    killer: 16
+  - id: a55a43089d91
+    killer: 24
+  - id: a59926de4dc9
+    killer: 3
+  - id: a5bc24a6792f
+    killer: 28
+  - id: a6b8f1aba05b
+    killer: 1
+  - id: a7148459ff62
+    killer: 30
+  - id: a87adbcd6a3b
+    killer: 0
+  - id: a8fead47910b
+    killer: 27
+  - id: a917336938f4
+    killer: 21
+  - id: a9bc7ca06d4d
+    killer: 0
+  - id: a9c39ff27915
+    killer: 0
+  - id: a9dac7822e4f
+    killer: 8
+  - id: aa3e59349e44
+    killer: 17
+  - id: aa6ddf2266c4
+    killer: 10
+  - id: aa91523de4cf
+    killer: 10
+  - id: aaac26286322
+    killer: 17
+  - id: aab340785604
+    killer: 1
+  - id: ab5b0fd56820
+    killer: 30
+  - id: acc1a42df997
+    killer: 0
+  - id: ad6ab239b5ef
+    killer: 10
+  - id: ae273ad0c3d4
+    killer: 1
+  - id: ae290f1de124
+    killer: 10
+  - id: ae30663399a3
+    killer: 2
+  - id: ae4b169e73fe
+    killer: 8
+  - id: aefe2d4718bf
+    killer: 0
+  - id: b05c151b3e75
+    killer: 8
+  - id: b06f491adecc
+    killer: 7
+  - id: b075ef81f96e
+    killer: 26
+  - id: b187d0523db9
+    killer: 23
+  - id: b216a80ab17e
+    killer: 1
+  - id: b2b3e644efa1
+    killer: 3
+  - id: b2f67c5cc11e
+    killer: 3
+  - id: b34cebeada85
+    killer: 8
+  - id: b34e01806c52
+    killer: 1
+  - id: b3ea9d48b346
+    killer: 26
+  - id: b50bf41d8b57
+    killer: 22
+  - id: b73a70578a4f
+    killer: 1
+  - id: b7e99e25487a
+    killer: 25
+  - id: b8eeb7331d76
+    killer: 0
+  - id: b91597ddff32
+    killer: 0
+  - id: b9d0597785b1
+    killer: 10
+  - id: ba06c5b59cf5
+    killer: 10
+  - id: ba41f8b5bf3b
+    killer: 7
+  - id: ba44190ac9e2
+    killer: 0
+  - id: ba673c70f75e
+    killer: 1
+  - id: bacc5442ce98
+    killer: 0
+  - id: bb12b0e17faf
+    killer: 1
+  - id: bc005c017dca
+    killer: 1
+  - id: bc9157c52fb6
+    killer: 0
+  - id: bcb1a7b57dae
+    killer: 0
+  - id: bcf5b9755b5f
+    killer: 10
+  - id: be947c20720f
+    killer: 1
+  - id: bf2a01399af2
+    killer: 7
+  - id: bf4d92872b9e
+    killer: 28
+  - id: c10f936f29a3
+    killer: 23
+  - id: c23fe83b1c56
+    killer: 8
+  - id: c306221934cd
+    killer: 8
+  - id: c32e8c619ed6
+    killer: 8
+  - id: c349908bf0f8
+    killer: 17
+  - id: c3fdd6e95b98
+    killer: 30
+  - id: c4187eea9758
+    killer: 2
+  - id: c46fd1a1a6d9
+    killer: 5
+  - id: c4a52749f832
+    killer: 24
+  - id: c5637154d312
+    killer: 28
+  - id: c5920c24bcb4
+    killer: 10
+  - id: c5a7d7f29aaa
+    killer: 29
+  - id: c5e5fc65a205
+    killer: 29
+  - id: c65a481a57d3
+    killer: 10
+  - id: c6a2e807cbfb
+    killer: 10
+  - id: c718417ff056
+    killer: 17
+  - id: c7acd2ab4371
+    killer: 10
+  - id: c7c817858d18
+    killer: 23
+  - id: c7d34f5c0bc8
+    killer: 10
+  - id: c96bd9d97b87
+    killer: 29
+  - id: c9a4e0f40eba
+    killer: 2
+  - id: ca456b7c9074
+    killer: 28
+  - id: ca915304b3d7
+    killer: 29
+  - id: cbf14b209a51
+    killer: 10
+  - id: cc4792af11da
+    killer: 0
+  - id: cc568fd4a164
+    killer: 29
+  - id: cc8412a7bb5b
+    killer: 19
+  - id: ce14fcb63e7f
+    killer: 10
+  - id: ce21aa0d091a
+    killer: 0
+  - id: ce8efb0812c7
+    killer: 3
+  - id: cf7ef920fc24
+    killer: 1
+  - id: d0b020c0789f
+    killer: 28
+  - id: d0e55002a5c6
+    killer: 13
+  - id: d0f756f128b9
+    killer: 0
+  - id: d16c9c8e77c1
+    killer: 28
+  - id: d1df0bf17b66
+    killer: 1
+  - id: d1e64bb60c25
+    killer: 1
+  - id: d2068613d528
+    killer: 0
+  - id: d213ea2c6ccf
+    killer: 11
+  - id: d24aadec58d6
+    killer: 10
+  - id: d39541b949e2
+    killer: 30
+  - id: d3b6e8c62ee1
+    killer: 3
+  - id: d3bd3ed19c54
+    killer: 1
+  - id: d4837be5aea3
+    killer: 2
+  - id: d4e57fd6ba7a
+    killer: 29
+  - id: d4ea5a772e06
+    killer: 8
+  - id: d5038dbcedcc
+    killer: 25
+  - id: d52cd54ab8fa
+    killer: 0
+  - id: d53d81eaf0dd
+    killer: 7
+  - id: d57df9724ef1
+    killer: 10
+  - id: d63c98f8a143
+    killer: 29
+  - id: d6a13f79dd1a
+    killer: 0
+  - id: d7896a11cbb7
+    killer: 30
+  - id: d809dd6ed362
+    killer: 5
+  - id: d84904e7d320
+    killer: 28
+  - id: d8629a429e1c
+    killer: 0
+  - id: d8c67c59a591
+    killer: 7
+  - id: d92b696cd0af
+    killer: 5
+  - id: d94e1653a5a7
+    killer: 29
+  - id: d95bdc6a66a1
+    killer: 0
+  - id: dade8fd67f8f
+    killer: 28
+  - id: db3771cf9b41
+    killer: 7
+  - id: db44318db25b
+    killer: 8
+  - id: dbf036bec19a
+    killer: 24
+  - id: dbfb29031a21
+    killer: 10
+  - id: dc17b50a81d2
+    killer: 3
+  - id: dc36325f4479
+    killer: 8
+  - id: dc36646aac20
+    killer: 7
+  - id: dc487d87a278
+    killer: 15
+  - id: dd7e262ed713
+    killer: 23
+  - id: dde3ad84187d
+    killer: 13
+  - id: deb113b97203
+    killer: 0
+  - id: df362d0066f3
+    killer: 0
+  - id: df5e21a24a83
+    killer: 18
+  - id: dfd45af82981
+    killer: 26
+  - id: e20b76f60b44
+    killer: 28
+  - id: e2bea2ccaf6f
+    killer: 13
+  - id: e321b7d114a2
+    killer: 10
+  - id: e41731728691
+    killer: 3
+  - id: e4493971d1e1
+    killer: 3
+  - id: e4726480f67d
+    killer: 7
+  - id: e5548c65adbc
+    killer: 8
+  - id: e5b646a99031
+    killer: 1
+  - id: e5f0cbe0b60e
+    killer: 3
+  - id: e601e72ac12d
+    killer: 18
+  - id: e699f0857f7c
+    killer: 23
+  - id: e6f603d1e941
+    killer: 7
+  - id: e7948d84e513
+    killer: 23
+  - id: e7d64af39a9a
+    killer: 1
+  - id: e89461aa6b42
+    killer: 1
+  - id: e8bc9451b358
+    killer: 0
+  - id: eac36eac6b9f
+    killer: 10
+  - id: eade55d9c11a
+    killer: 0
+  - id: eb3f1c6afb87
+    killer: 1
+  - id: eb91dbdf9260
+    killer: 2
+  - id: ebc0a21e7f60
+    killer: 0
+  - id: ebe5f728eba5
+    killer: 3
+  - id: ebe78f163483
+    killer: 7
+  - id: ec0c4753ee9d
+    killer: 27
+  - id: ec86b33a48d5
+    killer: 26
+  - id: ecfd99baa869
+    killer: 1
+  - id: ed7ddd0e691c
+    killer: 26
+  - id: ed929a221a92
+    killer: 0
+  - id: ee5fc9c51491
+    killer: 0
+  - id: ee7d5e0946f0
+    killer: 0
+  - id: eef1f0f789de
+    killer: 1
+  - id: f0558200abc3
+    killer: 3
+  - id: f08d2bb8aea4
+    killer: 1
+  - id: f0f3ffeb48ef
+    killer: 3
+  - id: f0fc8696164a
+    killer: 1
+  - id: f11a135c4614
+    killer: 10
+  - id: f2ac323ff4cc
+    killer: 27
+  - id: f3a5a800d407
+    killer: 10
+  - id: f3d85b36cd0b
+    killer: 1
+  - id: f4a037c87088
+    killer: 7
+  - id: f4a9d42347f0
+    killer: 1
+  - id: f50b45bdb495
+    killer: 0
+  - id: f533339ba740
+    killer: 7
+  - id: f57a3f2f267e
+    killer: 1
+  - id: f5a733edce9a
+    killer: 1
+  - id: f5b25c8ed437
+    killer: 2
+  - id: f6143e09d2bf
+    killer: 8
+  - id: f6291159b661
+    killer: 6
+  - id: f64bf0941c72
+    killer: 7
+  - id: f719cf71c4e1
+    killer: 7
+  - id: f738f398f6f7
+    killer: 0
+  - id: f7a3ca70841a
+    killer: 8
+  - id: f823f2620b32
+    killer: 23
+  - id: f8f8a90245c0
+    killer: 10
+  - id: f941c5f57d42
+    killer: 1
+  - id: f95642efdc57
+    killer: 8
+  - id: fa1ab82e6a23
+    killer: 15
+  - id: fa1bd9dcf4bd
+    killer: 0
+  - id: fb1371995f9f
+    killer: 26
+  - id: fb6cd3ef6196
+    killer: 10
+  - id: fbf29f5649b9
+    killer: 8
+  - id: fc829ed9da8c
+    killer: 9
+  - id: fcb9a0b13c90
+    killer: 18
+  - id: fcce6a5bc34a
+    killer: 28
+  - id: fdc0c695aa49
+    killer: 7
+  - id: fe381d121518
+    killer: 10
+  - id: ff007eddbab8
+    killer: 1
+  - id: ff85e4128521
+    killer: 13
+  - id: fff879d68a9d
+    killer: 10
 - path: crates/cargo-unused-deps/src/detect.rs
   killers:
   - package: cargo-unused-deps
@@ -321601,6 +322791,75 @@ generalized:
     test: require_workspace_rejects_a_manifest_without_a_workspace_table
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
+    test: attest::tests::accepted_probes_append_one_record_each_and_other_invocations_are_ignored
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::captures_only_forced_lint_with_supported_shape
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_probes_reject_incomplete_or_invalid_external_responses
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_stream_ignores_noise_but_rejects_truncated_protocol_records
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_wrapper_rejects_non_unicode_arguments
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::compiler_wrapper_reports_launch_failures_and_forwards_non_compilations
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::diagnostic_stream_rejects_invalid_aliases_and_ignores_other_lints_mentioning_the_lint
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::diagnostic_stream_requires_forced_recognized_lint_and_identified_artifacts
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::folds_extern_occurrences_without_losing_paths_or_effective_modifiers
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::option_values_accept_both_spellings_and_require_a_value
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::panic_options_require_supported_spelling_and_agreement
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::panic_options_skip_unrelated_arguments_and_name_rejected_spellings
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejected_probes_leave_no_log_and_unwritable_logs_report_failure
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejects_invalid_extern_occurrences_even_when_another_occurrence_is_valid
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejects_invalid_unused_extern_summaries_and_unknown_messages
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::rejects_repeated_or_mixed_unused_extern_summaries_even_when_empty
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::suite_records_need_a_type_and_reject_only_truncated_suite_or_test_events
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_info_probes_need_the_probe_crate_name_a_cfg_print_and_well_formed_options
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_consumes_no_filename_for_unsupported_or_unknown_crate_types
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_excludes_the_preamble_but_keeps_cfg_after_the_delimiter
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_rejects_missing_delimiters_and_malformed_cfg
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::target_probe_cfg_skips_filenames_only_for_crate_types_rustc_rejected
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: attest::tests::unused_extern_summaries_keep_artifacts_and_attest_only_listed_aliases
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
     test: detect::tests::bare_optional_dependencies_with_x_are_still_feature_references
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
@@ -321668,6 +322927,9 @@ generalized:
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
     test: doctests::tests::rustdoc_is_found_in_a_nonempty_sysroot
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: doctests::tests::rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
     test: doctests::tests::rustdoc_wrapper_preserves_tool_arguments_and_both_error_contexts
@@ -321818,6 +323080,9 @@ generalized:
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
     test: plan::tests::each_plain_root_requires_a_matching_ordinary_consumer
+  - package: cargo-unused-deps
+    target: lib:cargo_unused_deps
+    test: plan::tests::emitted_kind_disambiguates_only_check_and_build_jobs
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
     test: plan::tests::empty_plain_evidence_rejects_rows_and_doctests_never_validate_as_check_plans
@@ -322034,6 +323299,9 @@ generalized:
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: workspace_exclude_limits_compile_evidence
+  - package: cargo-unused-deps
+    target: test:evidence_tests
+    test: wrapper_records_only_successful_compilations_with_bound_outputs
   - package: cargo-unused-deps
     target: test:integration_tests
     test: a_declaration_that_does_not_inherit_does_not_count
@@ -548831,6 +550099,340 @@ generalized:
       measuredMs: 17825
       samples: 10
       order: 1
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: PanicStrategy::parse
+    candidates:
+    - candidate: 13590
+      seeds: 1
+      hits: 9
+      misses: 0
+      measuredMs: 15907
+      samples: 9
+      order: 7
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: RecordStream::record
+    candidates:
+    - candidate: 13581
+      seeds: 1
+      hits: 23
+      misses: 38
+      measuredMs: 61437
+      samples: 61
+      order: 12
+    - candidate: 13626
+      seeds: 1
+      hits: 47
+      misses: 13
+      measuredMs: 61885
+      samples: 60
+      order: 103
+    - candidate: 13583
+      seeds: 1
+      hits: 3
+      misses: 24
+      measuredMs: 12840
+      samples: 27
+      order: 382
+    - candidate: 13596
+      seeds: 1
+      hits: 5
+      misses: 0
+      measuredMs: 1543
+      samples: 5
+      order: 1023
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: diagnostic_stream
+    candidates:
+    - candidate: 13587
+      seeds: 1
+      hits: 72
+      misses: 28
+      measuredMs: 99199
+      samples: 100
+      order: 2
+    - candidate: 13583
+      seeds: 1
+      hits: 59
+      misses: 62
+      measuredMs: 87094
+      samples: 121
+      order: 3
+    - candidate: 13581
+      seeds: 1
+      hits: 126
+      misses: 63
+      measuredMs: 180352
+      samples: 189
+      order: 4
+    - candidate: 13595
+      seeds: 1
+      hits: 21
+      misses: 8
+      measuredMs: 26576
+      samples: 29
+      order: 180
+    - candidate: 13594
+      seeds: 1
+      hits: 5
+      misses: 5
+      measuredMs: 7877
+      samples: 10
+      order: 198
+    - candidate: 13602
+      seeds: 1
+      hits: 1
+      misses: 3
+      measuredMs: 2600
+      samples: 4
+      order: 206
+    - candidate: 13586
+      seeds: 1
+      hits: 1
+      misses: 0
+      measuredMs: 419
+      samples: 1
+      order: 1025
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: emit_mode
+    candidates:
+    - candidate: 13669
+      seeds: 1
+      hits: 15
+      misses: 11
+      measuredMs: 38147
+      samples: 26
+      order: 1
+    - candidate: 13677
+      seeds: 1
+      hits: 20
+      misses: 0
+      measuredMs: 30286
+      samples: 20
+      order: 48
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: externs
+    candidates:
+    - candidate: 13588
+      seeds: 1
+      hits: 83
+      misses: 9
+      measuredMs: 107335
+      samples: 92
+      order: 15
+    - candidate: 13593
+      seeds: 1
+      hits: 12
+      misses: 1
+      measuredMs: 14087
+      samples: 13
+      order: 282
+    - candidate: 13681
+      seeds: 1
+      hits: 13
+      misses: 16
+      measuredMs: 28649
+      samples: 29
+      order: 313
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: identifier
+    candidates:
+    - candidate: 13581
+      seeds: 1
+      hits: 3
+      misses: 9
+      measuredMs: 9790
+      samples: 12
+      order: 6
+    - candidate: 13587
+      seeds: 1
+      hits: 7
+      misses: 4
+      measuredMs: 8983
+      samples: 11
+      order: 47
+    - candidate: 13666
+      seeds: 1
+      hits: 9
+      misses: 6
+      measuredMs: 7984
+      samples: 15
+      order: 149
+    - candidate: 13583
+      seeds: 1
+      hits: 5
+      misses: 0
+      measuredMs: 4107
+      samples: 5
+      order: 178
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: panic_option
+    candidates:
+    - candidate: 13590
+      seeds: 1
+      hits: 127
+      misses: 21
+      measuredMs: 171719
+      samples: 148
+      order: 10
+    - candidate: 13747
+      seeds: 1
+      hits: 5
+      misses: 8
+      measuredMs: 1004641
+      samples: 13
+      order: 1050
+    - candidate: 13591
+      seeds: 1
+      hits: 0
+      misses: 0
+      measuredMs: 0
+      samples: 0
+      order: 1086
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: record_probe
+    candidates:
+    - candidate: 13580
+      seeds: 1
+      hits: 111
+      misses: 36
+      measuredMs: 221835
+      samples: 147
+      order: 13
+    - candidate: 13582
+      seeds: 1
+      hits: 13
+      misses: 24
+      measuredMs: 35723
+      samples: 37
+      order: 71
+    - candidate: 13747
+      seeds: 1
+      hits: 11
+      misses: 15
+      measuredMs: 1035262
+      samples: 26
+      order: 294
+    - candidate: 13592
+      seeds: 1
+      hits: 2
+      misses: 6
+      measuredMs: 6280
+      samples: 8
+      order: 438
+    - candidate: 13597
+      seeds: 1
+      hits: 6
+      misses: 5
+      measuredMs: 3966
+      samples: 11
+      order: 1039
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: run_compiler
+    candidates:
+    - candidate: 13736
+      seeds: 1
+      hits: 47
+      misses: 62
+      measuredMs: 603278
+      samples: 109
+      order: 504
+    - candidate: 13750
+      seeds: 1
+      hits: 20
+      misses: 44
+      measuredMs: 135047
+      samples: 64
+      order: 524
+    - candidate: 13747
+      seeds: 1
+      hits: 2
+      misses: 15
+      measuredMs: 1095417
+      samples: 17
+      order: 1045
+    - candidate: 13584
+      seeds: 1
+      hits: 0
+      misses: 14
+      measuredMs: 4849
+      samples: 14
+      order: 1056
+    - candidate: 13585
+      seeds: 1
+      hits: 0
+      misses: 14
+      measuredMs: 11021
+      samples: 14
+      order: 1059
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: target_probe_cfg
+    candidates:
+    - candidate: 13580
+      seeds: 1
+      hits: 39
+      misses: 30
+      measuredMs: 67121
+      samples: 69
+      order: 14
+    - candidate: 13582
+      seeds: 1
+      hits: 9
+      misses: 18
+      measuredMs: 19461
+      samples: 27
+      order: 336
+    - candidate: 13598
+      seeds: 1
+      hits: 9
+      misses: 13
+      measuredMs: 15418
+      samples: 22
+      order: 340
+    - candidate: 13599
+      seeds: 1
+      hits: 2
+      misses: 5
+      measuredMs: 5233
+      samples: 7
+      order: 392
+    - candidate: 13600
+      seeds: 1
+      hits: 1
+      misses: 3
+      measuredMs: 2545
+      samples: 4
+      order: 399
+    - candidate: 13597
+      seeds: 1
+      hits: 2
+      misses: 4
+      measuredMs: 1678
+      samples: 6
+      order: 1024
+    - candidate: 13601
+      seeds: 1
+      hits: 3
+      misses: 0
+      measuredMs: 551
+      samples: 3
+      order: 1034
+  - file: crates/cargo-unused-deps/src/attest.rs
+    item: values
+    candidates:
+    - candidate: 13580
+      seeds: 1
+      hits: 21
+      misses: 1
+      measuredMs: 26025
+      samples: 22
+      order: 11
+    - candidate: 13589
+      seeds: 1
+      hits: 1
+      misses: 0
+      measuredMs: 1289
+      samples: 1
+      order: 90
   - file: crates/cargo-unused-deps/src/detect.rs
     item: Declared::extern_name
     candidates:
@@ -548848,7 +550450,7 @@ generalized:
       measuredMs: 4989
       samples: 1
       order: 119
-    - candidate: 13584
+    - candidate: 13607
       seeds: 1
       hits: 209
       misses: 0
@@ -548872,14 +550474,14 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 196
-    - candidate: 13581
+    - candidate: 13604
       seeds: 1
       hits: 279
       misses: 0
       measuredMs: 303760
       samples: 279
       order: 371
-    - candidate: 13695
+    - candidate: 13720
       seeds: 1
       hits: 34
       misses: 0
@@ -548903,7 +550505,7 @@ generalized:
       measuredMs: 1035
       samples: 3
       order: 98
-    - candidate: 13581
+    - candidate: 13604
       seeds: 1
       hits: 139
       misses: 0
@@ -548941,7 +550543,7 @@ generalized:
       measuredMs: 5548
       samples: 15
       order: 95
-    - candidate: 13581
+    - candidate: 13604
       seeds: 1
       hits: 349
       misses: 0
@@ -548965,14 +550567,14 @@ generalized:
       measuredMs: 2461
       samples: 7
       order: 139
-    - candidate: 13582
+    - candidate: 13605
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 157352
       samples: 139
       order: 304
-    - candidate: 13583
+    - candidate: 13606
       seeds: 1
       hits: 279
       misses: 0
@@ -548996,14 +550598,14 @@ generalized:
       measuredMs: 4046
       samples: 6
       order: 48
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 34749
       samples: 34
       order: 276
-    - candidate: 13585
+    - candidate: 13608
       seeds: 1
       hits: 209
       misses: 0
@@ -549027,14 +550629,14 @@ generalized:
       measuredMs: 12355
       samples: 17
       order: 41
-    - candidate: 13743
+    - candidate: 13769
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 153014
       samples: 139
       order: 269
-    - candidate: 13585
+    - candidate: 13608
       seeds: 1
       hits: 104
       misses: 0
@@ -549058,21 +550660,21 @@ generalized:
       measuredMs: 2449
       samples: 12
       order: 121
-    - candidate: 13583
+    - candidate: 13606
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 110401
       samples: 104
       order: 294
-    - candidate: 13582
+    - candidate: 13605
       seeds: 1
       hits: 209
       misses: 0
       measuredMs: 225376
       samples: 209
       order: 297
-    - candidate: 13584
+    - candidate: 13607
       seeds: 1
       hits: 34
       misses: 0
@@ -549089,7 +550691,7 @@ generalized:
       measuredMs: 2881
       samples: 9
       order: 109
-    - candidate: 13583
+    - candidate: 13606
       seeds: 1
       hits: 349
       misses: 0
@@ -549113,21 +550715,21 @@ generalized:
       measuredMs: 12090
       samples: 2
       order: 158
-    - candidate: 13583
+    - candidate: 13606
       seeds: 1
       hits: 489
       misses: 3
       measuredMs: 544782
       samples: 492
       order: 316
-    - candidate: 13580
+    - candidate: 13603
       seeds: 1
       hits: 34
       misses: 3
       measuredMs: 37127
       samples: 37
       order: 328
-    - candidate: 13587
+    - candidate: 13610
       seeds: 1
       hits: 32
       misses: 0
@@ -549165,21 +550767,21 @@ generalized:
       measuredMs: 13331
       samples: 2
       order: 201
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 357181
       samples: 104
       order: 245
-    - candidate: 13586
+    - candidate: 13609
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 80362
       samples: 69
       order: 248
-    - candidate: 13585
+    - candidate: 13608
       seeds: 1
       hits: 104
       misses: 0
@@ -549203,14 +550805,14 @@ generalized:
       measuredMs: 6119
       samples: 9
       order: 53
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 36468
       samples: 34
       order: 283
-    - candidate: 13585
+    - candidate: 13608
       seeds: 1
       hits: 139
       misses: 0
@@ -549227,7 +550829,7 @@ generalized:
       measuredMs: 1561
       samples: 5
       order: 113
-    - candidate: 13583
+    - candidate: 13606
       seeds: 1
       hits: 209
       misses: 0
@@ -549244,7 +550846,7 @@ generalized:
       measuredMs: 63202
       samples: 8
       order: 110
-    - candidate: 13695
+    - candidate: 13720
       seeds: 1
       hits: 314
       misses: 0
@@ -549261,7 +550863,7 @@ generalized:
       measuredMs: 668
       samples: 1
       order: 18
-    - candidate: 13581
+    - candidate: 13604
       seeds: 1
       hits: 11
       misses: 0
@@ -549320,35 +550922,35 @@ generalized:
       measuredMs: 876
       samples: 2
       order: 244
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 166923
       samples: 34
       order: 253
-    - candidate: 13739
+    - candidate: 13765
       seeds: 1
       hits: 70
       misses: 0
       measuredMs: 110946
       samples: 70
       order: 254
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 207
       misses: 0
       measuredMs: 242180
       samples: 207
       order: 255
-    - candidate: 13740
+    - candidate: 13766
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 184052
       samples: 139
       order: 260
-    - candidate: 13700
+    - candidate: 13725
       seeds: 1
       hits: 105
       misses: 0
@@ -549365,7 +550967,7 @@ generalized:
       measuredMs: 393
       samples: 1
       order: 117
-    - candidate: 13684
+    - candidate: 13709
       seeds: 1
       hits: 46
       misses: 0
@@ -549382,14 +550984,14 @@ generalized:
       measuredMs: 4136
       samples: 6
       order: 12
-    - candidate: 13585
+    - candidate: 13608
       seeds: 1
       hits: 23
       misses: 0
       measuredMs: 34304
       samples: 23
       order: 347
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 45
       misses: 0
@@ -549406,7 +551008,7 @@ generalized:
       measuredMs: 798
       samples: 2
       order: 12
-    - candidate: 13599
+    - candidate: 13622
       seeds: 1
       hits: 104
       misses: 0
@@ -549423,7 +551025,7 @@ generalized:
       measuredMs: 1700
       samples: 4
       order: 10
-    - candidate: 13599
+    - candidate: 13622
       seeds: 1
       hits: 174
       misses: 0
@@ -549433,14 +551035,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: capture_compiler_output
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 200815
       samples: 34
       order: 176
-    - candidate: 13593
+    - candidate: 13616
       seeds: 1
       hits: 326
       misses: 0
@@ -549457,14 +551059,14 @@ generalized:
       measuredMs: 1276
       samples: 4
       order: 11
-    - candidate: 13605
+    - candidate: 13629
       seeds: 1
       hits: 116
       misses: 0
       measuredMs: 128724
       samples: 116
       order: 371
-    - candidate: 13590
+    - candidate: 13613
       seeds: 1
       hits: 57
       misses: 0
@@ -549474,7 +551076,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: create_capture
     candidates:
-    - candidate: 13589
+    - candidate: 13612
       seeds: 1
       hits: 69
       misses: 0
@@ -549505,14 +551107,14 @@ generalized:
       measuredMs: 17805
       samples: 3
       order: 137
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 0
       misses: 0
       measuredMs: 0
       samples: 0
       order: 211
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 33
       misses: 0
@@ -549522,28 +551124,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: gather_package_with
     candidates:
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 104
       misses: 1
       measuredMs: 508546
       samples: 105
       order: 212
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 4
       measuredMs: 229629
       samples: 38
       order: 213
-    - candidate: 13597
+    - candidate: 13620
       seeds: 1
       hits: 804
       misses: 1
       measuredMs: 854603
       samples: 805
       order: 216
-    - candidate: 13598
+    - candidate: 13621
       seeds: 1
       hits: 34
       misses: 0
@@ -549553,14 +551155,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: next_capture_sequence
     candidates:
-    - candidate: 13591
+    - candidate: 13614
       seeds: 1
       hits: 174
       misses: 0
       measuredMs: 188634
       samples: 174
       order: 315
-    - candidate: 13590
+    - candidate: 13613
       seeds: 1
       hits: 34
       misses: 0
@@ -549570,21 +551172,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: read_capture_entries
     candidates:
-    - candidate: 13589
+    - candidate: 13612
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 73622
       samples: 69
       order: 384
-    - candidate: 13590
+    - candidate: 13613
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 35579
       samples: 34
       order: 386
-    - candidate: 13592
+    - candidate: 13615
       seeds: 1
       hits: 314
       misses: 0
@@ -549608,21 +551210,21 @@ generalized:
       measuredMs: 379
       samples: 2
       order: 164
-    - candidate: 13592
+    - candidate: 13615
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 154795
       samples: 139
       order: 378
-    - candidate: 13588
+    - candidate: 13611
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 37025
       samples: 34
       order: 379
-    - candidate: 13590
+    - candidate: 13613
       seeds: 1
       hits: 34
       misses: 0
@@ -549639,14 +551241,14 @@ generalized:
       measuredMs: 3853
       samples: 14
       order: 8
-    - candidate: 13592
+    - candidate: 13615
       seeds: 1
       hits: 489
       misses: 0
       measuredMs: 583146
       samples: 489
       order: 300
-    - candidate: 13590
+    - candidate: 13613
       seeds: 1
       hits: 34
       misses: 0
@@ -549663,7 +551265,7 @@ generalized:
       measuredMs: 3022
       samples: 10
       order: 9
-    - candidate: 13602
+    - candidate: 13625
       seeds: 1
       hits: 361
       misses: 0
@@ -549701,7 +551303,7 @@ generalized:
       measuredMs: 9101
       samples: 1
       order: 82
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 11
       misses: 0
@@ -549711,21 +551313,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: rustdoc_wrapper_with
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 340945
       samples: 69
       order: 188
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 169970
       samples: 34
       order: 189
-    - candidate: 13603
+    - candidate: 13627
       seeds: 1
       hits: 676
       misses: 0
@@ -549735,7 +551337,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: selected_cargo
     candidates:
-    - candidate: 13604
+    - candidate: 13628
       seeds: 1
       hits: 151
       misses: 0
@@ -549745,7 +551347,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: selected_rustc
     candidates:
-    - candidate: 13604
+    - candidate: 13628
       seeds: 1
       hits: 151
       misses: 0
@@ -549769,7 +551371,7 @@ generalized:
       measuredMs: 72803
       samples: 10
       order: 141
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 11
       misses: 0
@@ -549779,14 +551381,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: selected_rustdoc_with
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 123537
       samples: 34
       order: 241
-    - candidate: 13604
+    - candidate: 13628
       seeds: 1
       hits: 396
       misses: 0
@@ -549810,14 +551412,14 @@ generalized:
       measuredMs: 12984
       samples: 1
       order: 33
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 11
       misses: 0
       measuredMs: 64990
       samples: 11
       order: 165
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 349
       misses: 0
@@ -549834,14 +551436,14 @@ generalized:
       measuredMs: 11293
       samples: 36
       order: 1
-    - candidate: 13595
+    - candidate: 13618
       seeds: 1
       hits: 1166
       misses: 4
       measuredMs: 1366556
       samples: 1170
       order: 262
-    - candidate: 13594
+    - candidate: 13617
       seeds: 1
       hits: 139
       misses: 4
@@ -549858,7 +551460,7 @@ generalized:
       measuredMs: 364
       samples: 1
       order: 13
-    - candidate: 13606
+    - candidate: 13630
       seeds: 1
       hits: 46
       misses: 0
@@ -549882,21 +551484,21 @@ generalized:
       measuredMs: 6170
       samples: 21
       order: 102
-    - candidate: 13592
+    - candidate: 13615
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 148143
       samples: 139
       order: 321
-    - candidate: 13601
+    - candidate: 13624
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 148159
       samples: 139
       order: 322
-    - candidate: 13600
+    - candidate: 13623
       seeds: 1
       hits: 664
       misses: 0
@@ -549906,21 +551508,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: Applicability<'_>::active_for
     candidates:
-    - candidate: 13718
+    - candidate: 13743
       seeds: 1
       hits: 5
       misses: 7
       measuredMs: 1841016
       samples: 12
       order: 84
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 1
       misses: 3
       measuredMs: 54890
       samples: 4
       order: 102
-    - candidate: 13614
+    - candidate: 13638
       seeds: 1
       hits: 2
       misses: 0
@@ -549930,56 +551532,56 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: Applicability<'_>::membership
     candidates:
-    - candidate: 13639
+    - candidate: 13663
       seeds: 1
       hits: 42
       misses: 39
       measuredMs: 41582
       samples: 81
       order: 1
-    - candidate: 13718
+    - candidate: 13743
       seeds: 1
       hits: 11
       misses: 32
       measuredMs: 3838431
       samples: 43
       order: 79
-    - candidate: 13719
+    - candidate: 13744
       seeds: 1
       hits: 1
       misses: 25
       measuredMs: 196135
       samples: 26
       order: 103
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 21
       misses: 19
       measuredMs: 2475789
       samples: 40
       order: 125
-    - candidate: 13611
+    - candidate: 13635
       seeds: 1
       hits: 0
       misses: 0
       measuredMs: 0
       samples: 0
       order: 302
-    - candidate: 13609
+    - candidate: 13633
       seeds: 1
       hits: 0
       misses: 0
       measuredMs: 0
       samples: 0
       order: 303
-    - candidate: 13610
+    - candidate: 13634
       seeds: 1
       hits: 0
       misses: 0
       measuredMs: 0
       samples: 0
       order: 304
-    - candidate: 13613
+    - candidate: 13637
       seeds: 1
       hits: 0
       misses: 0
@@ -549989,42 +551591,42 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: Applicability<'_>::validate
     candidates:
-    - candidate: 13639
+    - candidate: 13663
       seeds: 1
       hits: 29
       misses: 30
       measuredMs: 24328
       samples: 59
       order: 2
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 2
       misses: 22
       measuredMs: 212536
       samples: 24
       order: 149
-    - candidate: 13713
+    - candidate: 13738
       seeds: 1
       hits: 1
       misses: 8
       measuredMs: 257807
       samples: 9
       order: 153
-    - candidate: 13719
+    - candidate: 13744
       seeds: 1
       hits: 1
       misses: 13
       measuredMs: 129699
       samples: 14
       order: 157
-    - candidate: 13615
+    - candidate: 13639
       seeds: 1
       hits: 1
       misses: 2
       measuredMs: 1013
       samples: 3
       order: 288
-    - candidate: 13612
+    - candidate: 13636
       seeds: 1
       hits: 10
       misses: 0
@@ -550034,21 +551636,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: Observation::classify_role
     candidates:
-    - candidate: 13658
+    - candidate: 13683
       seeds: 1
       hits: 25
       misses: 8
       measuredMs: 39699
       samples: 33
       order: 3
-    - candidate: 13652
+    - candidate: 13676
       seeds: 1
       hits: 2
       misses: 2
       measuredMs: 4307
       samples: 4
       order: 73
-    - candidate: 13607
+    - candidate: 13631
       seeds: 1
       hits: 2
       misses: 0
@@ -550058,28 +551660,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: Observation::role
     candidates:
-    - candidate: 13639
+    - candidate: 13663
       seeds: 1
       hits: 19
       misses: 9
       measuredMs: 51175
       samples: 28
       order: 17
-    - candidate: 13658
+    - candidate: 13683
       seeds: 1
       hits: 6
       misses: 1
       measuredMs: 12931
       samples: 7
       order: 40
-    - candidate: 13718
+    - candidate: 13743
       seeds: 1
       hits: 2
       misses: 1
       measuredMs: 160433
       samples: 3
       order: 87
-    - candidate: 13608
+    - candidate: 13632
       seeds: 1
       hits: 0
       misses: 0
@@ -550089,14 +551691,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: Role::admits
     candidates:
-    - candidate: 13639
+    - candidate: 13663
       seeds: 1
       hits: 5
       misses: 2
       measuredMs: 20096
       samples: 7
       order: 12
-    - candidate: 13718
+    - candidate: 13743
       seeds: 1
       hits: 2
       misses: 0
@@ -550106,14 +551708,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: custom_target
     candidates:
-    - candidate: 13650
+    - candidate: 13674
       seeds: 1
       hits: 5
       misses: 1
       measuredMs: 8459
       samples: 6
       order: 13
-    - candidate: 13647
+    - candidate: 13671
       seeds: 1
       hits: 1
       misses: 2
@@ -550123,14 +551725,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: platform_context
     candidates:
-    - candidate: 13647
+    - candidate: 13671
       seeds: 1
       hits: 1
       misses: 1
       measuredMs: 6595
       samples: 2
       order: 9
-    - candidate: 13650
+    - candidate: 13674
       seeds: 1
       hits: 1
       misses: 0
@@ -550140,14 +551742,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/edges.rs
     item: platform_key
     candidates:
-    - candidate: 13647
+    - candidate: 13671
       seeds: 1
       hits: 19
       misses: 6
       measuredMs: 33026
       samples: 25
       order: 7
-    - candidate: 13650
+    - candidate: 13674
       seeds: 1
       hits: 11
       misses: 2
@@ -550171,14 +551773,14 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 76
-    - candidate: 13625
+    - candidate: 13649
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 121887
       samples: 104
       order: 367
-    - candidate: 13633
+    - candidate: 13657
       seeds: 1
       hits: 34
       misses: 0
@@ -550202,14 +551804,14 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 71
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 116113
       samples: 34
       order: 287
-    - candidate: 13625
+    - candidate: 13649
       seeds: 1
       hits: 174
       misses: 0
@@ -550268,35 +551870,35 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 63
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 717451
       samples: 139
       order: 259
-    - candidate: 13625
+    - candidate: 13649
       seeds: 1
       hits: 524
       misses: 0
       measuredMs: 564616
       samples: 524
       order: 263
-    - candidate: 13632
+    - candidate: 13656
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 37811
       samples: 34
       order: 265
-    - candidate: 13637
+    - candidate: 13661
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 38366
       samples: 34
       order: 266
-    - candidate: 13633
+    - candidate: 13657
       seeds: 1
       hits: 34
       misses: 0
@@ -550320,14 +551922,14 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 66
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 620739
       samples: 104
       order: 281
-    - candidate: 13632
+    - candidate: 13656
       seeds: 1
       hits: 104
       misses: 0
@@ -550351,14 +551953,14 @@ generalized:
       measuredMs: 755
       samples: 3
       order: 36
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 391612
       samples: 104
       order: 253
-    - candidate: 13632
+    - candidate: 13656
       seeds: 1
       hits: 104
       misses: 0
@@ -550382,14 +551984,14 @@ generalized:
       measuredMs: 1734
       samples: 5
       order: 30
-    - candidate: 13625
+    - candidate: 13649
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 40179
       samples: 34
       order: 360
-    - candidate: 13636
+    - candidate: 13660
       seeds: 1
       hits: 209
       misses: 0
@@ -550423,7 +552025,7 @@ generalized:
       measuredMs: 5895
       samples: 6
       order: 124
-    - candidate: 13710
+    - candidate: 13735
       seeds: 1
       hits: 186
       misses: 0
@@ -550433,7 +552035,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: cargo_config_paths_with
     candidates:
-    - candidate: 13617
+    - candidate: 13641
       seeds: 1
       hits: 326
       misses: 0
@@ -550450,7 +552052,7 @@ generalized:
       measuredMs: 15109
       samples: 9
       order: 16
-    - candidate: 13710
+    - candidate: 13735
       seeds: 1
       hits: 116
       misses: 0
@@ -550467,7 +552069,7 @@ generalized:
       measuredMs: 3486
       samples: 14
       order: 10
-    - candidate: 13618
+    - candidate: 13642
       seeds: 1
       hits: 466
       misses: 0
@@ -550477,7 +552079,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: cargo_home_with
     candidates:
-    - candidate: 13617
+    - candidate: 13641
       seeds: 1
       hits: 326
       misses: 0
@@ -550494,7 +552096,7 @@ generalized:
       measuredMs: 680
       samples: 3
       order: 25
-    - candidate: 13619
+    - candidate: 13643
       seeds: 1
       hits: 116
       misses: 0
@@ -550518,7 +552120,7 @@ generalized:
       measuredMs: 27728
       samples: 10
       order: 114
-    - candidate: 13710
+    - candidate: 13735
       seeds: 1
       hits: 34
       misses: 0
@@ -550528,7 +552130,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: ensure_no_configured_workspace_wrapper_with
     candidates:
-    - candidate: 13617
+    - candidate: 13641
       seeds: 1
       hits: 524
       misses: 0
@@ -550538,14 +552140,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: evidence_rustc_arg
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 68
       misses: 17
       measuredMs: 151129
       samples: 85
       order: 802
-    - candidate: 13621
+    - candidate: 13645
       seeds: 1
       hits: 385
       misses: 0
@@ -550555,21 +552157,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: evidence_rustc_args
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 137
       misses: 15
       measuredMs: 224277
       samples: 152
       order: 799
-    - candidate: 13621
+    - candidate: 13645
       seeds: 1
       hits: 270
       misses: 3
       measuredMs: 245059
       samples: 273
       order: 806
-    - candidate: 13623
+    - candidate: 13647
       seeds: 1
       hits: 66
       misses: 0
@@ -550593,14 +552195,14 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 190
-    - candidate: 13712
+    - candidate: 13737
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 71299
       samples: 34
       order: 320
-    - candidate: 13629
+    - candidate: 13653
       seeds: 1
       hits: 489
       misses: 0
@@ -550645,14 +552247,14 @@ generalized:
       measuredMs: 9809
       samples: 3
       order: 107
-    - candidate: 13712
+    - candidate: 13737
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 42994
       samples: 34
       order: 293
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 69
       misses: 0
@@ -550662,7 +552264,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: gather_with
     candidates:
-    - candidate: 13616
+    - candidate: 13640
       seeds: 1
       hits: 1434
       misses: 0
@@ -550679,14 +552281,14 @@ generalized:
       measuredMs: 5223
       samples: 21
       order: 6
-    - candidate: 13624
+    - candidate: 13648
       seeds: 1
       hits: 629
       misses: 0
       measuredMs: 690788
       samples: 629
       order: 466
-    - candidate: 13628
+    - candidate: 13652
       seeds: 1
       hits: 139
       misses: 0
@@ -550710,14 +552312,14 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 252
-    - candidate: 13633
+    - candidate: 13657
       seeds: 1
       hits: 349
       misses: 0
       measuredMs: 391408
       samples: 349
       order: 513
-    - candidate: 13637
+    - candidate: 13661
       seeds: 1
       hits: 34
       misses: 0
@@ -550769,42 +552371,42 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 232
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 150971
       samples: 34
       order: 335
-    - candidate: 13625
+    - candidate: 13649
       seeds: 1
       hits: 419
       misses: 2
       measuredMs: 480234
       samples: 421
       order: 336
-    - candidate: 13635
+    - candidate: 13659
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 39138
       samples: 34
       order: 340
-    - candidate: 13630
+    - candidate: 13654
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 120386
       samples: 104
       order: 341
-    - candidate: 13633
+    - candidate: 13657
       seeds: 1
       hits: 277
       misses: 0
       measuredMs: 312627
       samples: 277
       order: 352
-    - candidate: 13637
+    - candidate: 13661
       seeds: 1
       hits: 69
       misses: 0
@@ -550821,14 +552423,14 @@ generalized:
       measuredMs: 3694
       samples: 18
       order: 8
-    - candidate: 13626
+    - candidate: 13650
       seeds: 1
       hits: 419
       misses: 0
       measuredMs: 471644
       samples: 419
       order: 524
-    - candidate: 13627
+    - candidate: 13651
       seeds: 1
       hits: 244
       misses: 0
@@ -550859,28 +552461,28 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 251
-    - candidate: 13625
+    - candidate: 13649
       seeds: 1
       hits: 384
       misses: 0
       measuredMs: 435980
       samples: 384
       order: 491
-    - candidate: 13630
+    - candidate: 13654
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 39715
       samples: 34
       order: 493
-    - candidate: 13631
+    - candidate: 13655
       seeds: 1
       hits: 209
       misses: 0
       measuredMs: 238316
       samples: 209
       order: 498
-    - candidate: 13634
+    - candidate: 13658
       seeds: 1
       hits: 34
       misses: 0
@@ -550904,14 +552506,14 @@ generalized:
       measuredMs: 1129
       samples: 1
       order: 185
-    - candidate: 13712
+    - candidate: 13737
       seeds: 1
       hits: 71
       misses: 0
       measuredMs: 161957
       samples: 71
       order: 307
-    - candidate: 13622
+    - candidate: 13646
       seeds: 1
       hits: 83
       misses: 0
@@ -550928,7 +552530,7 @@ generalized:
       measuredMs: 269
       samples: 1
       order: 29
-    - candidate: 13620
+    - candidate: 13644
       seeds: 1
       hits: 69
       misses: 0
@@ -550938,7 +552540,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: wrapper_executable
     candidates:
-    - candidate: 13616
+    - candidate: 13640
       seeds: 1
       hits: 151
       misses: 0
@@ -550948,28 +552550,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/evidence.rs
     item: wrapper_with
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 183
       misses: 4
       measuredMs: 244043
       samples: 187
       order: 850
-    - candidate: 13715
+    - candidate: 13740
       seeds: 1
       hits: 22
       misses: 1
       measuredMs: 89665
       samples: 23
       order: 858
-    - candidate: 13712
+    - candidate: 13737
       seeds: 1
       hits: 22
       misses: 0
       measuredMs: 66903
       samples: 22
       order: 862
-    - candidate: 13622
+    - candidate: 13646
       seeds: 1
       hits: 132
       misses: 0
@@ -550986,7 +552588,7 @@ generalized:
       measuredMs: 8644
       samples: 8
       order: 4
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 104
       misses: 0
@@ -551010,7 +552612,7 @@ generalized:
       measuredMs: 4003
       samples: 7
       order: 30
-    - candidate: 13638
+    - candidate: 13662
       seeds: 1
       hits: 174
       misses: 0
@@ -551027,14 +552629,14 @@ generalized:
       measuredMs: 6436
       samples: 6
       order: 26
-    - candidate: 13734
+    - candidate: 13760
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 42269
       samples: 34
       order: 72
-    - candidate: 13700
+    - candidate: 13725
       seeds: 1
       hits: 34
       misses: 0
@@ -551065,14 +552667,14 @@ generalized:
       measuredMs: 5100
       samples: 6
       order: 43
-    - candidate: 13734
+    - candidate: 13760
       seeds: 1
       hits: 174
       misses: 0
       measuredMs: 239049
       samples: 174
       order: 74
-    - candidate: 13735
+    - candidate: 13761
       seeds: 1
       hits: 34
       misses: 0
@@ -551110,28 +552712,28 @@ generalized:
       measuredMs: 1218
       samples: 2
       order: 32
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 88984
       samples: 69
       order: 80
-    - candidate: 13736
+    - candidate: 13762
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 86669
       samples: 69
       order: 81
-    - candidate: 13737
+    - candidate: 13763
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 182994
       samples: 139
       order: 83
-    - candidate: 13738
+    - candidate: 13764
       seeds: 1
       hits: 104
       misses: 0
@@ -551169,28 +552771,28 @@ generalized:
       measuredMs: 39344
       samples: 43
       order: 24
-    - candidate: 13739
+    - candidate: 13765
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 179482
       samples: 139
       order: 47
-    - candidate: 13735
+    - candidate: 13761
       seeds: 1
       hits: 454
       misses: 0
       measuredMs: 580644
       samples: 454
       order: 48
-    - candidate: 13734
+    - candidate: 13760
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 132993
       samples: 104
       order: 62
-    - candidate: 13700
+    - candidate: 13725
       seeds: 1
       hits: 174
       misses: 0
@@ -551207,7 +552809,7 @@ generalized:
       measuredMs: 1382
       samples: 5
       order: 251
-    - candidate: 13675
+    - candidate: 13700
       seeds: 1
       hits: 209
       misses: 0
@@ -551224,21 +552826,21 @@ generalized:
       measuredMs: 3857
       samples: 15
       order: 244
-    - candidate: 13680
+    - candidate: 13705
       seeds: 1
       hits: 416
       misses: 18
       measuredMs: 530404
       samples: 434
       order: 771
-    - candidate: 13676
+    - candidate: 13701
       seeds: 1
       hits: 79
       misses: 8
       measuredMs: 59177
       samples: 87
       order: 2166
-    - candidate: 13681
+    - candidate: 13706
       seeds: 1
       hits: 63
       misses: 0
@@ -551269,21 +552871,21 @@ generalized:
       measuredMs: 5059
       samples: 1
       order: 360
-    - candidate: 13691
+    - candidate: 13716
       seeds: 1
       hits: 163
       misses: 0
       measuredMs: 189416
       samples: 163
       order: 787
-    - candidate: 13682
+    - candidate: 13707
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 150312
       samples: 139
       order: 793
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 22
       misses: 0
@@ -551293,14 +552895,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: canonical_manifest
     candidates:
-    - candidate: 13684
+    - candidate: 13709
       seeds: 1
       hits: 11
       misses: 0
       measuredMs: 14107
       samples: 11
       order: 769
-    - candidate: 13696
+    - candidate: 13721
       seeds: 1
       hits: 34
       misses: 0
@@ -551331,21 +552933,21 @@ generalized:
       measuredMs: 285
       samples: 1
       order: 424
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 85718
       samples: 69
       order: 659
-    - candidate: 13744
+    - candidate: 13770
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 77705
       samples: 69
       order: 660
-    - candidate: 13698
+    - candidate: 13723
       seeds: 1
       hits: 11
       misses: 0
@@ -551446,91 +553048,91 @@ generalized:
       measuredMs: 872
       samples: 2
       order: 491
-    - candidate: 13744
+    - candidate: 13770
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 118675
       samples: 104
       order: 664
-    - candidate: 13726
+    - candidate: 13752
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 38220
       samples: 34
       order: 666
-    - candidate: 13728
+    - candidate: 13754
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 167448
       samples: 139
       order: 668
-    - candidate: 13731
+    - candidate: 13757
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 41639
       samples: 34
       order: 672
-    - candidate: 13740
+    - candidate: 13766
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 85731
       samples: 69
       order: 673
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 133038
       samples: 104
       order: 675
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 92674
       samples: 69
       order: 678
-    - candidate: 13698
+    - candidate: 13723
       seeds: 1
       hits: 186
       misses: 0
       measuredMs: 214700
       samples: 186
       order: 680
-    - candidate: 13700
+    - candidate: 13725
       seeds: 1
       hits: 349
       misses: 0
       measuredMs: 441942
       samples: 349
       order: 681
-    - candidate: 13701
+    - candidate: 13726
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 115407
       samples: 104
       order: 682
-    - candidate: 13689
+    - candidate: 13714
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 41106
       samples: 34
       order: 685
-    - candidate: 13699
+    - candidate: 13724
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 84506
       samples: 69
       order: 691
-    - candidate: 13702
+    - candidate: 13727
       seeds: 1
       hits: 69
       misses: 0
@@ -551686,7 +553288,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: create_evidence_directory
     candidates:
-    - candidate: 13695
+    - candidate: 13720
       seeds: 1
       hits: 69
       misses: 0
@@ -551696,7 +553298,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: dependency_section
     candidates:
-    - candidate: 13692
+    - candidate: 13717
       seeds: 1
       hits: 279
       misses: 0
@@ -551720,7 +553322,7 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 418
-    - candidate: 13692
+    - candidate: 13717
       seeds: 1
       hits: 104
       misses: 0
@@ -551758,7 +553360,7 @@ generalized:
       measuredMs: 54342
       samples: 6
       order: 300
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 11
       misses: 0
@@ -551768,14 +553370,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: dispatch_with
     candidates:
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 11
       misses: 0
       measuredMs: 15497
       samples: 11
       order: 572
-    - candidate: 13686
+    - candidate: 13711
       seeds: 1
       hits: 734
       misses: 0
@@ -551799,7 +553401,7 @@ generalized:
       measuredMs: 22899
       samples: 8
       order: 404
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
@@ -551809,14 +553411,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: doctest_evidence_with
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 42
       misses: 1
       measuredMs: 203716
       samples: 43
       order: 547
-    - candidate: 13688
+    - candidate: 13713
       seeds: 1
       hits: 551
       misses: 0
@@ -551840,14 +553442,14 @@ generalized:
       measuredMs: 11786
       samples: 17
       order: 69
-    - candidate: 13732
+    - candidate: 13758
       seeds: 1
       hits: 174
       misses: 0
       measuredMs: 212746
       samples: 174
       order: 736
-    - candidate: 13730
+    - candidate: 13756
       seeds: 1
       hits: 279
       misses: 0
@@ -551864,7 +553466,7 @@ generalized:
       measuredMs: 2788
       samples: 6
       order: 169
-    - candidate: 13705
+    - candidate: 13730
       seeds: 1
       hits: 209
       misses: 0
@@ -551888,14 +553490,14 @@ generalized:
       measuredMs: 30715
       samples: 32
       order: 85
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 174
       misses: 0
       measuredMs: 223082
       samples: 174
       order: 749
-    - candidate: 13734
+    - candidate: 13760
       seeds: 1
       hits: 279
       misses: 0
@@ -551919,7 +553521,7 @@ generalized:
       measuredMs: 1595
       samples: 3
       order: 171
-    - candidate: 13698
+    - candidate: 13723
       seeds: 1
       hits: 81
       misses: 0
@@ -551950,21 +553552,21 @@ generalized:
       measuredMs: 46580
       samples: 4
       order: 307
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 117086
       samples: 69
       order: 505
-    - candidate: 13726
+    - candidate: 13752
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 41449
       samples: 34
       order: 507
-    - candidate: 13693
+    - candidate: 13718
       seeds: 1
       hits: 174
       misses: 0
@@ -551974,35 +553576,35 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: package_specs
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 31
       misses: 50
       measuredMs: 170710
       samples: 81
       order: 2112
-    - candidate: 13678
+    - candidate: 13703
       seeds: 1
       hits: 245
       misses: 13
       measuredMs: 187067
       samples: 258
       order: 2116
-    - candidate: 13679
+    - candidate: 13704
       seeds: 1
       hits: 124
       misses: 8
       measuredMs: 94601
       samples: 132
       order: 2118
-    - candidate: 13685
+    - candidate: 13710
       seeds: 1
       hits: 15
       misses: 1
       measuredMs: 11724
       samples: 16
       order: 2158
-    - candidate: 13690
+    - candidate: 13715
       seeds: 1
       hits: 7
       misses: 0
@@ -552019,7 +553621,7 @@ generalized:
       measuredMs: 8306
       samples: 9
       order: 7
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 104
       misses: 0
@@ -552043,14 +553645,14 @@ generalized:
       measuredMs: 10734
       samples: 16
       order: 55
-    - candidate: 13740
+    - candidate: 13766
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 167859
       samples: 139
       order: 726
-    - candidate: 13742
+    - candidate: 13768
       seeds: 1
       hits: 174
       misses: 0
@@ -552081,7 +553683,7 @@ generalized:
       measuredMs: 9712
       samples: 3
       order: 413
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 244
       misses: 0
@@ -552098,7 +553700,7 @@ generalized:
       measuredMs: 1518
       samples: 3
       order: 52
-    - candidate: 13728
+    - candidate: 13754
       seeds: 1
       hits: 34
       misses: 0
@@ -552115,7 +553717,7 @@ generalized:
       measuredMs: 1712
       samples: 3
       order: 63
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 34
       misses: 0
@@ -552125,28 +553727,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: resolve_selector
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 63
       misses: 5
       measuredMs: 107710
       samples: 68
       order: 2184
-    - candidate: 13724
+    - candidate: 13749
       seeds: 1
       hits: 14
       misses: 0
       measuredMs: 12543
       samples: 14
       order: 2192
-    - candidate: 13717
+    - candidate: 13742
       seeds: 1
       hits: 7
       misses: 0
       measuredMs: 6534
       samples: 7
       order: 2193
-    - candidate: 13723
+    - candidate: 13748
       seeds: 1
       hits: 21
       misses: 0
@@ -552184,35 +553786,35 @@ generalized:
       measuredMs: 5996
       samples: 1
       order: 377
-    - candidate: 13741
+    - candidate: 13767
       seeds: 1
       hits: 26
       misses: 1
       measuredMs: 32780
       samples: 27
       order: 644
-    - candidate: 13674
+    - candidate: 13699
       seeds: 1
       hits: 104
       misses: 1
       measuredMs: 124197
       samples: 105
       order: 645
-    - candidate: 13677
+    - candidate: 13702
       seeds: 1
       hits: 88
       misses: 0
       measuredMs: 93514
       samples: 88
       order: 647
-    - candidate: 13682
+    - candidate: 13707
       seeds: 1
       hits: 185
       misses: 1
       measuredMs: 190611
       samples: 186
       order: 648
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 22
       misses: 3
@@ -552250,7 +553852,7 @@ generalized:
       measuredMs: 5096
       samples: 2
       order: 504
-    - candidate: 13726
+    - candidate: 13752
       seeds: 1
       hits: 11
       misses: 0
@@ -552260,21 +553862,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: run_with
     candidates:
-    - candidate: 13726
+    - candidate: 13752
       seeds: 1
       hits: 69
       misses: 1
       measuredMs: 89581
       samples: 70
       order: 595
-    - candidate: 13693
+    - candidate: 13718
       seeds: 1
       hits: 571
       misses: 1
       measuredMs: 649418
       samples: 572
       order: 597
-    - candidate: 13685
+    - candidate: 13710
       seeds: 1
       hits: 7
       misses: 0
@@ -552333,14 +553935,14 @@ generalized:
       measuredMs: 37455
       samples: 8
       order: 393
-    - candidate: 13719
+    - candidate: 13744
       seeds: 1
       hits: 23
       misses: 0
       measuredMs: 74954
       samples: 23
       order: 513
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 45
       misses: 0
@@ -552350,21 +553952,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: source_checks_with
     candidates:
-    - candidate: 13720
+    - candidate: 13745
       seeds: 1
       hits: 104
       misses: 0
       measuredMs: 454069
       samples: 104
       order: 515
-    - candidate: 13687
+    - candidate: 13712
       seeds: 1
       hits: 664
       misses: 0
       measuredMs: 659594
       samples: 664
       order: 518
-    - candidate: 13694
+    - candidate: 13719
       seeds: 1
       hits: 314
       misses: 0
@@ -552402,21 +554004,21 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 278
-    - candidate: 13703
+    - candidate: 13728
       seeds: 1
       hits: 46
       misses: 0
       measuredMs: 57103
       samples: 46
       order: 816
-    - candidate: 13700
+    - candidate: 13725
       seeds: 1
       hits: 127
       misses: 0
       measuredMs: 151049
       samples: 127
       order: 820
-    - candidate: 13702
+    - candidate: 13727
       seeds: 1
       hits: 34
       misses: 0
@@ -552426,7 +554028,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: workspace_from
     candidates:
-    - candidate: 13695
+    - candidate: 13720
       seeds: 1
       hits: 384
       misses: 0
@@ -552464,7 +554066,7 @@ generalized:
       measuredMs: 1642
       samples: 4
       order: 336
-    - candidate: 13729
+    - candidate: 13755
       seeds: 1
       hits: 11
       misses: 0
@@ -552474,35 +554076,35 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: workspace_manifest_resolved_with
     candidates:
-    - candidate: 13727
+    - candidate: 13753
       seeds: 1
       hits: 69
       misses: 3
       measuredMs: 82349
       samples: 72
       order: 615
-    - candidate: 13683
+    - candidate: 13708
       seeds: 1
       hits: 35
       misses: 3
       measuredMs: 36414
       samples: 38
       order: 617
-    - candidate: 13684
+    - candidate: 13709
       seeds: 1
       hits: 850
       misses: 3
       measuredMs: 942022
       samples: 853
       order: 618
-    - candidate: 13697
+    - candidate: 13722
       seeds: 1
       hits: 34
       misses: 3
       measuredMs: 33698
       samples: 37
       order: 622
-    - candidate: 13704
+    - candidate: 13729
       seeds: 1
       hits: 32
       misses: 0
@@ -552512,14 +554114,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: workspace_manifest_with
     candidates:
-    - candidate: 13683
+    - candidate: 13708
       seeds: 1
       hits: 0
       misses: 1
       measuredMs: 332
       samples: 1
       order: 768
-    - candidate: 13684
+    - candidate: 13709
       seeds: 1
       hits: 10
       misses: 0
@@ -552539,7 +554141,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/lib.rs
     item: workspace_of_with
     candidates:
-    - candidate: 13696
+    - candidate: 13721
       seeds: 1
       hits: 34
       misses: 0
@@ -552570,7 +554172,7 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 232
-    - candidate: 13702
+    - candidate: 13727
       seeds: 1
       hits: 34
       misses: 0
@@ -552615,35 +554217,35 @@ generalized:
       measuredMs: 1000
       samples: 2
       order: 267
-    - candidate: 13733
+    - candidate: 13759
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 46320
       samples: 34
       order: 704
-    - candidate: 13705
+    - candidate: 13730
       seeds: 1
       hits: 314
       misses: 0
       measuredMs: 351189
       samples: 314
       order: 705
-    - candidate: 13702
+    - candidate: 13727
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 43771
       samples: 34
       order: 709
-    - candidate: 13707
+    - candidate: 13732
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 155860
       samples: 139
       order: 710
-    - candidate: 13706
+    - candidate: 13731
       seeds: 1
       hits: 104
       misses: 0
@@ -552660,7 +554262,7 @@ generalized:
       measuredMs: 510
       samples: 1
       order: 2
-    - candidate: 13725
+    - candidate: 13751
       seeds: 1
       hits: 11
       misses: 0
@@ -552670,21 +554272,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: CheckEvidence::validate
     candidates:
-    - candidate: 13639
+    - candidate: 13663
       seeds: 1
       hits: 125
       misses: 29
       measuredMs: 159590
       samples: 154
       order: 483
-    - candidate: 13653
+    - candidate: 13678
       seeds: 1
       hits: 71
       misses: 5
       measuredMs: 81889
       samples: 76
       order: 484
-    - candidate: 13659
+    - candidate: 13684
       seeds: 1
       hits: 1
       misses: 2
@@ -552694,14 +554296,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: CompilerArtifacts<'_>::mode_matches
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 12
       misses: 1
       measuredMs: 64991
       samples: 13
       order: 11
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 2
       misses: 0
@@ -552711,7 +554313,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: Packages<'a>::new
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 3
       misses: 0
@@ -552721,7 +554323,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: Packages<'a>::package
     candidates:
-    - candidate: 13640
+    - candidate: 13664
       seeds: 1
       hits: 2
       misses: 0
@@ -552731,21 +554333,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: Packages<'a>::target
     candidates:
-    - candidate: 13655
+    - candidate: 13680
       seeds: 1
       hits: 3
       misses: 2
       measuredMs: 4834
       samples: 5
       order: 1705
-    - candidate: 13660
+    - candidate: 13685
       seeds: 1
       hits: 1
       misses: 0
       measuredMs: 800
       samples: 1
       order: 1708
-    - candidate: 13657
+    - candidate: 13682
       seeds: 1
       hits: 1
       misses: 0
@@ -552755,63 +554357,63 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: Plan::parse
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 109
       misses: 86
       measuredMs: 671817
       samples: 195
       order: 26
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 69
       misses: 62
       measuredMs: 898361
       samples: 131
       order: 31
-    - candidate: 13715
+    - candidate: 13740
       seeds: 1
       hits: 3
       misses: 60
       measuredMs: 1023314
       samples: 63
       order: 39
-    - candidate: 13718
+    - candidate: 13743
       seeds: 1
       hits: 27
       misses: 53
       measuredMs: 5531357
       samples: 80
       order: 40
-    - candidate: 13666
+    - candidate: 13691
       seeds: 1
       hits: 34
       misses: 22
       measuredMs: 48188
       samples: 56
       order: 155
-    - candidate: 13668
+    - candidate: 13693
       seeds: 1
       hits: 2
       misses: 2
       measuredMs: 4806
       samples: 4
       order: 257
-    - candidate: 13656
+    - candidate: 13681
       seeds: 1
       hits: 2
       misses: 31
       measuredMs: 16218
       samples: 33
       order: 285
-    - candidate: 13640
+    - candidate: 13664
       seeds: 1
       hits: 20
       misses: 17
       measuredMs: 50557
       samples: 37
       order: 300
-    - candidate: 13667
+    - candidate: 13692
       seeds: 1
       hits: 5
       misses: 0
@@ -552821,28 +554423,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: Plan::verify_observations
     candidates:
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 20
       misses: 9
       measuredMs: 23350
       samples: 29
       order: 676
-    - candidate: 13652
+    - candidate: 13676
       seeds: 1
       hits: 2
       misses: 5
       measuredMs: 3753
       samples: 7
       order: 687
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 6
       misses: 3
       measuredMs: 73827
       samples: 9
       order: 726
-    - candidate: 13659
+    - candidate: 13684
       seeds: 1
       hits: 1
       misses: 1
@@ -552852,14 +554454,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: Recipe<'_>::command
     candidates:
-    - candidate: 13713
+    - candidate: 13738
       seeds: 1
       hits: 47
       misses: 8
       measuredMs: 953500
       samples: 55
       order: 635
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 1
       misses: 2
@@ -552869,21 +554471,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: artifact_matches
     candidates:
-    - candidate: 13656
+    - candidate: 13681
       seeds: 1
       hits: 29
       misses: 6
       measuredMs: 47820
       samples: 35
       order: 688
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 3
       misses: 1
       measuredMs: 5828
       samples: 4
       order: 1567
-    - candidate: 13655
+    - candidate: 13680
       seeds: 1
       hits: 1
       misses: 0
@@ -552893,14 +554495,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: artifacts
     candidates:
-    - candidate: 13641
+    - candidate: 13665
       seeds: 1
       hits: 44
       misses: 6
       measuredMs: 98579
       samples: 50
       order: 585
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 5
       misses: 0
@@ -552910,42 +554512,42 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: bind
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 48
       misses: 31
       measuredMs: 442431
       samples: 79
       order: 7
-    - candidate: 13649
+    - candidate: 13673
       seeds: 1
       hits: 5
       misses: 13
       measuredMs: 12091
       samples: 18
       order: 94
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 41
       misses: 15
       measuredMs: 47594
       samples: 56
       order: 110
-    - candidate: 13713
+    - candidate: 13738
       seeds: 1
       hits: 2
       misses: 14
       measuredMs: 318025
       samples: 16
       order: 159
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 2
       misses: 7
       measuredMs: 523079
       samples: 9
       order: 583
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 5
       misses: 4
@@ -552955,14 +554557,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: bind_doctest
     candidates:
-    - candidate: 13713
+    - candidate: 13738
       seeds: 1
       hits: 13
       misses: 25
       measuredMs: 1185003
       samples: 38
       order: 869
-    - candidate: 13651
+    - candidate: 13675
       seeds: 1
       hits: 23
       misses: 6
@@ -552972,21 +554574,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: bind_output
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 8
       misses: 39
       measuredMs: 265757
       samples: 47
       order: 792
-    - candidate: 13654
+    - candidate: 13679
       seeds: 1
       hits: 32
       misses: 24
       measuredMs: 77622
       samples: 56
       order: 796
-    - candidate: 13646
+    - candidate: 13670
       seeds: 1
       hits: 22
       misses: 3
@@ -552996,14 +554598,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: canonicalize_observations
     candidates:
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 5
       misses: 2
       measuredMs: 10237
       samples: 7
       order: 784
-    - candidate: 13659
+    - candidate: 13684
       seeds: 1
       hits: 1
       misses: 0
@@ -553013,42 +554615,42 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: check
     candidates:
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 28
       misses: 57
       measuredMs: 920870
       samples: 85
       order: 23
-    - candidate: 13714
+    - candidate: 13739
       seeds: 1
       hits: 2
       misses: 45
       measuredMs: 398811
       samples: 47
       order: 587
-    - candidate: 13712
+    - candidate: 13737
       seeds: 1
       hits: 6
       misses: 42
       measuredMs: 237207
       samples: 48
       order: 593
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 3
       misses: 22
       measuredMs: 19391
       samples: 25
       order: 1713
-    - candidate: 13657
+    - candidate: 13682
       seeds: 1
       hits: 2
       misses: 22
       measuredMs: 12018
       samples: 24
       order: 1715
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 0
       misses: 0
@@ -553058,28 +554660,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: compiler_platform_matches
     candidates:
-    - candidate: 13647
+    - candidate: 13671
       seeds: 1
       hits: 30
       misses: 14
       measuredMs: 45302
       samples: 44
       order: 6
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 2
       misses: 11
       measuredMs: 9649
       samples: 13
       order: 292
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 1
       misses: 3
       measuredMs: 3816
       samples: 4
       order: 1570
-    - candidate: 13661
+    - candidate: 13686
       seeds: 1
       hits: 7
       misses: 2
@@ -553089,21 +554691,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: compiler_records
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 11
       misses: 21
       measuredMs: 204125
       samples: 32
       order: 845
-    - candidate: 13721
+    - candidate: 13746
       seeds: 1
       hits: 6
       misses: 9
       measuredMs: 219689
       samples: 15
       order: 865
-    - candidate: 13645
+    - candidate: 13669
       seeds: 1
       hits: 23
       misses: 6
@@ -553113,14 +554715,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: default_unwind
     candidates:
-    - candidate: 13663
+    - candidate: 13688
       seeds: 1
       hits: 44
       misses: 2
       measuredMs: 61383
       samples: 46
       order: 617
-    - candidate: 13661
+    - candidate: 13686
       seeds: 1
       hits: 1
       misses: 0
@@ -553130,28 +554732,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: extern_matches
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 93
       misses: 61
       measuredMs: 766544
       samples: 154
       order: 5
-    - candidate: 13656
+    - candidate: 13681
       seeds: 1
       hits: 122
       misses: 17
       measuredMs: 179854
       samples: 139
       order: 189
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 1
       misses: 8
       measuredMs: 8358
       samples: 9
       order: 1572
-    - candidate: 13655
+    - candidate: 13680
       seeds: 1
       hits: 3
       misses: 6
@@ -553161,14 +554763,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: index_artifacts
     candidates:
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 14
       misses: 2
       measuredMs: 29498
       samples: 16
       order: 746
-    - candidate: 13645
+    - candidate: 13669
       seeds: 1
       hits: 1
       misses: 0
@@ -553178,21 +554780,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: install_workspace_wrapper
     candidates:
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 11
       misses: 22
       measuredMs: 281195
       samples: 33
       order: 634
-    - candidate: 13714
+    - candidate: 13739
       seeds: 1
       hits: 8
       misses: 10
       measuredMs: 142052
       samples: 18
       order: 681
-    - candidate: 13715
+    - candidate: 13740
       seeds: 1
       hits: 6
       misses: 10
@@ -553202,14 +554804,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: isolate_cargo_build
     candidates:
-    - candidate: 13596
+    - candidate: 13619
       seeds: 1
       hits: 23
       misses: 2
       measuredMs: 48600
       samples: 25
       order: 721
-    - candidate: 13657
+    - candidate: 13682
       seeds: 1
       hits: 1
       misses: 0
@@ -553219,35 +554821,35 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: job_matches
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 30
       misses: 13
       measuredMs: 315847
       samples: 43
       order: 10
-    - candidate: 13719
+    - candidate: 13744
       seeds: 1
       hits: 11
       misses: 9
       measuredMs: 128058
       samples: 20
       order: 168
-    - candidate: 13721
+    - candidate: 13746
       seeds: 1
       hits: 2
       misses: 6
       measuredMs: 108744
       samples: 8
       order: 279
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 4
       misses: 3
       measuredMs: 4363
       samples: 7
       order: 482
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 5
       misses: 0
@@ -553257,14 +554859,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: manifest_harness
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 26
       misses: 2
       measuredMs: 1690026
       samples: 28
       order: 773
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 1
       misses: 0
@@ -553274,7 +554876,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: mode_matches
     candidates:
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 11
       misses: 0
@@ -553284,14 +554886,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: narrow_panic_matches
     candidates:
-    - candidate: 13663
+    - candidate: 13688
       seeds: 1
       hits: 64
       misses: 14
       measuredMs: 107762
       samples: 78
       order: 9
-    - candidate: 13662
+    - candidate: 13687
       seeds: 1
       hits: 2
       misses: 8
@@ -553301,7 +554903,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: normalized
     candidates:
-    - candidate: 13645
+    - candidate: 13669
       seeds: 1
       hits: 2
       misses: 0
@@ -553311,7 +554913,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: ordinary_doctest_job
     candidates:
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 0
       misses: 1
@@ -553321,21 +554923,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: ordinary_graph
     candidates:
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 5
       misses: 34
       measuredMs: 348267
       samples: 39
       order: 864
-    - candidate: 13714
+    - candidate: 13739
       seeds: 1
       hits: 2
       misses: 29
       measuredMs: 158921
       samples: 31
       order: 872
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 3
       misses: 20
@@ -553345,21 +554947,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: panic_distinguishes
     candidates:
-    - candidate: 13662
+    - candidate: 13687
       seeds: 1
       hits: 2
       misses: 9
       measuredMs: 6727
       samples: 11
       order: 661
-    - candidate: 13663
+    - candidate: 13688
       seeds: 1
       hits: 26
       misses: 10
       measuredMs: 42593
       samples: 36
       order: 662
-    - candidate: 13661
+    - candidate: 13686
       seeds: 1
       hits: 9
       misses: 0
@@ -553369,42 +554971,42 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: plain_roots
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 102
       misses: 68
       measuredMs: 546203
       samples: 170
       order: 2
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 27
       misses: 67
       measuredMs: 650892
       samples: 94
       order: 28
-    - candidate: 13665
+    - candidate: 13690
       seeds: 1
       hits: 76
       misses: 37
       measuredMs: 157167
       samples: 113
       order: 137
-    - candidate: 13666
+    - candidate: 13691
       seeds: 1
       hits: 5
       misses: 49
       measuredMs: 30403
       samples: 54
       order: 140
-    - candidate: 13664
+    - candidate: 13689
       seeds: 1
       hits: 23
       misses: 5
       measuredMs: 44241
       samples: 28
       order: 1653
-    - candidate: 13667
+    - candidate: 13692
       seeds: 1
       hits: 1
       misses: 3
@@ -553414,14 +555016,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: planned_panic
     candidates:
-    - candidate: 13662
+    - candidate: 13687
       seeds: 1
       hits: 8
       misses: 4
       measuredMs: 12121
       samples: 12
       order: 751
-    - candidate: 13661
+    - candidate: 13686
       seeds: 1
       hits: 3
       misses: 0
@@ -553431,28 +555033,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: portable_path
     candidates:
-    - candidate: 13670
+    - candidate: 13695
       seeds: 1
       hits: 14
       misses: 7
       measuredMs: 15916
       samples: 21
       order: 719
-    - candidate: 13716
+    - candidate: 13741
       seeds: 1
       hits: 2
       misses: 2
       measuredMs: 22337
       samples: 4
       order: 766
-    - candidate: 13660
+    - candidate: 13685
       seeds: 1
       hits: 3
       misses: 1
       measuredMs: 2324
       samples: 4
       order: 1584
-    - candidate: 13657
+    - candidate: 13682
       seeds: 1
       hits: 1
       misses: 0
@@ -553462,7 +555064,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: portable_source
     candidates:
-    - candidate: 13672
+    - candidate: 13697
       seeds: 1
       hits: 27
       misses: 0
@@ -553472,14 +555074,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: production_kind
     candidates:
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 5
       misses: 1
       measuredMs: 7956
       samples: 6
       order: 774
-    - candidate: 13665
+    - candidate: 13690
       seeds: 1
       hits: 2
       misses: 0
@@ -553489,14 +555091,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: profile
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 57
       misses: 14
       measuredMs: 170415
       samples: 71
       order: 32
-    - candidate: 13644
+    - candidate: 13668
       seeds: 1
       hits: 17
       misses: 6
@@ -553506,7 +555108,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: project_doctest
     candidates:
-    - candidate: 13668
+    - candidate: 13693
       seeds: 1
       hits: 3
       misses: 1
@@ -553516,7 +555118,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: read_platforms
     candidates:
-    - candidate: 13669
+    - candidate: 13694
       seeds: 1
       hits: 71
       misses: 0
@@ -553526,21 +555128,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: requested_harness
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 51
       misses: 10
       measuredMs: 4313250
       samples: 61
       order: 30
-    - candidate: 13640
+    - candidate: 13664
       seeds: 1
       hits: 11
       misses: 3
       measuredMs: 11036
       samples: 14
       order: 377
-    - candidate: 13667
+    - candidate: 13692
       seeds: 1
       hits: 1
       misses: 2
@@ -553550,21 +555152,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: run
     candidates:
-    - candidate: 13671
+    - candidate: 13696
       seeds: 1
       hits: 17
       misses: 3
       measuredMs: 37991
       samples: 20
       order: 738
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 2
       misses: 1
       measuredMs: 39791
       samples: 3
       order: 794
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 1
       misses: 0
@@ -553574,21 +555176,21 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: slots_for
     candidates:
-    - candidate: 13711
+    - candidate: 13736
       seeds: 1
       hits: 3
       misses: 4
       measuredMs: 47656
       samples: 7
       order: 25
-    - candidate: 13642
+    - candidate: 13666
       seeds: 1
       hits: 1
       misses: 1
       measuredMs: 640
       samples: 2
       order: 1604
-    - candidate: 13659
+    - candidate: 13684
       seeds: 1
       hits: 1
       misses: 0
@@ -553598,28 +555200,28 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: target_option
     candidates:
-    - candidate: 13640
+    - candidate: 13664
       seeds: 1
       hits: 14
       misses: 13
       measuredMs: 19872
       samples: 27
       order: 553
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 52
       misses: 13
       measuredMs: 3235779
       samples: 65
       order: 596
-    - candidate: 13673
+    - candidate: 13698
       seeds: 1
       hits: 6
       misses: 5
       measuredMs: 9125
       samples: 11
       order: 658
-    - candidate: 13661
+    - candidate: 13686
       seeds: 1
       hits: 1
       misses: 2
@@ -553629,14 +555231,14 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: unit_graph
     candidates:
-    - candidate: 13714
+    - candidate: 13739
       seeds: 1
       hits: 23
       misses: 10
       measuredMs: 130686
       samples: 33
       order: 758
-    - candidate: 13643
+    - candidate: 13667
       seeds: 1
       hits: 3
       misses: 4
@@ -553646,7 +555248,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/plan.rs
     item: verify_compiler_input
     candidates:
-    - candidate: 13648
+    - candidate: 13672
       seeds: 1
       hits: 32
       misses: 0
@@ -553656,7 +555258,7 @@ generalized:
   - file: crates/cargo-unused-deps/src/verdict.rs
     item: Package::cargo_spec
     candidates:
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 14
       misses: 0
@@ -553708,21 +555310,21 @@ generalized:
       measuredMs: 20026
       samples: 5
       order: 27
-    - candidate: 13687
+    - candidate: 13712
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 155874
       samples: 139
       order: 67
-    - candidate: 13709
+    - candidate: 13734
       seeds: 1
       hits: 664
       misses: 0
       measuredMs: 752958
       samples: 664
       order: 68
-    - candidate: 13708
+    - candidate: 13733
       seeds: 1
       hits: 419
       misses: 0
@@ -553781,49 +555383,49 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 49
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 121831
       samples: 34
       order: 50
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 139
       misses: 0
       measuredMs: 635798
       samples: 139
       order: 51
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 219404
       samples: 34
       order: 52
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 69
       misses: 0
       measuredMs: 356449
       samples: 69
       order: 56
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
       measuredMs: 164408
       samples: 34
       order: 57
-    - candidate: 13687
+    - candidate: 13712
       seeds: 1
       hits: 244
       misses: 0
       measuredMs: 251960
       samples: 244
       order: 59
-    - candidate: 13722
+    - candidate: 13747
       seeds: 1
       hits: 34
       misses: 0
@@ -554057,14 +555659,14 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: generate
     candidates:
-    - candidate: 13747
+    - candidate: 13773
       seeds: 1
       hits: 89
       misses: 1
       measuredMs: 97271
       samples: 90
       order: 34
-    - candidate: 13750
+    - candidate: 13776
       seeds: 1
       hits: 29
       misses: 0
@@ -554074,7 +555676,7 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: is_dictionary_entry
     candidates:
-    - candidate: 13748
+    - candidate: 13774
       seeds: 1
       hits: 123
       misses: 1
@@ -554084,14 +555686,14 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: output_parent
     candidates:
-    - candidate: 13747
+    - candidate: 13773
       seeds: 1
       hits: 28
       misses: 2
       measuredMs: 25575
       samples: 30
       order: 71
-    - candidate: 13752
+    - candidate: 13778
       seeds: 1
       hits: 57
       misses: 0
@@ -554101,21 +555703,21 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: publish_dictionary
     candidates:
-    - candidate: 13747
+    - candidate: 13773
       seeds: 1
       hits: 30
       misses: 8
       measuredMs: 29953
       samples: 38
       order: 22
-    - candidate: 13751
+    - candidate: 13777
       seeds: 1
       hits: 29
       misses: 5
       measuredMs: 29047
       samples: 34
       order: 24
-    - candidate: 13753
+    - candidate: 13779
       seeds: 1
       hits: 29
       misses: 1
@@ -554125,21 +555727,21 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: read_input
     candidates:
-    - candidate: 13749
+    - candidate: 13775
       seeds: 1
       hits: 13
       misses: 3
       measuredMs: 8803
       samples: 16
       order: 27
-    - candidate: 13747
+    - candidate: 13773
       seeds: 1
       hits: 112
       misses: 3
       measuredMs: 99044
       samples: 115
       order: 29
-    - candidate: 13750
+    - candidate: 13776
       seeds: 1
       hits: 82
       misses: 0
@@ -554149,14 +555751,14 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: render_dictionary
     candidates:
-    - candidate: 13747
+    - candidate: 13773
       seeds: 1
       hits: 59
       misses: 2
       measuredMs: 61423
       samples: 61
       order: 1
-    - candidate: 13748
+    - candidate: 13774
       seeds: 1
       hits: 299
       misses: 0
@@ -554166,7 +555768,7 @@ generalized:
   - file: crates/hunspell-dictgen/src/lib.rs
     item: stage_dictionary
     candidates:
-    - candidate: 13754
+    - candidate: 13780
       seeds: 1
       hits: 86
       misses: 0
@@ -554176,14 +555778,14 @@ generalized:
   - file: crates/hunspell-dictgen/src/main.rs
     item: run_with
     candidates:
-    - candidate: 13745
+    - candidate: 13771
       seeds: 1
       hits: 5
       misses: 2
       measuredMs: 4704
       samples: 7
       order: 1
-    - candidate: 13746
+    - candidate: 13772
       seeds: 1
       hits: 80
       misses: 0
@@ -565604,6 +567206,22 @@ generalized:
       measuredMs: 0
       samples: 0
       order: 1
+  - file: crates/cargo-unused-deps/src/attest.rs
+    candidates:
+    - candidate: 176
+      seeds: 1
+      hits: 0
+      misses: 0
+      measuredMs: 0
+      samples: 0
+      order: 1
+    - candidate: 177
+      seeds: 1
+      hits: 7
+      misses: 39
+      measuredMs: 22933030
+      samples: 46
+      order: 294
   - file: crates/cargo-unused-deps/src/detect.rs
     candidates:
     - candidate: 175

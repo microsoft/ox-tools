@@ -27,6 +27,7 @@ fn panic_options_require_supported_spelling_and_agreement() {
         &["-C=panic=abort"],
         &["-gOCpanic=abort"],
         &["-gC", "panic=unwind"],
+        &["-vhVCpanic=abort"],
         &["-Cpanic=unwind", "@flags"],
         &["--", "-Cpanic=unwind"],
     ] {
@@ -84,6 +85,85 @@ fn rejected_probes_leave_no_log_and_unwritable_logs_report_failure() {
             .to_string()
             .contains("cannot retain")
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolated Miri cannot create the probe log path on disk")]
+fn accepted_probes_append_one_record_each_and_other_invocations_are_ignored() {
+    let fixture = tempfile::tempdir().unwrap();
+    let log = fixture.path().join("platforms.jsonl");
+    record_probe(&["--version".into()], b"rustc 1.0.0\n", b"", &log).unwrap();
+    assert!(!log.try_exists().unwrap());
+
+    record_probe(
+        &["-vV".into()],
+        b"rustc 1.0.0\nhost: x86_64-unknown-linux-gnu\nrelease: 1.0.0\n",
+        b"",
+        &log,
+    )
+    .unwrap();
+    let mut args = [
+        "-",
+        "--crate-name",
+        "___",
+        "--print=file-names",
+        "--print=sysroot",
+        "--print=split-debuginfo",
+        "--print=crate-name",
+        "--print=cfg",
+        "--crate-type=bin",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    record_probe(&args, b"___\n/toolchain\noff\n___\nunix\n", b"", &log).unwrap();
+    args.push("--target=aarch64-unknown-linux-gnu".into());
+    record_probe(&args, b"___\n/toolchain\n___\ntarget_os=\"linux\"\n", b"", &log).unwrap();
+
+    let records: Vec<PlatformProbe> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [
+        PlatformProbe::Host(host),
+        PlatformProbe::Cfg {
+            target: None,
+            lines: native,
+        },
+        PlatformProbe::Cfg {
+            target: Some(target),
+            lines: cross,
+        },
+    ] = records.as_slice()
+    else {
+        panic!("unexpected probe records");
+    };
+    assert_eq!(host, "x86_64-unknown-linux-gnu");
+    assert_eq!(native, &["unix"]);
+    assert_eq!(target, "aarch64-unknown-linux-gnu");
+    assert_eq!(cross, &["target_os=\"linux\""]);
+
+    args[0] = "lib.rs".into();
+    assert!(
+        record_probe(&args, b"", b"", &log)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported Cargo target-info")
+    );
+    let invalid = record_probe(&["-vV".into()], b"host: \xff\n", b"", &log).unwrap_err();
+    assert!(invalid.to_string().contains("not UTF-8"), "{invalid}");
+}
+
+#[test]
+fn option_values_accept_both_spellings_and_require_a_value() {
+    let args = ["--target", "first", "--target=second", "--targets=other", "--target"].map(str::to_owned);
+    assert!(
+        values(&args, "--target")
+            .unwrap_err()
+            .to_string()
+            .contains("compiler option --target has no value")
+    );
+    assert_eq!(values(&args[..4], "--target").unwrap(), ["first", "second"]);
 }
 
 fn assert_invalid_probes(log: &Path) {
@@ -257,6 +337,73 @@ fn compiler_stream_ignores_noise_but_rejects_truncated_protocol_records() {
 }
 
 #[test]
+fn diagnostic_stream_requires_forced_recognized_lint_and_identified_artifacts() {
+    let forced = serde_json::json!({
+        "$message_type": "diagnostic",
+        "level": "warning",
+        "code": {"code": LINT},
+        "message": "extern crate `alias` is unused in crate `consumer`",
+        "children": [
+            {"level": "help", "message": "remove the dependency"},
+            {"level": "note", "message": "requested on the command line with `--force-warn unused-crate-dependencies`"}
+        ]
+    });
+    let mut unforced = forced.clone();
+    unforced["children"][1]["level"] = "help".into();
+    let mut renamed = forced.clone();
+    renamed["children"][1]["message"] = "`#[warn(unused_crate_dependencies)]` on by default".into();
+    for diagnostic in [&unforced, &renamed] {
+        let error = diagnostic_stream(diagnostic.to_string().as_bytes()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing forced-lint diagnostic attestation for unused_crate_dependencies"),
+            "{error}"
+        );
+    }
+    let mut bad_consumer = forced.clone();
+    bad_consumer["message"] = "extern crate `alias` is unused in crate `bad-consumer`".into();
+    let mut duplicate = forced.to_string();
+    duplicate.push('\n');
+    duplicate.push_str(&forced.to_string());
+    for input in [bad_consumer.to_string(), duplicate] {
+        let error = diagnostic_stream(input.as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid unused_crate_dependencies diagnostic"),
+            "{error}"
+        );
+    }
+
+    for spelling in [
+        "unknown lint: `unused_crate_dependencies`",
+        "unknown lint: `unused-crate-dependencies`",
+    ] {
+        let unknown = serde_json::json!({"$message_type": "diagnostic", "code": {"code": "unknown_lints"}, "message": spelling});
+        let error = diagnostic_stream(unknown.to_string().as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("did not recognize unused_crate_dependencies"), "{error}");
+    }
+    let ignored = [
+        serde_json::json!({"$message_type": "diagnostic", "code": {"code": "unknown_lints"}, "message": "unknown lint: `other`"}),
+        serde_json::json!({"$message_type": "diagnostic", "code": null, "message": "unused import"}),
+        serde_json::json!({"$message_type": "future_incompat", "future_incompat_report": []}),
+        serde_json::json!({"$message_type": "artifact", "artifact": "consumer.rmeta", "emit": "metadata"}),
+    ]
+    .map(|message| message.to_string())
+    .join("\n");
+    let stream = diagnostic_stream(ignored.as_bytes()).unwrap();
+    assert!(stream.unused.is_empty());
+    assert_eq!(stream.artifacts, BTreeSet::from(["consumer.rmeta".into()]));
+
+    let error = diagnostic_stream(br#"{"$message_type":"artifact","emit":"metadata"}"#).unwrap_err();
+    assert!(
+        error.to_string().contains("rustc artifact message did not identify its output"),
+        "{error}"
+    );
+    let error = diagnostic_stream(b"\xff").unwrap_err();
+    assert!(error.to_string().contains("rustc diagnostics are not UTF-8"), "{error}");
+}
+
+#[test]
 fn rejects_repeated_or_mixed_unused_extern_summaries_even_when_empty() {
     let summary = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
     let diagnostic = serde_json::json!({
@@ -319,4 +466,178 @@ fn rejects_invalid_extern_occurrences_even_when_another_occurrence_is_valid() {
         let error = externs(&args).unwrap_err();
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
+    let error = externs(&["--extern".to_owned()]).unwrap_err();
+    assert!(error.to_string().contains("compiler option --extern has no value"), "{error}");
+}
+
+const PROBE_PRINTS: [&str; 5] = [
+    "--print=file-names",
+    "--print=sysroot",
+    "--print=split-debuginfo",
+    "--print=crate-name",
+    "--print=cfg",
+];
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolated Miri cannot inspect the probe log path on disk")]
+fn target_info_probes_need_the_probe_crate_name_a_cfg_print_and_well_formed_options() {
+    let fixture = tempfile::tempdir().unwrap();
+    let log = fixture.path().join("platforms.jsonl");
+    let stdout = b"___\n/toolchain\noff\n___\nunix\n";
+    let probe = |extra: &[&str]| [owned(&["-", "--crate-name=___"]), owned(&PROBE_PRINTS), owned(extra)].concat();
+    let renamed = [
+        owned(&["-", "--crate-name=app"]),
+        owned(&PROBE_PRINTS),
+        owned(&["--crate-type=bin"]),
+    ]
+    .concat();
+    record_probe(&renamed, stdout, b"", &log).unwrap();
+    record_probe(&owned(&["-", "--crate-name=___", "--crate-type=bin"]), stdout, b"", &log).unwrap();
+    assert!(!log.try_exists().unwrap());
+
+    for (args, expected) in [
+        (owned(&["--crate-name"]), "compiler option --crate-name has no value"),
+        (owned(&["--crate-name=___", "--print"]), "compiler option --print has no value"),
+        (probe(&["--target"]), "compiler option --target has no value"),
+        (probe(&["--target="]), "empty Cargo target platform"),
+        (probe(&["--crate-type"]), "compiler option --crate-type has no value"),
+    ] {
+        let error = record_probe(&args, stdout, b"", &log).unwrap_err();
+        assert!(error.to_string().contains(expected), "{args:?}: {error}");
+    }
+    let error = record_probe(&probe(&["--crate-type=bin"]), b"\xff", b"", &log).unwrap_err();
+    assert!(error.to_string().contains("Cargo compiler probe response is not UTF-8"), "{error}");
+    let error = record_probe(&probe(&["--crate-type=bin"]), stdout, b"\xff", &log).unwrap_err();
+    assert!(
+        error.to_string().contains("Cargo target-info probe diagnostics are not UTF-8"),
+        "{error}"
+    );
+    assert!(!log.try_exists().unwrap());
+}
+
+#[test]
+fn target_probe_cfg_skips_filenames_only_for_crate_types_rustc_rejected() {
+    for stderr in [
+        b"note: crate type `bin` is supported\n".as_slice(),
+        b"warning: dropping unsupported crate type `dylib`\n",
+    ] {
+        let error = target_probe_cfg(&["bin"], "___\n\n___\nunix\n", stderr).unwrap_err();
+        assert!(error.to_string().contains("missing its sysroot"), "{error}");
+    }
+}
+
+#[test]
+fn panic_options_skip_unrelated_arguments_and_name_rejected_spellings() {
+    for (args, expected) in [
+        (&["--edition=2021", "-Cpanic=abort"][..], PanicStrategy::Abort),
+        (&["-Copt-level=3", "-Cpanic=unwind"], PanicStrategy::Unwind),
+    ] {
+        assert_eq!(panic_option(&owned(args)).unwrap(), Some(expected), "{args:?}");
+    }
+    for (args, expected) in [
+        (&["-gOCpanic=abort"][..], "unsupported bundled compiler panic option"),
+        (&["-gC", "panic=unwind"], "unsupported bundled compiler panic option"),
+        (&["--codegen="], "malformed compiler codegen option"),
+    ] {
+        let error = panic_option(&owned(args)).unwrap_err();
+        assert!(error.to_string().contains(expected), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn suite_records_need_a_type_and_reject_only_truncated_suite_or_test_events() {
+    let suite = RecordStream::Suite;
+    assert!(suite.record(r#"{"event":"started"}"#).unwrap().is_none());
+    assert!(suite.record(r#"{"type":"bench","event":"started"}"#).unwrap().is_some());
+    for truncated in [r#"{"type":"suite","#, r#"{ "type" : "test","#] {
+        let error = suite.record(truncated).unwrap_err();
+        assert!(error.to_string().contains("invalid rustdoc test event"), "{error}");
+    }
+    assert!(suite.record(r#"{"type":"bench","#).unwrap().is_none());
+}
+
+#[test]
+fn diagnostic_stream_rejects_invalid_aliases_and_ignores_other_lints_mentioning_the_lint() {
+    let message = serde_json::json!({
+        "$message_type": "diagnostic",
+        "level": "warning",
+        "code": {"code": LINT},
+        "message": "extern crate `bad-alias` is unused in crate `consumer`",
+        "children": [{
+            "level": "note",
+            "message": "requested on the command line with `--force-warn unused-crate-dependencies`"
+        }]
+    });
+    let error = diagnostic_stream(message.to_string().as_bytes()).unwrap_err();
+    assert!(
+        error.to_string().contains("invalid unused_crate_dependencies diagnostic"),
+        "{error}"
+    );
+    let other = serde_json::json!({
+        "$message_type": "diagnostic",
+        "code": {"code": "dead_code"},
+        "message": "unrelated note about unused_crate_dependencies"
+    });
+    let stream = diagnostic_stream(other.to_string().as_bytes()).unwrap();
+    assert!(stream.unused.is_empty() && stream.artifacts.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot spawn processes")]
+fn compiler_wrapper_reports_launch_failures_and_forwards_non_compilations() {
+    let capture = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let mut command = Command::new(program);
+        command.arg("--version");
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        run_compiler(command, &args, capture.path())
+    };
+    let error = run("cargo-unused-deps-missing-compiler", &[]).unwrap_err();
+    assert!(
+        error.to_string().contains("failed to run rustc for compiler attestation"),
+        "{error}"
+    );
+    let cargo = env!("CARGO");
+    for args in [
+        &["--print", "cfg", "--crate-name", "app"][..],
+        &["--print=cfg", "--crate-name=app"],
+        &["-"],
+    ] {
+        assert!(run(cargo, args).unwrap() == ExitCode::SUCCESS, "{args:?}");
+    }
+    for (args, expected) in [
+        (&["--crate-name"][..], "compiler option --crate-name has no value"),
+        (&["--crate-name=app", "@args"], "opaque rustc response file"),
+        (&["--crate-name=app", "--extern"], "compiler option --extern has no value"),
+        (&["--crate-name=app"], "lacks an output attestation"),
+    ] {
+        let error = run(cargo, args).unwrap_err();
+        assert!(error.to_string().contains(expected), "{args:?}: {error}");
+    }
+    assert_eq!(std::fs::read_dir(capture.path()).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+#[cfg_attr(miri, ignore = "Miri cannot spawn processes")]
+fn compiler_wrapper_rejects_non_unicode_arguments() {
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt as _;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt as _;
+        OsString::from_wide(&[0xD800])
+    };
+    let capture = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO"));
+    command.arg("--version");
+    let error = run_compiler(command, &[invalid], capture.path()).unwrap_err();
+    assert!(error.to_string().contains("non-Unicode rustc argument"), "{error}");
 }
