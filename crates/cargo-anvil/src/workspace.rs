@@ -42,10 +42,11 @@ pub struct WorkspaceMember {
 impl Workspace {
     pub(crate) fn render(&self, body: &str) -> String {
         let directory = self.manifest_relpath.strip_suffix("/Cargo.toml").unwrap_or(".");
+        let json_directory = serde_json::Value::String(directory.to_owned()).to_string();
         let just_setting = if directory == "." {
-            ""
+            String::new()
         } else {
-            "set working-directory := @ANVIL_WORKSPACE_DIR_JSON@\n"
+            format!("set working-directory := {json_directory}\n")
         };
         let ancestors: Vec<_> = std::iter::successors(Some(directory), |path| path.rsplit_once('/').map(|(parent, _)| parent))
             .filter(|path| *path != ".")
@@ -97,28 +98,38 @@ impl Workspace {
                 })
             })
             .collect();
-        let body = body.replace("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting);
-        body.replace(
-            "@ANVIL_WORKSPACE_DIR_JSON@",
-            &serde_json::Value::String(directory.to_owned()).to_string(),
-        )
-        .replace("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", &trip_wires)
-        .replace("@ANVIL_WORKSPACE_CARGO_INPUTS@", &cargo_inputs)
-        .replace("@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@", &cargo_ancestors_ado)
-        .replace("@ANVIL_WORKSPACE_DIR_TOOLCHAIN_FILE_CHECKS@", &toolchain_checks)
-        .replace(
-            "@ANVIL_WORKSPACE_DIR_ADO_JSON@",
-            &serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string(),
-        )
-        .replace(
-            "@ANVIL_WORKSPACE_DIR_XML@",
-            &directory
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;"),
-        )
+        let ado_directory = serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string();
+        let xml_directory = directory
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        let replacements = [
+            ("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_JSON@", json_directory.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", trip_wires.as_str()),
+            ("@ANVIL_WORKSPACE_CARGO_INPUTS@", cargo_inputs.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@", cargo_ancestors_ado.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_TOOLCHAIN_FILE_CHECKS@", toolchain_checks.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_ADO_JSON@", ado_directory.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_XML@", xml_directory.as_str()),
+        ];
+        let mut rendered = String::with_capacity(body.len());
+        let mut remaining = body;
+        while let Some(offset) = remaining.find("@ANVIL_WORKSPACE_") {
+            rendered.push_str(&remaining[..offset]);
+            remaining = &remaining[offset..];
+            if let Some((token, value)) = replacements.iter().find(|(token, _)| remaining.starts_with(token)) {
+                rendered.push_str(value);
+                remaining = &remaining[token.len()..];
+            } else {
+                rendered.push('@');
+                remaining = &remaining[1..];
+            }
+        }
+        rendered.push_str(remaining);
+        rendered
     }
 }
 
@@ -656,6 +667,19 @@ mod tests {
         assert_eq!(
             workspace.render("<Workspace path=\"@ANVIL_WORKSPACE_DIR_XML@\" />"),
             "<Workspace path=\"sources/Rust &amp; &lt;tool&gt; &quot;quoted&quot; &apos;single&apos;\" />"
+        );
+    }
+
+    #[test]
+    fn workspace_rendering_does_not_interpret_tokens_in_path_data() {
+        let workspace = Workspace {
+            manifest_relpath: "tools/@ANVIL_WORKSPACE_DIR_XML@/Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        assert_eq!(
+            workspace.render("@ANVIL_WORKSPACE_DIR_JSON@\n@ANVIL_WORKSPACE_DIR_JUST_SETTING@@ANVIL_WORKSPACE_UNKNOWN@"),
+            "\"tools/@ANVIL_WORKSPACE_DIR_XML@\"\nset working-directory := \"tools/@ANVIL_WORKSPACE_DIR_XML@\"\n@ANVIL_WORKSPACE_UNKNOWN@"
         );
     }
 

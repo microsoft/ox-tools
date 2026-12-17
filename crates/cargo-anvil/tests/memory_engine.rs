@@ -60,6 +60,21 @@ fn workspace_catalog() -> Catalog {
         .unwrap()
 }
 
+#[test]
+fn cargo_input_only_artifacts_are_rendered_for_the_selected_workspace() {
+    let mut io = MemoryRepository::default();
+    io.insert("rust/Cargo.toml", CARGO);
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .with_artifact(Artifact::owned_file("cache.txt", "@ANVIL_WORKSPACE_CARGO_INPUTS@"))
+        .build()
+        .unwrap();
+    let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files["cache.txt"].contains("'rust/.cargo/config.toml'"));
+    assert!(!io.files["cache.txt"].contains("@ANVIL_WORKSPACE_"));
+    assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
+}
+
 fn historical() -> MemoryRepository {
     let mut io = repository();
     io.insert(".gitattributes", HISTORICAL_HOST);

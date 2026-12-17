@@ -37,7 +37,7 @@ impl Catalog {
         let mut catalog = self.clone();
         for artifact in &mut catalog.artifacts {
             // #[gamma::skip(cond.always_true, literal.str_to_empty, tag = "equivalent", reason = "This guard only avoids rendering bodies without workspace placeholders; rendering those bodies returns identical bytes.")]
-            if artifact.body().contains("@ANVIL_WORKSPACE_DIR_") {
+            if artifact.body().contains("@ANVIL_WORKSPACE_") {
                 let body = workspace.render(artifact.body());
                 *artifact = artifact.clone().with_body(body);
             }
