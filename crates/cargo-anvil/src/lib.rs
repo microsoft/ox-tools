@@ -60,6 +60,8 @@
 //! They target one Cargo workspace or single-crate package, at the repository
 //! root or in a nested directory. Generated files stay at the Git root.
 //! Older adopter toolchains and multi-workspace orchestration are unsupported.
+//! Container bootstrap requires a repository-root `Cargo.toml`; nested
+//! workspaces use the native generated checks.
 //!
 //! Install the generator:
 //!
@@ -189,8 +191,9 @@
 //! Ordinary checks select Rust deterministically, in this order:
 //!
 //! 1. a caller-provided `RUSTUP_TOOLCHAIN`;
-//! 2. a root `rust-toolchain` or `rust-toolchain.toml`;
-//! 3. the root package or workspace `rust-version`.
+//! 2. a `rust-toolchain` or `rust-toolchain.toml` discovered from the Cargo
+//!    workspace directory through its ancestors;
+//! 3. the selected package or workspace `rust-version`.
 //!
 //! Repositories with none of these fail instead of silently using a runner's
 //! ambient compiler. Nightly-only checks use catalog pins. The MSRV group

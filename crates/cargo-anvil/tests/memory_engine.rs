@@ -75,6 +75,27 @@ fn cargo_input_only_artifacts_are_rendered_for_the_selected_workspace() {
     assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
 }
 
+#[test]
+fn nested_spellotron_word_files_are_not_reported_as_unused_migration_leftovers() {
+    let mut io = MemoryRepository::default();
+    io.insert(
+        "rust/Cargo.toml",
+        &format!("{CARGO}\n[package.metadata.spellotron.vocabulary]\nword-files = ['../.spelling']\n"),
+    );
+    io.insert(".spelling", "anvil\n");
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .with_artifact(region::single_crate_spellotron())
+        .build()
+        .unwrap();
+    let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(
+        !result.notes.iter().any(|note| note.contains("delete .spelling")),
+        "{:?}",
+        result.notes
+    );
+}
+
 fn historical() -> MemoryRepository {
     let mut io = repository();
     io.insert(".gitattributes", HISTORICAL_HOST);

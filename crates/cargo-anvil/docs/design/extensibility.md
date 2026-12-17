@@ -112,6 +112,9 @@ ownership identities stay repository-relative.
 `@ANVIL_WORKSPACE_DIR_JUST_SETTING@` emits the global Just `working-directory`
 setting and its trailing newline for a nested workspace, or an empty string
 for a root workspace.
+Managed JSON and TOML array-region entries must already parse when the catalog
+is built, before workspace discovery. A bare quoted-value placeholder cannot be
+used as an array entry; use a whole-file artifact when that substitution is needed.
 
 The fully composed catalog determines the catalog checksum, including
 artifact identities and bodies. CLI identity determines `tool` and

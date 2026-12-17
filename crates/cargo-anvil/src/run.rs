@@ -64,10 +64,11 @@ fn run_with_current_dir(catalog: &Catalog, cli: &Cli, current_dir: io::Result<Pa
     Ok(if cli.dry_run { outcome.plan.dry_run_exit_code() } else { 0 })
 }
 
-/// Run the update flow against the workspace containing `start_dir`.
+/// Run the update flow at the Git root containing `start_dir`, discovering
+/// its Cargo workspace separately.
 ///
-/// Exposed for integration tests that want to drive the algorithm
-/// without `std::process::exit`.
+/// Without Git, uses the enclosing Cargo root. Returns the CLI outcome without
+/// exiting the process.
 ///
 /// # Errors
 ///
@@ -431,7 +432,7 @@ fn build_plan_with_hosts(
         .iter()
         .any(|(_, id)| id == WORKSPACE_SPELLOTRON_REGION_ID || id == SPELLOTRON_REGION_ID)
     {
-        note_spelling_migration_leftovers(repo_root, &mut plan, hosts)?;
+        note_spelling_migration_leftovers(repo_root, &workspace.manifest_relpath, &mut plan, hosts)?;
     }
 
     Ok(plan)
@@ -441,7 +442,12 @@ fn build_plan_with_hosts(
 ///
 /// The files are repository-owned, so Anvil only explains what is left to migrate rather than
 /// deleting them.
-fn note_spelling_migration_leftovers(repo_root: &Path, plan: &mut Plan, hosts: &mut HostTextCache) -> Result<(), AppError> {
+fn note_spelling_migration_leftovers(
+    repo_root: &Path,
+    workspace_manifest: &str,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+) -> Result<(), AppError> {
     if hosts.get_or_read(repo_root, "spellcheck.toml")?.is_some() {
         plan.note(
             "spellcheck.toml configures cargo-spellcheck, which anvil-spellcheck no longer runs. \
@@ -451,7 +457,19 @@ fn note_spelling_migration_leftovers(repo_root: &Path, plan: &mut Plan, hosts: &
     if hosts.get_or_read(repo_root, ".spelling")?.is_some() {
         let spellotron = hosts.get_or_read(repo_root, "spellotron.toml")?;
         let manifest = hosts.get_or_read(repo_root, "Cargo.toml")?;
-        if !reads_word_file(spellotron.as_deref(), manifest.as_deref(), repo_root, ".spelling") {
+        let mut referenced = reads_word_file(spellotron.as_deref(), manifest.as_deref(), repo_root, ".spelling");
+        for directory in Path::new(workspace_manifest)
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .filter(|directory| !directory.as_os_str().is_empty())
+        {
+            let config = hosts.get_or_read(repo_root, &directory.join("spellotron.toml").to_string_lossy())?;
+            let manifest = hosts.get_or_read(repo_root, &directory.join("Cargo.toml").to_string_lossy())?;
+            let word_file = format!("{}.spelling", "../".repeat(directory.components().count()));
+            referenced |= reads_word_file(config.as_deref(), manifest.as_deref(), &repo_root.join(directory), &word_file);
+        }
+        if !referenced {
             plan.note(
                 ".spelling is a cargo-spellcheck word list that no Spellotron configuration reads. \
                  Move its words into a word list named by `word-files` in spellotron.toml, then delete .spelling.",
@@ -9645,7 +9663,7 @@ mod tests {
                 hosts.texts.insert((*path).to_owned(), Some((*text).to_owned()));
             }
             let mut plan = Plan::default();
-            note_spelling_migration_leftovers(Path::new("memory"), &mut plan, &mut hosts).unwrap();
+            note_spelling_migration_leftovers(Path::new("memory"), "Cargo.toml", &mut plan, &mut hosts).unwrap();
             plan.notes().to_vec()
         };
         let spelling = |config: &str| notes(&[(".spelling", "word\n"), ("spellotron.toml", config)]);
@@ -9711,7 +9729,7 @@ mod tests {
                     .insert(file.to_owned(), (file == ".spelling").then(|| "word\n".to_owned()));
             }
 
-            let result = note_spelling_migration_leftovers(Path::new("memory"), &mut Plan::default(), &mut hosts);
+            let result = note_spelling_migration_leftovers(Path::new("memory"), "Cargo.toml", &mut Plan::default(), &mut hosts);
 
             let _ = result.expect_err(unreadable);
         }
