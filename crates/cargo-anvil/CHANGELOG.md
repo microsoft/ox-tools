@@ -6,6 +6,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: wait for impact files before scoped checks read them ([#496](https://github.com/microsoft/ox-tools/pull/496))
   - cargo-anvil: remove obsolete dependency and redundant fallback
   - cargo-anvil: honor Cargo membership and ancestor inputs
   - cargo-anvil: preserve adopter Just directory settings at root
