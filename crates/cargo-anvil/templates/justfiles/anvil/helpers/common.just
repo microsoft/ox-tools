@@ -4,6 +4,8 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
+anvil_target_dir := if env("CARGO_TARGET_DIR", "") == "" { "target" } else { env("CARGO_TARGET_DIR") }
+
 # `_anvil-unscoped` sets this for `anvil-full` so `anvil-pr` does not run
 # full-workspace Miri twice, once in its own tier and once in `_anvil-scheduled`.
 # Keeping the setting here also preserves `anvil-full` when a downstream catalog

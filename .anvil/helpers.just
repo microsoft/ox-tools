@@ -4,6 +4,8 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
+anvil_target_dir := if env("CARGO_TARGET_DIR", "") == "" { "target" } else { env("CARGO_TARGET_DIR") }
+
 # `_anvil-unscoped` sets this for `anvil-full` so `anvil-pr` does not run
 # full-workspace Miri twice, once in its own tier and once in `_anvil-scheduled`.
 # Keeping the setting here also preserves `anvil-full` when a downstream catalog
@@ -166,7 +168,7 @@ anvil_careful_prefix := if anvil_impact_mode == "off" {
     ""
 }
 anvil_careful_target_dir := if anvil_careful_prefix == "" {
-    "target" / "anvil" / "careful" / sha256(
+    anvil_target_dir / "anvil" / "careful" / sha256(
         shell("rustup run " + rust_nightly + " rustc -vV")
         + "\n"
         + sha256_file(require("cargo-careful"))
@@ -297,14 +299,26 @@ _anvil-scheduled-advisories: anvil-scheduled-advisories-validate-prereqs \
 # Run scheduled runtime analysis with exhaustive inputs only for Miri.
 anvil_miri_exhaustive_rustflags := trim("--cfg anvil_miri_exhaustive " + env("RUSTFLAGS", ""))
 anvil_miri_exhaustive_encoded_rustflags := "--cfg\u{1f}anvil_miri_exhaustive" + if anvil_miri_encoded_rustflags_set == "false" { "" } else if anvil_miri_encoded_rustflags == "" { "" } else { "\u{1f}" + anvil_miri_encoded_rustflags }
+
+[private]
+_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \
+    anvil-impact \
+    _anvil-scheduled-runtime-analysis-run
+
+# Run scheduled Miri profiles, Careful, and Loom in parallel.
+[private]
+[parallel]
+_anvil-scheduled-runtime-analysis-run: \
+    _anvil-scheduled-miri \
+    anvil-careful \
+    anvil-loom
+
+# Run all scheduled Miri profiles sequentially with exhaustive adopter inputs.
 [private]
 [no-exit-message]
-_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs
+_anvil-scheduled-miri:
     {{ just_executable() }} --justfile {{ quote(justfile()) }} --set rust_nightly {{ quote(rust_nightly) }} {{ if anvil_miri_encoded_rustflags_set == "true" { "_anvil-scheduled-miri-encoded-rustflags" } else { "_anvil-scheduled-miri-rustflags" } }}
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set rust_nightly {{ quote(rust_nightly) }} anvil-careful
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} --set rust_nightly {{ quote(rust_nightly) }} anvil-loom
 
-# Run all scheduled Miri profiles with exhaustive adopter inputs.
 [private]
 [no-exit-message]
 [env("RUSTFLAGS", anvil_miri_exhaustive_rustflags)]

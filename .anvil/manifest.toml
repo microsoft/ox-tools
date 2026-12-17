@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.35.2"
-catalog_checksum = "sha256:6bfc52e62c413961ba17fd40ca2bd3e5a459e33d0ba4cc2555af43446e248071"
+tool_version = "0.35.3"
+catalog_checksum = "sha256:f2f3353842dae727fe5c96af96a4bb1223fe5fca35c8e9c50e1c570dc6154904"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -9,7 +9,7 @@ checksum = "sha256:607eeaa37d75a2feade07c55370b277333c2fa66997f0b643c937c7a5a9ee
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:d3f071a3718965ee6dbfad49eaefdce2fd48f0f5943bb787123c0d1afa3e9612"
+checksum = "sha256:fd45a3d4c4f7c0251d345ca6015fe2eea2020a2e199567672ee0af263d9efd40"
 
 [[file]]
 path = ".anvil/container.just"
@@ -45,7 +45,7 @@ checksum = "sha256:bc83679e818053a9787b3022a45f8c36cc06bcb3cbbb6a0be5e6f0ea55f1b
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:dc7c730c90e4748070efd588c3a6a810346f5694511a85303ae35679ea2f3ef7"
+checksum = "sha256:9919ab4fe6e928c12f3b01da579e89ee450011c87e986e1f1344447eea5952ca"
 
 [[file]]
 path = ".anvil/setup.just"
@@ -77,7 +77,7 @@ checksum = "sha256:db16171eb0e10240221083d7d89e2f2f1f16b667ce6ae96f00f6a02bf6316
 
 [[file]]
 path = ".github/workflows/anvil-scheduled-impl.yml"
-checksum = "sha256:c370c1ce10f916cccaafa8cc9cea016d628ef952393ead678b6c3fa63ec6fda7"
+checksum = "sha256:0ef08132d92a05b5d61775a2189af4ef6f5883421b53d171d3fc48d7254de37d"
 
 [[file]]
 path = ".github/workflows/anvil-scheduled.yml"

@@ -479,3 +479,71 @@ fn generated_root_imports_only_the_hub() {
     assert!(!root.contains("setup.just"));
     assert!(!root.contains("container.just"));
 }
+
+#[test]
+fn scheduled_runtime_analysis_parallelizes_branches_with_isolated_target_dirs() {
+    let generated = generated();
+    let helpers = &generated.helpers;
+    let checks = &generated.checks;
+
+    assert!(helpers.contains(
+        "_anvil-scheduled-runtime-analysis: anvil-scheduled-runtime-analysis-validate-prereqs \\\n    anvil-impact \\\n    _anvil-scheduled-runtime-analysis-run"
+    ));
+    assert!(helpers.contains(
+        "[private]\n[parallel]\n_anvil-scheduled-runtime-analysis-run: \\\n    _anvil-scheduled-miri \\\n    anvil-careful \\\n    anvil-loom"
+    ));
+    assert!(helpers.contains(
+        "[private]\n_anvil-scheduled-miri-checks: \\\n    anvil-miri \\\n    anvil-miri-tree-borrows \\\n    anvil-miri-strict-provenance \\\n    anvil-miri-race-coverage"
+    ));
+    assert!(helpers.contains(r#"anvil_target_dir / "anvil" / "careful" / sha256("#));
+    assert!(checks.contains(r#"--target-dir {{ quote(anvil_target_dir / "anvil" / "loom") }}"#));
+}
+
+#[test]
+fn anvil_target_dir_honors_cargo_target_dir_env() {
+    if std::process::Command::new("just").arg("--version").output().is_err() {
+        return;
+    }
+
+    let generated = generated();
+    let root = generated.temp.path();
+
+    let eval_target_dir = |value: Option<&str>| {
+        let mut cmd = std::process::Command::new("just");
+        cmd.args(["--justfile", "Justfile", "--evaluate", "anvil_target_dir"])
+            .current_dir(root)
+            .env("ANVIL_IMPACT", "off")
+            .env("ANVIL_ROOT_MSRV", "none");
+        match value {
+            Some(dir) => {
+                cmd.env("CARGO_TARGET_DIR", dir);
+            }
+            None => {
+                cmd.env_remove("CARGO_TARGET_DIR");
+            }
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "just --evaluate anvil_target_dir failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    assert_eq!(eval_target_dir(None), "target");
+    assert_eq!(eval_target_dir(Some("")), "target");
+    assert_eq!(eval_target_dir(Some("custom-target")), "custom-target");
+
+    let show = std::process::Command::new("just")
+        .args(["--justfile", "Justfile", "--show", "_anvil-scheduled-runtime-analysis-run"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "just failed to parse [parallel] recipe: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    assert!(String::from_utf8_lossy(&show.stdout).contains("[parallel]"));
+}
