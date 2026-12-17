@@ -9,6 +9,63 @@
 //! These live here rather than beside their implementations because they touch nothing the
 //! facade does not already expose, so they compile against the crate as a consumer does.
 
+mod diagnostics {
+    use core::time::Duration;
+
+    use cargo_gamma_lib::internals::commands::{RunArgs, diagnostic_bundle};
+    use cargo_gamma_lib::internals::diag::{Context, Redaction};
+    use cargo_gamma_lib::internals::discover::Plan;
+    use rustc_hash::FxHashMap;
+
+    #[test]
+    fn diagnostic_bundle_reports_the_effective_requested_cargo_profile() {
+        let plan = Plan {
+            root: "workspace".into(),
+            files: Vec::new(),
+            mutants: Vec::new(),
+            suppressed: 0,
+            idle: Vec::new(),
+            sharded_out: 0,
+            settled_out: 0,
+            digests: FxHashMap::default(),
+            skipped: Vec::new(),
+            reach: FxHashMap::default(),
+            specs: FxHashMap::default(),
+        };
+        let mut args = RunArgs::default();
+        for (profile, extra, expected) in [
+            (None, vec!["--profile".into(), "custom-profile".into()], "custom-profile"),
+            (Some("selected-profile".into()), Vec::new(), "selected-profile"),
+            (None, Vec::new(), "gamma-default"),
+        ] {
+            args.measure.profile = profile;
+            args.measure.cargo_args = extra;
+            let context = Context {
+                cargo_profile: None,
+                cores: 4,
+                jobs: 2,
+                wall: Duration::ZERO,
+                mutators: Vec::new(),
+                shard: None,
+                scratch_bytes: None,
+                redaction: Redaction::Names,
+                version: "fixture",
+            };
+            let bundle = diagnostic_bundle(
+                &args,
+                &plan,
+                None,
+                context,
+                Some("fixture-toolchain".into()),
+                Some("-C opt-level=1"),
+            );
+            assert_eq!(bundle.config.cargo_profile.as_deref(), Some(expected));
+            assert_eq!(bundle.host.toolchain.as_deref(), Some("fixture-toolchain"));
+            assert!(bundle.host.rustflags_set);
+        }
+    }
+}
+
 mod identity {
     use camino::Utf8Path;
     use cargo_gamma_lib::internals::model::*;

@@ -366,6 +366,7 @@ impl Survey {
             &metadata,
             external_inputs,
             cache_inputs,
+            CargoOptions::validate_profile,
             configuration,
             walk_rust_files_excluding,
             validate_trait_exclusions,
@@ -399,6 +400,7 @@ impl Survey {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            CargoOptions::validate_profile,
             configuration,
             walk_rust_files_excluding,
             validate_trait_exclusions,
@@ -420,13 +422,14 @@ impl Survey {
         metadata: &Metadata,
         external_inputs: ExternalPathInputs,
         cache_inputs: bool,
+        validate_profile: impl FnOnce(&CargoOptions, &Utf8Path) -> Result<()>,
         configuration: impl FnOnce(&Utf8Path, &CargoOptions, &HashMap<String, Vec<String>>) -> Cfgs,
         mut walk: impl FnMut(&Utf8Path, &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>>,
         validate_exclusions: impl FnOnce(&[String], &[TargetFile], &Cfgs) -> Result<()>,
         read_diff: impl FnOnce(&Utf8Path) -> Result<Diff>,
     ) -> Result<Self> {
         let root = Utf8PathBuf::from(metadata.workspace_root.as_str());
-        cargo.validate_profile(&root)?;
+        validate_profile(cargo, &root)?;
         let target = Utf8PathBuf::from(metadata.target_directory.as_str());
         let ExternalPathInputs {
             roots: external_roots,
@@ -3089,6 +3092,7 @@ mod tests {
             metadata,
             ExternalPathInputs::default(),
             false,
+            |_, _| Ok(()),
             |_, _, _| Cfgs::unconditional(),
             walk,
             |_, _, _| Ok(()),
@@ -3098,15 +3102,7 @@ mod tests {
 
     #[test]
     fn discovery_returns_profile_collisions_before_selecting_sources() {
-        let directory = TempDir::new().unwrap();
-        let root = Utf8Path::from_path(directory.path()).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\n[profile.gamma-default]\ninherits = \"dev\"\n",
-        )
-        .unwrap();
-        let mut metadata = selection_metadata();
-        metadata.workspace_root = root.to_owned();
+        let metadata = selection_metadata();
         let failure = Survey::for_build_with_metadata(
             &SelectArgs::default(),
             None,
@@ -3116,16 +3112,18 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            |cargo, root| {
+                assert_eq!(cargo.effective_profile(), Some("gamma-default"));
+                assert_eq!(root, metadata.workspace_root);
+                Err(error!("scripted profile collision").usage())
+            },
             |_, _, _| panic!("profile collisions must precede configuration discovery"),
             |_, _| panic!("profile collisions must precede source walking"),
             |_, _, _| panic!("profile collisions must precede exclusion validation"),
             |_| panic!("profile collisions must precede diff reading"),
         )
         .unwrap_err();
-        assert!(
-            failure.message().contains("Cargo already defines profile `gamma-default`"),
-            "{failure}"
-        );
+        assert_eq!(failure.message(), "scripted profile collision");
     }
 
     #[test]
@@ -3301,6 +3299,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             true,
+            |_, _| Ok(()),
             |_, _, _| Cfgs::unconditional(),
             |_, _| Ok(vec![source.clone()]),
             |_, _, _| Ok(()),
@@ -3368,6 +3367,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             true,
+            |_, _| Ok(()),
             |_, _, _| Cfgs::unconditional(),
             |directory, excluded| {
                 directories.push(directory.to_owned());
@@ -3483,6 +3483,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            |_, _| Ok(()),
             |_, _, _| Cfgs::unconditional(),
             |directory, excluded| {
                 assert_eq!(excluded.len(), 0);
@@ -3543,6 +3544,7 @@ mod tests {
                 &metadata,
                 ExternalPathInputs::default(),
                 cache_inputs,
+                |_, _| Ok(()),
                 |_, _, _| Cfgs::unconditional(),
                 |directory, excluded| {
                     assert_eq!(excluded.len(), 0);
@@ -3584,6 +3586,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            |_, _| Ok(()),
             |_, _, _| Cfgs::unconditional(),
             |directory, excluded| {
                 assert_eq!(excluded.len(), 0);
@@ -3640,6 +3643,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            |_, _| Ok(()),
             |_, _, _| Cfgs::unconditional(),
             |directory, excluded| {
                 assert_eq!(excluded.len(), 0);
@@ -3698,6 +3702,7 @@ mod tests {
                 &metadata,
                 ExternalPathInputs::default(),
                 false,
+                |_, _| Ok(()),
                 |_, _, _| Cfgs::unconditional(),
                 |directory, excluded| {
                     assert_eq!(excluded.len(), 0);
@@ -3744,6 +3749,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            |_, _| Ok(()),
             |_, _, _| panic!("configuration must not run after a failed walk"),
             |directory, excluded| {
                 assert_eq!(excluded.len(), 0);
@@ -6675,6 +6681,7 @@ mod tests {
             &metadata,
             ExternalPathInputs::default(),
             false,
+            |_, _| Ok(()),
             |_root, _cargo, _enabled| Cfgs::default(),
             |_, _| panic!("empty metadata has no source directories"),
             validate_trait_exclusions,

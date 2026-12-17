@@ -11,6 +11,11 @@ items, associated items, fields, statements, and expressions before either
 pre-pass sees them. Standalone stated-value validation deliberately uses its own
 whole-file traversal because it has no selected build configuration.
 
+Skipped named macro definitions still invalidate earlier scope proofs when
+their effective configuration can hold. This includes a test-only redefinition
+that can introduce local declarations. Both the combined and standalone
+visitors apply this rule before skipping an item or its containing statement.
+
 The combined visitor retains the audit and indexer as separate state objects.
 Their per-node update methods are shared with the standalone implementations,
 which keeps equivalence tests able to compare the fused and separate paths.
@@ -188,6 +193,17 @@ does not cross lazy expression boundaries. Attributes stay on the outer
 source construct instead of being copied inside a generated unary operator.
 Match scrutinees may lift through their consuming match; arm bodies remain
 separate lazy regions.
+Returned immutable aggregate borrows use a shared local template macro.
+Each lifted replacement defines a selector keyed by the original expression
+span and invokes that template. Nested selectors preserve unchanged source
+without copying the complete aggregate into each replacement.
+Guards remain outside the borrow so each expanded aggregate retains constant
+promotion. The unchanged branch keeps the original aggregate expression.
+The enclosing macro-definition block is parenthesized so tail-position casts
+remain valid expressions. Generated macro prefixes use numbered candidates
+whose lengths grow with the suffix's digit count, not with underscore runs
+in the input source.
+The source-sharing bound does not cover compiler expansion or constant storage.
 Iterator-returning bodies lower explicit returns through a labeled result
 block so both early returns and the tail pass through the same payload mapping.
 Nested callable items, closures, and async blocks retain their own returns.

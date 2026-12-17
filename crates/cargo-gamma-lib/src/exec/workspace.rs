@@ -379,7 +379,29 @@ impl Workspace {
         // Absolute from here on, so that the copy's own exclusion — which compares the scratch base
         // against the paths it walks — is comparing two paths of the same kind.
         let source = &absolute(source);
-        config.cargo.validate_profile(source)?;
+        Self::after_profile_validation(&config.cargo, source, CargoOptions::validate_profile, || {
+            Self::prepare_validated(source, target_directory, config, events, locks, observe_locks)
+        })
+    }
+
+    fn after_profile_validation(
+        cargo: &CargoOptions,
+        source: &Utf8Path,
+        validate: impl FnOnce(&CargoOptions, &Utf8Path) -> Result<()>,
+        copy_source: impl FnOnce() -> Result<Self>,
+    ) -> Result<Self> {
+        validate(cargo, source)?;
+        copy_source()
+    }
+
+    fn prepare_validated(
+        source: &Utf8Path,
+        target_directory: &Utf8Path,
+        config: &Config,
+        events: &mut impl Events,
+        locks: Option<CacheLocks>,
+        observe_locks: impl FnOnce(&CacheLocks),
+    ) -> Result<Self> {
         let scratch = gamma_base(source, config.cache_dir.as_deref());
         let base = campaign_base(source, target_directory, config.cache_dir.as_deref());
 
@@ -8601,24 +8623,26 @@ pub(super) mod tests {
 
     #[test]
     fn preparation_returns_profile_collisions_before_copying_source_files() {
-        let directory = crate::testing::workdir("exec-preparation-profile-refusal-");
-        let source = Utf8Path::from_path(directory.path()).unwrap();
-        crate::testing::write_project(
-            source.as_std_path(),
-            &[("Cargo.toml", "[workspace]\n[profile.gamma-default]\ninherits = \"dev\"\n")],
-        );
-        let config = Config {
-            cargo: CargoOptions::default().with_default_profile(),
-            ..Config::default()
-        };
-        let mut events = PreparationEvents::default();
-        let failure = Workspace::prepare(source, &source.join("target"), &config, &mut events).unwrap_err();
-        assert!(
-            failure.message().contains("Cargo already defines profile `gamma-default`"),
-            "{failure}"
-        );
-        assert_eq!(events.calls.len(), 0);
-        assert!(!scratch_tree(source, None).exists());
+        let source = Utf8Path::new("memory/profile-collision");
+        let cargo = CargoOptions::default().with_default_profile();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let failure = Workspace::after_profile_validation(
+            &cargo,
+            source,
+            |actual, root| {
+                assert!(core::ptr::eq(actual, &raw const cargo));
+                assert_eq!(root, source);
+                calls.borrow_mut().push("validate");
+                Err(error!("scripted profile collision").usage())
+            },
+            || {
+                calls.borrow_mut().push("copy");
+                Err(error!("unexpected source copy"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "scripted profile collision");
+        assert_eq!(calls.into_inner(), ["validate"]);
     }
 
     #[test]

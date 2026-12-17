@@ -512,6 +512,15 @@ impl Walk<'_> {
         }
     }
 
+    pub(super) fn on_skipped_item(&mut self, node: &Item) {
+        if let Item::Macro(definition) = node
+            && definition.ident.is_some()
+            && self.cfg.may_be_present(&definition.attrs)
+        {
+            self.indexes.local_calls.macro_definition(&self.scope_path, definition, false);
+        }
+    }
+
     pub(super) fn on_local_attributes(&mut self, attributes: &[syn::Attribute]) {
         if self.indexes.block_scopes.contains(&self.scope_path) && !LocalCalls::nontransforming_attributes(attributes) {
             self.on_opaque_macro();
@@ -972,7 +981,9 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     /// separately in each of `visit_item_struct`, `visit_item_use`, `visit_item_const`, and
     /// `visit_item_static`, keeps one skipped item from reaching any of them.
     fn visit_item(&mut self, node: &'ast Item) {
-        if !self.cfg.skip_gate(item_attrs(node)) {
+        if self.cfg.skip_gate(item_attrs(node)) {
+            self.on_skipped_item(node);
+        } else {
             if let Item::Mod(module) = node {
                 self.on_item_mod(module);
             }
@@ -1013,6 +1024,8 @@ impl<'ast> Visit<'ast> for Walk<'_> {
                 self.on_macro(&expression.mac);
             }
             visit::visit_stmt(self, node);
+        } else if let Stmt::Item(item) = node {
+            self.on_skipped_item(item);
         }
     }
 

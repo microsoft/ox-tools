@@ -84,6 +84,9 @@ mod tests;
 
 #[cfg(feature = "internals")]
 #[doc(hidden)]
+pub use run::diagnostic_bundle;
+#[cfg(feature = "internals")]
+#[doc(hidden)]
 pub use run::recovery_test_util;
 #[cfg(feature = "internals")]
 #[doc(hidden)]

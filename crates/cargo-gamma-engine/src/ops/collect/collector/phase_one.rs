@@ -110,7 +110,9 @@ impl<'ast> Visit<'ast> for PhaseOne<'_> {
     /// separately in each of the item-kind methods below, keeps one skipped item from reaching
     /// any of them.
     fn visit_item(&mut self, node: &'ast Item) {
-        if !self.cfg.skip_gate(item_attrs(node)) {
+        if self.cfg.skip_gate(item_attrs(node)) {
+            self.walk.on_skipped_item(node);
+        } else {
             visit::visit_item(self, node);
         }
     }
@@ -158,6 +160,8 @@ impl<'ast> Visit<'ast> for PhaseOne<'_> {
                 self.walk.on_macro(&expression.mac);
             }
             visit::visit_stmt(self, node);
+        } else if let Stmt::Item(item) = node {
+            self.walk.on_skipped_item(item);
         }
     }
 
