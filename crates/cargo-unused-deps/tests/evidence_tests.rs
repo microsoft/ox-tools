@@ -22,7 +22,7 @@
     reason = "panic-on-failure idioms are appropriate in tests"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,7 +50,6 @@ fn rustdoc() -> PathBuf {
         .join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX))
 }
 
-#[test]
 fn a_bin_only_finding_does_not_try_to_compile_doctests() {
     // Asking Cargo for a bin-only package's doctests is an error, which would
     // abort the shared analysis instead of producing this finding.
@@ -475,6 +474,8 @@ const MANY_DOCTESTS: &str = concat!(
 /// The outcome of analyzing every [`Scenario`] in one workspace.
 struct SharedReport {
     stderr: String,
+    /// Each finding's first line, without indentation.
+    headers: BTreeSet<String>,
     /// Each package's findings, with their remediation and manifest lines.
     findings: BTreeMap<String, String>,
 }
@@ -516,6 +517,7 @@ fn analyze_shared_workspace() -> SharedReport {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     let mut findings = BTreeMap::<String, String>::new();
+    let mut headers = BTreeSet::new();
     let mut count = 0_usize;
     let mut current = None::<String>;
     for line in stderr.lines() {
@@ -524,6 +526,7 @@ fn analyze_shared_workspace() -> SharedReport {
         if is_finding {
             let package = line.trim_start().split_once(' ').expect("a finding names its package").0;
             count += 1;
+            headers.insert(line.trim_start().to_owned());
             current = Some(package.to_owned());
         } else if !line.starts_with("      ") {
             current = None;
@@ -542,7 +545,8 @@ fn analyze_shared_workspace() -> SharedReport {
         stderr.contains(&format!("Found {count} dependency problems")),
         "every reported finding must be attributed to a scenario: {stderr}"
     );
-    SharedReport { stderr, findings }
+    assert_eq!(headers.len(), count, "no finding may be reported twice: {stderr}");
+    SharedReport { stderr, headers, findings }
 }
 
 /// The shared analysis' findings against `package`, empty if it has none.
@@ -550,7 +554,127 @@ fn shared_findings(package: &str) -> &'static str {
     SHARED.findings.get(package).map_or("", String::as_str)
 }
 
+/// Every assertion over the shared analysis.
+///
+/// They run from one test because each test may run in its own process (as
+/// under nextest), and mutation testing probes named tests one at a time:
+/// separate tests would each repeat the whole shared analysis.
+const SHARED_SCENARIOS: &[(&str, fn())] = &[
+    (
+        "the_shared_report_contains_exactly_the_expected_findings",
+        the_shared_report_contains_exactly_the_expected_findings,
+    ),
+    (
+        "a_bin_only_finding_does_not_try_to_compile_doctests",
+        a_bin_only_finding_does_not_try_to_compile_doctests,
+    ),
+    ("a_dependency_no_unit_loads_is_unused", a_dependency_no_unit_loads_is_unused),
+    (
+        "inactive_target_dependencies_are_not_reported",
+        inactive_target_dependencies_are_not_reported,
+    ),
+    (
+        "dependencies_required_by_features_are_not_reported",
+        dependencies_required_by_features_are_not_reported,
+    ),
+    (
+        "target_specific_findings_name_the_manifest_table",
+        target_specific_findings_name_the_manifest_table,
+    ),
+    (
+        "target_specific_misplaced_remediation_preserves_the_predicate",
+        target_specific_misplaced_remediation_preserves_the_predicate,
+    ),
+    (
+        "duplicate_target_declarations_are_not_judged_from_shared_extern_evidence",
+        duplicate_target_declarations_are_not_judged_from_shared_extern_evidence,
+    ),
+    (
+        "normal_and_build_duplicates_are_judged_from_independent_evidence",
+        normal_and_build_duplicates_are_judged_from_independent_evidence,
+    ),
+    (
+        "normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern",
+        normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern,
+    ),
+    ("a_dependency_only_tests_use_is_misplaced", a_dependency_only_tests_use_is_misplaced),
+    (
+        "a_dependency_only_cfg_test_code_uses_is_misplaced",
+        a_dependency_only_cfg_test_code_uses_is_misplaced,
+    ),
+    (
+        "evidence_is_counted_per_target_not_per_package",
+        evidence_is_counted_per_target_not_per_package,
+    ),
+    (
+        "several_development_targets_each_testify_separately",
+        several_development_targets_each_testify_separately,
+    ),
+    (
+        "a_development_target_compiled_twice_is_counted_like_a_library",
+        a_development_target_compiled_twice_is_counted_like_a_library,
+    ),
+    (
+        "a_dependency_used_only_outside_cfg_test_is_not_misplaced",
+        a_dependency_used_only_outside_cfg_test_is_not_misplaced,
+    ),
+    (
+        "a_dependency_the_library_uses_is_not_reported",
+        a_dependency_the_library_uses_is_not_reported,
+    ),
+    ("an_unused_build_dependency_is_reported", an_unused_build_dependency_is_reported),
+    (
+        "one_doctest_among_many_is_enough_to_spare_a_dependency",
+        one_doctest_among_many_is_enough_to_spare_a_dependency,
+    ),
+    (
+        "a_dev_dependency_only_a_doctest_uses_is_not_reported",
+        a_dev_dependency_only_a_doctest_uses_is_not_reported,
+    ),
+    (
+        "a_proc_macro_doctest_can_spare_a_dependency",
+        a_proc_macro_doctest_can_spare_a_dependency,
+    ),
+    ("the_allow_list_suppresses_a_finding", the_allow_list_suppresses_a_finding),
+];
+
 #[test]
+fn shared_workspace_scenarios() {
+    // Analyze outside the per-scenario guards so that an analysis failure is
+    // reported once, with its own message, rather than as every scenario failing.
+    LazyLock::force(&SHARED);
+
+    let failed = SHARED_SCENARIOS
+        .iter()
+        .filter(|(_, scenario)| std::panic::catch_unwind(scenario).is_err())
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+
+    assert!(failed.is_empty(), "failed shared scenarios (see their panics above): {failed:?}");
+}
+
+fn the_shared_report_contains_exactly_the_expected_findings() {
+    // Per-package checks can miss a finding attributed to the wrong package or
+    // added beside the expected ones, so the whole set is pinned here.
+    let expected = [
+        "bin_only [dependencies] bin_only_dead: no compiled unit loaded it.",
+        "build_duplicate [dependencies] build_duplicate_helper: no compiled unit loaded it.",
+        "build_unused [build-dependencies] build_unused_dead: no compiled unit loaded it.",
+        "cfg_test_only [dependencies] cfg_test_only_helper: only development units load it.",
+        "dev_targets [dev-dependencies] dev_targets_dead: no compiled unit loaded it.",
+        "doctest_only [dev-dependencies] doctest_only_dead: no compiled unit loaded it.",
+        "macro_fixture [dependencies] macro_fixture_dep: only development units load it.",
+        "per_target [dependencies] per_target_bintest: only development units load it.",
+        "target_misplaced [target.'cfg(all())'.dependencies] target_misplaced_helper: only development units load it.",
+        "target_table [target.'cfg(all())'.dependencies] target_table_dead: no compiled unit loaded it.",
+        "tests_only [dependencies] tests_only_helper: only development units load it.",
+        "unused_nothing [dependencies] unused_nothing_dead: no compiled unit loaded it.",
+    ]
+    .map(str::to_owned);
+
+    assert_eq!(SHARED.headers, BTreeSet::from(expected), "unexpected findings: {}", SHARED.stderr);
+}
+
 fn a_dependency_no_unit_loads_is_unused() {
     let report = shared_findings("unused_nothing");
 
@@ -647,7 +771,6 @@ fn an_environment_workspace_wrapper_is_chained() {
     }
 }
 
-#[test]
 fn inactive_target_dependencies_are_not_reported() {
     let report = shared_findings("inactive_target");
 
@@ -657,14 +780,12 @@ fn inactive_target_dependencies_are_not_reported() {
     );
 }
 
-#[test]
 fn dependencies_required_by_features_are_not_reported() {
     let report = shared_findings("features");
 
     assert!(report.is_empty(), "dependencies referenced by features are load-bearing: {report}");
 }
 
-#[test]
 fn target_specific_findings_name_the_manifest_table() {
     let report = shared_findings("target_table");
 
@@ -678,7 +799,6 @@ fn target_specific_findings_name_the_manifest_table() {
     );
 }
 
-#[test]
 fn target_specific_misplaced_remediation_preserves_the_predicate() {
     let report = shared_findings("target_misplaced");
 
@@ -692,7 +812,6 @@ fn target_specific_misplaced_remediation_preserves_the_predicate() {
     );
 }
 
-#[test]
 fn duplicate_target_declarations_are_not_judged_from_shared_extern_evidence() {
     let report = shared_findings("duplicate_target");
 
@@ -702,7 +821,6 @@ fn duplicate_target_declarations_are_not_judged_from_shared_extern_evidence() {
     );
 }
 
-#[test]
 fn normal_and_build_duplicates_are_judged_from_independent_evidence() {
     let report = shared_findings("build_duplicate");
 
@@ -716,7 +834,6 @@ fn normal_and_build_duplicates_are_judged_from_independent_evidence() {
     );
 }
 
-#[test]
 fn normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern() {
     let report = shared_findings("dev_duplicate");
 
@@ -765,7 +882,6 @@ fn filtered_success_does_not_claim_every_dependency_is_used() {
     assert!(!stdout.contains("Every declared dependency"), "unexpected stdout: {stdout}");
 }
 
-#[test]
 fn a_dependency_only_tests_use_is_misplaced() {
     // Used from an integration test, never from the library.
     let report = shared_findings("tests_only");
@@ -776,7 +892,6 @@ fn a_dependency_only_tests_use_is_misplaced() {
     );
 }
 
-#[test]
 fn a_dependency_only_cfg_test_code_uses_is_misplaced() {
     // The `cfg(test)` unit of the library is the only user. Distinguishing it
     // from the plain library unit is what the report depends on.
@@ -788,7 +903,6 @@ fn a_dependency_only_cfg_test_code_uses_is_misplaced() {
     );
 }
 
-#[test]
 fn evidence_is_counted_per_target_not_per_package() {
     // A package with a library and two binaries. Each dependency is used in
     // production by exactly one target, so the *other* targets all report it
@@ -810,7 +924,6 @@ fn evidence_is_counted_per_target_not_per_package() {
     );
 }
 
-#[test]
 fn several_development_targets_each_testify_separately() {
     // Each dependency is used by exactly one development target, so every other
     // target reports it unused. Only the one nothing uses should be reported.
@@ -828,7 +941,6 @@ fn several_development_targets_each_testify_separately() {
     );
 }
 
-#[test]
 fn a_development_target_compiled_twice_is_counted_like_a_library() {
     // An example declared `test = true` is compiled twice, exactly as a library
     // is. Treating any report at all as "unused" would convict a dependency its
@@ -839,7 +951,6 @@ fn a_development_target_compiled_twice_is_counted_like_a_library() {
     assert!(!report.contains("twice_cfg"), "the example's cfg(test) unit loaded it: {report}");
 }
 
-#[test]
 fn a_dependency_used_only_outside_cfg_test_is_not_misplaced() {
     // The `cfg(test)` unit is *not* a superset of the plain one: this
     // dependency is used from `#[cfg(not(test))]` code, so the plain unit uses
@@ -853,7 +964,6 @@ fn a_dependency_used_only_outside_cfg_test_is_not_misplaced() {
     );
 }
 
-#[test]
 fn a_dependency_the_library_uses_is_not_reported() {
     let report = shared_findings("lib_uses");
 
@@ -863,7 +973,6 @@ fn a_dependency_the_library_uses_is_not_reported() {
     );
 }
 
-#[test]
 fn an_unused_build_dependency_is_reported() {
     let report = shared_findings("build_unused");
 
@@ -877,7 +986,6 @@ fn an_unused_build_dependency_is_reported() {
     );
 }
 
-#[test]
 fn one_doctest_among_many_is_enough_to_spare_a_dependency() {
     // Every doctest is its own compilation with the dev-dependency in scope, so
     // the ones that do not mention it each report it unused. Treating any report
@@ -892,7 +1000,6 @@ fn one_doctest_among_many_is_enough_to_spare_a_dependency() {
     );
 }
 
-#[test]
 fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
     // The case no other tool reaches: `--all-targets` never builds doctests, so
     // without the shim this dependency looks dead.
@@ -908,7 +1015,6 @@ fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
     );
 }
 
-#[test]
 fn a_proc_macro_doctest_can_spare_a_dependency() {
     let report = shared_findings("macro_fixture");
 
@@ -922,7 +1028,6 @@ fn a_proc_macro_doctest_can_spare_a_dependency() {
     );
 }
 
-#[test]
 fn the_allow_list_suppresses_a_finding() {
     let report = shared_findings("allowed");
 

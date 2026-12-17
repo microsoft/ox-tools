@@ -274401,7 +274401,7 @@ files:
     test: detect::tests::declarations_include_target_specific_sections
   - package: cargo-unused-deps
     target: evidence_tests
-    test: several_development_targets_each_testify_separately
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: integration_tests
     test: a_declaration_that_does_not_inherit_does_not_count
@@ -274452,7 +274452,7 @@ files:
     test: tests::check_propagates_membership_changes_before_fixing
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: the_allow_list_suppresses_a_finding
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:integration_tests
     test: a_declaration_that_does_not_inherit_does_not_count
@@ -274871,16 +274871,16 @@ files:
     test: doctests::tests::captures_count_each_compilation_and_report
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_no_unit_loads_is_unused
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: a_failing_doctest_fails_evidence_collection
   - package: cargo-unused-deps
     target: evidence_tests
-    test: several_development_targets_each_testify_separately
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: lib:cargo_unused_deps
     test: doctests::tests::a_missing_capture_is_empty
@@ -274937,10 +274937,10 @@ files:
     test: doctests::tests::tool_selection_honors_an_override_and_has_a_default
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_no_unit_loads_is_unused
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: a_failing_doctest_fails_evidence_collection
@@ -275553,7 +275553,7 @@ files:
     test: evidence::tests::parser_ignores_non_messages_and_unknown_targets
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: a_cargo_home_workspace_wrapper_is_not_silently_replaced
@@ -275562,10 +275562,10 @@ files:
     test: a_configured_workspace_wrapper_is_not_silently_replaced
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_only_cfg_test_code_uses_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_used_only_outside_cfg_test_is_not_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: a_package_that_does_not_compile_fails_evidence_collection
@@ -275640,16 +275640,16 @@ files:
     test: evidence::tests::unrelated_compiler_messages_are_not_unused_dependency_reports
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: a_cargo_home_workspace_wrapper_is_not_silently_replaced
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_only_cfg_test_code_uses_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_the_library_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: a_package_that_does_not_compile_fails_evidence_collection
@@ -275658,10 +275658,10 @@ files:
     test: an_environment_workspace_wrapper_is_chained
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: an_unused_build_dependency_is_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: several_development_targets_each_testify_separately
+    test: shared_workspace_scenarios
   mutants:
   - id: '006110420005'
     killer: 18
@@ -276694,19 +276694,19 @@ files:
     test: tests::write_back_refuses_a_member_manifest_that_disappeared
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_no_unit_loads_is_unused
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_only_cfg_test_code_uses_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_used_only_outside_cfg_test_is_not_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: filtered_success_does_not_claim_every_dependency_is_used
@@ -276715,13 +276715,13 @@ files:
     test: misplaced_finding_does_not_collect_unneeded_doctest_evidence
   - package: cargo-unused-deps
     target: evidence_tests
-    test: misplaced_only_skips_doctests_for_unselected_unused_dev_findings
+    test: filtered_success_does_not_claim_every_dependency_is_used
   - package: cargo-unused-deps
     target: evidence_tests
-    test: normal_and_build_duplicates_are_judged_from_independent_evidence
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: integration_tests
     test: a_declaration_that_does_not_inherit_does_not_count
@@ -276859,13 +276859,13 @@ files:
     test: tests::write_back_refuses_a_member_manifest_that_disappeared
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_no_unit_loads_is_unused
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: cargo_package_globs_keep_evidence_on_the_workspace_member
@@ -276877,7 +276877,7 @@ files:
     test: misplaced_finding_does_not_collect_unneeded_doctest_evidence
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: unknown_package_selection_fails_loudly
@@ -278251,25 +278251,25 @@ files:
     test: verdict::tests::skipped_packages_and_declarations_never_stop_later_findings
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_only_cfg_test_code_uses_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_the_library_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_development_target_compiled_twice_is_counted_like_a_library
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_proc_macro_doctest_can_spare_a_dependency
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: an_unused_build_dependency_is_reported
+    test: shared_workspace_scenarios
   mutants:
   - id: 0100fc5e60a2
     killer: 2
@@ -319425,7 +319425,7 @@ generalized:
     test: tests::write_back_refuses_a_member_manifest_that_disappeared
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: a_cargo_home_workspace_wrapper_is_not_silently_replaced
@@ -319434,25 +319434,25 @@ generalized:
     test: a_configured_workspace_wrapper_is_not_silently_replaced
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_no_unit_loads_is_unused
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_only_cfg_test_code_uses_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_only_tests_use_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_the_library_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dependency_used_only_outside_cfg_test_is_not_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_development_target_compiled_twice_is_counted_like_a_library
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: a_failing_doctest_fails_evidence_collection
@@ -319461,19 +319461,19 @@ generalized:
     test: a_package_that_does_not_compile_fails_evidence_collection
   - package: cargo-unused-deps
     target: evidence_tests
-    test: a_proc_macro_doctest_can_spare_a_dependency
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: an_environment_workspace_wrapper_is_chained
   - package: cargo-unused-deps
     target: evidence_tests
-    test: an_unused_build_dependency_is_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: dependencies_required_by_features_are_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: duplicate_target_declarations_are_not_judged_from_shared_extern_evidence
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: filtered_success_does_not_claim_every_dependency_is_used
@@ -319482,10 +319482,10 @@ generalized:
     test: misplaced_finding_does_not_collect_unneeded_doctest_evidence
   - package: cargo-unused-deps
     target: evidence_tests
-    test: misplaced_only_skips_doctests_for_unselected_unused_dev_findings
+    test: filtered_success_does_not_claim_every_dependency_is_used
   - package: cargo-unused-deps
     target: evidence_tests
-    test: normal_and_build_duplicates_are_judged_from_independent_evidence
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: package_checks_support_a_non_workspace_manifest
@@ -319494,16 +319494,16 @@ generalized:
     test: package_selection_limits_compile_evidence
   - package: cargo-unused-deps
     target: evidence_tests
-    test: several_development_targets_each_testify_separately
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: target_specific_findings_name_the_manifest_table
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
-    test: the_allow_list_suppresses_a_finding
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: evidence_tests
     test: workspace_exclude_limits_compile_evidence
@@ -319827,25 +319827,25 @@ generalized:
     test: verdict::tests::skipped_packages_and_declarations_never_stop_later_findings
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_bin_only_finding_does_not_try_to_compile_doctests
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: a_cargo_home_workspace_wrapper_is_not_silently_replaced
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_no_unit_loads_is_unused
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_only_cfg_test_code_uses_is_misplaced
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dependency_the_library_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_dev_dependency_only_a_doctest_uses_is_not_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_development_target_compiled_twice_is_counted_like_a_library
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: a_failing_doctest_fails_evidence_collection
@@ -319854,13 +319854,13 @@ generalized:
     test: a_package_that_does_not_compile_fails_evidence_collection
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: a_proc_macro_doctest_can_spare_a_dependency
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: an_environment_workspace_wrapper_is_chained
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: an_unused_build_dependency_is_reported
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: cargo_package_globs_keep_evidence_on_the_workspace_member
@@ -319872,13 +319872,13 @@ generalized:
     test: misplaced_finding_does_not_collect_unneeded_doctest_evidence
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: several_development_targets_each_testify_separately
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: the_allow_list_suppresses_a_finding
+    test: shared_workspace_scenarios
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: unknown_package_selection_fails_loudly
