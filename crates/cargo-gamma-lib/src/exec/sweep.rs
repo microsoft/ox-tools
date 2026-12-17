@@ -2960,6 +2960,10 @@ fn judge_learning_step(
     cached: &mut ProbeState,
     permit_enumeration_control: bool,
 ) -> Option<Judgement> {
+    if permit_enumeration_control && matches!(stage, Stage::Exact | Stage::Inferred) {
+        // A recheck gets one attempt per binary, so skip named-test stages.
+        return None;
+    }
     let active = ordinal;
     let exact = if deterministic_reach { hint } else { None };
     let mut candidates = Vec::new();

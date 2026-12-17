@@ -2770,6 +2770,59 @@ fn recheck_timeouts_does_not_double_count_package_mutants() {
 }
 
 #[test]
+fn recheck_timeouts_launches_binary_once_when_learned_hint_is_present() {
+    let (work, mut plan, binaries, _entries) = prepared_recheck_workspace();
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let learning = FileLearning::new();
+    learning.publish(&plan.mutants[0].item_path, &killed_by(killer_for(&binaries[0], "hanging_test")));
+    let mut generalized = GeneralizedHints::empty_supported();
+    learning.persist(&plan.mutants[0].file, &mut generalized);
+    let mut killers = Killers::default();
+    killers.replace_generalized(generalized);
+
+    let launches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let launches = std::sync::Arc::clone(&launches);
+        move |_, attempt| {
+            let selected = match attempt.only {
+                Only::All => None,
+                Only::One(name) => Some(name.to_owned()),
+            };
+            launches.lock().expect("test lock").push(selected);
+            BinaryRun {
+                verdict: Verdict::TimedOut,
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            true,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(*launches.lock().expect("test lock"), vec![None]);
+    assert_eq!(plan.mutants[0].outcome, Outcome::Timeout);
+    assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Hang));
+}
+
+#[test]
 fn recheck_enumeration_control_runs_with_zero_resource_retries() {
     let binaries = binaries(1);
     let reachable = [&binaries[0]];

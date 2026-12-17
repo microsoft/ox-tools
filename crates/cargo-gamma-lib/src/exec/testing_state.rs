@@ -2940,60 +2940,131 @@ mod tests {
         );
     }
 
+    fn committed_verdict_bytes(mutants: &[&Mutant]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for mutant in mutants {
+            let entry = JournalEntry::Verdict {
+                mutant: (*mutant).clone(),
+                probe: None,
+                sweep: None,
+                diagnostic: None,
+            };
+            let verdict = entry.wire();
+            let encoded = to_vec(&verdict).unwrap();
+            let mut line = to_vec(&Committed {
+                verdict,
+                checksum: blake3::hash(&encoded).to_hex().to_string(),
+            })
+            .unwrap();
+            line.push(b'\n');
+            bytes.extend_from_slice(&line);
+        }
+        bytes
+    }
+
     #[test]
     fn journal_replay_allows_timeout_to_recheck_transition_and_restores_tag() {
-        let (_directory, state) = fixture();
-        let mut timed_out = state.plan.mutants[0].clone();
-        timed_out.outcome = Outcome::Timeout;
-        let mut rechecked = timed_out.clone();
-        rechecked.outcome = Outcome::Killed;
-        rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
-        let journal = TestingJournal::open(&state.record.base, None).unwrap();
-        journal.publish(&timed_out, &state.killers).unwrap();
-        journal.publish(&rechecked, &state.killers).unwrap();
+        let initial = Mutant {
+            outcome: Outcome::Pending,
+            ..fixtures::mutant()
+        };
+        let timed_out = Mutant {
+            outcome: Outcome::Timeout,
+            ..initial.clone()
+        };
+        let rechecked = Mutant {
+            outcome: Outcome::Killed,
+            timeout_recheck: Some(crate::model::TimeoutRecheck::Killed),
+            ..timed_out.clone()
+        };
+        let ordinals: HashMap<u32, usize> = [(initial.ordinal, 0)].into_iter().collect();
 
-        let (loaded, _) = TestingState::load(&state.record.base).unwrap();
-        let restored = &loaded.plan.mutants[0];
-        assert_eq!(restored.outcome, Outcome::Killed);
-        assert_eq!(restored.timeout_recheck, Some(crate::model::TimeoutRecheck::Killed));
+        let bytes = committed_verdict_bytes(&[&timed_out, &rechecked]);
+        let mut mutants = [initial.clone()];
+        let mut reader = std::io::Cursor::new(&bytes);
+        let valid_bytes = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut reader,
+            4096,
+            &mut mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap();
+        assert_eq!(valid_bytes, bytes.len() as u64);
+        assert_eq!(mutants[0].outcome, Outcome::Killed);
+        assert_eq!(mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Killed));
 
         // A third verdict for an already-rechecked mutant must still be rejected.
-        journal.publish(&rechecked, &state.killers).unwrap();
+        let duplicate_bytes = committed_verdict_bytes(&[&timed_out, &rechecked, &rechecked]);
+        let mut duplicate_mutants = [initial];
+        let error = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut std::io::Cursor::new(duplicate_bytes),
+            4096,
+            &mut duplicate_mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap_err();
         assert_eq!(
-            failure(&state.record.base),
-            format!(
-                "testing verdicts `{}` contain conflicting or unfinished outcomes",
-                state.record.base.join(JOURNAL)
-            )
+            error.message(),
+            "testing verdicts `memory` contain conflicting or unfinished outcomes"
         );
     }
 
     #[test]
     fn journal_replay_allows_timeout_to_untagged_terminal_recheck_outcomes() {
-        let (_directory, state) = fixture();
-        let mut timed_out = state.plan.mutants[0].clone();
-        timed_out.outcome = Outcome::Timeout;
-        let mut oom = timed_out.clone();
-        oom.outcome = Outcome::OutOfMemory;
-        oom.timeout_recheck = None;
+        let initial = Mutant {
+            outcome: Outcome::Pending,
+            ..fixtures::mutant()
+        };
+        let timed_out = Mutant {
+            outcome: Outcome::Timeout,
+            ..initial.clone()
+        };
+        let oom = Mutant {
+            outcome: Outcome::OutOfMemory,
+            timeout_recheck: None,
+            ..timed_out.clone()
+        };
+        let ordinals: HashMap<u32, usize> = [(initial.ordinal, 0)].into_iter().collect();
 
-        let journal = TestingJournal::open(&state.record.base, None).unwrap();
-        journal.publish(&timed_out, &state.killers).unwrap();
-        journal.publish(&oom, &state.killers).unwrap();
-
-        let (loaded, _) = TestingState::load(&state.record.base).unwrap();
-        let restored = &loaded.plan.mutants[0];
-        assert_eq!(restored.outcome, Outcome::OutOfMemory);
-        assert_eq!(restored.timeout_recheck, None);
+        let bytes = committed_verdict_bytes(&[&timed_out, &oom]);
+        let mut mutants = [initial.clone()];
+        let mut reader = std::io::Cursor::new(&bytes);
+        let valid_bytes = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut reader,
+            4096,
+            &mut mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap();
+        assert_eq!(valid_bytes, bytes.len() as u64);
+        assert_eq!(mutants[0].outcome, Outcome::OutOfMemory);
+        assert_eq!(mutants[0].timeout_recheck, None);
 
         // A duplicate verdict after a terminal non-Timeout recheck outcome must still be rejected.
-        journal.publish(&oom, &state.killers).unwrap();
+        let duplicate_bytes = committed_verdict_bytes(&[&timed_out, &oom, &oom]);
+        let mut duplicate_mutants = [initial];
+        let error = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut std::io::Cursor::new(duplicate_bytes),
+            4096,
+            &mut duplicate_mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap_err();
         assert_eq!(
-            failure(&state.record.base),
-            format!(
-                "testing verdicts `{}` contain conflicting or unfinished outcomes",
-                state.record.base.join(JOURNAL)
-            )
+            error.message(),
+            "testing verdicts `memory` contain conflicting or unfinished outcomes"
         );
     }
 
