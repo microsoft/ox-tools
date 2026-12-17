@@ -222,6 +222,7 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
         let exclusions = workspace_exclusions(doc, root)?;
         let mut explicit_members = Vec::new();
         let mut members = resolve_workspace_members_with(doc, |pattern, out| {
+            let explicit_member = workspace_path(&root.join(pattern.trim_end_matches('/')))?;
             expand_member_pattern_using(
                 root,
                 pattern,
@@ -241,10 +242,7 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                 },
                 |path| Ok(io.read_file(&workspace_path(path)?)?.is_some()),
             )?;
-            explicit_members.push(
-                workspace_path(&root.join(pattern))
-                    .expect("member expansion above validated every literal path or glob parent stays inside the repository"),
-            );
+            explicit_members.push(explicit_member);
             Ok(())
         })?;
         for member in &mut members {
@@ -790,6 +788,8 @@ mod tests {
                 "{error}"
             );
         }
+        let error = load_manifest_with_io(&io, Path::new("rust/Cargo.toml"), "[workspace]\nmembers = ['/*']\n").unwrap_err();
+        assert!(error.message().starts_with("workspace path escapes the repository:"), "{error}");
     }
 
     #[test]

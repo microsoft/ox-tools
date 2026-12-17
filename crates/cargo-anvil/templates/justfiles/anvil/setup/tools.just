@@ -160,11 +160,11 @@ anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-install installer="install":
-    {{ bolero_command_prefix }}{{ just_executable() }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
-    {{ bolero_command_prefix }}{{ just_executable() }} --justfile {{ quote(justfile()) }} _check-tool cargo-bolero {{ cargo_bolero_version }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _check-tool cargo-bolero {{ cargo_bolero_version }}
 
 [group("anvil-setup")]
 [private]

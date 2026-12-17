@@ -421,7 +421,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         assert!(command.contains("--justfile {{ quote(justfile()) }}"), "{command}");
     }
     assert!(
-        io.files[".anvil/groups.just"].contains("-{{ just_executable() }} --justfile {{ quote(justfile()) }} anvil-release-dependencies")
+        io.files[".anvil/groups.just"].contains("-{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-release-dependencies")
     );
     assert_eq!(
         io.files["sources/Rust workspace/Justfile"],
@@ -692,7 +692,7 @@ fn nested_workspace_members_cannot_escape_the_repository() {
     let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
     assert_eq!(
         error.to_string().replace('\\', "/"),
-        "workspace path escapes the repository: rust/../../outside/Cargo.toml"
+        "workspace path escapes the repository: rust/../../outside"
     );
     assert_eq!(io.files, before);
     assert_eq!(io.mutations, Vec::<String>::new());
