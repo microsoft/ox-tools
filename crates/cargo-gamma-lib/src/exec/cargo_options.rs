@@ -97,7 +97,7 @@ impl CargoOptions {
         self.validate_profile_with(|profile| crate::cfg::profile_is_defined(root, profile))
     }
 
-    fn validate_profile_with(&self, is_defined: impl FnOnce(&str) -> bool) -> crate::Result<()> {
+    pub(crate) fn validate_profile_with(&self, is_defined: impl FnOnce(&str) -> bool) -> crate::Result<()> {
         if let Some(profile) = self.profile.as_deref().filter(|_| self.profile_config.is_some())
             && is_defined(profile)
         {

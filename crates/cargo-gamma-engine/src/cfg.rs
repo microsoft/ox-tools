@@ -180,11 +180,25 @@ impl CfgSet {
         self.holds_effective(&self.effective(attrs))
     }
 
-    /// Includes test-only definitions when deciding whether they can invalidate a scope proof.
+    /// Returns whether any represented context does not prove a definition absent, including test-only definitions.
     pub(crate) fn may_be_present(&self, attrs: &[Attribute]) -> bool {
-        self.effective(attrs)
-            .iter()
-            .all(|attribute| cfg_predicate(attribute).is_none_or(|predicate| self.holds(&predicate)))
+        self.present_in(attrs, false) || (self.is_test_build() && self.present_in(attrs, true))
+    }
+
+    fn present_in(&self, attrs: &[Attribute], test: bool) -> bool {
+        let mut pending = attrs.iter().map(|attribute| Cow::Borrowed(&attribute.meta)).collect::<Vec<_>>();
+        while let Some(attribute) = pending.pop() {
+            if let Some(predicate) = cfg_predicate(&attribute) {
+                if self.decide(&predicate, test) == Verdict::No {
+                    return false;
+                }
+            } else if let Some((condition, nested)) = cfg_attr(&attribute)
+                && self.decide(&condition, test) == Verdict::Yes
+            {
+                pending.extend(nested.into_iter().map(Cow::Owned));
+            }
+        }
+        true
     }
 
     /// Returns whether attributes keep an item in every represented compilation context.

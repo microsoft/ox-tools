@@ -1116,6 +1116,7 @@ mod tests {
     use std::os::windows::process::ExitStatusExt as _;
 
     use super::*;
+    use crate::exec::CargoOptions;
 
     #[derive(Default)]
     struct Files(HashMap<Utf8PathBuf, Vec<u8>>);
@@ -1424,6 +1425,14 @@ mod tests {
     fn default_profile_collisions_use_only_the_supplied_files_and_environment_names() {
         for path in ["Cargo.toml", ".cargo/config.toml", ".cargo/config", "nowhere/config.toml"] {
             let (files, root) = tree(&[(path, "[profile.gamma-default]\ninherits = 'dev'\n")]);
+            let failure = CargoOptions::default()
+                .with_default_profile()
+                .validate_profile_with(|profile| profile_is_defined_in(&root, profile, &empty(&root), &files.reader(), core::iter::empty()))
+                .unwrap_err();
+            assert!(
+                failure.message().contains("Cargo already defines profile `gamma-default`"),
+                "{failure}"
+            );
             assert!(profile_is_defined_in(
                 &root,
                 "gamma-default",

@@ -4,8 +4,11 @@
 use core::fmt::Write as _;
 use core::ops::Range;
 
-use super::{AssignedMutant, Node, build_tree, copy};
+use crate::schema::{AssignedMutant, Node, build_tree, copy};
 
+/// One shared aggregate template per returned borrow, with one local selector per replacement.
+///
+/// Selectors match original spans. Guards stay outside the borrow to retain constant promotion.
 pub(super) struct Promotion {
     name: String,
     selector: String,
@@ -13,6 +16,8 @@ pub(super) struct Promotion {
 }
 
 impl Promotion {
+    /// `sites` is the validated original mutation forest, ordered by ascending start,
+    /// then descending end and ascending ordinal, as supplied to `build_tree`.
     pub(super) fn new(text: &str, span: &Range<usize>, sites: &[&AssignedMutant<'_>], prefix: &str) -> Self {
         // #[gamma::skip(relational.lt_to_le, tag = "equivalent", reason = "The only expression starting at the returned borrow's start is the whole borrow, which the final filter excludes.")]
         let start = sites.partition_point(|site| site.span.start < span.start);
@@ -49,12 +54,11 @@ impl Promotion {
 }
 
 pub(super) fn fresh_prefix(text: &str) -> String {
-    // #[gamma::skip(literal.int_increment, literal.int_to_one, tag = "equivalent", reason = "Starting at one instead of zero still returns an unused numbered macro prefix; the particular unused suffix has no semantic effect.")]
-    let mut suffix = 0_usize;
-    while text.contains(&format!("__gamma_promoted{suffix}_")) {
-        // #[gamma::skip(stmt.delete_assign, literal.int_decrement, literal.int_to_zero, tag = "timeout", reason = "Deleting the increment or reducing its step to zero never advances past a colliding prefix.")]
-        suffix += 1;
-    }
+    let occurrences = text.match_indices("__gamma_promoted").count();
+    // Both template and selector names append `_` to this numbered stem.
+    let suffix = (0..=occurrences)
+        .find(|suffix| !text.contains(&format!("__gamma_promoted{suffix}_")))
+        .expect("there are more candidate prefixes than occurrences of their shared stem in the source");
     format!("__gamma_promoted{suffix}")
 }
 
@@ -68,4 +72,21 @@ fn template(text: &str, span: Range<usize>, children: &[Node<'_>], out: &mut Str
         cursor = child.span.end;
     }
     out.push_str(copy(text, cursor..span.end));
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::fresh_prefix;
+
+    #[test]
+    fn fresh_prefix_skips_colliding_templates_and_selectors() {
+        for (text, expected) in [
+            ("", "__gamma_promoted0"),
+            ("__gamma_promoted0_select __gamma_promoted1_123", "__gamma_promoted2"),
+            ("__gamma_promoted0_123 __gamma_promoted2_select", "__gamma_promoted1"),
+        ] {
+            assert_eq!(fresh_prefix(text), expected, "{text}");
+        }
+    }
 }

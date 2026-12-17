@@ -9,7 +9,7 @@ use cargo_gamma_engine::ops::collect::{Defaults, Shape, check_stated_and_collect
 use cargo_gamma_engine::ops::registry::Selection;
 use cargo_gamma_engine::parse::nesting::{CHAIN_FACTOR, NESTING_LIMIT};
 use cargo_gamma_engine::parse::{SourceFile, exceeds_nesting_limit};
-use cargo_gamma_engine::schema::{AssignedMutant, Ordinal, instrument};
+use cargo_gamma_engine::schema::{AssignedMutant, Ordinal, instrument, instrument_with_guards};
 
 #[test]
 fn infallible_try_integer_ranges_and_adjacent_guards() {
@@ -420,14 +420,16 @@ fn returned_lookup_table_schema_size_scales_with_sites_instead_of_aggregate_copi
                 )
             })
             .collect::<Vec<_>>();
-        let (rendered, guards) = cargo_gamma_engine::schema::instrument_with_guards(file.text(), &assigned).unwrap();
+        let (rendered, guards) = instrument_with_guards(file.text(), &assigned).unwrap();
         assert_eq!(guards.len(), size);
+        // Generous regression headroom, not a product limit: reject excessive output per input byte.
         assert!(
             rendered.len() < file.text().len() * 128,
             "{size} sites produced {} bytes",
             rendered.len()
         );
         if let Some(previous) = previous_size {
+            // Doubling sites must not reveal aggregate copying or similarly superlinear growth.
             assert!(
                 rendered.len() < previous * 3,
                 "doubling sites grew {previous} bytes to {}",
@@ -452,8 +454,9 @@ fn returned_lookup_table_schema_size_stays_bounded_with_a_long_macro_prefix_in_t
         .enumerate()
         .map(|(index, span)| AssignedMutant::from_parts(Ordinal::new(u32::try_from(index + 1).unwrap()), span, "8", Shape::Expr))
         .collect::<Vec<_>>();
-    let (rendered, guards) = cargo_gamma_engine::schema::instrument_with_guards(&source, &assigned).unwrap();
+    let (rendered, guards) = instrument_with_guards(&source, &assigned).unwrap();
     assert_eq!(guards.len(), size);
+    // The same generous ratio rejects prefix growth that cancels the source-sharing savings.
     assert!(
         rendered.len() < source.len() * 128,
         "{size} sites produced {} bytes from {} source bytes",
@@ -793,35 +796,66 @@ fn equivalent_unit_proofs_keep_nonunit_and_shadowed_call_results() {
 #[test]
 fn test_only_macro_redefinitions_invalidate_unit_call_proofs_only_when_possibly_active() {
     let selection = Selection::parse("call_result.default").unwrap();
-    for (gate, in_tests, in_library) in [
-        ("", true, true),
-        ("#[cfg(test)]", true, false),
-        ("#[cfg_attr(all(), cfg(test))]", true, false),
-        ("#[cfg(all(test, feature = \"absent\"))]", false, false),
-        ("#[cfg(any())]", false, false),
-        ("#[cfg(test)] #[cfg(any())]", false, false),
-        ("#[allow(unused_macros)] #[cfg(any())]", false, false),
+    for (gate, expected) in [
+        ("", [true, true, true, true]),
+        ("#[cfg(test)]", [true, false, true, false]),
+        ("#[cfg_attr(all(), cfg(test))]", [true, false, true, false]),
+        ("#[cfg(all(test, feature = \"absent\"))]", [false; 4]),
+        ("#[cfg(any())]", [false; 4]),
+        ("#[cfg(test)] #[cfg(any())]", [false; 4]),
+        ("#[allow(unused_macros)] #[cfg(any())]", [false; 4]),
+        ("#[cfg(test)] #[cfg(not(test))]", [false; 4]),
+        ("#[cfg(all(test, not(test)))]", [false; 4]),
+        ("#[cfg(test)] #[cfg(any(not(test), feature = \"absent\"))]", [false; 4]),
+        ("#[cfg(all(test, any(not(test), feature = \"absent\")))]", [false; 4]),
+        ("#[cfg(test)] #[cfg_attr(test, cfg(unix))]", [true, false, false, false]),
+        ("#[cfg(test)] #[cfg_attr(not(test), cfg(any()))]", [true, false, true, false]),
+        (
+            "#[cfg(test)] #[cfg_attr(version(\"99.0\"), cfg(any()))]",
+            [true, false, true, false],
+        ),
+        (
+            "#[cfg(test)] #[cfg_attr(test, cfg_attr(windows, cfg(any())))]",
+            [true, false, false, false],
+        ),
     ] {
         let declarations = format!(
             "macro_rules! shadow {{ () => {{{{}}}}; }}
              {gate}
              macro_rules! shadow {{ () => {{ fn value() -> u8 {{ 1 }} }}; }}"
         );
-        for source in [
-            format!("fn value() {{}} fn parse() {{ {declarations} shadow!(); let result = value(); }}"),
-            format!("fn value() {{}} {declarations} fn parse() {{ shadow!(); let result = value(); }}"),
+        for (scope, source) in [
+            (
+                "statement",
+                format!("fn value() {{}} fn parse() {{ {declarations} shadow!(); let result = value(); }}"),
+            ),
+            (
+                "module",
+                format!("fn value() {{}} {declarations} fn parse() {{ shadow!(); let result = value(); }}"),
+            ),
         ] {
             let file = SourceFile::parse("subject.rs", source).unwrap();
-            for (cfg, expected) in [(CfgSet::parse("").with_test(), in_tests), (CfgSet::parse(""), in_library)] {
+            for ((configuration, cfg), expected) in [
+                ("unix test", CfgSet::parse("unix").with_test()),
+                ("unix library", CfgSet::parse("unix")),
+                ("windows test", CfgSet::parse("windows").with_test()),
+                ("windows library", CfgSet::parse("windows")),
+            ]
+            .into_iter()
+            .zip(expected)
+            {
                 let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
-                for candidates in [
-                    collect_with(&file, &selection, &cfg, &defaults),
-                    check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+                for (collector, candidates) in [
+                    ("standalone", collect_with(&file, &selection, &cfg, &defaults)),
+                    (
+                        "combined",
+                        check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+                    ),
                 ] {
                     assert_eq!(
                         candidates.iter().map(|candidate| file.slice(&candidate.span)).collect::<Vec<_>>(),
                         if expected { vec!["value()"] } else { vec![] },
-                        "{gate}, expected={expected}"
+                        "gate={gate}, scope={scope}, cfg={configuration}, collector={collector}, expected={expected}"
                     );
                 }
             }
@@ -836,19 +870,29 @@ fn conditional_noop_macro_redefinitions_cannot_establish_unit_call_proofs() {
                         macro_rules! shadow { () => {{}}; }";
     let cfg = CfgSet::parse("").with_test();
     let selection = Selection::parse("call_result.default").unwrap();
-    for source in [
-        format!("fn value() {{}} fn parse() {{ {declarations} shadow!(); let result = value(); }}"),
-        format!("fn value() {{}} {declarations} fn parse() {{ shadow!(); let result = value(); }}"),
+    for (scope, source) in [
+        (
+            "statement",
+            format!("fn value() {{}} fn parse() {{ {declarations} shadow!(); let result = value(); }}"),
+        ),
+        (
+            "module",
+            format!("fn value() {{}} {declarations} fn parse() {{ shadow!(); let result = value(); }}"),
+        ),
     ] {
         let file = SourceFile::parse("subject.rs", source).unwrap();
         let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
-        for candidates in [
-            collect_with(&file, &selection, &cfg, &defaults),
-            check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+        for (collector, candidates) in [
+            ("standalone", collect_with(&file, &selection, &cfg, &defaults)),
+            (
+                "combined",
+                check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+            ),
         ] {
             assert_eq!(
                 candidates.iter().map(|candidate| file.slice(&candidate.span)).collect::<Vec<_>>(),
-                ["value()"]
+                ["value()"],
+                "scope={scope}, cfg=test, collector={collector}"
             );
         }
     }

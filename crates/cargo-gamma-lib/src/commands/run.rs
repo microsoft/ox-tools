@@ -16,6 +16,7 @@ use super::host::Host;
 use super::verdict_log::VerdictLog;
 use super::when::When;
 use crate::config::Config;
+use crate::diag::{Bundle, Context, bundle, bundle_with_environment, to_json};
 use crate::discover::Plan;
 use crate::error::{Error, error};
 use crate::exec::{self, RecordPreparation};
@@ -2030,8 +2031,9 @@ fn write_diag_bundle_to(
     path: &Utf8Path,
 ) -> crate::Result<()> {
     let jobs = exec::resolve_jobs(args.measure.jobs);
-    let context = crate::diag::Context {
-        cargo_profile: None,
+    let cargo = diagnostic_cargo_options(args);
+    let context = Context {
+        cargo_profile: cargo.effective_profile(),
         cores: exec::available_parallelism(),
         jobs,
         wall: started.elapsed(),
@@ -2048,16 +2050,9 @@ fn write_diag_bundle_to(
         version: env!("CARGO_PKG_VERSION"),
     };
 
-    let bundle = diagnostic_bundle(
-        args,
-        plan,
-        session,
-        context,
-        crate::discover::toolchain(),
-        crate::discover::rustflags().as_deref(),
-    );
+    let bundle = bundle(plan, session, &context);
 
-    crate::elements::write(path, &crate::diag::to_json(&bundle))
+    crate::elements::write(path, &to_json(&bundle))
         .map_err(|cause| crate::error::error!("could not write the diagnostics bundle to `{path}`").caused_by(cause))?;
 
     Ok(())
@@ -2065,27 +2060,36 @@ fn write_diag_bundle_to(
 
 /// Builds run diagnostics from supplied execution and environment inputs.
 ///
-/// The effective Cargo profile comes from `args`. The supplied `context.cargo_profile` is ignored.
+/// A supplied session determines the reported profile, even when its recorded profile is absent.
+/// Without a session, the effective profile comes from `args`. The supplied `context.cargo_profile` is ignored.
+///
+/// `toolchain` must use the report format from `discover::toolchain()`. Named compiler, Cargo, and
+/// wrapper fields follow the redaction policy. Version lines remain intact.
+/// Missing supplied observations stay missing, without probing the host.
 #[must_use]
 pub fn diagnostic_bundle(
     args: &RunArgs,
     plan: &Plan,
     session: Option<&exec::Session>,
-    context: crate::diag::Context<'_>,
+    context: Context<'_>,
     toolchain: Option<String>,
     rustflags: Option<&str>,
-) -> crate::diag::Bundle {
-    let cargo = exec::CargoOptions {
+) -> Bundle {
+    let cargo = diagnostic_cargo_options(args);
+    let context = Context {
+        cargo_profile: cargo.effective_profile(),
+        ..context
+    };
+    bundle_with_environment(plan, session, &context, toolchain, rustflags)
+}
+
+fn diagnostic_cargo_options(args: &RunArgs) -> exec::CargoOptions {
+    exec::CargoOptions {
         profile: args.measure.profile.clone(),
         extra: args.measure.cargo_args.clone(),
         ..exec::CargoOptions::default()
     }
-    .with_default_profile();
-    let context = crate::diag::Context {
-        cargo_profile: cargo.effective_profile(),
-        ..context
-    };
-    crate::diag::bundle_with_environment(plan, session, &context, toolchain, rustflags)
+    .with_default_profile()
 }
 
 /// Writes the Markdown diagnosis.
