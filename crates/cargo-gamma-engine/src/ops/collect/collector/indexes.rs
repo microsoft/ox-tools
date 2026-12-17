@@ -512,6 +512,7 @@ impl Walk<'_> {
         }
     }
 
+    /// A possibly present named macro can invalidate an earlier proof, but its skipped body cannot establish one.
     pub(super) fn on_skipped_item(&mut self, node: &Item) {
         if let Item::Macro(definition) = node
             && definition.ident.is_some()

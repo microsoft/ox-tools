@@ -315,6 +315,9 @@ never executes the macro. Unknown arms, repetitions, conditional definitions,
 attributes, and expansions that can introduce surrounding declarations retain
 the conservative barrier. This permits default-value identities after scoped
 early-return helpers without assuming that arbitrary macros are harmless.
+Skipped definitions invalidate earlier evidence only when at least one represented
+compilation context does not prove them absent. Each context evaluates the complete
+attribute list before the answers are combined.
 
 ### Resource hazards
 
@@ -437,9 +440,9 @@ Each branch keeps an unguarded aggregate so Rust can promote it to constant
 storage. Shared local macros hold the aggregate source once. Each mutation
 supplies a small selector for its changed expression. This avoids copying the
 full aggregate into every retained replacement and emitted branch.
-The shared block stays parenthesized in expression position, including before
-tail casts. Collision-free macro prefixes stay short even when the source
-contains a long run of underscores after a generated-name prefix.
+Tail casts retain their original meaning. Collision avoidance preserves the
+source-sharing savings. Rendering details belong in the
+[implementation guide](IMPLEMENTATION.md#schema-positions-and-text-encoding).
 Rust still expands separate aggregate values for the alternatives. This
 sharing does not bound compiler memory or constant storage.
 Source mutation identities remain unchanged. Local borrows retain

@@ -11,10 +11,15 @@ items, associated items, fields, statements, and expressions before either
 pre-pass sees them. Standalone stated-value validation deliberately uses its own
 whole-file traversal because it has no selected build configuration.
 
-Skipped named macro definitions still invalidate earlier scope proofs when
-their effective configuration can hold. This includes a test-only redefinition
-that can introduce local declarations. Both the combined and standalone
-visitors apply this rule before skipping an item or its containing statement.
+The combined `PhaseOne` visitor and standalone index-building `Walk` invalidate
+earlier scope proofs for possibly present named macro definitions, including
+test-only macro definitions. A later macro can shadow an earlier definition, so the
+indexer cannot use the earlier definition as evidence to omit a call-result mutation.
+Both visitors apply this rule before skipping an item or its containing statement.
+Presence evaluation keeps the complete attribute list correlated within each
+ordinary-library and unit-test compilation context, then combines their answers.
+Known-true `cfg_attr` conditions expand in that context; unknown conditions do not
+prove absence. See the [No-ops contract](DESIGN.md#no-ops) for the conservative barrier.
 
 The combined visitor retains the audit and indexer as separate state objects.
 Their per-node update methods are shared with the standalone implementations,
@@ -194,15 +199,19 @@ source construct instead of being copied inside a generated unary operator.
 Match scrutinees may lift through their consuming match; arm bodies remain
 separate lazy regions.
 Returned immutable aggregate borrows use a shared local template macro.
-Each lifted replacement defines a selector keyed by the original expression
-span and invokes that template. Nested selectors preserve unchanged source
-without copying the complete aggregate into each replacement.
+Each lifted replacement defines one selector keyed by the original expression
+span and invokes that template. The recursive template calls the selector at
+every mutation span, including nested sites. The selector replaces its matching
+span and passes the original expression through at other sites.
 Guards remain outside the borrow so each expanded aggregate retains constant
 promotion. The unchanged branch keeps the original aggregate expression.
 The enclosing macro-definition block is parenthesized so tail-position casts
 remain valid expressions. Generated macro prefixes use numbered candidates
 whose lengths grow with the suffix's digit count, not with underscore runs
 in the input source.
+Prefix selection runs only when the file needs its first returned-borrow template.
+The search considers one more candidate than the number of source occurrences
+of the shared stem, so it remains finite independently of the collision predicate.
 The source-sharing bound does not cover compiler expansion or constant storage.
 Iterator-returning bodies lower explicit returns through a labeled result
 block so both early returns and the tail pass through the same payload mapping.

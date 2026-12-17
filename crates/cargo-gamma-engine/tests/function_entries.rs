@@ -12,8 +12,9 @@ use std::cell::{Cell, RefCell};
 use std::task::{Context, Poll, Waker};
 
 use cargo_gamma_engine::ops::collect::Shape;
-use cargo_gamma_engine::schema::{AssignedMutant, Ordinal};
+use cargo_gamma_engine::schema::{AssignedMutant, Ordinal, instrument_with_function_guards};
 use quote::ToTokens as _;
+use syn::{ImplItem, Item, TraitItem, parse_file};
 
 #[expect(
     unused_braces,
@@ -22,7 +23,7 @@ use quote::ToTokens as _;
     clippy::needless_bool,
     clippy::unused_async,
     clippy::unused_self,
-    reason = "the compiled schema preserves async, unsafe, borrowed, and method signatures"
+    reason = "the compiled schema preserves async, unsafe, borrowed, and method signatures and exact generated nested guard tokens"
 )]
 #[path = "fixtures/correctness/function_entries.expected.rs"]
 mod function_entries;
@@ -77,10 +78,6 @@ fn function_entry_guards_preserve_async_methods_and_returned_borrows() {
     assert!(!active(2, || unsafe { function_entries::unchecked(true) }));
     assert_eq!(function_entries::shared(), [7, 9]);
     assert_eq!(active(3, function_entries::shared), [0_i32; 0]);
-    assert_eq!(active(7, function_entries::shared), [8, 9]);
-    assert_eq!(active(8, function_entries::shared), [7, 10]);
-    assert_eq!(active(9, function_entries::shared), [11, 12]);
-    assert_eq!(active(10, function_entries::shared), [13, 14]);
     let mut values = [1, 2, 3];
     assert_eq!(function_entries::exclusive(&mut values), [2, 3]);
     assert_eq!(active(4, || function_entries::exclusive(&mut values)), [1, 2, 3]);
@@ -88,31 +85,41 @@ fn function_entry_guards_preserve_async_methods_and_returned_borrows() {
     assert!(!active(5, || function_entries::Host.accepts(true)));
     assert!(function_entries::Host.enabled());
     assert!(!active(6, || function_entries::Host.enabled()));
-    assert_eq!(FUNCTION_ENTRIES.take(), [1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6]);
+    assert_eq!(FUNCTION_ENTRIES.take(), [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+}
+
+#[test]
+fn promoted_borrow_guards_preserve_scalar_and_aggregate_replacements() {
+    FUNCTION_ENTRIES.with_borrow_mut(Vec::clear);
+    assert_eq!(active(7, function_entries::shared), [8, 9]);
+    assert_eq!(active(8, function_entries::shared), [7, 10]);
+    assert_eq!(active(9, function_entries::shared), [11, 12]);
+    assert_eq!(active(10, function_entries::shared), [13, 14]);
+    assert_eq!(FUNCTION_ENTRIES.take(), [3, 3, 3, 3]);
 }
 
 #[test]
 fn function_entry_schema_matches_the_compiled_fixture() {
     let source = include_str!("fixtures/correctness/function_entries.rs");
-    let file = syn::parse_file(source).unwrap();
+    let file = parse_file(source).unwrap();
     let bodies = file
         .items
         .iter()
         .flat_map(|item| match item {
-            syn::Item::Fn(function) => vec![&*function.block],
-            syn::Item::Impl(item) => item
+            Item::Fn(function) => vec![&*function.block],
+            Item::Impl(item) => item
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    syn::ImplItem::Fn(function) => Some(&function.block),
+                    ImplItem::Fn(function) => Some(&function.block),
                     _ => None,
                 })
                 .collect(),
-            syn::Item::Trait(item) => item
+            Item::Trait(item) => item
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    syn::TraitItem::Fn(function) => function.default.as_ref(),
+                    TraitItem::Fn(function) => function.default.as_ref(),
                     _ => None,
                 })
                 .collect(),
@@ -135,6 +142,7 @@ fn function_entry_schema_matches_the_compiled_fixture() {
     sites.push(AssignedMutant::from_parts(
         Ordinal::new(7),
         &literal,
+        // This must resolve to the fixture's macro, which occupies the renderer's first prefix.
         "__gamma_promoted0_select!()",
         Shape::Expr,
     ));
@@ -145,8 +153,8 @@ fn function_entry_schema_matches_the_compiled_fixture() {
     let borrow = array.start - 1..array.end;
     sites.push(AssignedMutant::from_parts(Ordinal::new(9), &borrow, "&[11, 12]", Shape::Expr));
     sites.push(AssignedMutant::from_parts(Ordinal::new(10), &array, "[13, 14]", Shape::Expr));
-    let (rendered, guards, groups) = cargo_gamma_engine::schema::instrument_with_function_guards(source, &sites).unwrap();
-    let tokens = |source: &str| syn::parse_file(source).unwrap().into_token_stream().to_string();
+    let (rendered, guards, groups) = instrument_with_function_guards(source, &sites).unwrap();
+    let tokens = |source: &str| parse_file(source).unwrap().into_token_stream().to_string();
     assert_eq!(
         tokens(&rendered),
         tokens(include_str!("fixtures/correctness/function_entries.expected.rs")),

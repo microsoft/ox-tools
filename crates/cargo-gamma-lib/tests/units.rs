@@ -13,12 +13,11 @@ mod diagnostics {
     use core::time::Duration;
 
     use cargo_gamma_lib::internals::commands::{RunArgs, diagnostic_bundle};
-    use cargo_gamma_lib::internals::diag::{Context, Redaction};
+    use cargo_gamma_lib::internals::diag::{Bundle, Context, Redaction, to_json};
     use cargo_gamma_lib::internals::discover::Plan;
     use rustc_hash::FxHashMap;
 
-    #[test]
-    fn diagnostic_bundle_reports_the_effective_requested_cargo_profile() {
+    fn bundle(args: &RunArgs) -> Bundle {
         let plan = Plan {
             root: "workspace".into(),
             files: Vec::new(),
@@ -32,6 +31,22 @@ mod diagnostics {
             reach: FxHashMap::default(),
             specs: FxHashMap::default(),
         };
+        let context = Context {
+            cargo_profile: Some("ignored-profile"),
+            cores: 4,
+            jobs: 2,
+            wall: Duration::ZERO,
+            mutators: Vec::new(),
+            shard: None,
+            scratch_bytes: None,
+            redaction: Redaction::Names,
+            version: "fixture",
+        };
+        diagnostic_bundle(args, &plan, None, context, Some("fixture-toolchain".into()), Some("-C opt-level=1"))
+    }
+
+    #[test]
+    fn diagnostic_bundle_reports_the_effective_requested_cargo_profile() {
         let mut args = RunArgs::default();
         for (profile, extra, expected) in [
             (None, vec!["--profile".into(), "custom-profile".into()], "custom-profile"),
@@ -40,29 +55,18 @@ mod diagnostics {
         ] {
             args.measure.profile = profile;
             args.measure.cargo_args = extra;
-            let context = Context {
-                cargo_profile: None,
-                cores: 4,
-                jobs: 2,
-                wall: Duration::ZERO,
-                mutators: Vec::new(),
-                shard: None,
-                scratch_bytes: None,
-                redaction: Redaction::Names,
-                version: "fixture",
-            };
-            let bundle = diagnostic_bundle(
-                &args,
-                &plan,
-                None,
-                context,
-                Some("fixture-toolchain".into()),
-                Some("-C opt-level=1"),
-            );
+            let bundle = bundle(&args);
             assert_eq!(bundle.config.cargo_profile.as_deref(), Some(expected));
-            assert_eq!(bundle.host.toolchain.as_deref(), Some("fixture-toolchain"));
-            assert!(bundle.host.rustflags_set);
+            let json: serde_json::Value = serde_json::from_str(&to_json(&bundle)).unwrap();
+            assert_eq!(json["config"]["cargoProfile"], expected);
         }
+    }
+
+    #[test]
+    fn diagnostic_bundle_forwards_supplied_environment_observations() {
+        let bundle = bundle(&RunArgs::default());
+        assert_eq!(bundle.host.toolchain.as_deref(), Some("fixture-toolchain"));
+        assert!(bundle.host.rustflags_set);
     }
 }
 
