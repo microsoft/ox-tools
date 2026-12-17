@@ -39,6 +39,11 @@ therefore covers the complete descendant tree.
   cleanup before returning the error.
   Its ordinary tests control time and process effects in memory; bounded private
   system proof checks real worker lifetimes and unrelated-group ownership.
+  A separate Linux cleanup owner protects the suspension interval from terminal
+  termination. On interruption, discovery and new stops cease; known identities
+  receive finite kill/resume attempts without further exit polling or sleeps,
+  before the owner can release fatal signal responsibility. An in-flight kernel
+  operation can still delay termination; no hard wall-clock guarantee is made.
 - On Linux, a process tree's cgroup keeps its own interrupt registration for as
   long as the cgroup exists, covering descendants that leave the process group.
   Handing the process-group slot back when the leader is reaped does not retract

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
-use cargo_gamma_unsafe::group;
 use cargo_gamma_unsafe::process::{Process, Signal};
+use cargo_gamma_unsafe::{group, interrupt};
 
 // These bound failed suspension/exit observations, not test execution. Ordinary SIGSTOP/SIGKILL
 // completes promptly; a task stuck in the kernel must fail cleanup rather than release capacity.
@@ -19,6 +19,7 @@ trait Processes {
     type Handle;
 
     fn now(&self) -> Instant;
+    fn interrupted(&self) -> bool;
     fn id(handle: &Self::Handle) -> i32;
     fn parent(handle: &Self::Handle) -> i32;
     fn group(&mut self, handle: &Self::Handle) -> io::Result<Option<i32>>;
@@ -31,13 +32,19 @@ trait Processes {
     fn exited(&mut self, process: &Self::Handle) -> io::Result<()>;
 }
 
-struct Native;
+struct Native<'a> {
+    cancelled: &'a dyn Fn() -> bool,
+}
 
-impl Processes for Native {
+impl Processes for Native<'_> {
     type Handle = Process;
 
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn interrupted(&self) -> bool {
+        (self.cancelled)()
     }
 
     fn id(handle: &Process) -> i32 {
@@ -53,11 +60,11 @@ impl Processes for Native {
     }
 
     fn members(&mut self, group: i32) -> (Vec<Process>, io::Result<()>) {
-        Process::members(group)
+        Process::members(group, &|| self.interrupted())
     }
 
     fn children(&mut self, parent: &Process) -> (Vec<Process>, io::Result<()>) {
-        parent.children()
+        parent.children(&|| self.interrupted())
     }
 
     fn stop_group(&mut self, group: i32) -> io::Result<()> {
@@ -73,16 +80,27 @@ impl Processes for Native {
     }
 
     fn stopped(&mut self, process: &Process) -> io::Result<()> {
-        wait(process.id(), "stop", || process.threads_stopped())
+        wait(process.id(), "stop", || process.threads_stopped(&|| self.interrupted()), &|| {
+            self.interrupted()
+        })
     }
 
     fn exited(&mut self, process: &Process) -> io::Result<()> {
-        wait(process.id(), "exit", || process.threads_exited())
+        wait(process.id(), "exit", || process.threads_exited(&|| self.interrupted()), &|| {
+            self.interrupted()
+        })
     }
 }
 
-fn wait(id: i32, state: &str, mut observed: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
-    wait_with(id, state, &mut observed, Instant::now, || thread::sleep(OBSERVATION_PAUSE))
+fn wait(id: i32, state: &str, mut observed: impl FnMut() -> io::Result<bool>, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    wait_with(
+        id,
+        state,
+        &mut observed,
+        Instant::now,
+        || thread::sleep(OBSERVATION_PAUSE),
+        cancelled,
+    )
 }
 
 fn wait_with(
@@ -91,9 +109,19 @@ fn wait_with(
     mut observed: impl FnMut() -> io::Result<bool>,
     now: impl Fn() -> Instant,
     mut pause: impl FnMut(),
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<()> {
     let deadline = now() + OBSERVATION_BUDGET;
-    while !observed()? {
+    loop {
+        if cancelled() {
+            return Err(interrupted());
+        }
+        if observed()? {
+            return Ok(());
+        }
+        if cancelled() {
+            return Err(interrupted());
+        }
         if now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -102,7 +130,10 @@ fn wait_with(
         }
         pause();
     }
-    Ok(())
+}
+
+fn interrupted() -> io::Error {
+    io::Error::from(io::ErrorKind::Interrupted)
 }
 
 struct Node<H> {
@@ -110,22 +141,29 @@ struct Node<H> {
     stopped: bool,
 }
 
-struct Sweep<'a, P: Processes> {
+struct Sweep<'a, P: Processes, F: FnOnce() -> io::Result<()>> {
     processes: &'a mut P,
     group: i32,
     tree: Vec<Node<P::Handle>>,
     resume_on_drop: bool,
+    kill_group: Option<F>,
 }
 
-impl<P: Processes> Sweep<'_, P> {
+impl<P: Processes, F: FnOnce() -> io::Result<()>> Sweep<'_, P, F> {
     fn freeze(&mut self, handle: P::Handle, result: &mut io::Result<()>) {
         // Retain the identity before any fallible action so even an interrupted stop can unwind.
         self.tree.push(Node { handle, stopped: false });
+        if self.processes.interrupted() {
+            return;
+        }
         let node = self.tree.last_mut().expect("the preceding push added this identity");
-        let stopped = self
-            .processes
-            .signal(&node.handle, Signal::Stop)
-            .and_then(|()| self.processes.stopped(&node.handle));
+        let stopped = self.processes.signal(&node.handle, Signal::Stop).and_then(|()| {
+            if self.processes.interrupted() {
+                Err(interrupted())
+            } else {
+                self.processes.stopped(&node.handle)
+            }
+        });
         node.stopped = stopped.is_ok();
         retain_error(result, stopped);
     }
@@ -138,13 +176,81 @@ impl<P: Processes> Sweep<'_, P> {
         retain_error(&mut result, self.processes.resume_group(self.group));
         result
     }
+
+    fn kill_group(&mut self) -> io::Result<()> {
+        self.kill_group.take().map_or(Ok(()), |kill| kill())
+    }
+
+    fn drain(&mut self, result: &mut io::Result<()>) {
+        for node in self.tree.iter().rev() {
+            retain_error(result, self.processes.signal(&node.handle, Signal::Kill));
+        }
+        retain_error(result, self.kill_group());
+        retain_error(result, self.resume());
+    }
+
+    fn cancel(&mut self, mut result: io::Result<()>) -> io::Result<()> {
+        if !result.as_ref().is_err_and(|cause| cause.kind() == io::ErrorKind::Interrupted) {
+            retain_error(&mut result, Err(interrupted()));
+        }
+        self.drain(&mut result);
+        self.resume_on_drop = false;
+        result
+    }
+
+    fn discover(&mut self, result: &mut io::Result<()>) {
+        let mut seen = BTreeSet::new();
+        let deadline = self.processes.now() + OBSERVATION_BUDGET;
+        loop {
+            if self.processes.interrupted() {
+                return;
+            }
+            let (members, scanned) = self.processes.members(self.group);
+            let scan_failed = scanned.is_err();
+            retain_error(result, scanned);
+            let mut added = false;
+            for handle in members {
+                if seen.insert(P::id(&handle)) {
+                    self.freeze(handle, result);
+                    added = true;
+                }
+            }
+            if self.processes.interrupted() || scan_failed || !added {
+                break;
+            }
+            if self.processes.now() >= deadline {
+                retain_error(
+                    result,
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "the cleanup group did not stop growing")),
+                );
+                break;
+            }
+        }
+        let mut next = 0;
+        while next < self.tree.len() {
+            if self.processes.interrupted() {
+                return;
+            }
+            let node = &self.tree[next];
+            if node.stopped {
+                let (children, scanned) = self.processes.children(&node.handle);
+                retain_error(result, scanned);
+                for child in children {
+                    if seen.insert(P::id(&child)) {
+                        self.freeze(child, result);
+                    }
+                }
+            }
+            next += 1;
+        }
+    }
 }
 
-impl<P: Processes> Drop for Sweep<'_, P> {
+impl<P: Processes, F: FnOnce() -> io::Result<()>> Drop for Sweep<'_, P, F> {
     fn drop(&mut self) {
         if self.resume_on_drop {
             // Explicit completion reports resume errors; unwinding can only attempt best effort.
-            let _resumed = self.resume();
+            self.drain(&mut Ok(()));
         }
     }
 }
@@ -159,8 +265,17 @@ impl<P: Processes> Drop for Sweep<'_, P> {
 ///
 /// Returns discovery, suspension, signalling or exit-observation failures after still attempting
 /// every known cleanup and the caller's group kill. Failed cleanup resumes known stopped tasks.
+/// Interruption stops discovery and observation waits, then drains known identities before the
+/// cleanup owner can re-raise the terminal signal. An in-flight kernel operation may still block.
 pub(crate) fn sweep(group: i32, kill_group: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    sweep_with(&mut Native, group, kill_group)
+    let owner = interrupt::cleanup();
+    sweep_with(
+        &mut Native {
+            cancelled: &|| owner.interrupted(),
+        },
+        group,
+        kill_group,
+    )
 }
 
 fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -169,46 +284,15 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
         group,
         tree: Vec::new(),
         resume_on_drop: true,
+        kill_group: Some(kill_group),
     };
-    let mut result = sweep.processes.stop_group(group);
-    let mut seen = BTreeSet::new();
-    let deadline = sweep.processes.now() + OBSERVATION_BUDGET;
-    loop {
-        let (members, scanned) = sweep.processes.members(group);
-        let scan_failed = scanned.is_err();
-        retain_error(&mut result, scanned);
-        let mut added = false;
-        for handle in members {
-            if seen.insert(P::id(&handle)) {
-                sweep.freeze(handle, &mut result);
-                added = true;
-            }
-        }
-        if scan_failed || !added {
-            break;
-        }
-        if sweep.processes.now() >= deadline {
-            retain_error(
-                &mut result,
-                Err(io::Error::new(io::ErrorKind::TimedOut, "the cleanup group did not stop growing")),
-            );
-            break;
-        }
+    if sweep.processes.interrupted() {
+        return sweep.cancel(Ok(()));
     }
-
-    let mut next = 0;
-    while next < sweep.tree.len() {
-        let node = &sweep.tree[next];
-        if node.stopped {
-            let (children, scanned) = sweep.processes.children(&node.handle);
-            retain_error(&mut result, scanned);
-            for child in children {
-                if seen.insert(P::id(&child)) {
-                    sweep.freeze(child, &mut result);
-                }
-            }
-        }
-        next += 1;
+    let mut result = sweep.processes.stop_group(group);
+    sweep.discover(&mut result);
+    if sweep.processes.interrupted() {
+        return sweep.cancel(result);
     }
     // A descendant can rejoin the original group and therefore be discovered as an initial
     // member, before its escaped ancestor. Order by retained parentage, not discovery order.
@@ -218,10 +302,16 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
         .map(|node| (P::id(&node.handle), P::parent(&node.handle)))
         .collect();
     let mut ordered = Vec::new();
-    for node in &sweep.tree {
+    for (index, node) in sweep.tree.iter().enumerate() {
+        if sweep.processes.interrupted() {
+            return sweep.cancel(result);
+        }
         let mut depth = 0;
         let mut parent = P::parent(&node.handle);
         while let Some(ancestor) = parents.get(&parent) {
+            if sweep.processes.interrupted() {
+                return sweep.cancel(result);
+            }
             depth += 1;
             if depth > parents.len() {
                 retain_error(
@@ -233,25 +323,43 @@ fn sweep_with<P: Processes>(processes: &mut P, group: i32, kill_group: impl FnOn
             parent = *ancestor;
         }
         let escaped = match sweep.processes.group(&node.handle) {
-            Ok(Some(current)) => current != group,
-            Ok(None) => false,
+            Ok(current) => current.is_some_and(|current| current != group),
             Err(cause) => {
                 retain_error(&mut result, Err(cause));
                 // Ownership is already established; still try identity-bound cleanup.
                 true
             }
         };
-        ordered.push((depth, node, escaped));
+        ordered.push((depth, index, escaped));
+    }
+    if sweep.processes.interrupted() {
+        return sweep.cancel(result);
     }
     ordered.sort_by_key(|(depth, _node, _escaped)| *depth);
-    for (_depth, node, _escaped) in ordered.iter().rev().filter(|(_depth, _node, escaped)| *escaped) {
+    for (_depth, index, _escaped) in ordered.iter().rev().filter(|(_depth, _node, escaped)| *escaped) {
+        if sweep.processes.interrupted() {
+            return sweep.cancel(result);
+        }
+        let node = &sweep.tree[*index];
         let killed = sweep.processes.signal(&node.handle, Signal::Kill);
         retain_error(&mut result, killed);
+        if !sweep.processes.interrupted() {
+            retain_error(&mut result, sweep.processes.exited(&node.handle));
+        }
+    }
+    if sweep.processes.interrupted() {
+        return sweep.cancel(result);
+    }
+    retain_error(&mut result, sweep.kill_group());
+    for (_depth, index, _escaped) in ordered.iter().filter(|(_depth, _node, escaped)| !escaped) {
+        if sweep.processes.interrupted() {
+            return sweep.cancel(result);
+        }
+        let node = &sweep.tree[*index];
         retain_error(&mut result, sweep.processes.exited(&node.handle));
     }
-    retain_error(&mut result, kill_group());
-    for (_depth, node, _escaped) in ordered.iter().filter(|(_depth, _node, escaped)| !escaped) {
-        retain_error(&mut result, sweep.processes.exited(&node.handle));
+    if sweep.processes.interrupted() {
+        return sweep.cancel(result);
     }
     if result.is_err() {
         retain_error(&mut result, sweep.resume());
@@ -272,7 +380,7 @@ fn retain_error(result: &mut io::Result<()>, operation: io::Result<()>) {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use super::*;
@@ -293,6 +401,10 @@ mod tests {
         fail: Option<(&'static str, i32)>,
         clock: tick::ClockControl,
         stop_advance: Duration,
+        cancelled: Rc<Cell<bool>>,
+        cancel_on: Option<(&'static str, i32)>,
+        panic_on: Option<(&'static str, i32)>,
+        calls: RefCell<Vec<(&'static str, i32)>>,
     }
 
     impl Default for Table {
@@ -310,12 +422,25 @@ mod tests {
                 fail: None,
                 clock: tick::ClockControl::new(),
                 stop_advance: Duration::ZERO,
+                cancelled: Rc::default(),
+                cancel_on: None,
+                panic_on: None,
+                calls: RefCell::default(),
             }
         }
     }
 
     impl Table {
         fn operation(&self, name: &'static str, id: i32) -> io::Result<()> {
+            assert!(
+                !self.cancelled.get() || matches!(name, "kill" | "resume" | "resume_group"),
+                "no new {name} work after cancellation"
+            );
+            self.calls.borrow_mut().push((name, id));
+            if self.cancel_on == Some((name, id)) {
+                self.cancelled.set(true);
+            }
+            assert_ne!(self.panic_on, Some((name, id)), "controlled retained-cleanup unwind");
             if self.fail == Some((name, id)) {
                 Err(io::Error::other(format!("{name} failed for {id}")))
             } else {
@@ -329,6 +454,10 @@ mod tests {
 
         fn now(&self) -> Instant {
             self.clock.to_simple_clock().instant()
+        }
+
+        fn interrupted(&self) -> bool {
+            self.cancelled.get()
         }
 
         fn id(handle: &Handle) -> i32 {
@@ -365,6 +494,7 @@ mod tests {
         }
 
         fn resume_group(&mut self, group: i32) -> io::Result<()> {
+            self.operation("resume_group", group)?;
             self.resumed_groups.push(group);
             Ok(())
         }
@@ -383,6 +513,7 @@ mod tests {
                     self.killed.push(process.0);
                 }
                 Signal::Resume => {
+                    self.operation("resume", process.0)?;
                     let _ = self.stopped.remove(&process.0);
                 }
             }
@@ -578,11 +709,20 @@ mod tests {
             || observations.next().expect("only the scripted observations are needed"),
             || clock.instant(),
             || control.advance(OBSERVATION_PAUSE),
+            &|| false,
         )
         .unwrap();
         assert!(observations.next().is_none());
 
-        let error = wait_with(20, "exit", || Ok(false), || clock.instant(), || control.advance(OBSERVATION_BUDGET)).unwrap_err();
+        let error = wait_with(
+            20,
+            "exit",
+            || Ok(false),
+            || clock.instant(),
+            || control.advance(OBSERVATION_BUDGET),
+            &|| false,
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "process 20 did not exit during cleanup");
         let error = wait_with(
@@ -591,10 +731,14 @@ mod tests {
             || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             || clock.instant(),
             || panic!("a failed observation must not pause"),
+            &|| false,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(Native.resume_group(1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            Native { cancelled: &|| false }.resume_group(1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]
@@ -634,5 +778,152 @@ mod tests {
             assert_eq!(table.resumed_groups, [10]);
             assert!(table.stopped.is_empty());
         }
+    }
+
+    #[test]
+    fn linux_unsealed_cancellation_drains_known_handles_without_discovery_or_polling() {
+        for cancel_on in [
+            ("stop_group", 10),
+            ("members", 10),
+            ("stop", 10),
+            ("stopped", 10),
+            ("children", 10),
+            ("stop", 20),
+            ("stopped", 20),
+            ("group", 10),
+            ("group", 21),
+            ("kill", 21),
+            ("kill", 20),
+            ("exited", 21),
+            ("exited", 10),
+        ] {
+            let mut table = Table {
+                cancel_on: Some(cancel_on),
+                ..nextest()
+            };
+            let group_kills = Cell::new(0);
+            let cause = sweep_with(&mut table, 10, || {
+                group_kills.set(group_kills.get() + 1);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(cause.kind(), io::ErrorKind::Interrupted, "{cancel_on:?}");
+            assert_eq!(group_kills.get(), 1);
+            assert_eq!(table.resumed_groups, [10]);
+            assert!(table.stopped.is_empty());
+            if matches!(cancel_on.0, "children" | "group" | "exited") || cancel_on.1 == 20 {
+                assert!(table.killed.contains(&20), "retain every returned owned identity before draining");
+                assert!(
+                    table.killed.contains(&30),
+                    "a sibling returned in the same scan must not be discarded"
+                );
+            }
+        }
+
+        let mut table = nextest();
+        table.cancelled.set(true);
+        let group_kills = Cell::new(0);
+        let cause = sweep_with(&mut table, 10, || {
+            group_kills.set(group_kills.get() + 1);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(cause.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(group_kills.get(), 1);
+        assert_eq!(*table.calls.borrow(), [("resume_group", 10)]);
+
+        let mut table = Table {
+            cancel_on: Some(("stop_group", 10)),
+            fail: Some(("stop_group", 10)),
+            ..nextest()
+        };
+        let cause = sweep_with(&mut table, 10, || Ok(())).unwrap_err();
+        assert_eq!(
+            cause.kind(),
+            io::ErrorKind::Other,
+            "cancellation must retain an earlier cleanup failure"
+        );
+        assert_eq!(
+            cause.to_string(),
+            "stop_group failed for 10; cleanup also failed: operation interrupted"
+        );
+        assert_eq!(*table.calls.borrow(), [("stop_group", 10), ("resume_group", 10)]);
+    }
+
+    #[test]
+    fn linux_unsealed_cancellation_and_unwind_finish_effects_before_owner_release() {
+        struct Owner<'a>(&'a Cell<bool>);
+        impl Drop for Owner<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        for unwind in [false, true] {
+            let mut table = Table {
+                cancel_on: (!unwind).then_some(("stop", 20)),
+                panic_on: unwind.then_some(("stopped", 20)),
+                fail: Some(("kill", 20)),
+                ..nextest()
+            };
+            let released = Cell::new(false);
+            let group_kills = Cell::new(0);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _owner = Owner(&released);
+                let result = sweep_with(&mut table, 10, || {
+                    assert!(!released.get(), "retained effects must precede owner release");
+                    group_kills.set(group_kills.get() + 1);
+                    Ok(())
+                });
+                assert!(!released.get());
+                result
+            }));
+            if unwind {
+                assert!(outcome.is_err());
+            } else {
+                let cause = outcome.unwrap().unwrap_err();
+                assert_eq!(cause.kind(), io::ErrorKind::Interrupted);
+                assert_eq!(cause.to_string(), "operation interrupted; cleanup also failed: kill failed for 20");
+            }
+            assert!(released.get());
+            assert_eq!(group_kills.get(), 1);
+            assert!(table.stopped.is_empty(), "failed kill must still attempt retained resume");
+            assert_eq!(table.resumed_groups, [10]);
+        }
+    }
+
+    #[test]
+    fn linux_unsealed_observation_cancellation_never_sleeps_or_starts_another_poll() {
+        let control = tick::ClockControl::new();
+        let clock = control.to_simple_clock();
+        let cancelled = Cell::new(true);
+        let polls = Cell::new(0);
+        let observe = || {
+            polls.set(polls.get() + 1);
+            cancelled.set(true);
+            Ok(false)
+        };
+        let cause = wait_with(
+            20,
+            "stop",
+            observe,
+            || clock.instant(),
+            || panic!("cancelled wait must not pause"),
+            &|| cancelled.get(),
+        )
+        .unwrap_err();
+        assert_eq!(cause.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(polls.get(), 0);
+        cancelled.set(false);
+        let cause = wait_with(
+            20,
+            "stop",
+            observe,
+            || clock.instant(),
+            || panic!("cancelled wait must not pause"),
+            &|| cancelled.get(),
+        )
+        .unwrap_err();
+        assert_eq!(cause.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(polls.get(), 1);
     }
 }

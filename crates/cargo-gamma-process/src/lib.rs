@@ -54,6 +54,9 @@
 //! `pidfd_send_signal`; discovery, suspension, signalling and exit-confirmation failures are
 //! cleanup errors. It remains best effort, not sealed containment: already-orphaned descendants
 //! cannot be recovered, and the terminal-signal handler still only signals the original group.
+//! While cleanup has suspended retained descendants, a separate interrupt owner defers terminal
+//! termination until their kill/resume effects finish. Cancellation stops new discovery and
+//! observation waits; an in-flight kernel operation can still delay termination.
 //!
 //! Kernel boundaries are in force from the child's first instruction. On Linux the child moves itself
 //! into the cgroup between fork and exec; on Windows it normally starts suspended, enters the

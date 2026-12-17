@@ -783,6 +783,10 @@ failures report cleanup errors and still attempt known cleanup and resume.
 Sealed cgroups and relaunch policy are unchanged. Where no sealed process-tree
 boundary exists, cleanup is still best effort: ancestry lost before cleanup
 cannot be recovered, and the terminal-signal handler retains group-only cleanup.
+A separate cleanup owner defers terminal termination while retained workers may
+be suspended. Cancellation stops new discovery, suspension and exit polling;
+known kill/resume effects finish before fatal ownership is released. This
+cooperative drain cannot impose a hard deadline on an in-flight kernel operation.
 
 Gamma is not a sandbox for hostile projects.
 Build scripts and tests execute user code.
