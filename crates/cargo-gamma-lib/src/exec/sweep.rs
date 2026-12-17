@@ -197,6 +197,7 @@ struct SweepDrain<'a> {
     killers: &'a mut Killers,
     tally: &'a Tally,
     package_spans: &'a mut crate::HashMap<Arc<str>, (usize, u64, u64)>,
+    count_package_mutants: bool,
     checkpoint_failed: &'a mut bool,
     abandoned: &'a OnceLock<String>,
     scheduler: &'a Scheduler,
@@ -216,6 +217,7 @@ impl SweepDrain<'_> {
             killers,
             tally,
             package_spans,
+            count_package_mutants,
             checkpoint_failed,
             abandoned,
             scheduler,
@@ -260,7 +262,7 @@ impl SweepDrain<'_> {
                     }
 
                     // #[gamma::skip(call_result.default, reason = "This call returns (); default_after performs the original side effects and substitutes only the identical unit value.", tag = "equivalent")]
-                    record_package_span(package_spans, plan, &completed);
+                    record_package_span(package_spans, plan, &completed, count_package_mutants);
                     let publish = |mutant: &mut Mutant, killers: &Killers| {
                         if *checkpoint_failed {
                             return;
@@ -2315,6 +2317,8 @@ fn test_all_with_clock_and_control(
                 killers,
                 tally: &tally,
                 package_spans: &mut package_spans,
+                // The main sweep already counted rechecked mutants.
+                count_package_mutants: !permit_enumeration_control,
                 checkpoint_failed: &mut checkpoint_failed,
                 abandoned: &abandoned,
                 scheduler: &scheduler,
@@ -2450,12 +2454,14 @@ fn record_duplicate_avoided(tally: &Tally) {
     accounting.duplicate_launches_avoided = accounting.duplicate_launches_avoided.saturating_add(1);
 }
 
-fn record_package_span(spans: &mut crate::HashMap<Arc<str>, (usize, u64, u64)>, plan: &Plan, completed: &Completed) {
+fn record_package_span(spans: &mut crate::HashMap<Arc<str>, (usize, u64, u64)>, plan: &Plan, completed: &Completed, count_mutant: bool) {
     if let Some(mutant) = plan.mutants.get(completed.position) {
         let span = spans
             .entry(Arc::clone(&mutant.package))
             .or_insert((0, completed.first_started_ms, completed.settled_ms));
-        span.0 = span.0.saturating_add(1);
+        if count_mutant {
+            span.0 = span.0.saturating_add(1);
+        }
         span.1 = span.1.min(completed.first_started_ms);
         span.2 = span.2.max(completed.settled_ms);
     }
@@ -4182,6 +4188,7 @@ mod tests {
                         killers: &mut killers,
                         tally: &tally,
                         package_spans: &mut spans,
+                        count_package_mutants: true,
                         checkpoint_failed: &mut failed,
                         abandoned: &abandoned,
                         scheduler: &scheduler,
@@ -4262,6 +4269,7 @@ mod tests {
             killers: &mut killers,
             tally: &tally,
             package_spans: &mut spans,
+            count_package_mutants: true,
             checkpoint_failed: &mut failed,
             abandoned: &abandoned,
             scheduler: &scheduler,
@@ -6196,6 +6204,7 @@ mod tests {
                     settled_ms,
                     attempts: Vec::new(),
                 },
+                true,
             );
         }
         assert_eq!(spans.len(), 2);
@@ -6291,6 +6300,7 @@ mod tests {
             killers: &mut Killers::default(),
             tally: &tally,
             package_spans: &mut package_spans,
+            count_package_mutants: true,
             checkpoint_failed: &mut checkpoint_failed,
             abandoned: &abandoned,
             scheduler: &scheduler,

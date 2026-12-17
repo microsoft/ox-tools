@@ -2679,6 +2679,97 @@ fn recheck_timeouts_adds_prior_elapsed_ms_to_recheck_elapsed_ms() {
 }
 
 #[test]
+fn recheck_timeouts_does_not_double_count_package_mutants() {
+    use std::time::Duration;
+
+    use crate::exec::session::{PackageSweepCost, SweepCost};
+
+    let (mut work, mut plan, binaries, entries) = prepared_recheck_workspace();
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let package = std::sync::Arc::clone(&plan.mutants[0].package);
+    let main = SweepCost {
+        elapsed: Duration::from_millis(10),
+        launches: 1,
+        packages: vec![PackageSweepCost {
+            package: std::sync::Arc::clone(&package),
+            mutants: 1,
+            first_started_ms: 1,
+            settled_ms: 5,
+        }],
+        ..SweepCost::default()
+    };
+    work.retain_sweep_cost(Some(main.clone()));
+
+    let control = std::sync::Arc::new(tick::ClockControl::new());
+    let clock = control.to_simple_clock();
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let control = std::sync::Arc::clone(&control);
+        move |_, _| {
+            control.advance(Duration::from_millis(25));
+            passed()
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let (mut killers, mut events) = (Killers::default(), crate::testing::Recorder::default());
+    let recheck_spent = with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts_with_clock(
+            &work,
+            &mut plan,
+            &binaries,
+            &scope,
+            ranked_sweep(),
+            Duration::from_secs(30),
+            false,
+            &mut killers,
+            &mut events,
+            &clock,
+        )
+        .expect("recheck succeeds")
+    });
+
+    let recheck_cost = crate::exec::measure::sweep_cost(recheck_spent, Duration::from_millis(25));
+    let recheck_pkg = recheck_cost
+        .as_ref()
+        .expect("recheck cost")
+        .packages
+        .iter()
+        .find(|entry| entry.package == package)
+        .expect("recheck package entry");
+    assert_eq!(recheck_pkg.mutants, 0);
+
+    let combined = SweepCost::combine(Some(main), recheck_cost).expect("combined cost");
+    assert_eq!(combined.launches, 2);
+    let combined_pkg = combined
+        .packages
+        .iter()
+        .find(|entry| entry.package == package)
+        .expect("combined package entry");
+    assert_eq!(combined_pkg.mutants, 1);
+    assert_eq!(combined_pkg.first_started_ms, 1);
+    assert!(combined_pkg.settled_ms >= 10);
+
+    let captured = entries.lock().expect("journal capture lock");
+    let sweep_entries: Vec<serde_json::Value> = captured
+        .iter()
+        .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).expect("valid journal json"))
+        .filter(|entry| entry.get("sweep").is_some())
+        .collect();
+    assert_ne!(sweep_entries.len(), 0);
+    for entry in &sweep_entries {
+        let packages = entry["sweep"]["packages"].as_array().expect("sweep packages array");
+        let pkg = packages
+            .iter()
+            .find(|item| item["package"] == package.as_ref())
+            .expect("retained main package entry");
+        assert_eq!(pkg["mutants"], 1);
+    }
+}
+
+#[test]
 fn recheck_enumeration_control_runs_with_zero_resource_retries() {
     let binaries = binaries(1);
     let reachable = [&binaries[0]];
