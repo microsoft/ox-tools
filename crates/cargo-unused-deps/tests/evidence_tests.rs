@@ -5,6 +5,12 @@
 //!
 //! These compile real fixtures, so they are slower than the manifest-only
 //! tests and live in their own file to keep that cost visible.
+//!
+//! Every binary run compiles its whole fixture twice from scratch, and
+//! mutation testing reruns this file for every mutant. Scenarios that only
+//! need the default checks over the whole workspace therefore share one
+//! workspace and one analysis (see [`Scenario`]); a separate run is reserved
+//! for behavior that depends on flags, environment, selection, or failure.
 
 // Miri cannot run these tests because they spawn subprocesses and use temp directories.
 #![cfg(not(miri))]
@@ -16,9 +22,11 @@
     reason = "panic-on-failure idioms are appropriate in tests"
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 
 use tempfile::TempDir;
 
@@ -42,40 +50,15 @@ fn rustdoc() -> PathBuf {
         .join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX))
 }
 
-#[test]
 fn a_bin_only_finding_does_not_try_to_compile_doctests() {
-    let dir = TempDir::new().expect("failed to create temp dir");
-    fs::write(
-        dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"app\", \"dead\"]\nresolver = \"2\"\n",
-    )
-    .expect("failed to write workspace manifest");
+    // Asking Cargo for a bin-only package's doctests is an error, which would
+    // abort the shared analysis instead of producing this finding.
+    let report = shared_findings("bin_only");
 
-    for (name, body, source) in [
-        ("dead", "", "pub fn f() {}\n"),
-        ("app", "[dependencies]\ndead = { path = \"../dead\" }\n", "fn main() {}\n"),
-    ] {
-        let crate_dir = dir.path().join(name);
-        fs::create_dir_all(crate_dir.join("src")).expect("failed to create source dir");
-        fs::write(
-            crate_dir.join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{body}"),
-        )
-        .expect("failed to write manifest");
-        let source_name = if name == "app" { "main.rs" } else { "lib.rs" };
-        fs::write(crate_dir.join("src").join(source_name), source).expect("failed to write source");
-    }
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(dir.path().join("Cargo.toml"))
-        .args(["--package", "app"])
-        .output()
-        .expect("failed to execute the binary");
-
-    assert!(!output.status.success(), "the bin has an unused dependency");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("dead: no compiled unit loaded it"));
+    assert!(
+        report.contains("bin_only_dead: no compiled unit loaded it"),
+        "the bin has an unused dependency: {report}"
+    );
 }
 
 /// Command the binary under test with nightly-only rustdoc options enabled.
@@ -199,24 +182,9 @@ impl Fixture {
         .expect("failed to write workspace manifest");
 
         for leaf in leaves {
-            let crate_dir = dir.path().join(leaf);
-            fs::create_dir_all(crate_dir.join("src")).expect("failed to create leaf dir");
-            fs::write(
-                crate_dir.join("Cargo.toml"),
-                format!("[package]\nname = \"{leaf}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-            )
-            .expect("failed to write leaf manifest");
-            fs::write(crate_dir.join("src").join("lib.rs"), "pub fn f() {}\n").expect("failed to write leaf source");
+            write_package(dir.path(), leaf, "", &[("src/lib.rs", "pub fn f() {}\n")]);
         }
-
-        let main = dir.path().join("main");
-        fs::create_dir_all(main.join("src")).expect("failed to create main dir");
-        fs::write(
-            main.join("Cargo.toml"),
-            format!("[package]\nname = \"main\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{body}"),
-        )
-        .expect("failed to write main manifest");
-        fs::write(main.join("src").join("lib.rs"), source).expect("failed to write main source");
+        write_package(dir.path(), "main", body, &[("src/lib.rs", source)]);
 
         Self { dir }
     }
@@ -228,24 +196,6 @@ impl Fixture {
         fs::write(path, contents).expect("failed to write file");
         self
     }
-
-    /// Run the tool over the fixture and return its stderr.
-    fn report(&self) -> String {
-        let output = command()
-            .arg("unused-deps")
-            .arg("--manifest-path")
-            .arg(self.dir.path().join("Cargo.toml"))
-            .arg("--workspace")
-            .output()
-            .expect("failed to execute the binary");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.is_empty() {
-            String::from_utf8_lossy(&output.stdout).into_owned()
-        } else {
-            stderr.into_owned()
-        }
-    }
 }
 
 /// A dependency reference in the manifest body, pointing at a leaf crate.
@@ -253,25 +203,485 @@ fn dep(name: &str) -> String {
     format!("{name} = {{ path = \"../{name}\" }}\n")
 }
 
-#[test]
-fn a_dependency_no_unit_loads_is_unused() {
-    let fixture = Fixture::new(
-        &["dead"],
-        &format!("[dependencies]\n{}", dep("dead")),
-        "#![allow(unused_crate_dependencies)]\npub fn go() {}\n",
-    );
+/// Write a package under `root` with `tables` after its `[package]` table.
+fn write_package(root: &Path, name: &str, tables: &str, files: &[(&str, &str)]) {
+    let package = root.join(name);
+    fs::create_dir_all(&package).expect("failed to create package dir");
+    fs::write(
+        package.join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{tables}"),
+    )
+    .expect("failed to write package manifest");
+    for (relative, contents) in files {
+        let path = package.join(relative);
+        fs::create_dir_all(path.parent().expect("a file always has a parent")).expect("failed to create dir");
+        fs::write(path, contents).expect("failed to write file");
+    }
+}
+
+/// One package in the shared workspace, plus a leaf crate per name in `leaves`.
+///
+/// Package, leaf, and target names are unique across scenarios, so a single
+/// `--workspace` analysis judges every scenario independently and each test
+/// asserts only on the findings reported against its own package. A scenario
+/// expecting a clean verdict therefore expects no finding for its package.
+struct Scenario {
+    package: &'static str,
+    leaves: &'static [&'static str],
+    tables: String,
+    files: &'static [(&'static str, &'static str)],
+}
+
+/// Extra manifest tables for leaves whose features a scenario forwards.
+const LEAF_TABLES: &[(&str, &str)] = &[
+    ("features_forwarded", "[features]\nforwarded-feature = []\n"),
+    ("features_required", "[features]\nrequired-feature = []\n"),
+];
+
+/// The dependency name the shared workspace allow-lists.
+const SHARED_ALLOWED: &str = "allowed_dead";
+
+#[expect(clippy::too_many_lines, reason = "one declarative list of independent scenarios")]
+fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            package: "unused_nothing",
+            leaves: &["unused_nothing_dead"],
+            tables: format!("[dependencies]\n{}", dep("unused_nothing_dead")),
+            files: &[("src/lib.rs", "#![allow(unused_crate_dependencies)]\npub fn go() {}\n")],
+        },
+        Scenario {
+            package: "bin_only",
+            leaves: &["bin_only_dead"],
+            tables: format!("[dependencies]\n{}", dep("bin_only_dead")),
+            files: &[("src/main.rs", "fn main() {}\n")],
+        },
+        Scenario {
+            package: "target_table",
+            leaves: &["target_table_dead"],
+            tables: format!("[target.'cfg(all())'.dependencies]\n{}", dep("target_table_dead")),
+            files: &[("src/lib.rs", "pub fn go() {}\n")],
+        },
+        Scenario {
+            package: "target_misplaced",
+            leaves: &["target_misplaced_helper"],
+            tables: format!("[target.'cfg(all())'.dependencies]\n{}", dep("target_misplaced_helper")),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                ("tests/target_misplaced.rs", "#[test]\nfn t() { target_misplaced_helper::f(); }\n"),
+            ],
+        },
+        Scenario {
+            package: "duplicate_target",
+            leaves: &["duplicate_target_dead"],
+            tables: format!(
+                "[target.'cfg(all())'.dependencies]\n{}\n[target.'cfg(any())'.dependencies]\n{}",
+                dep("duplicate_target_dead"),
+                dep("duplicate_target_dead")
+            ),
+            files: &[("src/lib.rs", "pub fn go() {}\n")],
+        },
+        Scenario {
+            package: "build_duplicate",
+            leaves: &["build_duplicate_helper"],
+            tables: format!(
+                "[dependencies]\n{}\n[build-dependencies]\n{}",
+                dep("build_duplicate_helper"),
+                dep("build_duplicate_helper")
+            ),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                ("build.rs", "fn main() { build_duplicate_helper::f(); }\n"),
+            ],
+        },
+        Scenario {
+            package: "dev_duplicate",
+            leaves: &["dev_duplicate_helper"],
+            tables: format!(
+                "[dependencies]\n{}\n[dev-dependencies]\n{}",
+                dep("dev_duplicate_helper"),
+                dep("dev_duplicate_helper")
+            ),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                ("tests/dev_duplicate.rs", "#[test]\nfn t() { dev_duplicate_helper::f(); }\n"),
+            ],
+        },
+        Scenario {
+            package: "inactive_target",
+            leaves: &["inactive_target_dep"],
+            tables: format!("[target.'cfg(any())'.dependencies]\n{}", dep("inactive_target_dep")),
+            files: &[("src/lib.rs", "pub fn go() {}\n")],
+        },
+        Scenario {
+            package: "features",
+            leaves: &["features_forwarded", "features_required", "features_bare"],
+            tables: concat!(
+                "[dependencies]\n",
+                "features_forwarded = { path = \"../features_forwarded\", optional = true }\n",
+                "features_required = { path = \"../features_required\" }\n",
+                "features_bare = { path = \"../features_bare\", optional = true }\n\n",
+                "[features]\napi = [\"features_forwarded/forwarded-feature\", \"features_required/required-feature\", \"features_bare\"]\n",
+            )
+            .to_owned(),
+            files: &[("src/lib.rs", "pub fn go() {}\n")],
+        },
+        Scenario {
+            package: "tests_only",
+            leaves: &["tests_only_helper"],
+            tables: format!("[dependencies]\n{}", dep("tests_only_helper")),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                ("tests/tests_only.rs", "#[test]\nfn t() { tests_only_helper::f(); }\n"),
+            ],
+        },
+        Scenario {
+            package: "cfg_test_only",
+            leaves: &["cfg_test_only_helper"],
+            tables: format!("[dependencies]\n{}", dep("cfg_test_only_helper")),
+            files: &[(
+                "src/lib.rs",
+                "pub fn go() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { cfg_test_only_helper::f(); }\n}\n",
+            )],
+        },
+        Scenario {
+            package: "per_target",
+            leaves: &["per_target_lib", "per_target_bin", "per_target_bintest"],
+            tables: format!(
+                "[dependencies]\n{}{}{}",
+                dep("per_target_lib"),
+                dep("per_target_bin"),
+                dep("per_target_bintest")
+            ),
+            files: &[
+                ("src/lib.rs", "pub fn go() { per_target_lib::f(); }\n"),
+                (
+                    "src/bin/per_target_one.rs",
+                    "fn main() { per_target_bin::f(); }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { per_target_bintest::f(); }\n}\n",
+                ),
+                ("src/bin/per_target_two.rs", "fn main() {}\n"),
+            ],
+        },
+        Scenario {
+            package: "dev_targets",
+            leaves: &[
+                "dev_targets_a",
+                "dev_targets_b",
+                "dev_targets_bench",
+                "dev_targets_example",
+                "dev_targets_dead",
+            ],
+            tables: format!(
+                "[dev-dependencies]\n{}{}{}{}{}",
+                dep("dev_targets_a"),
+                dep("dev_targets_b"),
+                dep("dev_targets_bench"),
+                dep("dev_targets_example"),
+                dep("dev_targets_dead")
+            ),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                ("tests/dev_targets_a.rs", "#[test]\nfn t() { dev_targets_a::f(); }\n"),
+                ("tests/dev_targets_b.rs", "#[test]\nfn t() { dev_targets_b::f(); }\n"),
+                ("benches/dev_targets_bench.rs", "fn main() { dev_targets_bench::f(); }\n"),
+                ("examples/dev_targets_example.rs", "fn main() { dev_targets_example::f(); }\n"),
+            ],
+        },
+        Scenario {
+            package: "twice",
+            leaves: &["twice_cfg"],
+            tables: format!(
+                "[dev-dependencies]\n{}\n[[example]]\nname = \"twice_example\"\ntest = true\n",
+                dep("twice_cfg")
+            ),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                (
+                    "examples/twice_example.rs",
+                    "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { twice_cfg::f(); }\n}\n",
+                ),
+            ],
+        },
+        Scenario {
+            package: "not_cfg_test",
+            leaves: &["not_cfg_test_prod"],
+            tables: format!("[dependencies]\n{}", dep("not_cfg_test_prod")),
+            files: &[(
+                "src/lib.rs",
+                "#[cfg(not(test))]\npub fn go() { not_cfg_test_prod::f(); }\n\n#[cfg(test)]\npub fn go() {}\n",
+            )],
+        },
+        Scenario {
+            package: "lib_uses",
+            leaves: &["lib_uses_helper"],
+            tables: format!("[dependencies]\n{}", dep("lib_uses_helper")),
+            files: &[("src/lib.rs", "pub fn go() { lib_uses_helper::f(); }\n")],
+        },
+        Scenario {
+            package: "build_unused",
+            leaves: &["build_unused_used", "build_unused_dead"],
+            tables: format!("[build-dependencies]\n{}{}", dep("build_unused_used"), dep("build_unused_dead")),
+            files: &[
+                ("src/lib.rs", "pub fn go() {}\n"),
+                ("build.rs", "fn main() { build_unused_used::f(); }\n"),
+            ],
+        },
+        Scenario {
+            package: "many_doctests",
+            leaves: &["many_doctests_once"],
+            tables: format!("[dev-dependencies]\n{}", dep("many_doctests_once")),
+            files: &[("src/lib.rs", MANY_DOCTESTS)],
+        },
+        Scenario {
+            package: "doctest_only",
+            leaves: &["doctest_only_used", "doctest_only_dead"],
+            tables: format!("[dev-dependencies]\n{}{}", dep("doctest_only_used"), dep("doctest_only_dead")),
+            files: &[(
+                "src/lib.rs",
+                "//! Lib.\n\n/// Example.\n///\n/// ```\n/// doctest_only_used::f();\n/// ```\npub fn go() {}\n",
+            )],
+        },
+        Scenario {
+            package: "macro_fixture",
+            leaves: &["macro_fixture_dep"],
+            tables: format!("[lib]\nproc-macro = true\n\n[dependencies]\n{}", dep("macro_fixture_dep")),
+            files: &[(
+                "src/lib.rs",
+                concat!(
+                    "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n",
+                    "/// ```rust\n/// macro_fixture_dep::f();\n/// ```\n",
+                    "#[proc_macro]\npub fn fixture(_input: TokenStream) -> TokenStream { TokenStream::new() }\n",
+                ),
+            )],
+        },
+        Scenario {
+            package: "allowed",
+            leaves: &[SHARED_ALLOWED],
+            tables: format!("[dependencies]\n{}", dep(SHARED_ALLOWED)),
+            files: &[("src/lib.rs", "pub fn f() {}\n")],
+        },
+    ]
+}
+
+/// A library with three doctests, only the last of which uses its dev-dependency.
+const MANY_DOCTESTS: &str = concat!(
+    "//! Lib.\n\n",
+    "/// One.\n///\n/// ```\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn a() {}\n\n",
+    "/// Two.\n///\n/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn b() {}\n\n",
+    "/// Three, the only one that needs it.\n///\n/// ```\n/// many_doctests_once::f();\n/// ```\npub fn c() {}\n",
+);
+
+/// The outcome of analyzing every [`Scenario`] in one workspace.
+struct SharedReport {
+    stderr: String,
+    /// Each finding's first line, without indentation.
+    headers: BTreeSet<String>,
+    /// Each package's findings, with their remediation and manifest lines.
+    findings: BTreeMap<String, String>,
+}
+
+static SHARED: LazyLock<SharedReport> = LazyLock::new(analyze_shared_workspace);
+
+fn analyze_shared_workspace() -> SharedReport {
+    let scenarios = scenarios();
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let members = scenarios
+        .iter()
+        .flat_map(|scenario| std::iter::once(scenario.package).chain(scenario.leaves.iter().copied()))
+        .map(|member| format!("\"{member}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        format!(
+            "[workspace]\nmembers = [{members}]\nresolver = \"2\"\n\n[workspace.metadata.unused-deps]\nallowed = [\"{SHARED_ALLOWED}\"]\n"
+        ),
+    )
+    .expect("failed to write workspace manifest");
+    for scenario in &scenarios {
+        write_package(dir.path(), scenario.package, &scenario.tables, scenario.files);
+        for leaf in scenario.leaves {
+            let tables = LEAF_TABLES.iter().find(|(name, _)| name == leaf).map_or("", |(_, tables)| tables);
+            write_package(dir.path(), leaf, tables, &[("src/lib.rs", "pub fn f() {}\n")]);
+        }
+    }
 
     let output = command()
         .arg("unused-deps")
         .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
+        .arg(dir.path().join("Cargo.toml"))
         .arg("--workspace")
         .env("RUSTDOC", rustdoc())
         .output()
         .expect("failed to execute the binary");
-    let report = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    assert!(report.contains("dead: no compiled unit loaded it"), "unexpected report: {report}");
+    let mut findings = BTreeMap::<String, String>::new();
+    let mut headers = BTreeSet::new();
+    let mut count = 0_usize;
+    let mut current = None::<String>;
+    for line in stderr.lines() {
+        let is_finding = line.strip_prefix("  ").is_some_and(|finding| !finding.starts_with(' '))
+            && (line.ends_with(": no compiled unit loaded it.") || line.ends_with(": only development units load it."));
+        if is_finding {
+            let package = line.trim_start().split_once(' ').expect("a finding names its package").0;
+            count += 1;
+            headers.insert(line.trim_start().to_owned());
+            current = Some(package.to_owned());
+        } else if !line.starts_with("      ") {
+            current = None;
+        }
+        if let Some(package) = &current {
+            let entry = findings.entry(package.clone()).or_default();
+            entry.push_str(line);
+            entry.push('\n');
+        }
+    }
+
+    // Any error aborts before the report, so a complete report proves that
+    // every scenario was analyzed rather than skipped by an early failure.
+    assert_eq!(output.status.code(), Some(1), "the shared workspace contains findings: {stderr}");
+    assert!(
+        stderr.contains(&format!("Found {count} dependency problems")),
+        "every reported finding must be attributed to a scenario: {stderr}"
+    );
+    assert_eq!(headers.len(), count, "no finding may be reported twice: {stderr}");
+    SharedReport { stderr, headers, findings }
+}
+
+/// The shared analysis' findings against `package`, empty if it has none.
+fn shared_findings(package: &str) -> &'static str {
+    SHARED.findings.get(package).map_or("", String::as_str)
+}
+
+/// Every assertion over the shared analysis.
+///
+/// They run from one test because each test may run in its own process (as
+/// under nextest), and mutation testing probes named tests one at a time:
+/// separate tests would each repeat the whole shared analysis.
+const SHARED_SCENARIOS: &[(&str, fn())] = &[
+    (
+        "the_shared_report_contains_exactly_the_expected_findings",
+        the_shared_report_contains_exactly_the_expected_findings,
+    ),
+    (
+        "a_bin_only_finding_does_not_try_to_compile_doctests",
+        a_bin_only_finding_does_not_try_to_compile_doctests,
+    ),
+    ("a_dependency_no_unit_loads_is_unused", a_dependency_no_unit_loads_is_unused),
+    (
+        "inactive_target_dependencies_are_not_reported",
+        inactive_target_dependencies_are_not_reported,
+    ),
+    (
+        "dependencies_required_by_features_are_not_reported",
+        dependencies_required_by_features_are_not_reported,
+    ),
+    (
+        "target_specific_findings_name_the_manifest_table",
+        target_specific_findings_name_the_manifest_table,
+    ),
+    (
+        "target_specific_misplaced_remediation_preserves_the_predicate",
+        target_specific_misplaced_remediation_preserves_the_predicate,
+    ),
+    (
+        "duplicate_target_declarations_are_not_judged_from_shared_extern_evidence",
+        duplicate_target_declarations_are_not_judged_from_shared_extern_evidence,
+    ),
+    (
+        "normal_and_build_duplicates_are_judged_from_independent_evidence",
+        normal_and_build_duplicates_are_judged_from_independent_evidence,
+    ),
+    (
+        "normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern",
+        normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern,
+    ),
+    ("a_dependency_only_tests_use_is_misplaced", a_dependency_only_tests_use_is_misplaced),
+    (
+        "a_dependency_only_cfg_test_code_uses_is_misplaced",
+        a_dependency_only_cfg_test_code_uses_is_misplaced,
+    ),
+    (
+        "evidence_is_counted_per_target_not_per_package",
+        evidence_is_counted_per_target_not_per_package,
+    ),
+    (
+        "several_development_targets_each_testify_separately",
+        several_development_targets_each_testify_separately,
+    ),
+    (
+        "a_development_target_compiled_twice_is_counted_like_a_library",
+        a_development_target_compiled_twice_is_counted_like_a_library,
+    ),
+    (
+        "a_dependency_used_only_outside_cfg_test_is_not_misplaced",
+        a_dependency_used_only_outside_cfg_test_is_not_misplaced,
+    ),
+    (
+        "a_dependency_the_library_uses_is_not_reported",
+        a_dependency_the_library_uses_is_not_reported,
+    ),
+    ("an_unused_build_dependency_is_reported", an_unused_build_dependency_is_reported),
+    (
+        "one_doctest_among_many_is_enough_to_spare_a_dependency",
+        one_doctest_among_many_is_enough_to_spare_a_dependency,
+    ),
+    (
+        "a_dev_dependency_only_a_doctest_uses_is_not_reported",
+        a_dev_dependency_only_a_doctest_uses_is_not_reported,
+    ),
+    (
+        "a_proc_macro_doctest_can_spare_a_dependency",
+        a_proc_macro_doctest_can_spare_a_dependency,
+    ),
+    ("the_allow_list_suppresses_a_finding", the_allow_list_suppresses_a_finding),
+];
+
+#[test]
+fn shared_workspace_scenarios() {
+    // Analyze outside the per-scenario guards so that an analysis failure is
+    // reported once, with its own message, rather than as every scenario failing.
+    LazyLock::force(&SHARED);
+
+    let failed = SHARED_SCENARIOS
+        .iter()
+        .filter(|(_, scenario)| std::panic::catch_unwind(scenario).is_err())
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+
+    assert!(failed.is_empty(), "failed shared scenarios (see their panics above): {failed:?}");
+}
+
+fn the_shared_report_contains_exactly_the_expected_findings() {
+    // Per-package checks can miss a finding attributed to the wrong package or
+    // added beside the expected ones, so the whole set is pinned here.
+    let expected = [
+        "bin_only [dependencies] bin_only_dead: no compiled unit loaded it.",
+        "build_duplicate [dependencies] build_duplicate_helper: no compiled unit loaded it.",
+        "build_unused [build-dependencies] build_unused_dead: no compiled unit loaded it.",
+        "cfg_test_only [dependencies] cfg_test_only_helper: only development units load it.",
+        "dev_targets [dev-dependencies] dev_targets_dead: no compiled unit loaded it.",
+        "doctest_only [dev-dependencies] doctest_only_dead: no compiled unit loaded it.",
+        "macro_fixture [dependencies] macro_fixture_dep: only development units load it.",
+        "per_target [dependencies] per_target_bintest: only development units load it.",
+        "target_misplaced [target.'cfg(all())'.dependencies] target_misplaced_helper: only development units load it.",
+        "target_table [target.'cfg(all())'.dependencies] target_table_dead: no compiled unit loaded it.",
+        "tests_only [dependencies] tests_only_helper: only development units load it.",
+        "unused_nothing [dependencies] unused_nothing_dead: no compiled unit loaded it.",
+    ]
+    .map(str::to_owned);
+
+    assert_eq!(SHARED.headers, BTreeSet::from(expected), "unexpected findings: {}", SHARED.stderr);
+}
+
+fn a_dependency_no_unit_loads_is_unused() {
+    let report = shared_findings("unused_nothing");
+
+    assert!(
+        report.contains("unused_nothing_dead: no compiled unit loaded it"),
+        "unexpected report: {report}"
+    );
 }
 
 #[test]
@@ -361,106 +771,39 @@ fn an_environment_workspace_wrapper_is_chained() {
     }
 }
 
-#[test]
 fn inactive_target_dependencies_are_not_reported() {
-    let fixture = Fixture::new(
-        &["inactive"],
-        &format!("[target.'cfg(any())'.dependencies]\n{}", dep("inactive")),
-        "pub fn go() {}\n",
-    );
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
+    let report = shared_findings("inactive_target");
 
     assert!(
-        output.status.success(),
-        "an inactive target dependency is outside the evidence scope: {}",
-        String::from_utf8_lossy(&output.stderr)
+        report.is_empty(),
+        "an inactive target dependency is outside the evidence scope: {report}"
     );
 }
 
-#[test]
 fn dependencies_required_by_features_are_not_reported() {
-    let fixture = Fixture::new(
-        &["forwarded", "required", "bare"],
-        concat!(
-            "[dependencies]\n",
-            "forwarded = { path = \"../forwarded\", optional = true }\n",
-            "required = { path = \"../required\" }\n",
-            "bare = { path = \"../bare\", optional = true }\n\n",
-            "[features]\napi = [\"forwarded/forwarded-feature\", \"required/required-feature\", \"bare\"]\n",
-        ),
-        "pub fn go() {}\n",
-    );
-    for (name, feature) in [("forwarded", "forwarded-feature"), ("required", "required-feature")] {
-        fs::write(
-            fixture.dir.path().join(name).join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\n{feature} = []\n"),
-        )
-        .expect("failed to add the forwarded feature");
-    }
+    let report = shared_findings("features");
 
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
-
-    assert!(
-        output.status.success(),
-        "dependencies referenced by features are load-bearing: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(report.is_empty(), "dependencies referenced by features are load-bearing: {report}");
 }
 
-#[test]
 fn target_specific_findings_name_the_manifest_table() {
-    let fixture = Fixture::new(
-        &["dead"],
-        &format!("[target.'cfg(all())'.dependencies]\n{}", dep("dead")),
-        "pub fn go() {}\n",
-    );
+    let report = shared_findings("target_table");
 
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "the active target dependency is unused");
     assert!(
-        stderr.contains("main [target.'cfg(all())'.dependencies] dead"),
-        "the report must identify the target table: {stderr}"
+        report.contains("target_table [target.'cfg(all())'.dependencies] target_table_dead"),
+        "the report must identify the target table: {report}"
     );
     assert!(
-        stderr.contains("remove it from [target.'cfg(all())'.dependencies]"),
-        "the remediation must preserve the target predicate: {stderr}"
+        report.contains("remove it from [target.'cfg(all())'.dependencies]"),
+        "the remediation must preserve the target predicate: {report}"
     );
 }
 
-#[test]
 fn target_specific_misplaced_remediation_preserves_the_predicate() {
-    let fixture = Fixture::new(
-        &["helper"],
-        &format!("[target.'cfg(all())'.dependencies]\n{}", dep("helper")),
-        "pub fn go() {}\n",
-    )
-    .with_file("tests/it.rs", "#[test]\nfn t() { helper::f(); }\n");
-
-    let report = fixture.report();
+    let report = shared_findings("target_misplaced");
 
     assert!(
-        report.contains("main [target.'cfg(all())'.dependencies] helper: only development units load it"),
+        report.contains("target_misplaced [target.'cfg(all())'.dependencies] target_misplaced_helper: only development units load it"),
         "the finding must identify the source target table: {report}"
     );
     assert!(
@@ -469,98 +812,68 @@ fn target_specific_misplaced_remediation_preserves_the_predicate() {
     );
 }
 
-#[test]
 fn duplicate_target_declarations_are_not_judged_from_shared_extern_evidence() {
-    let fixture = Fixture::new(
-        &["dead"],
-        &format!(
-            "[target.'cfg(all())'.dependencies]\n{}\n[target.'cfg(any())'.dependencies]\n{}",
-            dep("dead"),
-            dep("dead")
-        ),
-        "pub fn go() {}\n",
-    );
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
+    let report = shared_findings("duplicate_target");
 
     assert!(
-        output.status.success(),
-        "rustc evidence cannot distinguish duplicate target declarations: {}",
-        String::from_utf8_lossy(&output.stderr)
+        report.is_empty(),
+        "rustc evidence cannot distinguish duplicate target declarations: {report}"
     );
 }
 
-#[test]
 fn normal_and_build_duplicates_are_judged_from_independent_evidence() {
-    let fixture = Fixture::new(
-        &["helper"],
-        &format!("[dependencies]\n{}\n[build-dependencies]\n{}", dep("helper"), dep("helper")),
-        "pub fn go() {}\n",
-    )
-    .with_file("build.rs", "fn main() { helper::f(); }\n");
+    let report = shared_findings("build_duplicate");
 
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
-
-    assert!(!output.status.success(), "the unused normal declaration must still be reported");
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("[dependencies] helper: no compiled unit loaded it"),
-        "unexpected report: {stderr}"
+        report.contains("[dependencies] build_duplicate_helper: no compiled unit loaded it"),
+        "the unused normal declaration must still be reported: {report}"
     );
     assert!(
-        !stderr.contains("[build-dependencies] helper:"),
-        "the used build declaration must remain clean: {stderr}"
+        !report.contains("[build-dependencies] build_duplicate_helper:"),
+        "the used build declaration must remain clean: {report}"
     );
 }
 
-#[test]
 fn normal_and_dev_duplicates_are_not_judged_from_their_shared_runtime_extern() {
-    let fixture = Fixture::new(
-        &["helper"],
-        &format!("[dependencies]\n{}\n[dev-dependencies]\n{}", dep("helper"), dep("helper")),
-        "pub fn go() {}\n",
-    )
-    .with_file("tests/it.rs", "#[test]\nfn t() { helper::f(); }\n");
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main"])
-        .output()
-        .expect("failed to execute the binary");
+    let report = shared_findings("dev_duplicate");
 
     assert!(
-        output.status.success(),
-        "runtime evidence cannot distinguish normal and dev declarations sharing one extern: {}",
-        String::from_utf8_lossy(&output.stderr)
+        report.is_empty(),
+        "runtime evidence cannot distinguish normal and dev declarations sharing one extern: {report}"
     );
 }
 
 #[test]
 fn filtered_success_does_not_claim_every_dependency_is_used() {
     let fixture = Fixture::new(&["dead"], &format!("[dependencies]\n{}", dep("dead")), "pub fn go() {}\n");
+    // An unused dev-dependency of a package whose doctest cannot compile: a
+    // misplaced-only check must not collect doctest evidence for it.
+    write_package(
+        fixture.dir.path(),
+        "devdead",
+        &format!("[dev-dependencies]\n{}", dep("dead")),
+        &[("src/lib.rs", "/// ```rust\n/// this is not rust\n/// ```\npub fn go() {}\n")],
+    );
+    let workspace = fixture.dir.path().join("Cargo.toml");
+    fs::write(
+        &workspace,
+        "[workspace]\nmembers = [\"main\", \"dead\", \"devdead\"]\nresolver = \"2\"\n",
+    )
+    .expect("failed to add the dev-only package to the workspace");
+
     let output = command()
         .arg("unused-deps")
         .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main", "--check", "misplaced"])
+        .arg(&workspace)
+        .args(["--workspace", "--check", "misplaced"])
         .output()
         .expect("failed to execute the binary");
 
-    assert!(output.status.success(), "the unused-only finding was filtered out");
+    assert!(
+        output.status.success(),
+        "the unused-only findings were filtered out without collecting doctests: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("No selected dependency problems found"),
@@ -569,319 +882,163 @@ fn filtered_success_does_not_claim_every_dependency_is_used() {
     assert!(!stdout.contains("Every declared dependency"), "unexpected stdout: {stdout}");
 }
 
-#[test]
 fn a_dependency_only_tests_use_is_misplaced() {
     // Used from an integration test, never from the library.
-    let fixture = Fixture::new(&["helper"], &format!("[dependencies]\n{}", dep("helper")), "pub fn go() {}\n")
-        .with_file("tests/it.rs", "#[test]\nfn t() { helper::f(); }\n");
-
-    let report = fixture.report();
+    let report = shared_findings("tests_only");
 
     assert!(
-        report.contains("helper: only development units load it"),
+        report.contains("tests_only_helper: only development units load it"),
         "a dependency used only by tests belongs in [dev-dependencies]: {report}"
     );
 }
 
-#[test]
 fn a_dependency_only_cfg_test_code_uses_is_misplaced() {
     // The `cfg(test)` unit of the library is the only user. Distinguishing it
     // from the plain library unit is what the report depends on.
-    let fixture = Fixture::new(
-        &["helper"],
-        &format!("[dependencies]\n{}", dep("helper")),
-        "pub fn go() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { helper::f(); }\n}\n",
-    );
-
-    let report = fixture.report();
+    let report = shared_findings("cfg_test_only");
 
     assert!(
-        report.contains("helper: only development units load it"),
+        report.contains("cfg_test_only_helper: only development units load it"),
         "cfg(test) use is development use: {report}"
     );
 }
 
-#[test]
 fn evidence_is_counted_per_target_not_per_package() {
     // A package with a library and two binaries. Each dependency is used in
     // production by exactly one target, so the *other* targets all report it
     // unused. Counting per package would convict them; counting per target and
     // taking the union does not.
-    let fixture = Fixture::new(
-        &["libonly", "binonly", "bintest"],
-        &format!("[dependencies]\n{}{}{}", dep("libonly"), dep("binonly"), dep("bintest")),
-        "pub fn go() { libonly::f(); }\n",
-    )
-    .with_file(
-        "src/bin/one.rs",
-        "fn main() { binonly::f(); }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { bintest::f(); }\n}\n",
-    )
-    .with_file("src/bin/two.rs", "fn main() {}\n");
-
-    let report = fixture.report();
+    let report = shared_findings("per_target");
 
     assert!(
-        !report.contains("libonly"),
+        !report.contains("per_target_lib"),
         "used by the library, reported unused by both binaries: {report}"
     );
     assert!(
-        !report.contains("binonly"),
+        !report.contains("per_target_bin:"),
         "used by one binary, reported unused by the library and the other binary: {report}"
     );
     assert!(
-        report.contains("bintest: only development units load it"),
+        report.contains("per_target_bintest: only development units load it"),
         "used only by one binary's cfg(test) code: {report}"
     );
 }
 
-#[test]
 fn several_development_targets_each_testify_separately() {
     // Each dependency is used by exactly one development target, so every other
     // target reports it unused. Only the one nothing uses should be reported.
-    let fixture = Fixture::new(
-        &["bya", "byb", "bybench", "byexample", "dead"],
-        &format!(
-            "[dev-dependencies]\n{}{}{}{}{}",
-            dep("bya"),
-            dep("byb"),
-            dep("bybench"),
-            dep("byexample"),
-            dep("dead")
-        ),
-        "pub fn go() {}\n",
-    )
-    .with_file("tests/a.rs", "#[test]\nfn t() { bya::f(); }\n")
-    .with_file("tests/b.rs", "#[test]\nfn t() { byb::f(); }\n")
-    .with_file("benches/bench.rs", "fn main() { bybench::f(); }\n")
-    .with_file("examples/ex.rs", "fn main() { byexample::f(); }\n");
+    let report = shared_findings("dev_targets");
 
-    let report = fixture.report();
-
-    for used in ["bya", "byb", "bybench", "byexample"] {
+    for used in ["dev_targets_a", "dev_targets_b", "dev_targets_bench", "dev_targets_example"] {
         assert!(
             !report.contains(&format!("[dev-dependencies] {used}:")),
             "{used} is used by one development target: {report}"
         );
     }
-    assert!(report.contains("dead: no compiled unit loaded it"), "unexpected report: {report}");
+    assert!(
+        report.contains("dev_targets_dead: no compiled unit loaded it"),
+        "unexpected report: {report}"
+    );
 }
 
-#[test]
 fn a_development_target_compiled_twice_is_counted_like_a_library() {
     // An example declared `test = true` is compiled twice, exactly as a library
     // is. Treating any report at all as "unused" would convict a dependency its
     // `cfg(test)` code uses, because the plain unit reports while the
     // test-profile unit does not.
-    let fixture = Fixture::new(
-        &["excfg"],
-        &format!("[dev-dependencies]\n{}\n[[example]]\nname = \"ex\"\ntest = true\n", dep("excfg")),
-        "pub fn go() {}\n",
-    )
-    .with_file(
-        "examples/ex.rs",
-        "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { excfg::f(); }\n}\n",
-    );
+    let report = shared_findings("twice");
 
-    let report = fixture.report();
-
-    assert!(!report.contains("excfg"), "the example's cfg(test) unit loaded it: {report}");
+    assert!(!report.contains("twice_cfg"), "the example's cfg(test) unit loaded it: {report}");
 }
 
-#[test]
 fn a_dependency_used_only_outside_cfg_test_is_not_misplaced() {
     // The `cfg(test)` unit is *not* a superset of the plain one: this
     // dependency is used from `#[cfg(not(test))]` code, so the plain unit uses
     // it and the `cfg(test)` unit reports it. Inferring "one report must be the
     // plain unit's" would move a production dependency to dev-dependencies.
-    let fixture = Fixture::new(
-        &["prodonly"],
-        &format!("[dependencies]\n{}", dep("prodonly")),
-        "#[cfg(not(test))]\npub fn go() { prodonly::f(); }\n\n#[cfg(test)]\npub fn go() {}\n",
-    );
-
-    let report = fixture.report();
+    let report = shared_findings("not_cfg_test");
 
     assert!(
-        !report.contains("prodonly"),
+        !report.contains("not_cfg_test_prod"),
         "the library itself uses it, outside cfg(test): {report}"
     );
 }
 
-#[test]
 fn a_dependency_the_library_uses_is_not_reported() {
-    let fixture = Fixture::new(
-        &["helper"],
-        &format!("[dependencies]\n{}", dep("helper")),
-        "pub fn go() { helper::f(); }\n",
+    let report = shared_findings("lib_uses");
+
+    assert!(
+        !report.contains("lib_uses_helper"),
+        "a used dependency must not be reported: {report}"
     );
-
-    let report = fixture.report();
-
-    assert!(!report.contains("helper"), "a used dependency must not be reported: {report}");
 }
 
-#[test]
 fn an_unused_build_dependency_is_reported() {
-    let fixture = Fixture::new(
-        &["used", "dead"],
-        &format!("[build-dependencies]\n{}{}", dep("used"), dep("dead")),
-        "pub fn go() {}\n",
-    )
-    .with_file("build.rs", "fn main() { used::f(); }\n");
+    let report = shared_findings("build_unused");
 
-    let report = fixture.report();
-
-    assert!(report.contains("dead: no compiled unit loaded it"), "unexpected report: {report}");
-    assert!(!report.contains("used:"), "the build script's dependency is used: {report}");
+    assert!(
+        report.contains("build_unused_dead: no compiled unit loaded it"),
+        "unexpected report: {report}"
+    );
+    assert!(
+        !report.contains("build_unused_used:"),
+        "the build script's dependency is used: {report}"
+    );
 }
 
-#[test]
 fn one_doctest_among_many_is_enough_to_spare_a_dependency() {
     // Every doctest is its own compilation with the dev-dependency in scope, so
     // the ones that do not mention it each report it unused. Treating any report
     // as proof of disuse would convict a dependency a single example needs --
-    // which is what a real 175-doctest crate looked like.
-    let fixture = Fixture::new(
-        &["usedonce"],
-        &format!("[dev-dependencies]\n{}", dep("usedonce")),
-        concat!(
-            "//! Lib.\n\n",
-            "/// One.\n///\n/// ```\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn a() {}\n\n",
-            "/// Two.\n///\n/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn b() {}\n\n",
-            "/// Three, the only one that needs it.\n///\n/// ```\n/// usedonce::f();\n/// ```\npub fn c() {}\n",
-        ),
-    );
-
-    let report = fixture.report();
+    // which is what a real 175-doctest crate looked like. Repeated runs are
+    // covered by `package_selection_limits_compile_evidence`.
+    let report = shared_findings("many_doctests");
 
     assert!(
-        !report.contains("usedonce"),
+        !report.contains("many_doctests_once"),
         "one doctest out of three uses it, which is enough: {report}"
-    );
-    let repeated = fixture.report();
-    assert!(
-        !repeated.contains("usedonce"),
-        "a repeated run must compile fresh doctest evidence: {repeated}"
     );
 }
 
-#[test]
 fn a_dev_dependency_only_a_doctest_uses_is_not_reported() {
     // The case no other tool reaches: `--all-targets` never builds doctests, so
     // without the shim this dependency looks dead.
-    let fixture = Fixture::new(
-        &["doconly", "deaddev"],
-        &format!("[dev-dependencies]\n{}{}", dep("doconly"), dep("deaddev")),
-        "//! Lib.\n\n/// Example.\n///\n/// ```\n/// doconly::f();\n/// ```\npub fn go() {}\n",
-    );
-
-    let report = fixture.report();
+    let report = shared_findings("doctest_only");
 
     assert!(
-        !report.contains("doconly"),
+        !report.contains("doctest_only_used"),
         "a dependency a doctest uses must not be reported: {report}"
     );
     assert!(
-        report.contains("deaddev: no compiled unit loaded it"),
+        report.contains("doctest_only_dead: no compiled unit loaded it"),
         "a dev-dependency nothing uses is still reported: {report}"
     );
 }
 
-#[test]
 fn a_proc_macro_doctest_can_spare_a_dependency() {
-    let dir = TempDir::new().expect("failed to create temp dir");
-    fs::write(
-        dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"macro-fixture\", \"doctestdep\"]\nresolver = \"2\"\n",
-    )
-    .expect("failed to write workspace manifest");
+    let report = shared_findings("macro_fixture");
 
-    let dependency = dir.path().join("doctestdep");
-    fs::create_dir_all(dependency.join("src")).expect("failed to create dependency source dir");
-    fs::write(
-        dependency.join("Cargo.toml"),
-        "[package]\nname = \"doctestdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .expect("failed to write dependency manifest");
-    fs::write(dependency.join("src/lib.rs"), "pub fn used() {}\n").expect("failed to write dependency source");
-
-    let proc_macro = dir.path().join("macro-fixture");
-    fs::create_dir_all(proc_macro.join("src")).expect("failed to create proc-macro source dir");
-    fs::write(
-        proc_macro.join("Cargo.toml"),
-        concat!(
-            "[package]\nname = \"macro-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n",
-            "[lib]\nproc-macro = true\n\n",
-            "[dependencies]\ndoctestdep = { path = \"../doctestdep\" }\n",
-        ),
-    )
-    .expect("failed to write proc-macro manifest");
-    fs::write(
-        proc_macro.join("src/lib.rs"),
-        concat!(
-            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n",
-            "/// ```rust\n/// doctestdep::used();\n/// ```\n",
-            "#[proc_macro]\npub fn fixture(_input: TokenStream) -> TokenStream { TokenStream::new() }\n",
-        ),
-    )
-    .expect("failed to write proc-macro source");
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(dir.path().join("Cargo.toml"))
-        .args(["--package", "macro-fixture"])
-        .output()
-        .expect("failed to execute the binary");
-
-    assert!(!output.status.success(), "the normal dependency is used only for development");
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("doctestdep: only development units load it"),
-        "unexpected report: {stderr}"
+        report.contains("macro_fixture_dep: only development units load it"),
+        "the normal dependency is used only for development: {report}"
     );
     assert!(
-        !stderr.contains("doctestdep: no compiled unit loaded it"),
-        "the proc-macro doctest used it: {stderr}"
+        !report.contains("macro_fixture_dep: no compiled unit loaded it"),
+        "the proc-macro doctest used it: {report}"
     );
 }
 
-#[test]
 fn the_allow_list_suppresses_a_finding() {
-    let dir = TempDir::new().expect("failed to create temp dir");
-    fs::write(
-        dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers = [\"main\", \"dead\"]\nresolver = \"2\"\n\n[workspace.metadata.unused-deps]\nallowed = [\"dead\"]\n",
-    )
-    .expect("failed to write workspace manifest");
+    let report = shared_findings("allowed");
 
-    for (name, body) in [("dead", String::new()), ("main", format!("[dependencies]\n{}", dep("dead")))] {
-        let crate_dir = dir.path().join(name);
-        fs::create_dir_all(crate_dir.join("src")).expect("failed to create dir");
-        fs::write(
-            crate_dir.join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{body}"),
-        )
-        .expect("failed to write manifest");
-        fs::write(crate_dir.join("src").join("lib.rs"), "pub fn f() {}\n").expect("failed to write source");
-    }
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(dir.path().join("Cargo.toml"))
-        .arg("--workspace")
-        .output()
-        .expect("failed to execute the binary");
-
-    let report = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !report.contains("dead: no compiled unit loaded"),
+        !report.contains("allowed_dead: no compiled unit loaded"),
         "an allowed name is not reported: {report}"
     );
     assert!(
-        !report.contains("allow-list entry can be removed"),
-        "a declared source suppression is not stale: {report}"
+        !SHARED.stderr.contains("allow-list entry can be removed"),
+        "a declared source suppression is not stale: {}",
+        SHARED.stderr
     );
 }
 
@@ -952,7 +1109,14 @@ fn unknown_package_selection_fails_loudly() {
 
 #[test]
 fn package_selection_limits_compile_evidence() {
-    let fixture = Fixture::new(&["dead"], &format!("[dependencies]\n{}", dep("dead")), "pub fn go() {}\n");
+    // `main` also carries `one_doctest_among_many_is_enough_to_spare_a_dependency`'s
+    // doctests: its unused `dead` makes it accused, so every `main` run below
+    // compiles doctest evidence afresh.
+    let fixture = Fixture::new(
+        &["dead", "usedonce"],
+        &format!("[dependencies]\n{}\n[dev-dependencies]\n{}", dep("dead"), dep("usedonce")),
+        &MANY_DOCTESTS.replace("many_doctests_once", "usedonce"),
+    );
     let manifest = fixture.dir.path().join("Cargo.toml");
 
     let leaf = command()
@@ -972,7 +1136,12 @@ fn package_selection_limits_compile_evidence() {
         .output()
         .expect("failed to execute the binary");
     assert!(!main.status.success(), "the selected main package contains an unused dependency");
-    assert!(String::from_utf8_lossy(&main.stderr).contains("dead: no compiled unit loaded"));
+    let report = String::from_utf8_lossy(&main.stderr);
+    assert!(report.contains("dead: no compiled unit loaded"), "unexpected report: {report}");
+    assert!(
+        !report.contains("usedonce"),
+        "one doctest out of three uses it, which is enough: {report}"
+    );
 
     let repeated = command()
         .args(["unused-deps", "--manifest-path"])
@@ -981,6 +1150,15 @@ fn package_selection_limits_compile_evidence() {
         .output()
         .expect("failed to execute the binary again");
     assert!(!repeated.status.success(), "a repeated analysis must retain the finding");
+    let repeated = String::from_utf8_lossy(&repeated.stderr);
+    assert!(
+        repeated.contains("dead: no compiled unit loaded"),
+        "a repeated analysis must retain the finding: {repeated}"
+    );
+    assert!(
+        !repeated.contains("usedonce"),
+        "a repeated run must compile fresh doctest evidence: {repeated}"
+    );
 }
 
 #[test]
@@ -1082,29 +1260,6 @@ fn a_failing_doctest_fails_evidence_collection() {
 
     assert!(!output.status.success(), "invalid doctests must fail the check");
     assert!(String::from_utf8_lossy(&output.stderr).contains("failed while collecting doctest evidence"));
-}
-
-#[test]
-fn misplaced_only_skips_doctests_for_unselected_unused_dev_findings() {
-    let fixture = Fixture::new(
-        &["dead"],
-        &format!("[dev-dependencies]\n{}", dep("dead")),
-        "/// ```rust\n/// this is not rust\n/// ```\npub fn go() {}\n",
-    );
-
-    let output = command()
-        .arg("unused-deps")
-        .arg("--manifest-path")
-        .arg(fixture.dir.path().join("Cargo.toml"))
-        .args(["--package", "main", "--check", "misplaced"])
-        .output()
-        .expect("failed to execute the binary");
-
-    assert!(
-        output.status.success(),
-        "an unselected unused dev finding must not trigger doctest collection: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
