@@ -272,10 +272,8 @@ impl Walk<'_> {
                 // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "Continuing past a scalar with no property re-examines the same unchanged text forever.")]
                 break;
             };
-            // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "A property with no whitespace after it leaves the text unchanged, so continuing re-examines it forever.")]
-            let Some(property_end) = property_end else { break };
             // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without the advance the text still starts with the property, so the loop re-examines it forever.")]
-            start += property_end;
+            start += property_end.unwrap_or(raw.len());
             loop {
                 let rest = &self.source[start..end];
                 start += rest.len()
@@ -363,6 +361,16 @@ mod tests {
     fn an_alias_is_never_emitted_but_keeps_the_key_value_alternation() {
         assert_eq!(prose("base: &k key\n*k : aliased value\n", r#"[""]"#), ["aliased value"]);
         assert_eq!(prose("a: &x v\nb: *x\nc: text\n", "**"), ["v", "text"]);
+    }
+
+    #[test]
+    fn empty_anchored_scalars_do_not_expose_anchor_names_as_prose() {
+        for anchor in ["wrold", "wrold\u{3000}", "wrold\u{a0}"] {
+            for tag in ["", "!!str "] {
+                let source = format!("key: {tag}&{anchor}\nother: *{anchor}\nafter: visible prose\n");
+                assert_eq!(prose(&source, "**"), ["visible prose"], "{source}");
+            }
+        }
     }
 
     #[test]

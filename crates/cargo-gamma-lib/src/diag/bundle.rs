@@ -675,7 +675,7 @@ pub fn bundle(plan: &Plan, session: Option<&Session>, context: &Context<'_>) -> 
     )
 }
 
-fn bundle_with_environment(
+pub(crate) fn bundle_with_environment(
     plan: &Plan,
     session: Option<&Session>,
     context: &Context<'_>,

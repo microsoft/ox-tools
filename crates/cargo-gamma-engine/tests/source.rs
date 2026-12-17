@@ -5,7 +5,7 @@
 #![cfg_attr(coverage_nightly, coverage(off))]
 
 use cargo_gamma_engine::cfg::CfgSet;
-use cargo_gamma_engine::ops::collect::{Defaults, Shape, collect, collect_with, into_definitions};
+use cargo_gamma_engine::ops::collect::{Defaults, Shape, check_stated_and_collect_with, collect, collect_with, into_definitions};
 use cargo_gamma_engine::ops::registry::Selection;
 use cargo_gamma_engine::parse::nesting::{CHAIN_FACTOR, NESTING_LIMIT};
 use cargo_gamma_engine::parse::{SourceFile, exceeds_nesting_limit};
@@ -396,6 +396,73 @@ fn returned_struct_array_mutations_keep_guards_outside_the_promoted_borrow() {
 }
 
 #[test]
+fn returned_lookup_table_schema_size_scales_with_sites_instead_of_aggregate_copies() {
+    let sizes: &[usize] = if cfg!(miri) { &[8, 16, 32] } else { &[128, 256, 512, 1024, 2048] };
+    let selection = Selection::parse("literal.int_increment").unwrap();
+    let mut previous_size = None;
+    for &size in sizes {
+        let source = format!(
+            "struct Entry {{ id: u32 }} fn table() -> &'static [Entry] {{ &[{}] }}",
+            vec!["Entry { id: 123456 }"; size].join(",")
+        );
+        let file = SourceFile::parse("subject.rs", source).unwrap();
+        let definitions = into_definitions(&file, collect(&file, &selection));
+        assert_eq!(definitions.len(), size);
+        let assigned = definitions
+            .iter()
+            .enumerate()
+            .map(|(index, definition)| {
+                AssignedMutant::from_parts(
+                    Ordinal::new(u32::try_from(index + 1).unwrap()),
+                    definition.span(),
+                    &definition.replacement,
+                    definition.shape,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (rendered, guards) = cargo_gamma_engine::schema::instrument_with_guards(file.text(), &assigned).unwrap();
+        assert_eq!(guards.len(), size);
+        assert!(
+            rendered.len() < file.text().len() * 128,
+            "{size} sites produced {} bytes",
+            rendered.len()
+        );
+        if let Some(previous) = previous_size {
+            assert!(
+                rendered.len() < previous * 3,
+                "doubling sites grew {previous} bytes to {}",
+                rendered.len()
+            );
+        }
+        previous_size = Some(rendered.len());
+    }
+}
+
+#[test]
+fn returned_lookup_table_schema_size_stays_bounded_with_a_long_macro_prefix_in_the_source() {
+    let size = if cfg!(miri) { 64 } else { 512 };
+    let source = format!(
+        "const _: &str = \"__gamma_promoted{}\"; fn table() -> &'static [usize] {{ &[{}] }}",
+        "_".repeat(size),
+        vec!["7"; size].join(",")
+    );
+    let spans = source.match_indices('7').map(|(start, _)| start..start + 1).collect::<Vec<_>>();
+    let assigned = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| AssignedMutant::from_parts(Ordinal::new(u32::try_from(index + 1).unwrap()), span, "8", Shape::Expr))
+        .collect::<Vec<_>>();
+    let (rendered, guards) = cargo_gamma_engine::schema::instrument_with_guards(&source, &assigned).unwrap();
+    assert_eq!(guards.len(), size);
+    assert!(
+        rendered.len() < source.len() * 128,
+        "{size} sites produced {} bytes from {} source bytes",
+        rendered.len(),
+        source.len()
+    );
+}
+
+#[test]
 fn borrowed_boolean_fields_are_not_negated_as_values() {
     let file = SourceFile::parse(
         "subject.rs",
@@ -720,6 +787,70 @@ fn equivalent_unit_proofs_keep_nonunit_and_shadowed_call_results() {
                 .any(|candidate| matches!(file.slice(&candidate.span), "value()" | "panicking()")),
             "{source}: {candidates:?}"
         );
+    }
+}
+
+#[test]
+fn test_only_macro_redefinitions_invalidate_unit_call_proofs_only_when_possibly_active() {
+    let selection = Selection::parse("call_result.default").unwrap();
+    for (gate, in_tests, in_library) in [
+        ("", true, true),
+        ("#[cfg(test)]", true, false),
+        ("#[cfg_attr(all(), cfg(test))]", true, false),
+        ("#[cfg(all(test, feature = \"absent\"))]", false, false),
+        ("#[cfg(any())]", false, false),
+        ("#[cfg(test)] #[cfg(any())]", false, false),
+        ("#[allow(unused_macros)] #[cfg(any())]", false, false),
+    ] {
+        let declarations = format!(
+            "macro_rules! shadow {{ () => {{{{}}}}; }}
+             {gate}
+             macro_rules! shadow {{ () => {{ fn value() -> u8 {{ 1 }} }}; }}"
+        );
+        for source in [
+            format!("fn value() {{}} fn parse() {{ {declarations} shadow!(); let result = value(); }}"),
+            format!("fn value() {{}} {declarations} fn parse() {{ shadow!(); let result = value(); }}"),
+        ] {
+            let file = SourceFile::parse("subject.rs", source).unwrap();
+            for (cfg, expected) in [(CfgSet::parse("").with_test(), in_tests), (CfgSet::parse(""), in_library)] {
+                let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
+                for candidates in [
+                    collect_with(&file, &selection, &cfg, &defaults),
+                    check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+                ] {
+                    assert_eq!(
+                        candidates.iter().map(|candidate| file.slice(&candidate.span)).collect::<Vec<_>>(),
+                        if expected { vec!["value()"] } else { vec![] },
+                        "{gate}, expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_noop_macro_redefinitions_cannot_establish_unit_call_proofs() {
+    let declarations = "macro_rules! shadow { () => { fn value() -> u8 { 1 } }; }
+                        #[cfg(test)]
+                        macro_rules! shadow { () => {{}}; }";
+    let cfg = CfgSet::parse("").with_test();
+    let selection = Selection::parse("call_result.default").unwrap();
+    for source in [
+        format!("fn value() {{}} fn parse() {{ {declarations} shadow!(); let result = value(); }}"),
+        format!("fn value() {{}} {declarations} fn parse() {{ shadow!(); let result = value(); }}"),
+    ] {
+        let file = SourceFile::parse("subject.rs", source).unwrap();
+        let defaults = Defaults::of_source_in(file.ast(), &cfg, "subject.rs");
+        for candidates in [
+            collect_with(&file, &selection, &cfg, &defaults),
+            check_stated_and_collect_with(&file, &selection, &cfg, &defaults).unwrap(),
+        ] {
+            assert_eq!(
+                candidates.iter().map(|candidate| file.slice(&candidate.span)).collect::<Vec<_>>(),
+                ["value()"]
+            );
+        }
     }
 }
 
