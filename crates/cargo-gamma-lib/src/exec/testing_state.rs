@@ -2977,7 +2977,7 @@ mod tests {
             timeout_recheck: Some(crate::model::TimeoutRecheck::Killed),
             ..timed_out.clone()
         };
-        let ordinals: HashMap<u32, usize> = [(initial.ordinal, 0)].into_iter().collect();
+        let ordinals: HashMap<u32, usize> = HashMap::from_iter([(initial.ordinal, 0)]);
 
         let bytes = committed_verdict_bytes(&[&timed_out, &rechecked]);
         let mut mutants = [initial.clone()];
@@ -3030,7 +3030,7 @@ mod tests {
             timeout_recheck: None,
             ..timed_out.clone()
         };
-        let ordinals: HashMap<u32, usize> = [(initial.ordinal, 0)].into_iter().collect();
+        let ordinals: HashMap<u32, usize> = HashMap::from_iter([(initial.ordinal, 0)]);
 
         let bytes = committed_verdict_bytes(&[&timed_out, &oom]);
         let mut mutants = [initial.clone()];

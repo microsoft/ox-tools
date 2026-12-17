@@ -2230,6 +2230,7 @@ fn run_recheck_case(
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             sweep,
             recheck_budget,
@@ -2299,6 +2300,7 @@ fn recheck_timeouts_preserves_larger_binary_budget() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             std::time::Duration::from_secs(30),
@@ -2349,6 +2351,7 @@ fn recheck_timeouts_leaves_existing_pending_mutants_untouched() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             std::time::Duration::from_secs(30),
@@ -2393,6 +2396,7 @@ fn recheck_timeouts_checkpoints_timeout_recheck_tag() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             std::time::Duration::from_secs(30),
@@ -2448,6 +2452,7 @@ fn recheck_timeouts_disables_stall_detection() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             sweep,
             std::time::Duration::from_secs(30),
@@ -2486,6 +2491,7 @@ fn recheck_timeouts_continues_after_timeout_and_kills_on_later_binary() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             std::time::Duration::from_secs(30),
@@ -2533,6 +2539,7 @@ fn recheck_timeouts_publishes_timeout_recheck_tag_to_events() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             std::time::Duration::from_secs(30),
@@ -2590,6 +2597,7 @@ fn recheck_timeouts_unjudged_recheck_checkpoints_accounting_and_replays_timeout(
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             Duration::from_secs(30),
@@ -2651,6 +2659,7 @@ fn recheck_timeouts_adds_prior_elapsed_ms_to_recheck_elapsed_ms() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             Duration::from_secs(30),
@@ -2720,6 +2729,7 @@ fn recheck_timeouts_does_not_double_count_package_mutants() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             Duration::from_secs(30),
@@ -2807,6 +2817,7 @@ fn recheck_timeouts_launches_binary_once_when_learned_hint_is_present() {
             &work,
             &mut plan,
             &binaries,
+            &crate::HashMap::default(),
             &scope,
             ranked_sweep(),
             std::time::Duration::from_secs(30),
@@ -2820,6 +2831,59 @@ fn recheck_timeouts_launches_binary_once_when_learned_hint_is_present() {
     assert_eq!(*launches.lock().expect("test lock"), vec![None]);
     assert_eq!(plan.mutants[0].outcome, Outcome::Timeout);
     assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Hang));
+}
+
+#[test]
+fn recheck_timeouts_skips_uncovered_binary_and_tags_slow_under_narrowed_probing() {
+    let mut binaries = binaries(2);
+    binaries[0].functions = Some(crate::HashSet::from_iter([5]));
+    binaries[1].functions = Some(crate::HashSet::default());
+    let (work, mut plan, binaries) = scripted_harness(binaries);
+    plan.mutants[0].outcome = Outcome::Timeout;
+    let functions = crate::HashMap::from_iter([(plan.mutants[0].ordinal, 5)]);
+
+    let launches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner: crate::exec::verdict::SharedRunner = std::sync::Arc::new({
+        let launches = std::sync::Arc::clone(&launches);
+        move |binary, _| {
+            launches.lock().expect("test lock").push(binary.target.clone());
+            BinaryRun {
+                verdict: if binary.target == "binary-0" {
+                    Verdict::Passed
+                } else {
+                    Verdict::TimedOut
+                },
+                reach: ReachObservation::Reached,
+            }
+        }
+    });
+    let scope = crate::exec::test_binary::TestScope {
+        packages: &[],
+        package_local: false,
+        whole_workspace: true,
+    };
+    let mut killers = Killers::default();
+    let mut events = crate::testing::Recorder::default();
+
+    with_shared_runner(runner, || {
+        crate::exec::sweep::recheck_timeouts(
+            &work,
+            &mut plan,
+            &binaries,
+            &functions,
+            &scope,
+            ranked_sweep(),
+            std::time::Duration::from_secs(30),
+            true,
+            &mut killers,
+            &mut events,
+        )
+        .expect("recheck succeeds");
+    });
+
+    assert_eq!(*launches.lock().expect("test lock"), vec!["binary-0".to_owned()]);
+    assert_eq!(plan.mutants[0].outcome, Outcome::Survived);
+    assert_eq!(plan.mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Slow));
 }
 
 #[test]

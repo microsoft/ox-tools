@@ -1721,6 +1721,7 @@ pub(super) fn recheck_timeouts(
     work: &Workspace,
     plan: &mut Plan,
     binaries: &[TestBinary],
+    functions: &crate::HashMap<u32, u32>,
     scope: &TestScope<'_>,
     sweep: Sweep,
     recheck_budget: Duration,
@@ -1732,6 +1733,7 @@ pub(super) fn recheck_timeouts(
         work,
         plan,
         binaries,
+        functions,
         scope,
         sweep,
         recheck_budget,
@@ -1750,6 +1752,7 @@ pub(super) fn recheck_timeouts_with_clock(
     work: &Workspace,
     plan: &mut Plan,
     binaries: &[TestBinary],
+    functions: &crate::HashMap<u32, u32>,
     scope: &TestScope<'_>,
     sweep: Sweep,
     recheck_budget: Duration,
@@ -1788,7 +1791,7 @@ pub(super) fn recheck_timeouts_with_clock(
     for binary in &mut recheck_binaries {
         binary.budget = Some(recheck_budget);
     }
-    let reach = Reachability::build(plan, &recheck_binaries, scope);
+    let reach = Reachability::build(plan, &recheck_binaries, scope).with_functions(functions, deterministic_reach);
     let recheck_sweep = Sweep {
         timeout_floor: recheck_budget,
         timeout_ceiling: Some(recheck_budget),
