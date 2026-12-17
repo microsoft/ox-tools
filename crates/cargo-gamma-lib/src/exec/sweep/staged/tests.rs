@@ -2566,8 +2566,9 @@ fn prepared_recheck_workspace() -> (Workspace, Plan, Vec<TestBinary>, crate::exe
 
 #[test]
 fn recheck_timeouts_unjudged_recheck_checkpoints_accounting_and_replays_timeout() {
-    use crate::exec::session::SweepCost;
     use std::time::Duration;
+
+    use crate::exec::session::SweepCost;
 
     let (work, mut plan, binaries, entries) = prepared_recheck_workspace();
     plan.mutants[0].outcome = Outcome::Timeout;

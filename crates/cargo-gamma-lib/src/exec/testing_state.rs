@@ -71,11 +71,11 @@ pub(crate) struct TestingSettings {
     #[serde(default)]
     pub(crate) mutators: Option<String>,
     pub(super) timeout_floor: core::time::Duration,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) timeout_ceiling: Option<core::time::Duration>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) max_confirmations: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub(super) stop_on_timeout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recheck_timeouts: Option<core::time::Duration>,
