@@ -4,5 +4,14 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 # Run affected tests with cargo-careful runtime checks.
-anvil-careful: anvil-careful-validate-prereqs anvil-impact
-    {{ anvil_careful_prefix }}cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- cargo +{{ rust_nightly }} careful test '{cargo-specs}' --all-features --locked --target-dir {{ quote(anvil_careful_target_dir) }}
+anvil-careful: anvil-careful-validate-prereqs anvil-impact && _anvil-careful-run
+
+# Just evaluates parameter defaults before a recipe's prerequisites.
+# The && lets anvil-impact finish before skip_prefix reads affected.packages.
+
+# Run cargo-careful unless the affected package selection is empty.
+[private]
+_anvil-careful-run \
+    skip_prefix=(if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }) \
+    target_dir=(if skip_prefix == "" { anvil_careful_target_root / sha256(shell("rustup run " + rust_nightly + " rustc -vV") + "\n" + sha256_file(require("cargo-careful"))) } else { "" }):
+    {{ skip_prefix }}cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- cargo +{{ rust_nightly }} careful test '{cargo-specs}' --all-features --locked --target-dir {{ quote(target_dir) }}

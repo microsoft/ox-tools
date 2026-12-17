@@ -86,7 +86,7 @@ pub use build::Build;
 pub use build::with_empty_environment as with_empty_build_environment;
 #[cfg(test)]
 pub(crate) use build::with_rustc_wrapper_chain;
-pub(crate) use build::{RustcWrapperChain, rustc_wrapper_chain};
+pub(crate) use build::{RustcWrapperChain, named_profile, profile_is_defined, rustc_wrapper_chain};
 pub use cargo_gamma_engine::cfg::CfgSet;
 pub(crate) use cargo_gamma_engine::cfg::test_gated_for;
 #[doc(inline)]

@@ -158,22 +158,7 @@ anvil_bolero_host_target := shell("rustc +" + rust_nightly + " --print host-tupl
 _ensure-target-dir: anvil-impact
     {{ if path_exists("target") == "true" { "# target directory already exists" } else { "mkdir target" } }}
 
-anvil_careful_prefix := if anvil_impact_mode == "off" {
-    ""
-} else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" {
-    "# "
-} else {
-    ""
-}
-anvil_careful_target_dir := if anvil_careful_prefix == "" {
-    "target" / "anvil" / "careful" / sha256(
-        shell("rustup run " + rust_nightly + " rustc -vV")
-        + "\n"
-        + sha256_file(require("cargo-careful"))
-    )
-} else {
-    ""
-}
+anvil_careful_target_root := "target" / "anvil" / "careful"
 
 anvil_coverage_gate_host_target := shell("rustc +" + rust_nightly + " --print host-tuple")
 anvil_coverage_gate_local_command := shell(
@@ -242,8 +227,8 @@ _anvil-miri-test-run profile package="" test_filter="" example="" selection=(if 
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
 anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + just_pid() + ".diff")
-# Comment out campaign commands when impact selected no packages.
-anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
+anvil_mutants_diff_base_arg := if os() == "windows" { "'" + replace(anvil_base_ref, "'", "''") + "'" } else { quote(anvil_base_ref) }
+anvil_mutants_diff_file_arg := if os() == "windows" { "'" + replace(anvil_mutants_diff_file, "'", "''") + "'" } else { quote(anvil_mutants_diff_file) }
 
 anvil_pr_title := env("PR_TITLE", "")
 anvil_pr_title_pattern := '^(?i:feat|fix|chore|docs|refactor|test|build|ci|perf|revert)(?:\([^)]+\))?!?: .+$'

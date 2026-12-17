@@ -208,12 +208,17 @@ fn first_load_imports_completed_and_incomplete_failures_but_not_interactions() {
         .store_incomplete_convergence(base)
         .unwrap();
     let inventory = CompilerExclusions::load(base, &root).unwrap();
-    let first_reason = inventory.reason(&first).unwrap().to_owned();
-    let second_reason = inventory.reason(&second).unwrap().to_owned();
+    assert!(
+        inventory.reason(&first).is_none(),
+        "imported expression evidence needs a fresh schema proof"
+    );
+    assert!(inventory.reason(&second).is_none());
     assert!(inventory.reason(&interaction).is_none());
     inventory.store(base).unwrap();
     let path = base.join(FILE);
     let mut saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let first_reason = saved["mutants"][first.id.as_str()].as_str().unwrap().to_owned();
+    let second_reason = saved["mutants"][second.id.as_str()].as_str().unwrap().to_owned();
     let removed = saved["mutants"].as_object_mut().unwrap().remove(first.id.as_str()).unwrap();
     assert_eq!(removed, serde_json::Value::String(first_reason));
     fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
@@ -222,7 +227,8 @@ fn first_load_imports_completed_and_incomplete_failures_but_not_interactions() {
         inventory.reason(&first).is_none(),
         "explicit removal must not reimport stale evidence"
     );
-    assert_eq!(inventory.reason(&second), Some(second_reason.as_str()));
+    assert!(inventory.reason(&second).is_none());
+    assert_eq!(saved["mutants"][second.id.as_str()], second_reason);
 }
 
 #[test]

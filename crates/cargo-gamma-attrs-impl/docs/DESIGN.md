@@ -31,7 +31,9 @@ metadata.
   prefix and does not reset the accumulated path.
   The budget is cumulative along a token path across nested groups: each
   delimiter level costs four links and children inherit the enclosing path.
-  Completed children retain their peak for subsequent postfix links, including
+  Completed children retain their expression cost for subsequent postfix links.
+  Calls and indexes already spend a link, so their argument delimiters contribute
+  only while open. Grouped expressions retain their full delimiter cost, including
   when an enclosing frame ends immediately after its final child group. Statement
   and argument separators reset to the inherited budget, not to zero. This
   guard runs before recursive parsing or destruction of a parsed expression,

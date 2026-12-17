@@ -65,6 +65,8 @@ fn mutant() -> Mutant {
 
 fn session() -> Session {
     Session {
+        functions: HashMap::default(),
+        profile: None,
         baseline: Duration::ZERO,
         baseline_wall: Duration::ZERO,
         tests: None,

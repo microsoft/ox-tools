@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.35.3] - 2026-12-16
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: wait for impact files before scoped checks read them
+
+## [0.35.2] - 2026-12-15
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: quote mutation diff arguments correctly on Windows
+
 ## [0.35.1] - 2026-12-14
 
 - 🐛 Bug Fixes

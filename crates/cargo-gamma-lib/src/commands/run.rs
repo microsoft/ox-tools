@@ -688,7 +688,7 @@ fn report_cache<H: Host>(host: &mut H, adopted: usize, styler: Styler) -> crate:
 /// the cache is then neither read nor written. That costs the run the time it would have saved,
 /// which is the right side to fail on for a cache whose entries are believed rather than re-checked.
 // #[gamma::skip(all, reason = "process toolchain and rustflags discovery is process-global and cannot be replaced safely in parallel tests; record-context hashing is tested independently with injected values")]
-fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
+fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::discover::ContextDigest> {
     let features = &args.select.features;
     let toolchain = crate::discover::toolchain();
     let rustflags = crate::discover::rustflags();
@@ -697,8 +697,8 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         features: &features.features,
         all_features: features.all_features,
         no_default_features: features.no_default_features,
-        profile: args.measure.profile.as_deref(),
-        extra: &args.measure.cargo_args,
+        profile: cargo.effective_profile(),
+        extra: &cargo.effective_extra(),
         rustflags: rustflags.as_deref(),
         toolchain: toolchain.as_deref(),
         test_packages: &args.measure.test_packages,
@@ -759,7 +759,9 @@ fn incremental_enabled(args: &RunArgs) -> bool {
 
 #[cfg(test)]
 fn incremental_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
-    incremental_enabled(args).then(|| cache_context(args)).flatten()
+    incremental_enabled(args)
+        .then(|| cache_context(args, &run_config(args, Styler::new(false)).cargo))
+        .flatten()
 }
 
 fn postprocessing_contexts(
@@ -887,10 +889,12 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         cargo: exec::CargoOptions {
             features: args.select.features.to_cargo_args(),
             profile: args.measure.profile.clone(),
+            profile_config: None,
             extra: args.measure.cargo_args.clone(),
             test_args: test_arguments(args),
             color: styler.enabled(),
-        },
+        }
+        .with_default_profile(),
         memory: memory_policy(args),
         build: exec::BuildLimits {
             timeout: args.limits.build_timeout.map(Duration::from_secs_f64),
@@ -1043,7 +1047,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     // describing different builds — a dry run included, since its listing is a claim about what a
     // real run would do.
     let config = run_config(args, styler);
-    let observed_context = incremental_enabled(args).then(|| cache_context(args)).flatten();
+    let observed_context = incremental_enabled(args).then(|| cache_context(args, &config.cargo)).flatten();
     let contexts = postprocessing_contexts(args, observed_context);
     let requested = (!args.mutants.is_empty()).then(|| requested_mutants(&args.mutants)).transpose()?;
     let mut survey =
@@ -1494,7 +1498,7 @@ fn resumed_publication(
 fn resumed_profile<'a>(work: Option<&'a exec::Workspace>, state: &'a exec::TestingState) -> Option<&'a str> {
     match work {
         Some(work) => work.reporting_profile(),
-        None => resumed_saved_profile(&state.workspace),
+        None => state.session.profile.as_deref().or_else(|| resumed_saved_profile(&state.workspace)),
     }
 }
 
@@ -2026,7 +2030,14 @@ fn write_diag_bundle_to(
     path: &Utf8Path,
 ) -> crate::Result<()> {
     let jobs = exec::resolve_jobs(args.measure.jobs);
+    let cargo = exec::CargoOptions {
+        profile: args.measure.profile.clone(),
+        extra: args.measure.cargo_args.clone(),
+        ..exec::CargoOptions::default()
+    }
+    .with_default_profile();
     let context = crate::diag::Context {
+        cargo_profile: cargo.effective_profile(),
         cores: exec::available_parallelism(),
         jobs,
         wall: started.elapsed(),
@@ -2085,7 +2096,12 @@ fn advice_markdown(args: &RunArgs, plan: &Plan, session: &exec::Session, wall: D
         jobs: exec::resolve_jobs(args.measure.jobs),
     };
 
-    let findings = crate::advise::analyze_run(&plan.mutants, &timing, args.measure.profile.as_deref(), &session.binaries);
+    let findings = crate::advise::analyze_run(
+        &plan.mutants,
+        &timing,
+        session.profile.as_deref().or(args.measure.profile.as_deref()),
+        &session.binaries,
+    );
 
     let summary = crate::model::Summary::of(&plan.mutants);
 
@@ -3287,6 +3303,29 @@ mod tests {
         assert_eq!(stats.binaries, session.binaries.len());
         assert_eq!(stats.launches, 0);
         assert_eq!(stats.successful_hints, 0);
+    }
+
+    #[test]
+    fn diagnostic_bundle_reports_the_effective_requested_cargo_profile() {
+        let directory = workdir("diagnostic-profile-");
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).unwrap();
+        let plan = plan_at(root.clone());
+        let mut args = RunArgs {
+            diag_names: crate::diag::Redaction::Names,
+            ..RunArgs::default()
+        };
+        let path = root.join("diag.json");
+        for (profile, extra, expected) in [
+            (None, vec!["--profile".into(), "custom-profile".into()], "custom-profile"),
+            (Some("selected-profile".into()), Vec::new(), "selected-profile"),
+            (None, Vec::new(), "gamma-default"),
+        ] {
+            args.measure.profile = profile;
+            args.measure.cargo_args = extra;
+            write_diag_bundle_to(&args, &plan, None, Instant::now(), &path).unwrap();
+            let bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(bundle["config"]["cargoProfile"], expected);
+        }
     }
 
     #[test]
@@ -5023,6 +5062,8 @@ mod tests {
 
     fn session() -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: Vec::new(),
             baseline: Duration::from_millis(20),
             baseline_wall: Duration::from_millis(20),

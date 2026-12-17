@@ -11,6 +11,10 @@ use super::test_binary::TestBinary;
 /// What happened during a run, beyond the verdicts written back onto the mutants.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Session {
+    /// The effective Cargo profile, absent from older campaign snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+
     /// The sum of the test binaries' baseline durations, used to calibrate mutant budgets.
     pub baseline: Duration,
 
@@ -84,6 +88,10 @@ pub struct Session {
     /// The test binaries that were run.
     pub binaries: Vec<TestBinary>,
 
+    /// Function group membership from the final compiled schema, scoped to this campaign.
+    #[serde(default, skip_serializing_if = "crate::HashMap::is_empty")]
+    pub functions: crate::HashMap<u32, u32>,
+
     /// Where the run put its Cargo artifacts and reusable campaign state.
     ///
     /// The path rather than the size, because the size is a walk of a directory holding every build
@@ -98,10 +106,7 @@ pub struct Session {
 
     /// How many test targets `--include-test` or `--exclude-test` kept out of the oracle.
     ///
-    /// Zero unless one of those was given. Reported because a narrowed oracle is the single most
-    /// consequential thing that can happen to a score without appearing anywhere in it: a survivor
-    /// here may be a mutant the excluded target would have caught, and a reader who did not write
-    /// the `gamma.toml` has no other way to know the suite was not asked in full.
+    /// Zero unless one of those was given. Retained for diagnostics, without a console notice.
     pub filtered: usize,
 
     /// Whether the run had to build test targets it knew it would never consult.

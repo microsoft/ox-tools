@@ -182,6 +182,10 @@ impl Build {
         Self::resolve_in(root, profile, extra, &Environment::ambient(), &read_file)
     }
 
+    pub(crate) fn resolve_with_config(root: &Utf8Path, profile: Option<&str>, extra: &[String], configuration: Option<&str>) -> Self {
+        Self::resolve_configured(root, profile, extra, &Environment::ambient(), &read_file, configuration)
+    }
+
     /// Resolves against explicit environment and file inputs.
     ///
     /// The variables cargo reads are taken as a value so tests need not write the process
@@ -193,15 +197,30 @@ impl Build {
         environment: &Environment,
         read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
     ) -> Self {
-        let config = CargoConfig::load(root, environment, read);
+        Self::resolve_configured(root, profile, extra, environment, read, None)
+    }
+
+    fn resolve_configured(
+        root: &Utf8Path,
+        profile: Option<&str>,
+        extra: &[String],
+        environment: &Environment,
+        read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+        configuration: Option<&str>,
+    ) -> Self {
+        let mut config = CargoConfig::load(root, environment, read);
+        if let Some(configuration) = configuration {
+            let table = toml::from_str(configuration).expect("Gamma-owned Cargo configuration must contain valid TOML");
+            config.tables.insert(0, (table, Utf8PathBuf::new()));
+        }
         let (target, several_targets) = target(extra, environment, &config);
         let (flags, undecided) = rustflags(environment, &config, target.as_deref());
-        let profile = named_profile(extra).or_else(|| profile.map(ToOwned::to_owned));
+        let profile = named_profile(extra).or(profile);
 
         Self {
             debug_assertions: assertions(&flags).or_else(|| {
                 let manifest = read_table(&root.join("Cargo.toml"), read);
-                profile_assertions_with_manifest(&config, profile.as_deref(), manifest.as_ref())
+                profile_assertions_with_manifest(&config, profile, manifest.as_ref())
             }),
             cfgs: valued(&flags, "--cfg"),
             codegen: codegen(&flags),
@@ -266,6 +285,12 @@ impl Build {
         named.dedup();
 
         named
+    }
+
+    /// The output directory explicitly selected by a Cargo argument.
+    #[must_use]
+    pub(crate) fn requested_target_directory(extra: &[String]) -> Option<Utf8PathBuf> {
+        valued(extra, "--target-dir").pop().map(Utf8PathBuf::from)
     }
 
     /// The values of the [`Self::INPUTS`] that live in files, rendered so a change moves the bytes.
@@ -977,12 +1002,46 @@ fn options(flags: &[String]) -> impl Iterator<Item = &str> {
 }
 
 /// The profile named on the command line, which outranks anything configured.
-fn named_profile(extra: &[String]) -> Option<String> {
+pub(crate) fn named_profile(extra: &[String]) -> Option<&str> {
     if extra.iter().any(|argument| argument == "--release" || argument == "-r") {
-        return Some("release".to_owned());
+        return Some("release");
     }
 
-    valued(extra, "--profile").pop()
+    let mut profile = None;
+    let mut arguments = extra.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--profile" {
+            if let Some(value) = arguments.next() {
+                profile = Some(value.as_str());
+            }
+        } else if let Some(value) = argument.strip_prefix("--profile=") {
+            profile = Some(value);
+        }
+    }
+    profile
+}
+
+pub(crate) fn profile_is_defined(root: &Utf8Path, name: &str) -> bool {
+    profile_is_defined_in(root, name, &Environment::ambient(), &read_file, env::vars_os().map(|(key, _)| key))
+}
+
+fn profile_is_defined_in(
+    root: &Utf8Path,
+    name: &str,
+    environment: &Environment,
+    read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+    mut names: impl Iterator<Item = std::ffi::OsString>,
+) -> bool {
+    let prefix = format!("CARGO_PROFILE_{}_", name.to_ascii_uppercase().replace('-', "_"));
+    let config = CargoConfig::load(root, environment, read);
+    let manifest = read_table(&root.join("Cargo.toml"), read);
+    config
+        .tables
+        .iter()
+        .map(|(table, _)| table)
+        .chain(manifest.as_ref())
+        .any(|table| lookup(table, &["profile", name]).is_some())
+        || names.any(|key| key.to_str().is_some_and(|key| key.starts_with(&prefix)))
 }
 
 /// Whether the profile the build will use has debug assertions on.
@@ -1359,6 +1418,70 @@ mod tests {
         let extra: Vec<String> = extra.iter().map(|argument| (*argument).to_owned()).collect();
 
         Build::resolve_in(root, profile, &extra, &empty(root), &files.reader())
+    }
+
+    #[test]
+    fn default_profile_collisions_use_only_the_supplied_files_and_environment_names() {
+        for path in ["Cargo.toml", ".cargo/config.toml", ".cargo/config", "nowhere/config.toml"] {
+            let (files, root) = tree(&[(path, "[profile.gamma-default]\ninherits = 'dev'\n")]);
+            assert!(profile_is_defined_in(
+                &root,
+                "gamma-default",
+                &empty(&root),
+                &files.reader(),
+                core::iter::empty()
+            ));
+            assert!(!profile_is_defined_in(
+                &root,
+                "other",
+                &empty(&root),
+                &files.reader(),
+                core::iter::empty()
+            ));
+        }
+        let (mut files, root) = tree(&[("Cargo.toml", "[workspace]\n")]);
+        let environment = empty(&root);
+        for (names, expected) in [
+            (vec![], false),
+            (vec!["CARGO_PROFILE_OTHER_OPT_LEVEL"], false),
+            (vec!["CARGO_PROFILE_GAMMA_DEFAULTX_OPT_LEVEL"], false),
+            (vec!["CARGO_PROFILE_GAMMA_DEFAULT_OPT_LEVEL"], true),
+        ] {
+            assert_eq!(
+                profile_is_defined_in(
+                    &root,
+                    "gamma-default",
+                    &environment,
+                    &files.reader(),
+                    names.into_iter().map(Into::into)
+                ),
+                expected
+            );
+        }
+        files.write(
+            root.parent().unwrap().join(".cargo/config.toml"),
+            "[profile.gamma-default]\nopt-level = 1\n",
+        );
+        assert!(profile_is_defined_in(
+            &root,
+            "gamma-default",
+            &environment,
+            &files.reader(),
+            core::iter::empty()
+        ));
+    }
+
+    #[test]
+    fn invocation_profile_configuration_preserves_rustflags_precedence() {
+        let root = Utf8Path::new("/workspace");
+        let configuration = "profile.gamma-default.debug-assertions = true";
+        let files = Files::default();
+        let mut environment = empty(root);
+        let build = Build::resolve_configured(root, Some("gamma-default"), &[], &environment, &files.reader(), Some(configuration));
+        assert_eq!(build.debug_assertions, Some(true));
+        environment.rustflags = Some("-C debug-assertions=no".to_owned());
+        let build = Build::resolve_configured(root, Some("gamma-default"), &[], &environment, &files.reader(), Some(configuration));
+        assert_eq!(build.debug_assertions, Some(false));
     }
 
     /// The settings a record has to notice are read whole, not through the resolution that
@@ -2244,9 +2367,14 @@ mod tests {
 
     #[test]
     fn release_shorthand_must_match_exactly() {
-        assert_eq!(named_profile(&["-r".to_owned()]).as_deref(), Some("release"));
-        assert_eq!(named_profile(&["--release".to_owned()]).as_deref(), Some("release"));
+        assert_eq!(named_profile(&["-r".to_owned()]), Some("release"));
+        assert_eq!(named_profile(&["--release".to_owned()]), Some("release"));
         assert_eq!(named_profile(&["-really-not-release".to_owned()]), None);
+        assert_eq!(
+            named_profile(&["--profile=dev", "--profile", "custom"].map(ToOwned::to_owned)),
+            Some("custom")
+        );
+        assert_eq!(named_profile(&["--profile".to_owned()]), None);
     }
 
     #[test]
