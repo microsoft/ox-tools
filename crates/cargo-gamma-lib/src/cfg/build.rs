@@ -1429,9 +1429,14 @@ mod tests {
                 .with_default_profile()
                 .validate_profile_with(|profile| profile_is_defined_in(&root, profile, &empty(&root), &files.reader(), core::iter::empty()))
                 .unwrap_err();
-            assert!(
-                failure.message().contains("Cargo already defines profile `gamma-default`"),
-                "{failure}"
+            assert!(failure.is_usage());
+            assert_eq!(
+                failure.message(),
+                "Cargo already defines profile `gamma-default`, so Gamma cannot supply its default. \
+                 Select that profile explicitly with `profile = \"gamma-default\"` in `gamma.toml` \
+                 or a file supplied with `--config`. \
+                 If the command accepts `--profile`, use `--profile gamma-default` instead. \
+                 You can also choose another profile."
             );
             assert!(profile_is_defined_in(
                 &root,

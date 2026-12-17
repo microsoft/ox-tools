@@ -4618,6 +4618,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "system-tests")]
     fn baseline_capture_collects_function_records_through_the_native_child_handoff() {
         let directive = format!(
             "write-le:{}|{}|3|9|{}",

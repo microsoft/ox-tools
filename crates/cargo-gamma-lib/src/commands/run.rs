@@ -2791,6 +2791,7 @@ mod tests {
 
     use super::super::cli::MeasureArgs;
     use super::*;
+    use crate::diag::Redaction;
     use crate::discover::{RunRecord, Survey, TargetFile};
     use crate::exec::Session;
     use crate::testing::{Broken, Sink, fails_at_every_line, private_system_tempdir, workdir};
@@ -5090,6 +5091,39 @@ mod tests {
             widened: false,
             ordering: exec::OrderingHints::default(),
             phases: exec::Phases::default(),
+        }
+    }
+
+    #[test]
+    fn diagnostic_bundle_preserves_the_supplied_session_profile_and_legacy_absence() {
+        let plan = fixtures::plan(Vec::new());
+        let mut measured = session();
+        let mut args = RunArgs::default();
+        args.measure.profile = Some("requested-profile".to_owned());
+
+        for profile in [Some("recorded-profile"), None] {
+            measured.profile = profile.map(str::to_owned);
+            let built = diagnostic_bundle(
+                &args,
+                &plan,
+                Some(&measured),
+                Context {
+                    cargo_profile: Some("ignored-profile"),
+                    cores: 4,
+                    jobs: 2,
+                    wall: Duration::ZERO,
+                    mutators: Vec::new(),
+                    shard: None,
+                    scratch_bytes: None,
+                    redaction: Redaction::Names,
+                    version: "fixture",
+                },
+                None,
+                None,
+            );
+            assert_eq!(built.config.cargo_profile.as_deref(), profile);
+            let json: Value = from_str(&to_json(&built)).unwrap();
+            assert_eq!(json["config"]["cargoProfile"], json!(profile));
         }
     }
 

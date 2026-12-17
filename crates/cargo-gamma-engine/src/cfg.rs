@@ -182,7 +182,11 @@ impl CfgSet {
 
     /// Returns whether any represented context does not prove a definition absent, including test-only definitions.
     pub(crate) fn may_be_present(&self, attrs: &[Attribute]) -> bool {
-        self.present_in(attrs, false) || (self.is_test_build() && self.present_in(attrs, true))
+        self.present_in(attrs, false)
+            || (
+                // #[gamma::skip(logical.and_remove_left, tag = "performance-only", reason = "Outside a test build, decide ignores its test argument, so the right-hand presence check repeats the same answer as the left-hand check.")]
+                self.is_test_build() && self.present_in(attrs, true)
+            )
     }
 
     fn present_in(&self, attrs: &[Attribute], test: bool) -> bool {
@@ -716,6 +720,22 @@ mod tests {
         assert!(testing.guaranteed_when(&attribute("#[cfg(not(test))]"), &attribute("#[cfg(not(test))]")));
         assert!(testing.guaranteed_when(&attribute("#[cfg(version(\"1.95\"))]"), &attribute("#[cfg(version(\"1.95\"))]")));
         assert!(!testing.guaranteed_when(&attribute("#[cfg(not(test))]"), &attribute("#[cfg(unix)]")));
+    }
+
+    #[test]
+    fn possible_presence_includes_the_ordinary_library_context() {
+        let ordinary = CfgSet::parse("unix");
+        let testing = ordinary.clone().with_test();
+        for (text, ordinary_expected, testing_expected) in [
+            ("#[cfg(not(test))]", true, true),
+            ("#[cfg(test)]", false, true),
+            ("#[cfg(test)] #[cfg(not(test))]", false, false),
+            ("#[cfg_attr(test, cfg(windows))]", true, true),
+        ] {
+            let attrs = attribute(text);
+            assert_eq!(ordinary.may_be_present(&attrs), ordinary_expected, "ordinary: {text}");
+            assert_eq!(testing.may_be_present(&attrs), testing_expected, "testing: {text}");
+        }
     }
 
     #[test]

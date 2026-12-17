@@ -54,7 +54,12 @@ impl Promotion {
 }
 
 pub(super) fn fresh_prefix(text: &str) -> String {
-    let occurrences = text.match_indices("__gamma_promoted").count();
+    let occurrences = text
+        .match_indices(
+            // #[gamma::skip(literal.str_to_empty, tag = "performance-only", reason = "Counting empty-string matches only increases the search bound. The unchanged collision predicate still selects the same first unused prefix, guaranteed within the original bound.")]
+            "__gamma_promoted",
+        )
+        .count();
     // Both template and selector names append `_` to this numbered stem.
     let suffix = (0..=occurrences)
         .find(|suffix| !text.contains(&format!("__gamma_promoted{suffix}_")))

@@ -429,7 +429,7 @@ fn returned_lookup_table_schema_size_scales_with_sites_instead_of_aggregate_copi
             rendered.len()
         );
         if let Some(previous) = previous_size {
-            // Doubling sites must not reveal aggregate copying or similarly superlinear growth.
+            // Doubling sites must not reveal aggregate copying or similarly super-linear growth.
             assert!(
                 rendered.len() < previous * 3,
                 "doubling sites grew {previous} bytes to {}",

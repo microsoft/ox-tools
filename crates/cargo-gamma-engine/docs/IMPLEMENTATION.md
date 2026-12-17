@@ -13,7 +13,7 @@ whole-file traversal because it has no selected build configuration.
 
 The combined `PhaseOne` visitor and standalone index-building `Walk` invalidate
 earlier scope proofs for possibly present named macro definitions, including
-test-only redefinitions. A later macro can shadow an earlier definition, so the
+test-only macro definitions. A later macro can shadow an earlier definition, so the
 indexer cannot use the earlier definition as evidence to omit a call-result mutation.
 Both visitors apply this rule before skipping an item or its containing statement.
 Presence evaluation keeps the complete attribute list correlated within each
