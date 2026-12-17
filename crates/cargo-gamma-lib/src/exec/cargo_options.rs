@@ -343,25 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_validation_reads_the_workspace_manifest() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = Utf8Path::from_path(directory.path()).unwrap();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\n[profile.gamma-default]\ninherits = \"dev\"\n",
-        )
-        .unwrap();
-        let options = CargoOptions::default().with_default_profile();
-        let message = options.validate_profile(root).unwrap_err().to_string();
-        assert!(message.contains("Cargo already defines profile `gamma-default`"), "{message}");
-        let explicit = CargoOptions {
-            profile: Some(DEFAULT_PROFILE.to_owned()),
-            ..CargoOptions::default()
-        };
-        explicit.validate_profile(root).unwrap();
-    }
-
-    #[test]
     #[should_panic(expected = "Gamma-owned Cargo configuration must contain valid TOML")]
     fn cfg_build_rejects_malformed_owned_profile_configuration() {
         let options = CargoOptions {

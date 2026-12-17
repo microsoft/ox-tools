@@ -180,6 +180,13 @@ impl CfgSet {
         self.holds_effective(&self.effective(attrs))
     }
 
+    /// Includes test-only definitions when deciding whether they can invalidate a scope proof.
+    pub(crate) fn may_be_present(&self, attrs: &[Attribute]) -> bool {
+        self.effective(attrs)
+            .iter()
+            .all(|attribute| cfg_predicate(attribute).is_none_or(|predicate| self.holds(&predicate)))
+    }
+
     /// Returns whether attributes keep an item in every represented compilation context.
     ///
     /// Unlike `holds_for`, uncertainty cannot establish a required match fallback.

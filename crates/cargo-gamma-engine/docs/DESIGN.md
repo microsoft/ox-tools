@@ -434,7 +434,15 @@ block-shaped expressions retain the statement/tail grammar of their context.
 Expression guards inside returned immutable aggregate borrows lift outside
 the borrow, including named struct fields and enum constructor arguments.
 Each branch keeps an unguarded aggregate so Rust can promote it to constant
-storage. Source mutation identities remain unchanged. Local borrows retain
+storage. Shared local macros hold the aggregate source once. Each mutation
+supplies a small selector for its changed expression. This avoids copying the
+full aggregate into every retained replacement and emitted branch.
+The shared block stays parenthesized in expression position, including before
+tail casts. Collision-free macro prefixes stay short even when the source
+contains a long run of underscores after a generated-name prefix.
+Rust still expands separate aggregate values for the alternatives. This
+sharing does not bound compiler memory or constant storage.
+Source mutation identities remain unchanged. Local borrows retain
 their original guard placement and temporary lifetime extension. Closures,
 macros, and other unsupported aggregate syntax are not duplicated on a guess.
 

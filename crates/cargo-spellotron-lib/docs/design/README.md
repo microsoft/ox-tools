@@ -68,3 +68,9 @@ bottleneck, should move into its own crate then.
 The library graph has no C build or generated grammar. Bundled dictionaries and
 corrections retain their own license notices. Configuration tests use test-owned
 directories and never the runner's personal configuration.
+
+YAML extraction excludes tags, anchors, and aliases from editable prose.
+Only ASCII YAML separators end a tag or anchor property.
+If a property fills the parser span, extraction treats the scalar as empty.
+This keeps empty anchor declarations unchanged and preserves their aliases,
+including anchor names that contain Unicode spaces.
