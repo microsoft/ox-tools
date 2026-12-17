@@ -210,7 +210,10 @@ fn cargo_config() -> Result<serde_json::Value> {
 
 fn validate_ordinary_config() -> Result<()> {
     crate::evidence::ensure_no_configured_workspace_wrapper()?;
-    let config = cargo_config()?;
+    check_ordinary_config(&cargo_config()?)
+}
+
+fn check_ordinary_config(config: &serde_json::Value) -> Result<()> {
     if config["build"].get("rustc-workspace-wrapper").is_some()
         || ["RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"]
             .iter()
@@ -292,12 +295,388 @@ pub(super) fn run_native(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::detect::Declared;
+    use crate::verdict;
 
     #[test]
     fn probe_cfg_requires_rustc_output() {
         assert!(parse_probe_cfg(&[]).unwrap_err().to_string().contains("returned no cfg"));
         let cfg = ["debug_assertions".into(), "target_os=\"windows\"".into()];
         assert_eq!(parse_probe_cfg(&cfg).unwrap().len(), 2);
+        let invalid = ["debug_assertions".into(), "cfg(".into()];
+        assert!(parse_probe_cfg(&invalid).unwrap_err().to_string().contains("unsupported rustc cfg"));
+    }
+
+    const APP: &str = "path:Cargo.toml#app@0.1.0";
+
+    fn package_json(root: &Path, name: &str, dir: &str, (kind, lib): (&str, &str), dependencies: &[Value], features: &Value) -> Value {
+        let base = if dir.is_empty() { root.to_path_buf() } else { root.join(dir) };
+        json!({
+            "name": name, "version": "0.1.0", "id": name, "license": null, "license_file": null, "description": null,
+            "source": null, "dependencies": dependencies, "features": features,
+            "targets": [{
+                "kind": [kind], "crate_types": [kind], "name": lib, "src_path": base.join("src").join("lib.rs"),
+                "edition": "2021", "doc": true, "doctest": false, "test": true, "required-features": []
+            }],
+            "manifest_path": base.join("Cargo.toml"), "metadata": {}, "publish": null, "authors": [], "categories": [],
+            "keywords": [], "readme": null, "repository": null, "homepage": null, "documentation": null,
+            "edition": "2021", "links": null, "default_run": null, "rust_version": null
+        })
+    }
+
+    fn dependency(name: &str, kind: Option<&str>, target: Option<&str>) -> Value {
+        json!({
+            "name": name, "source": null, "req": "^1", "kind": kind, "optional": false, "uses_default_features": true,
+            "features": [], "target": target, "rename": null, "registry": null, "path": null
+        })
+    }
+
+    fn node_dep(name: &str, pkg: &str, kinds: &Value) -> Value {
+        json!({"name": name, "pkg": pkg, "dep_kinds": kinds})
+    }
+
+    /// The resolved `app` node: `serde2` and `other_alias` reach real producers under names
+    /// that do not match their declarations, and `cc` and `opt` only under another platform or kind.
+    fn app_node(deps: &[Value]) -> Value {
+        json!({"root": null, "nodes": [{"id": "app", "dependencies": [], "features": [], "deps": deps}]})
+    }
+
+    fn resolved_app() -> Value {
+        let normal = json!([{"kind": null, "target": null}]);
+        app_node(&[
+            node_dep(
+                "serde",
+                "serde",
+                &json!([{"kind": null, "target": null}, {"kind": "dev", "target": null}]),
+            ),
+            node_dep("serde2", "serde", &normal),
+            node_dep("log", "log", &json!([{"kind": "dev", "target": "cfg(unix)"}])),
+            node_dep("cc", "cc", &json!([{"kind": "build", "target": "cfg(windows)"}])),
+            node_dep("nolib", "nolib", &json!([{"kind": "build", "target": null}])),
+            node_dep("opt", "opt", &json!([{"kind": "dev", "target": null}])),
+            node_dep("alias", "real-name", &normal),
+            node_dep("other_alias", "real-name", &normal),
+        ])
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        metadata: Metadata,
+    }
+
+    impl Fixture {
+        /// Workspace members `app` and `other`, with path producers under `vendor/`.
+        fn new(resolve: &Value) -> Self {
+            Self::with(resolve, |_, _, _| {})
+        }
+
+        /// Like [`Fixture::new`], with `extend` adding `app` dependencies and producer packages.
+        fn with(resolve: &Value, extend: impl FnOnce(&Path, &mut Vec<Value>, &mut Vec<Value>)) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(dir.path()).unwrap();
+            let mut normal = dependency("serde", None, None);
+            normal["req"] = json!("^1.0");
+            normal["uses_default_features"] = json!(false);
+            normal["features"] = json!(["derive"]);
+            let mut optional = dependency("opt", None, None);
+            optional["optional"] = json!(true);
+            let mut renamed = dependency("real-name", None, None);
+            renamed["rename"] = json!("alias");
+            let mut app_dependencies = vec![
+                normal,
+                dependency("serde", Some("dev"), None),
+                dependency("log", Some("dev"), Some("cfg(unix)")),
+                dependency("log", Some("dev"), Some("cfg(windows)")),
+                dependency("cc", Some("build"), None),
+                dependency("nolib", Some("build"), None),
+                optional,
+                renamed,
+            ];
+            let features = json!({"default": [], "extra": ["dep:opt"], "fwd": ["opt/std"], "other": ["serde/std"]});
+            let vendor = |name: &str, kind: &str| package_json(&root, name, &format!("vendor/{name}"), (kind, name), &[], &json!({}));
+            let mut producers = vec![
+                vendor("serde", "rlib"),
+                vendor("log", "proc-macro"),
+                vendor("cc", "lib"),
+                vendor("nolib", "bin"),
+                vendor("opt", "lib"),
+                vendor("real-name", "lib"),
+            ];
+            extend(&root, &mut app_dependencies, &mut producers);
+            let mut packages = vec![
+                package_json(&root, "app", "", ("lib", "app"), &app_dependencies, &features),
+                package_json(
+                    &root,
+                    "other",
+                    "other",
+                    ("lib", "other"),
+                    &[dependency("serde", None, None)],
+                    &json!({}),
+                ),
+            ];
+            packages.extend(producers);
+            let metadata = serde_json::from_value(json!({
+                "workspace_members": ["app", "other"], "workspace_default_members": [], "packages": packages,
+                "resolve": resolve, "target_directory": root.join("target"), "workspace_root": root, "version": 1,
+                "metadata": {}
+            }))
+            .expect("the synthetic metadata follows Cargo's JSON format");
+            Self { _dir: dir, root, metadata }
+        }
+
+        fn inventory(&self, declared: Vec<Declared>, selected: &[&str]) -> Result<Vec<Declaration>> {
+            let workspace = Workspace {
+                packages: vec![verdict::Package {
+                    name: "app".into(),
+                    version: "0.1.0".into(),
+                    manifest_path: self.root.join("Cargo.toml"),
+                    declared,
+                    allowed: BTreeSet::from(["cc".into(), "opt".into()]),
+                }],
+                allowed: BTreeSet::from(["opt".into(), "alias".into()]),
+                evidence_target_dir: tempfile::tempdir().unwrap(),
+            };
+            let selected = selected.iter().map(|dir| self.root.join(dir).join("Cargo.toml")).collect();
+            inventory(&workspace, &Packages::new(&self.metadata), &selected)
+        }
+
+        fn resolutions(&self, declarations: &[Declaration]) -> Result<Vec<Resolution>> {
+            resolutions(&Packages::new(&self.metadata), declarations)
+        }
+    }
+
+    fn declared(name: &str, section: Section, target: Option<&str>) -> Declared {
+        Declared {
+            name: name.into(),
+            section,
+            target: target.map(Into::into),
+            optional: false,
+            feature_referenced: false,
+        }
+    }
+
+    fn app_declared() -> Vec<Declared> {
+        let mut cc = declared("cc", Section::Build, None);
+        cc.feature_referenced = true;
+        let mut opt = declared("opt", Section::Normal, None);
+        opt.optional = true;
+        vec![
+            declared("serde", Section::Development, None),
+            declared("serde", Section::Normal, None),
+            declared("log", Section::Development, Some("cfg(unix)")),
+            opt,
+            cc,
+            declared("nolib", Section::Build, None),
+            declared("alias", Section::Normal, None),
+        ]
+    }
+
+    fn row(name: &str, kind: Kind, target: Option<&str>, package: &str) -> Declaration {
+        Declaration {
+            owner: APP.into(),
+            manifest: "Cargo.toml".into(),
+            name: name.into(),
+            kind,
+            target: target.map(Into::into),
+            package: package.into(),
+            optional: false,
+            activators: BTreeSet::new(),
+            default_features: true,
+            features: BTreeSet::new(),
+            requirement: "^1".into(),
+            exclusion: None,
+        }
+    }
+
+    #[test]
+    fn inventory_binds_selected_declarations_to_their_cargo_dependency() {
+        let fixture = Fixture::new(&Value::Null);
+        let mut normal = row("serde", Kind::Normal, None, "serde");
+        normal.default_features = false;
+        normal.features = BTreeSet::from(["derive".into()]);
+        normal.requirement = "^1.0".into();
+        let mut cc = row("cc", Kind::Build, None, "cc");
+        cc.exclusion = Some(Exclusion::FeatureReference);
+        let mut opt = row("opt", Kind::Normal, None, "opt");
+        opt.optional = true;
+        opt.activators = BTreeSet::from(["extra".into(), "fwd".into()]);
+        opt.exclusion = Some(Exclusion::PackageAllowed);
+        let mut alias = row("alias", Kind::Normal, None, "real-name");
+        alias.exclusion = Some(Exclusion::WorkspaceAllowed);
+        let mut expected = vec![
+            normal,
+            row("serde", Kind::Dev, None, "serde"),
+            row("log", Kind::Dev, Some("cfg(unix)"), "log"),
+            opt,
+            cc,
+            row("nolib", Kind::Build, None, "nolib"),
+            alias,
+        ];
+        expected.sort();
+
+        assert_eq!(fixture.inventory(app_declared(), &[""]).unwrap(), expected);
+    }
+
+    #[test]
+    fn inventory_rejects_declarations_cargo_metadata_cannot_confirm() {
+        let fixture = Fixture::new(&Value::Null);
+        let error = |declared: Vec<Declared>, selected: &[&str]| fixture.inventory(declared, selected).unwrap_err().to_string();
+
+        assert!(error(Vec::new(), &["", "other"]).contains("selected package is not in the manifest inventory"));
+        assert!(error(vec![declared("missing", Section::Normal, None)], &[""]).contains("cannot bind declaration missing Normal in"));
+        let mut optional = declared("serde", Section::Normal, None);
+        optional.optional = true;
+        assert!(error(vec![optional], &[""]).contains("Cargo optionality differs for serde in"));
+        assert!(error(vec![declared("broken", Section::Normal, Some("cfg("))], &[""]).contains("unsupported Cargo platform for broken"));
+    }
+
+    #[test]
+    fn resolutions_follow_the_declared_kind_platform_and_extern_name() {
+        let fixture = Fixture::new(&resolved_app());
+        let declarations = fixture.inventory(app_declared(), &[""]).unwrap();
+        let names: Vec<_> = declarations.iter().map(|row| (row.name.as_str(), row.kind)).collect();
+        assert_eq!(
+            names,
+            [
+                ("alias", Kind::Normal),
+                ("cc", Kind::Build),
+                ("log", Kind::Dev),
+                ("nolib", Kind::Build),
+                ("opt", Kind::Normal),
+                ("serde", Kind::Normal),
+                ("serde", Kind::Dev)
+            ]
+        );
+        let resolution = |declaration, producer: &str, alias: &str| Resolution {
+            declaration,
+            producer: format!("path:vendor/{producer}/Cargo.toml#{producer}@0.1.0"),
+            alias: alias.into(),
+        };
+
+        assert_eq!(
+            fixture.resolutions(&declarations).unwrap(),
+            [
+                resolution(0, "real-name", "alias"),
+                resolution(2, "log", "log"),
+                resolution(5, "serde", "serde"),
+                resolution(6, "serde", "serde"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolutions_require_cargo_to_resolve_every_owner_and_producer() {
+        let serde = [row("serde", Kind::Normal, None, "serde")];
+        let error =
+            |resolve: &Value, declarations: &[Declaration]| Fixture::new(resolve).resolutions(declarations).unwrap_err().to_string();
+
+        assert!(error(&Value::Null, &serde).contains("Cargo omitted the dependency resolution"));
+        assert!(error(&json!({"root": null, "nodes": []}), &serde).contains(&format!("Cargo resolution omitted owner {APP}")));
+        let ghost = app_node(&[node_dep("ghost", "ghost", &json!([{"kind": null, "target": null}]))]);
+        assert!(error(&ghost, &serde).contains("Cargo resolution omitted a producer package"));
+        let broken = [row("serde", Kind::Normal, Some("cfg("), "serde")];
+        assert!(error(&resolved_app(), &broken).contains("invalid declaration platform"));
+    }
+
+    fn producer(dir: &str, name: &str) -> String {
+        format!("path:vendor/{dir}/Cargo.toml#{name}@0.1.0")
+    }
+
+    #[test]
+    fn resolutions_keep_searching_past_nodes_that_do_not_produce_the_declaration() {
+        let normal = json!([{"kind": null, "target": null}]);
+        let resolve = app_node(&[
+            node_dep("serde2", "serde", &normal),
+            node_dep(
+                "serde",
+                "serde",
+                &json!([{"kind": null, "target": null}, {"kind": "dev", "target": null}]),
+            ),
+            node_dep("other_alias", "real-name", &normal),
+            node_dep("alias", "real-name", &normal),
+            node_dep("log", "log", &json!([{"kind": "dev", "target": "cfg(unix)"}])),
+            node_dep("nolib", "nolib", &json!([{"kind": "build", "target": null}])),
+            node_dep("nolib", "nolib2", &json!([{"kind": "build", "target": null}])),
+        ]);
+        let fixture = Fixture::with(&resolve, |root, _, producers| {
+            let mut library = package_json(root, "nolib", "vendor/nolib2", ("lib", "nolib"), &[], &json!({}));
+            library["id"] = json!("nolib2");
+            producers.push(library);
+        });
+        let declarations = fixture.inventory(app_declared(), &[""]).unwrap();
+        let resolution = |declaration, producer: String, alias: &str| Resolution {
+            declaration,
+            producer,
+            alias: alias.into(),
+        };
+
+        assert_eq!(
+            fixture.resolutions(&declarations).unwrap(),
+            [
+                resolution(0, producer("real-name", "real-name"), "alias"),
+                resolution(2, producer("log", "log"), "log"),
+                resolution(3, producer("nolib2", "nolib"), "nolib"),
+                resolution(5, producer("serde", "serde"), "serde"),
+                resolution(6, producer("serde", "serde"), "serde"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unrenamed_declarations_resolve_under_the_producer_library_name() {
+        let normal = json!([{"kind": null, "target": null}]);
+        let resolve = app_node(&[node_dep("my_dep", "my-dep", &normal), node_dep("plain_lib", "plain", &normal)]);
+        let fixture = Fixture::with(&resolve, |root, dependencies, producers| {
+            dependencies.push(dependency("my-dep", None, None));
+            dependencies.push(dependency("plain", None, None));
+            // Renames to `plain` for another kind or platform do not make the normal `plain` a rename.
+            for (kind, target) in [(Some("dev"), None), (None, Some("cfg(unix)"))] {
+                let mut renamed = dependency("real-name", kind, target);
+                renamed["rename"] = json!("plain");
+                dependencies.push(renamed);
+            }
+            producers.push(package_json(root, "my-dep", "vendor/my-dep", ("lib", "my-dep"), &[], &json!({})));
+            producers.push(package_json(root, "plain", "vendor/plain", ("lib", "plain_lib"), &[], &json!({})));
+        });
+        let declared = vec![declared("my-dep", Section::Normal, None), declared("plain", Section::Normal, None)];
+        let declarations = fixture.inventory(declared, &[""]).unwrap();
+
+        assert_eq!(
+            fixture.resolutions(&declarations).unwrap(),
+            [
+                Resolution {
+                    declaration: 0,
+                    producer: producer("my-dep", "my-dep"),
+                    alias: "my_dep".into(),
+                },
+                Resolution {
+                    declaration: 1,
+                    producer: producer("plain", "plain"),
+                    alias: "plain_lib".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_checks_reject_cargo_config_that_bypasses_or_widens_compiler_interposition() {
+        let error = |config: Value| check_ordinary_config(&config).unwrap_err().to_string();
+        let wrapper = "configure a workspace rustc wrapper";
+
+        check_ordinary_config(&json!({})).unwrap();
+        check_ordinary_config(&json!({"build": {"target": ["x86_64-unknown-linux-gnu"]}, "env": {"RUSTC_WRAPPER": "sccache"}})).unwrap();
+        assert!(error(json!({"build": {"rustc-workspace-wrapper": "w"}})).contains(wrapper));
+        assert!(error(json!({"env": {"RUSTC_WORKSPACE_WRAPPER": "w"}})).contains(wrapper));
+        assert!(error(json!({"env": {"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": "w"}})).contains(wrapper));
+        for targets in [json!([]), json!(["a", "b"])] {
+            assert!(error(json!({"build": {"target": targets}})).contains("at most one explicit Cargo build target"));
+        }
+        assert!(error(json!({"build": {"rustc": "r"}})).contains("Cargo build.rustc;"));
+        assert!(error(json!({"build": {"rustdoc": "d"}})).contains("Cargo build.rustdoc;"));
+        assert!(error(json!({"build": {"rustc": "r", "rustdoc": "d"}})).contains("Cargo build.rustc;"));
     }
 }
