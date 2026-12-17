@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+## [0.35.4] - 2026-12-17
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: remove obsolete dependency and redundant fallback
+  - cargo-anvil: honor Cargo membership and ancestor inputs
+  - cargo-anvil: preserve adopter Just directory settings at root
+  - cargo-anvil: preserve implicit workspace members and cache inputs
+  - cargo-anvil: preserve nested workspace shared inputs
+  - cargo-anvil: bootstrap nested ADO workspace toolchains
+  - cargo-anvil: preserve nested impact and explicit members
+  - cargo-anvil: preserve excluded workspace subtrees
+  - cargo-anvil: exclude non-Rust changes from mutation diffs
+  - cargo-anvil: preserve nested setup roots and cover workspace discovery
+  - cargo-anvil: anchor shared mutation diff paths
+  - cargo-anvil: preserve repository diffs and root package members
+  - cargo-anvil: resolve effective nested workspace members
+  - cargo-anvil: refuse duplicate nested predecessor installations
+  - cargo-anvil: preserve repository scope in nested workspace checks
+  - cargo-anvil: anchor downstream pipeline execution to the checkout
+  - cargo-anvil: run generated checks in the discovered workspace
+  - cargo-anvil: discover nested workspaces from the repository root
+
+- 📚 Documentation
+
+  - cargo-anvil: disclose nested Gamma report locations
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: reuse validated member prefix discovery
+
+- Merge
+
+  - preserve nested workspace behavior with current main
+  - reconcile nested workspace support with current main
+
 ## [0.35.3] - 2026-12-16
 
 - 🐛 Bug Fixes

@@ -309,7 +309,7 @@ fn nested_repository_git_checks_anchor_diff_collection_at_the_checkout_root() {
             .lines()
             .find(|line| line.contains("git ") && line.contains("--src-prefix=a/")),
         Some(
-            "    {{ anvil_mutants_diff_skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- '*.rs' \":(exclude)scripts/publish-gh-release.rs\""
+            "    {{ skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- '*.rs' \":(exclude)scripts/publish-gh-release.rs\""
         )
     );
     assert_eq!(

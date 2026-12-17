@@ -256,7 +256,7 @@ impl Walk<'_> {
         let mut start = self.to_byte(span.start.index());
         let end = self.to_byte(span.end.index());
 
-        // Parser 0.3 spans include anchor/tag properties, which are not scalar text.
+        // Parser spans include anchor/tag properties, which are not scalar text.
         while let Some(raw) = self.source.get(start..end) {
             let property_end = if raw.starts_with("!<") {
                 raw.find('>').map(|offset| offset + 1)
@@ -264,7 +264,10 @@ impl Walk<'_> {
                 // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A character-array pattern tests set membership; reversing the array leaves the matched set unchanged.")]
                 ['&', '!'],
             ) {
-                raw.find(char::is_whitespace)
+                raw.find(
+                    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A character-array pattern tests set membership; reversing the array leaves the matched set unchanged.")]
+                    [' ', '\t', '\r', '\n'],
+                )
             } else {
                 // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "Continuing past a scalar with no property re-examines the same unchanged text forever.")]
                 break;
@@ -275,7 +278,13 @@ impl Walk<'_> {
             start += property_end;
             loop {
                 let rest = &self.source[start..end];
-                start += rest.len() - rest.trim_start().len();
+                start += rest.len()
+                    - rest
+                        .trim_start_matches(
+                            // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A character-array pattern tests set membership; reversing the array leaves the matched set unchanged.")]
+                            [' ', '\t', '\r', '\n'],
+                        )
+                        .len();
                 // #[gamma::skip(cond.always_true, cond.negate, tag = "timeout", reason = "Treating text that does not start with `#` as a comment advances start to end, where the empty remainder is again treated as a comment and advanced by zero forever.")]
                 if self.source[start..end].starts_with('#') {
                     // #[gamma::skip(stmt.delete_assign, fallback.unwrap_or_to_default, tag = "timeout", reason = "Not advancing past the comment leaves the text starting with #, so the comment loop never exits.")]
@@ -365,8 +374,38 @@ mod tests {
     #[test]
     fn a_comment_after_a_property_is_not_scalar_text() {
         assert_eq!(prose("&anchor # comment\ncafé", "**"), ["café"]);
-        assert_eq!(prose("k: &a\u{3000}# c\n", "**"), Vec::<String>::new());
+        assert_eq!(prose("k: &a\u{3000}# c\n", "**"), ["c"]);
     }
+
+    #[test]
+    fn unicode_whitespace_inside_anchor_names_does_not_narrow_scalar_bytes() {
+        assert_eq!(prose("&amp;\u{a0}\u{fffc} ''", "**"), Vec::<String>::new());
+        for character in ['\u{85}', '\u{a0}', '\u{1680}', '\u{2003}', '\u{2028}', '\u{2029}', '\u{3000}'] {
+            let source = format!("&anchor{character}name 'café'");
+            let selected = run(&source, &[Select::for_test("**", "prose", false, false)]);
+            assert_eq!(selected.len(), 1, "{source:?}");
+            assert_eq!(selected[0].text(&source), Some("café"), "{source:?}");
+            let start = source.find("café").unwrap();
+            assert_eq!(selected[0].span(), cargo_spellotron_engine::Span::new(start, start + "café".len()));
+        }
+    }
+
+    #[test]
+    fn yaml_separators_end_properties_before_quoted_scalar_text() {
+        for separator in [" ", "\t", "\r", "\n", "\r\n", "\n \t"] {
+            let source = format!("&anchor{separator}'café'");
+            let selected = run(&source, &[Select::for_test("**", "prose", false, false)]);
+            assert_eq!(selected.len(), 1, "{source:?}");
+            let start = source.find("café").unwrap();
+            assert_eq!(
+                selected[0].span(),
+                cargo_spellotron_engine::Span::new(start, start + "café".len()),
+                "{source:?}"
+            );
+            assert_eq!(selected[0].text(&source), Some("café"), "{source:?}");
+        }
+    }
+
     #[test]
     fn regression_sequence_zero_and_plain_unicode_scalar_spans_are_exact() {
         let source = "items:\n  - café\n  - second\n";

@@ -135,9 +135,6 @@ $script:CargoVersionRegex = [regex]'(?<=version\s*=\s*")[^"]+'
 # Pattern for GitHub repository URL matching
 $script:GitHubRepoRegex = [regex]'github\.com[/:]([\w.-]+/[\w.-]+)'
 
-# Pattern for regex metacharacters that need escaping
-$script:RegexEscapeRegex = [regex]'([\\\.$\^\{\[\(\|\)\*\+\?\/])'
-
 # --- HELPER FUNCTIONS ---
 
 function Test-CommandExists {
@@ -453,6 +450,29 @@ function Format-ConventionalCommits {
 
 # --- SCRIPT FUNCTIONS ---
 
+function Update-WorkspaceDependencyVersions {
+    param([string]$Content, [string]$CrateName, [string]$Version)
+
+    $name = [regex]::Escape($CrateName).Replace('_', '[-_]')
+    $crateKey = '(?:' + $name + '|"' + $name + '"|''' + $name + ''')'
+    $aliasKey = '(?:[\w-]+|"[^"\r\n]+"|''[^''\r\n]+'')'
+    $package = '(?:"' + $name + '"|''' + $name + ''')'
+    $packageKey = '(?:package|"package"|''package'')'
+    $versionKey = '(?:version|"version"|''version'')'
+    $quotedString = '(?:"(?:\\.|[^"\\])*"|''[^'']*'')'
+    $fieldPrefix = '(?:\s*|(?:' + $quotedString + '|[^"''{}])*?,\s*)'
+    $entry = '(?:' + $crateKey + '\s*=\s*\{(?!' + $fieldPrefix + $packageKey + '\s*=)|' + $aliasKey + '\s*=\s*\{(?=' + $fieldPrefix + $packageKey + '\s*=\s*' + $package + '))'
+    $pattern = '(?m)^([ \t]*' + $entry + $fieldPrefix + $versionKey + '\s*=\s*["''])(?<pin>=?)[^"'']+'
+    $tablePattern = '(?ms)(^[ \t]*\[[ \t]*(?:workspace|"workspace"|''workspace'')[ \t]*\.[ \t]*(?:dependencies|"dependencies"|''dependencies'')[ \t]*\][^\r\n]*\r?\n)(.*?)(?=^[ \t]*\[|\z)'
+    [regex]::Replace($Content, $tablePattern, {
+        param($table)
+        $table.Groups[1].Value + [regex]::Replace($table.Groups[2].Value, $pattern, {
+            param($match)
+            $match.Groups[1].Value + $match.Groups['pin'].Value + $Version
+        })
+    })
+}
+
 function Update-CrateVersion {
     param(
         [string]$crateName,
@@ -503,18 +523,8 @@ function Update-CrateVersion {
 
     Write-Host "📝 Updating '$rootCargoToml'..."
 
-    function Get-EscapedRegexSpecialChars($str) {
-        # Escape all regex metacharacters: . $ ^ { [ ( | ) * + ? \ /
-        return ($str -replace $script:RegexEscapeRegex, '\\$1')
-    }
-
-    $escapedCrateName = Get-EscapedRegexSpecialChars($crateName)
-    $crateNamePattern = $escapedCrateName.Replace('_', '[-_]')
-    $regex = '(' + $crateNamePattern + '\s*=\s*\{[^\}]*?version\s*=\s*")(?<pin>=?)[^"]+'
-    [regex]::Replace((Get-Content $rootCargoToml -Raw), $regex, {
-        param($match)
-        $match.Groups[1].Value + $match.Groups['pin'].Value + $newVersion
-    }) | Set-Content $rootCargoToml -NoNewline
+    Update-WorkspaceDependencyVersions -Content (Get-Content $rootCargoToml -Raw) -CrateName $crateName -Version $newVersion |
+        Set-Content $rootCargoToml -NoNewline
 
     cargo check -p $crateName --quiet | Write-Host
     if ($LASTEXITCODE -ne 0) {

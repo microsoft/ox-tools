@@ -172,6 +172,9 @@ impl Harness {
             "--cargo-metadata",
             self.metadata.as_str(),
         ]);
+        if let Some(profile) = std::env::var_os("NEXTEST_PROFILE") {
+            let _ = command.arg("--profile").arg(profile);
+        }
         for filterset in filtersets(&id, only) {
             let _ = command.args(["-E", &filterset]);
         }
@@ -526,7 +529,12 @@ mod tests {
         let command = harness
             .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false, false)
             .expect("a known binary yields a command");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let mut args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        if let Some(profile) = std::env::var_os("NEXTEST_PROFILE") {
+            let selection = args.iter().position(|argument| argument == "--profile").unwrap();
+            assert_eq!(args[selection + 1], profile.to_string_lossy());
+            let _ = args.drain(selection..selection + 2);
+        }
 
         assert_eq!(command.get_program(), "cargo-nextest");
         assert_eq!(
@@ -613,7 +621,12 @@ mod tests {
         let command = harness
             .command(&work, &binary, &[], false, false)
             .expect("a known binary yields a command");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let mut args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        if let Some(profile) = std::env::var_os("NEXTEST_PROFILE") {
+            let selection = args.iter().position(|argument| argument == "--profile").unwrap();
+            assert_eq!(args[selection + 1], profile.to_string_lossy());
+            let _ = args.drain(selection..selection + 2);
+        }
 
         assert_eq!(command.get_program(), "cargo-nextest");
         assert_eq!(command.get_current_dir(), Some(work.root().as_std_path()));

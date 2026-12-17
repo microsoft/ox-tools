@@ -68,12 +68,15 @@ fn guard_crate() -> &'static Path {
             //
             // Use the real iterator adapter and type-preserving helpers so this stub cannot
             // introduce compilation failures absent from the vendored runtime.
-            let (_, either) = gamma_rt::embedded::SOURCES
+            let (_, either) = gamma_runtime::embedded::SOURCES
                 .iter()
                 .find(|(path, _)| *path == "either.rs")
                 .expect("the embedded runtime implements its iterator adapter in either.rs");
             let mutation = include_str!("fixtures/correctness/runtime_mutation.rs");
-            let stub = format!("#[inline] pub fn a(_ordinal: u32) -> bool {{ std::hint::black_box(false) }}\n{either}\n{mutation}");
+            let stub = format!(
+                "#[inline] pub fn a(_ordinal: u32) -> bool {{ std::hint::black_box(false) }}
+                 pub fn f(_group: u32) {{}}\n{either}\n{mutation}"
+            );
 
             std::fs::write(&source, stub).expect("the guard stub source must be writable");
 
@@ -391,10 +394,14 @@ fn compiles_expected(name: &str, source: &str, selection: &Selection, expected_c
     if let Some(expected_count) = expected_count {
         assert_eq!(candidates.len(), expected_count.get(), "{name}: fixture population changed");
     }
-    let mutants = collect::into_mutants(&file, "subject", candidates);
+    let mut mutants = collect::into_mutants(&file, "subject", candidates);
+    for (index, mutant) in mutants.iter_mut().enumerate() {
+        mutant.ordinal = u32::try_from(index + 1).expect("compiler fixtures must contain fewer than u32::MAX mutants");
+    }
     let refs: Vec<&_> = mutants.iter().collect();
 
-    let instrumented = schema::instrument(file.text(), &refs).expect("the mutants must splice");
+    let (instrumented, _guards, _functions) =
+        schema::instrument_with_function_guards(file.text(), &refs).expect("the mutants must splice with function entries");
     let directory = workdir();
     let path = directory.join(format!("{name}.rs"));
 

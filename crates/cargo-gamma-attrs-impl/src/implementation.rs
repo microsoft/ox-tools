@@ -293,11 +293,12 @@ struct Frame {
     peak: usize,
     ladders: usize,
     awaiting_else: bool,
+    postfix_group: bool,
     previous: Previous,
 }
 
 impl Frame {
-    fn new(stream: TokenStream, base: usize) -> Self {
+    fn new(stream: TokenStream, base: usize, postfix_group: bool) -> Self {
         Self {
             iter: stream.into_iter(),
             links: base,
@@ -305,6 +306,7 @@ impl Frame {
             peak: base,
             ladders: 0,
             awaiting_else: false,
+            postfix_group,
             previous: Previous::Other,
         }
     }
@@ -323,6 +325,13 @@ impl Frame {
         if mem::take(&mut self.awaiting_else) {
             self.ladders = 0;
         }
+    }
+
+    fn finish_child(&mut self, child: &Self) {
+        let transient = if child.postfix_group { CHAIN_FACTOR } else { 0 };
+        let retained = child.peak.saturating_sub(transient);
+        self.links = self.links.max(retained);
+        self.peak = self.peak.max(retained);
     }
 }
 
@@ -349,7 +358,7 @@ impl Frame {
 #[must_use]
 pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool {
     let chain_limit = limit.saturating_mul(CHAIN_FACTOR);
-    let mut frames = vec![Frame::new(stream.clone(), 0)];
+    let mut frames = vec![Frame::new(stream.clone(), 0, false)];
 
     'walk: while let Some(mut frame) = frames.pop() {
         while let Some(tree) = frame.iter.next() {
@@ -384,7 +393,7 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                     frame.awaiting_else = group.delimiter() == Delimiter::Brace;
                     frame.previous = Previous::Expression;
                     frames.push(frame);
-                    frames.push(Frame::new(group.stream(), inherited));
+                    frames.push(Frame::new(group.stream(), inherited, postfix));
                     continue 'walk;
                 }
 
@@ -475,8 +484,7 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
             }
         }
         if let Some(parent) = frames.last_mut() {
-            parent.links = parent.links.max(frame.peak);
-            parent.peak = parent.peak.max(frame.peak);
+            parent.finish_child(&frame);
         }
     }
 
@@ -1020,6 +1028,17 @@ fn error(message: &str) -> TokenStream {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_validation_conditions_do_not_accumulate_closed_call_delimiters() {
+        for count in [32, 40] {
+            let condition = std::iter::repeat_n("!sheet.values.is_empty()", count)
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let text = format!("fn check(sheet: &Sheet) -> bool {{ if {condition} {{ return false; }} true }}");
+            assert!(!exceeds_nesting_limit(&stream(&text), NESTING_LIMIT), "{count} conditions");
+        }
+    }
 
     #[test]
     fn inner_attributes_reset_siblings_but_other_hash_punctuation_keeps_prefix_depth() {
@@ -2174,6 +2193,7 @@ mod tests {
             peak: 7,
             ladders: 0,
             awaiting_else: false,
+            postfix_group: false,
             previous: Previous::Other,
         };
         let at_ladders_limit = Frame {
@@ -2183,6 +2203,7 @@ mod tests {
             peak: 0,
             ladders: 7,
             awaiting_else: false,
+            postfix_group: false,
             previous: Previous::Other,
         };
 
@@ -2199,6 +2220,7 @@ mod tests {
             peak: 0,
             ladders: 7,
             awaiting_else: true,
+            postfix_group: false,
             previous: Previous::Other,
         };
 
@@ -2210,7 +2232,7 @@ mod tests {
 
     #[test]
     fn survivor_new_frames_preserve_the_callers_state_and_start_no_else_ladder() {
-        let frame = Frame::new(TokenStream::new(), 13);
+        let frame = Frame::new(TokenStream::new(), 13, false);
         assert_eq!((frame.links, frame.base, frame.peak, frame.ladders), (13, 13, 13, 0));
         assert!(!frame.awaiting_else);
         assert!(frame.previous == Previous::Other);
@@ -2220,7 +2242,8 @@ mod tests {
             Err("expression nests too deeply to be safely parsed".to_owned())
         );
         assert!(!exceeds_nesting_limit(&stream("call()"), 2));
-        assert!(exceeds_nesting_limit(&stream("call()()"), 2));
+        assert!(!exceeds_nesting_limit(&stream("call()()()()"), 2));
+        assert!(exceeds_nesting_limit(&stream("call()()()()()"), 2));
         assert!(!exceeds_nesting_limit(&stream(&"else ".repeat(17)), 4));
     }
 
@@ -2321,10 +2344,9 @@ mod tests {
 
     #[test]
     fn survivor_postfix_and_nonprefix_punctuation_have_distinct_exact_budgets() {
-        // Each punctuation/group pair spends two links plus CHAIN_FACTOR for the
-        // group: two pairs fit 4 * CHAIN_FACTOR, while three exceed it.
+        // Each pair retains two links; only the open argument group costs CHAIN_FACTOR.
         for operator in ["?", ">"] {
-            for (groups, expected) in [(2, false), (3, true)] {
+            for (groups, expected) in [(6, false), (7, true)] {
                 let source = format!("value{}", format!("{operator}()").repeat(groups));
                 assert_eq!(exceeds_nesting_limit(&stream(&source), 4), expected, "{source}");
             }

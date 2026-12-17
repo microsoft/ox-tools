@@ -786,6 +786,10 @@ impl Defaults {
         self.is_complete().then(|| self.sources.default_for(source, inline, path)).flatten()
     }
 
+    pub(crate) fn source_method_absent(&self, source: &str, inline: &[String], path: &[String], name: &str) -> bool {
+        self.is_complete() && self.sources.method_absent(source, inline, path, name)
+    }
+
     pub(crate) fn source_is_enum(&self, source: &str, inline: &[String], path: &[String]) -> bool {
         self.sources.is_enum(source, inline, path)
     }
@@ -2338,6 +2342,12 @@ mod tests {
         assert!(!complete.is_complete());
         assert!(!complete.lacks_default(&parse_quote!(Missing)));
         assert!(!complete.declares_default_name("Present"));
+
+        let mut sourced = Defaults::of_source_in(&parse_file("struct Owner;").unwrap(), &CfgSet::unconditional(), "lib.rs");
+        sourced.bind_sources(&[("lib.rs".into(), "lib.rs".into(), Vec::new())]);
+        assert!(sourced.source_method_absent("lib.rs", &[], &["Owner".into()], "missing"));
+        sourced.mark_incomplete();
+        assert!(!sourced.source_method_absent("lib.rs", &[], &["Owner".into()], "missing"));
 
         for sources in [
             ["#[derive(Default)] struct Config;", "struct Config;"],
