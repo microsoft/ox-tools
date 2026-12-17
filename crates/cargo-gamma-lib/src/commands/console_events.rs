@@ -1551,14 +1551,23 @@ mod tests {
     fn mutant_detail_renders_timeout_recheck_tags() {
         let mut slow = mutant(Outcome::Survived, None);
         slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
-        assert!(mutant_detail(&slow).ends_with(" (slow)"), "{}", mutant_detail(&slow));
+        assert_eq!(
+            mutant_detail(&slow),
+            "src/lib.rs:3:4: replace a < b with a <= b [relational.lt_to_le] (slow)"
+        );
 
         let mut hang = timed(Outcome::Timeout, Some("test_hang"), 30_000);
         hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
-        assert!(mutant_detail(&hang).contains(" (hang) (after "), "{}", mutant_detail(&hang));
+        assert_eq!(
+            mutant_detail(&hang),
+            "src/lib.rs:3:4: replace a < b with a <= b [relational.lt_to_le]: test_hang (hang) (after 30.0s)"
+        );
 
         let mut killed = mutant(Outcome::Killed, None);
         killed.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
-        assert!(mutant_detail(&killed).ends_with(" (recheck)"), "{}", mutant_detail(&killed));
+        assert_eq!(
+            mutant_detail(&killed),
+            "src/lib.rs:3:4: replace a < b with a <= b [relational.lt_to_le] (recheck)"
+        );
     }
 }

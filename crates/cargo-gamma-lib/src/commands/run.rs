@@ -689,9 +689,19 @@ fn report_cache<H: Host>(host: &mut H, adopted: usize, styler: Styler) -> crate:
 /// which is the right side to fail on for a cache whose entries are believed rather than re-checked.
 // #[gamma::skip(all, reason = "process toolchain and rustflags discovery is process-global and cannot be replaced safely in parallel tests; record-context hashing is tested independently with injected values")]
 fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::discover::ContextDigest> {
-    let features = &args.select.features;
     let toolchain = crate::discover::toolchain();
     let rustflags = crate::discover::rustflags();
+
+    cache_context_with(args, cargo, toolchain.as_deref(), rustflags.as_deref())
+}
+
+fn cache_context_with(
+    args: &RunArgs,
+    cargo: &exec::CargoOptions,
+    toolchain: Option<&str>,
+    rustflags: Option<&str>,
+) -> Option<crate::discover::ContextDigest> {
+    let features = &args.select.features;
 
     crate::discover::record_context(&crate::discover::RecordContext {
         features: &features.features,
@@ -699,8 +709,8 @@ fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::di
         no_default_features: features.no_default_features,
         profile: cargo.effective_profile(),
         extra: &cargo.effective_extra(),
-        rustflags: rustflags.as_deref(),
-        toolchain: toolchain.as_deref(),
+        rustflags,
+        toolchain,
         test_packages: &args.measure.test_packages,
         test_lib: args.measure.test_lib,
         include_tests: &args.measure.include_tests,
@@ -4477,8 +4487,9 @@ mod tests {
 
     #[test]
     fn cache_context_distinguishes_stop_on_timeout_and_max_confirmations() {
-        let default = cache_context(&RunArgs::default(), &exec::CargoOptions::default()).expect("default run has cache context");
-        let stop_on_timeout = cache_context(
+        let default = cache_context_with(&RunArgs::default(), &exec::CargoOptions::default(), Some("rustc 1.0.0"), None)
+            .expect("default run has cache context");
+        let stop_on_timeout = cache_context_with(
             &RunArgs {
                 measure: MeasureArgs {
                     stop_on_timeout: true,
@@ -4487,9 +4498,11 @@ mod tests {
                 ..RunArgs::default()
             },
             &exec::CargoOptions::default(),
+            Some("rustc 1.0.0"),
+            None,
         )
         .expect("stop_on_timeout run has cache context");
-        let max_confirmations = cache_context(
+        let max_confirmations = cache_context_with(
             &RunArgs {
                 measure: MeasureArgs {
                     max_confirmations: Some(0),
@@ -4498,6 +4511,8 @@ mod tests {
                 ..RunArgs::default()
             },
             &exec::CargoOptions::default(),
+            Some("rustc 1.0.0"),
+            None,
         )
         .expect("max_confirmations run has cache context");
 

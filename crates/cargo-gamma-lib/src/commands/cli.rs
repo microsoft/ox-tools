@@ -1318,8 +1318,10 @@ mod tests {
         };
         let error = args.validate_timeouts().expect_err("floor > ceiling must be rejected");
         assert!(error.is_usage());
-        assert!(error.to_string().contains("--minimum-test-timeout"));
-        assert!(error.to_string().contains("--maximum-test-timeout"));
+        assert_eq!(
+            error.to_string(),
+            "--minimum-test-timeout (10s) exceeds --maximum-test-timeout (5s)"
+        );
 
         args.maximum_test_timeout = Some(10.0);
         args.validate_timeouts().expect("floor == ceiling is valid");
