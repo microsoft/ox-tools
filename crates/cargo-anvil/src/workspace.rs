@@ -110,14 +110,20 @@ impl Workspace {
             .replace('>', "&gt;")
             .replace('"', "&quot;")
             .replace('\'', "&apos;");
+        // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Recognition tokens are distinct and none prefixes another, so lookup order does not affect the selected replacement.")]
         let replacements = [
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting.as_str()),
             ("@ANVIL_WORKSPACE_DIR_JSON@", json_directory.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", trip_wires.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_CARGO_INPUTS@", cargo_inputs.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@", cargo_ancestors_ado.as_str()),
             ("@ANVIL_WORKSPACE_DIR_TOOLCHAIN_FILE_CHECKS@", toolchain_checks.as_str()),
             ("@ANVIL_WORKSPACE_DIR_ADO_JSON@", ado_directory.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_DIR_XML@", xml_directory.as_str()),
         ];
         let mut rendered = String::with_capacity(body.len());
@@ -127,9 +133,12 @@ impl Workspace {
             remaining = &remaining[offset..];
             if let Some((token, value)) = replacements.iter().find(|(token, _)| remaining.starts_with(token)) {
                 rendered.push_str(value);
+                // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without consuming the recognized token, the same replacement repeats forever.")]
                 remaining = &remaining[token.len()..];
             } else {
                 rendered.push('@');
+                // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "Without consuming the unrecognized marker prefix, the loop appends forever.")]
+                // #[gamma::skip(literal.int_decrement, tag = "outofmem", reason = "Advancing by zero leaves the same unrecognized marker and appends forever.")]
                 remaining = &remaining[1..];
             }
         }
@@ -235,6 +244,7 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                 out,
                 |_| true,
                 |parent| {
+                    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The explicit pattern was normalized above, and each enumerated parent stays beneath that validated path.")]
                     let parent = workspace_path(parent)?;
                     let mut paths = Vec::new();
                     for entry in io.read_directory(&parent)?.unwrap_or_default() {
@@ -246,6 +256,7 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
                     }
                     Ok(paths)
                 },
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Literal member paths were normalized as explicit_member above before expansion checks their manifests.")]
                 |path| Ok(io.read_file(&workspace_path(path)?)?.is_some()),
             )?;
             explicit_members.push(explicit_member);
@@ -314,6 +325,7 @@ fn include_path_dependency_members(
             let Some(path) = normalize_repository_path(&path.join("Cargo.toml")) else {
                 continue;
             };
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Dependency paths come from UTF-8 TOML strings and previously validated UTF-8 member paths; joining and normalizing cannot introduce invalid native encoding.")]
             let relpath = repository_path_string(&path)?;
             // #[gamma::skip(cond.always_false, tag = "timeout", reason = "Without the revisit guard, cyclic path dependencies append each other to the work queue forever.")]
             if seen.contains(&relpath) {
@@ -672,6 +684,47 @@ mod tests {
 
     struct ManifestInventory<'a> {
         entries: &'a [(&'a str, Option<&'a str>)],
+    }
+
+    #[test]
+    fn exact_inventory_members_do_not_require_directory_enumeration() {
+        let io = ManifestInventory {
+            entries: &[
+                ("rust/Cargo.toml", Some("[workspace]\nmembers = ['app', 'util']\n")),
+                ("rust/app/Cargo.toml", Some("[package]\nname = 'app'\n")),
+                ("rust/util/Cargo.toml", Some("[package]\nname = 'util'\n")),
+            ],
+        };
+        let workspace = load_workspace_with_io(&io).unwrap();
+        assert_eq!(
+            workspace.members,
+            vec![
+                WorkspaceMember {
+                    manifest_relpath: "rust/app/Cargo.toml".to_owned(),
+                },
+                WorkspaceMember {
+                    manifest_relpath: "rust/util/Cargo.toml".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_rendering_escapes_literal_glob_metacharacters() {
+        let workspace = Workspace {
+            manifest_relpath: "rust*?/Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        let delta = workspace.render("trip-wires = [@ANVIL_WORKSPACE_DIR_TRIP_WIRES@\n]");
+        let document = delta.parse::<DocumentMut>().unwrap();
+        let patterns = document["trip-wires"].as_array().unwrap();
+        assert!(patterns.iter().all(|pattern| pattern.as_str().unwrap().starts_with("rust[*][?]/")));
+        assert!(
+            workspace
+                .render("@ANVIL_WORKSPACE_CARGO_INPUTS@")
+                .contains("'./rust[*][?]/.cargo/config.toml'")
+        );
     }
 
     #[test]

@@ -77,23 +77,29 @@ fn cargo_input_only_artifacts_are_rendered_for_the_selected_workspace() {
 
 #[test]
 fn nested_spellotron_word_files_are_not_reported_as_unused_migration_leftovers() {
-    let mut io = MemoryRepository::default();
-    io.insert(
-        "rust/Cargo.toml",
-        &format!("{CARGO}\n[package.metadata.spellotron.vocabulary]\nword-files = ['../.spelling']\n"),
-    );
-    io.insert(".spelling", "anvil\n");
-    let catalog = Catalog::builder(CliMeta::new("anvil"))
-        .with_artifact(region::single_crate_spellotron())
-        .build()
-        .unwrap();
-    let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
-    assert!(result.refusals.is_empty(), "{}", result.summary);
-    assert!(
-        !result.notes.iter().any(|note| note.contains("delete .spelling")),
-        "{:?}",
-        result.notes
-    );
+    for (path, text) in [
+        (
+            "rust/Cargo.toml",
+            format!("{CARGO}\n[package.metadata.spellotron.vocabulary]\nword-files = ['../.spelling']\n"),
+        ),
+        ("rust/spellotron.toml", "[vocabulary]\nword-files = ['../.spelling']\n".to_owned()),
+    ] {
+        let mut io = MemoryRepository::default();
+        io.insert("rust/Cargo.toml", CARGO);
+        io.insert(path, &text);
+        io.insert(".spelling", "anvil\n");
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_artifact(region::single_crate_spellotron())
+            .build()
+            .unwrap();
+        let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+        assert!(result.refusals.is_empty(), "{}", result.summary);
+        assert!(
+            !result.notes.iter().any(|note| note.contains("delete .spelling")),
+            "{:?}",
+            result.notes
+        );
+    }
 }
 
 fn historical() -> MemoryRepository {
@@ -1349,22 +1355,61 @@ fn nested_predecessor_refusal_prefers_the_current_manifest_when_both_exist() {
 }
 
 #[test]
-fn unmatched_inventory_preserves_member_identity_resolution_errors_without_mutation() {
-    let mut io = FailingIo {
-        manifests: Some(vec![
-            "rust/Cargo.toml".into(),
-            "rust/app/Cargo.toml".into(),
-            "other/Cargo.toml".into(),
-        ]),
-        directory: Some(String::new()),
-        ..FailingIo::default()
-    };
-    io.repository.insert("rust/Cargo.toml", "[workspace]\nmembers = ['app']\n");
-    io.repository.insert("rust/app/Cargo.toml", CARGO);
-    io.repository.insert("other/Cargo.toml", CARGO);
-    let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
-    assert!(format!("{error:?}").contains("scripted directory failure"), "{error:?}");
-    assert_eq!(io.repository.mutations, Vec::<String>::new());
+fn unmatched_inventory_preserves_identity_resolution_errors_without_mutation() {
+    for directory in ["", "other"] {
+        let mut io = FailingIo {
+            manifests: Some(vec![
+                "rust/Cargo.toml".into(),
+                "rust/app/Cargo.toml".into(),
+                "other/Cargo.toml".into(),
+            ]),
+            directory: Some(directory.to_owned()),
+            ..FailingIo::default()
+        };
+        io.repository.insert("rust/Cargo.toml", "[workspace]\nmembers = ['app']\n");
+        io.repository.insert("rust/app/Cargo.toml", CARGO);
+        io.repository.insert("other/Cargo.toml", CARGO);
+        let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
+        assert!(format!("{error:?}").contains("scripted directory failure"), "{error:?}");
+        assert_eq!(io.repository.mutations, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn invalid_native_manifest_inventory_is_rejected_without_mutation() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt as _;
+
+    #[cfg(windows)]
+    let directory = std::ffi::OsString::from_wide(&[0xD800]);
+    #[cfg(unix)]
+    let directory = std::ffi::OsString::from_vec(vec![0xFF]);
+    let manifest = std::path::PathBuf::from(directory).join("Cargo.toml");
+    for (text, with_workspace) in [
+        (CARGO.to_owned(), false),
+        (format!("{CARGO}\n[workspace]\n"), false),
+        (CARGO.to_owned(), true),
+    ] {
+        let mut io = FailingIo {
+            manifests: Some(if with_workspace {
+                vec!["rust/Cargo.toml".into(), manifest.clone()]
+            } else {
+                vec![manifest.clone()]
+            }),
+            ..FailingIo::default()
+        };
+        io.repository.insert(&manifest.to_string_lossy(), &text);
+        if with_workspace {
+            io.repository.insert("rust/Cargo.toml", &format!("{CARGO}\n[workspace]\n"));
+        }
+        let before = io.repository.files.clone();
+        let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
+        assert!(error.to_string().contains("repository path is not UTF-8"), "{error:?}");
+        assert_eq!(io.repository.files, before);
+        assert_eq!(io.repository.mutations, Vec::<String>::new());
+    }
 }
 
 #[test]

@@ -9717,21 +9717,37 @@ mod tests {
 
     #[test]
     fn spelling_migration_leftovers_propagate_read_failures() {
-        let files = ["spellcheck.toml", ".spelling", "spellotron.toml", "Cargo.toml"];
+        let files = [
+            "spellcheck.toml",
+            ".spelling",
+            "spellotron.toml",
+            "Cargo.toml",
+            "rust/spellotron.toml",
+            "rust/Cargo.toml",
+        ];
         for unreadable in files {
             let mut hosts = HostTextCache {
-                read: |_| Err(app_err!("unreadable")),
+                read: |path| Err(app_err!("unreadable {}", path.display())),
                 ..HostTextCache::default()
             };
             for file in files.into_iter().take_while(|file| *file != unreadable) {
-                let _ = hosts
-                    .texts
-                    .insert(file.to_owned(), (file == ".spelling").then(|| "word\n".to_owned()));
+                let _ = hosts.texts.insert(
+                    file.replace('/', std::path::MAIN_SEPARATOR_STR),
+                    (file == ".spelling").then(|| "word\n".to_owned()),
+                );
             }
 
-            let result = note_spelling_migration_leftovers(Path::new("memory"), "Cargo.toml", &mut Plan::default(), &mut hosts);
+            let result = note_spelling_migration_leftovers(Path::new("memory"), "rust/Cargo.toml", &mut Plan::default(), &mut hosts);
 
-            let _ = result.expect_err(unreadable);
+            assert_eq!(
+                result.expect_err(unreadable).to_string(),
+                format!(
+                    "unreadable {}",
+                    Path::new("memory")
+                        .join(unreadable.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .display()
+                )
+            );
         }
     }
 
