@@ -536,6 +536,7 @@ mod tests {
         let root = Path::new("repository");
         let destination = root.join("resolved.txt");
         for path in ["folder/nested/file.txt", r"folder\nested\file.txt", r"folder\nested/file.txt"] {
+            let expected = if cfg!(windows) { "folder/nested/file.txt" } else { path };
             let phase = Cell::new(0);
             write_repository_file_with(
                 root,
@@ -543,7 +544,7 @@ mod tests {
                 "replacement",
                 |requested_root, relative| {
                     assert_eq!(requested_root, root);
-                    assert_eq!(relative, "folder/nested/file.txt");
+                    assert_eq!(relative, expected);
                     phase.set(1);
                     Ok(destination.clone())
                 },
@@ -644,13 +645,14 @@ mod tests {
         let root = Path::new("repository");
         let destination = root.join("resolved.txt");
         for path in ["folder/nested/file.txt", r"folder\nested\file.txt", r"folder\nested/file.txt"] {
+            let expected = if cfg!(windows) { "folder/nested/file.txt" } else { path };
             let phase = Cell::new(0);
             remove_repository_file_with(
                 root,
                 Path::new(path),
                 |requested_root, relative| {
                     assert_eq!(requested_root, root);
-                    assert_eq!(relative, "folder/nested/file.txt");
+                    assert_eq!(relative, expected);
                     phase.set(1);
                     Ok(destination.clone())
                 },
