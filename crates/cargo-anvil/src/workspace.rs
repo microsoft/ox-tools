@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use ohno::{AppError, IntoAppError as _, app_err, bail};
 use toml_edit::DocumentMut;
 
+use crate::io::{repository_path_string, resolve_with_io};
+
 /// A discovered Cargo workspace.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -156,7 +158,8 @@ fn find_repository_root_with(
 ) -> Result<PathBuf, AppError> {
     let start = canonicalize(start).into_app_err_with(|| format!("cannot canonicalize start path '{}'", start.display()))?;
     for ancestor in start.ancestors() {
-        if exists(&ancestor.join(".git"))? {
+        let marker = ancestor.join(".git");
+        if exists(&marker).into_app_err_with(|| format!("failed to probe Git marker {}", marker.display()))? {
             return Ok(ancestor.to_path_buf());
         }
     }
@@ -250,13 +253,11 @@ fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) 
         })?;
         for member in &mut members {
             // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Expansion already validated each literal manifest or glob parent; appending a child filename cannot escape that validated repository path.")]
-            member.manifest_relpath = workspace_path(&root.join(&member.manifest_relpath))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            member.manifest_relpath = repository_path_string(&workspace_path(&root.join(&member.manifest_relpath))?)?;
         }
         if doc.get("package").is_some() {
             members.push(WorkspaceMember {
-                manifest_relpath: manifest.to_string_lossy().replace('\\', "/"),
+                manifest_relpath: repository_path_string(manifest)?,
             });
         }
         members.retain(|member| !workspace_excludes(&exclusions, &explicit_members, Path::new(&member.manifest_relpath)));
@@ -313,7 +314,7 @@ fn include_path_dependency_members(
             let Some(path) = normalize_repository_path(&path.join("Cargo.toml")) else {
                 continue;
             };
-            let relpath = path.to_string_lossy().replace('\\', "/");
+            let relpath = repository_path_string(&path)?;
             // #[gamma::skip(cond.always_false, tag = "timeout", reason = "Without the revisit guard, cyclic path dependencies append each other to the work queue forever.")]
             if seen.contains(&relpath) {
                 // #[gamma::skip(loop.delete_continue, tag = "timeout", reason = "Revisited dependencies must not be appended again or a dependency cycle grows the work queue forever.")]
@@ -438,6 +439,21 @@ fn discover_workspace(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
     if let [(manifest, text)] = workspaces.as_slice() {
         let workspace = load_manifest_with_io(io, manifest, text)?;
         packages.retain(|(path, _)| !workspace.members.iter().any(|member| Path::new(&member.manifest_relpath) == path));
+        if !packages.is_empty() {
+            let members = workspace
+                .members
+                .iter()
+                .map(|member| resolve_with_io(io, Path::new(""), &member.manifest_relpath))
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+            let mut independent = Vec::new();
+            for package in packages {
+                let identity = resolve_with_io(io, Path::new(""), &repository_path_string(&package.0)?)?;
+                if !members.contains(&identity) {
+                    independent.push(package);
+                }
+            }
+            packages = independent;
+        }
         if packages.is_empty() {
             return Ok(workspace);
         }
@@ -501,7 +517,7 @@ fn parse_workspace(
     };
 
     Ok(Workspace {
-        manifest_relpath: manifest_path.to_string_lossy().replace('\\', "/"),
+        manifest_relpath: repository_path_string(&manifest_path)?,
         members,
         has_workspace_table,
     })

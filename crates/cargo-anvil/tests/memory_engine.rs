@@ -1356,11 +1356,13 @@ fn manifest_inventory_is_deduplicated_and_deleted_entries_do_not_stop_discovery(
             "deleted/Cargo.toml".into(),
             "a/Cargo.toml".into(),
             "z/Cargo.toml".into(),
+            "metadata/Cargo.toml".into(),
         ]),
         ..FailingIo::default()
     };
     io.repository.insert("z/Cargo.toml", CARGO);
     io.repository.insert("a/Cargo.toml", CARGO);
+    io.repository.insert("metadata/Cargo.toml", "[lints.rust]\nunsafe_code = 'deny'\n");
     let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
     assert_eq!(
         error.to_string().replace('\\', "/"),
@@ -1370,6 +1372,7 @@ fn manifest_inventory_is_deduplicated_and_deleted_entries_do_not_stop_discovery(
     let result = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap();
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert!(!io.repository.files.contains_key("Cargo.toml"));
+    assert_eq!(io.repository.files["metadata/Cargo.toml"], "[lints.rust]\nunsafe_code = 'deny'\n");
 }
 
 #[test]

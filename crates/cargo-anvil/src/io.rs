@@ -226,7 +226,7 @@ fn write_repository_file_with(
     write: impl FnOnce(&Path, &str) -> Result<(), AppError>,
     save_manifest: impl FnOnce(&Path, &str) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    let relative = path.to_string_lossy().replace('\\', "/");
+    let relative = repository_path_string(path)?;
     if path == Path::new(crate::manifest::MANIFEST_FILE_NAME) {
         contained(root, &relative)?;
         return save_manifest(root, content);
@@ -241,9 +241,16 @@ fn remove_repository_file_with(
     contained: impl FnOnce(&Path, &str) -> Result<PathBuf, AppError>,
     remove: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let relative = path.to_string_lossy().replace('\\', "/");
+    let relative = repository_path_string(path).map_err(std::io::Error::other)?;
     let destination = contained(root, &relative).map_err(std::io::Error::other)?;
     remove(&destination)
+}
+
+pub(crate) fn repository_path_string(path: &Path) -> Result<String, AppError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| app_err!("repository path is not UTF-8: {}", path.display()))?;
+    Ok(text.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 pub(crate) fn resolve_with_io(io: &dyn crate::UpdateIo, root: &Path, path: &str) -> Result<String, AppError> {
@@ -322,6 +329,32 @@ mod tests {
 
     use super::*;
     use crate::UpdateIo as _;
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_native_repository_paths_never_reach_mutation() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"invalid-\xff"));
+        let error = write_repository_file_with(
+            Path::new("memory"),
+            path,
+            "",
+            |_, _| panic!("lossy paths must not reach containment checks"),
+            |_, _| panic!("lossy paths must not be written"),
+            |_, _| panic!("lossy paths must not publish ownership"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("repository path is not UTF-8"));
+        let error = remove_repository_file_with(
+            Path::new("memory"),
+            path,
+            |_, _| panic!("lossy paths must not reach containment checks"),
+            |_| panic!("lossy paths must not be removed"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "repository containment canonicalizes real filesystem paths")]
