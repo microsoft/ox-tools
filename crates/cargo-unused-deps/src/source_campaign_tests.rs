@@ -42,6 +42,43 @@ fn dispatch_preserves_wrapper_precedence_arguments_and_subcommand_escape() {
     }
 }
 
+#[test]
+fn rustdoc_test_runs_take_precedence_over_an_inherited_compiler_wrapper() {
+    for (markers, flag, expected) in [
+        (
+            &[evidence::WRAPPER_VAR, doctests::RUSTDOC_WRAPPER_VAR][..],
+            "--test-run-directory",
+            "rustdoc",
+        ),
+        (
+            &[evidence::WRAPPER_VAR, doctests::RUSTDOC_WRAPPER_VAR][..],
+            "--crate-name",
+            "compiler",
+        ),
+        (&[evidence::WRAPPER_VAR][..], "--test-run-directory", "compiler"),
+    ] {
+        let args = ["binary", "input.rs", flag, "last"].map(OsString::from);
+        let status = dispatch_with(
+            &args,
+            |key| markers.contains(&key).then(|| "set".into()),
+            |forwarded| {
+                assert_eq!(expected, "compiler", "{markers:?} {flag}");
+                assert_eq!(forwarded, &args[1..]);
+                Ok(ExitCode::SUCCESS)
+            },
+            |forwarded| {
+                assert_eq!(expected, "rustdoc", "{markers:?} {flag}");
+                assert_eq!(forwarded, &args[1..]);
+                Ok(ExitCode::SUCCESS)
+            },
+            |_, _| unreachable!("no capture directory is configured"),
+            || unreachable!("a wrapper variable is always set"),
+        )
+        .expect("the selected dispatch branch succeeds");
+        assert_eq!(status, ExitCode::SUCCESS);
+    }
+}
+
 fn cli(package: &str) -> Cli {
     Cli::try_parse_from(["cargo", SUBCOMMAND, "--manifest-path", "Cargo.toml", "--package", package]).expect("test CLI arguments are valid")
 }
