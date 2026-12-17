@@ -59,6 +59,12 @@ crate's dependency graph and must remain dependency-free.
 - Spawn windows and interrupt sweeps share cleanup ownership. Only the final owner
   may accept fatal responsibility, after all group and cgroup effects finish.
   A handler never waits for another owner: that owner may be the thread it interrupted.
+- A distinct Linux `Cleanup` owner protects already-owned suspended processes,
+  without extending the spawn-only `Spawning` contract. Callers acquire before any
+  stop, check interruption between discovery/observation operations, and complete
+  retained kill/resume effects before release, including unwinding. The unchanged
+  registry preserves the latest terminal signal for its final owner. Cancellation
+  does not add a kernel-call deadline; handlers still allocate nothing and never wait.
 - Cgroup registration is owned by the `Cgroup` it watches and discharged by that
   cgroup's own `Drop`, wherever it has been moved to; the release waits for any
   signal-handler sweep still using the kill descriptor before the owning file

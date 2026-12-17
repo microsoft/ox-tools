@@ -64,7 +64,9 @@ pub mod loom_models {
     };
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
-    pub use crate::interrupt::loom_models::extracted_cgroup_writes_finish_before_descriptor_close_and_reuse;
+    pub use crate::interrupt::loom_models::{
+        a_cleanup_window_never_strands_a_stopped_process, extracted_cgroup_writes_finish_before_descriptor_close_and_reuse,
+    };
     #[cfg(unix)]
     #[doc(hidden)]
     pub use crate::interrupt::loom_models::{
