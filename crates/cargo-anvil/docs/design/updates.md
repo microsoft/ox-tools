@@ -24,7 +24,8 @@ reconciliation.
 If a nested workspace still has a workspace-local `.anvil/manifest.toml` or
 `.anvil.lock`, generation refuses before writing a second tree at the Git root.
 Preserve repository-specific edits, then retire the old generated files and
-managed regions listed in that ownership manifest before rerunning. This
+managed regions listed in that ownership manifest. Then remove the workspace-local
+`.anvil/manifest.toml` and `.anvil.lock` if present before rerunning. This
 includes the nested Justfile's generated imports; deleting only the manifest
 leaves stale infrastructure behind. Automatic relocation is not supported.
 

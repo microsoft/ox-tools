@@ -903,7 +903,8 @@ fn nested_predecessor_installations_are_refused_before_any_mutation() {
                         "existing workspace-local Anvil ownership at sources/rust/{manifest}; \
                          refusing to create a second generated tree at the Git repository root. \
                          Preserve user edits and retire the workspace-local generated files and \
-                         managed regions recorded by that manifest before rerunning. No files were changed."
+                         managed regions recorded by that manifest. Then remove the workspace-local \
+                         .anvil/manifest.toml and .anvil.lock if present before rerunning. No files were changed."
                     )
                 );
                 assert_eq!(io.files, before);

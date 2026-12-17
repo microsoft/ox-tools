@@ -44,9 +44,12 @@ impl RepositoryEntry {
 pub trait UpdateIo {
     /// List candidate Cargo manifests relative to the repository root.
     ///
-    /// The default supports a root manifest. Implementations supporting nested
-    /// workspaces should supply their file inventory without traversing build
-    /// outputs or ignored directories. The CLI uses Git's file inventory.
+    /// Consulted only when the root manifest is absent. Implementations supporting
+    /// nested layouts must list all eligible manifests, including competing
+    /// standalone packages, without traversing build outputs or ignored directories.
+    /// Entries must have the exact basename `Cargo.toml` and only normal
+    /// [`std::path::Component`] values, for example `rust/Cargo.toml`.
+    /// The CLI uses Git's tracked and non-ignored untracked file inventory.
     ///
     /// # Errors
     ///

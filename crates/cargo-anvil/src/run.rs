@@ -144,7 +144,8 @@ fn update_with_backend_resolution(
                             "existing workspace-local Anvil ownership at {}; \
                              refusing to create a second generated tree at the Git repository root. \
                              Preserve user edits and retire the workspace-local generated files and \
-                             managed regions recorded by that manifest before rerunning. No files were changed.",
+                             managed regions recorded by that manifest. Then remove the workspace-local \
+                             .anvil/manifest.toml and .anvil.lock if present before rerunning. No files were changed.",
                             path.display()
                         );
                     }

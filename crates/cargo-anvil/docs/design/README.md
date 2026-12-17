@@ -24,7 +24,8 @@ credentials, runner pools, and additional checks.
   inside a nested Cargo workspace. Cargo lint regions target the discovered
   workspace manifest and its members, not a synthesized root manifest.
   A root `Cargo.toml` takes precedence. Otherwise discovery uses Git's tracked
-  and non-ignored untracked manifest inventory and requires one workspace.
+  and non-ignored untracked manifest inventory and requires one workspace
+  or standalone package.
   Multiple independent workspaces, including standalone packages outside the
   selected workspace's members, are rejected rather than selected arbitrarily.
   Member discovery respects workspace exclusions and follows local path
