@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::{env, fs};
 
 use ohno::{AppError, IntoAppError};
@@ -123,89 +123,67 @@ fn has_workspace_wrapper_config(config: &str) -> Result<bool> {
 /// outer `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` remains outside this
 /// workspace wrapper, while an existing workspace wrapper is chained inside it.
 pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
-    if let Some(capture) = env::var_os(crate::attest::CAPTURE_VAR) {
-        if let Some(rustc) = env::var_os(INNER_COMPILER_VAR) {
-            let receipt = env::var_os(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
-            fs::File::create_new(receipt).into_app_err("cannot record workspace wrapper forwarding")?;
-            let expected: Vec<OsString> =
-                serde_json::from_str(&env::var(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?)
-                    .into_app_err("invalid wrapper argv attestation")?;
-            if expected != args {
-                ohno::bail!("workspace wrapper changed compiler arguments");
-            }
-            let mut command = Command::new(rustc);
-            command
-                .args(args)
-                .env_remove(WRAPPER_VAR)
-                .env_remove(INNER_COMPILER_VAR)
-                .env_remove(INNER_ARGUMENTS_VAR)
-                .env_remove(INNER_RECEIPT_VAR)
-                .stdin(Stdio::inherit());
-            return crate::attest::run_compiler(command, args, Path::new(&capture));
-        }
-        let (rustc, arguments) = args
-            .split_first()
-            .into_app_err("rustc wrapper was invoked without a compiler path")?;
-        let probing = env::var_os(crate::attest::PLATFORM_PROBE_VAR).is_some();
-        let effective = if probing {
-            arguments.to_vec()
-        } else {
-            evidence_rustc_args(arguments)
-                .into_iter()
-                .map(Cow::into_owned)
-                .chain([OsString::from("--force-warn"), OsString::from(LINT)])
-                .collect()
-        };
-        if let Some(inner) = env::var_os(INNER_WRAPPER_VAR) {
-            let executable = env::current_exe().into_app_err("cannot resolve compiler attestation executable")?;
-            let expected = serde_json::to_string(&effective).into_app_err("cannot attest workspace wrapper arguments")?;
-            let handshake = tempfile::tempdir_in(&capture).into_app_err("cannot create workspace wrapper receipt directory")?;
-            let receipt = handshake.path().join("forwarded");
-            let status = Command::new(&inner)
-                .arg(executable)
-                .args(effective)
-                .env_remove(INNER_WRAPPER_VAR)
-                .env(INNER_COMPILER_VAR, rustc)
-                .env(INNER_ARGUMENTS_VAR, expected)
-                .env(INNER_RECEIPT_VAR, &receipt)
-                .status()
-                .into_app_err("cannot run chained workspace wrapper")?;
-            if !receipt.try_exists().into_app_err("cannot check workspace wrapper forwarding")? {
-                ohno::bail!(
-                    "workspace rustc wrapper {} did not invoke the supplied compiler; \
-                     cargo-unused-deps requires it to forward the compiler and arguments unchanged. \
-                     Unset RUSTC_WORKSPACE_WRAPPER or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER and retry",
-                    Path::new(&inner).display()
-                );
-            }
-            return Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    let capture =
+        env::var_os(crate::attest::CAPTURE_VAR).into_app_err("compile-evidence wrapper was invoked without a capture directory")?;
+    if let Some(rustc) = env::var_os(INNER_COMPILER_VAR) {
+        let receipt = env::var_os(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
+        fs::File::create_new(receipt).into_app_err("cannot record workspace wrapper forwarding")?;
+        let expected: Vec<OsString> =
+            serde_json::from_str(&env::var(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?)
+                .into_app_err("invalid wrapper argv attestation")?;
+        if expected != args {
+            ohno::bail!("workspace wrapper changed compiler arguments");
         }
         let mut command = Command::new(rustc);
-        command.args(effective).env_remove(WRAPPER_VAR).stdin(Stdio::inherit());
-        return crate::attest::run_compiler(command, arguments, Path::new(&capture));
+        command
+            .args(args)
+            .env_remove(WRAPPER_VAR)
+            .env_remove(INNER_COMPILER_VAR)
+            .env_remove(INNER_ARGUMENTS_VAR)
+            .env_remove(INNER_RECEIPT_VAR)
+            .stdin(Stdio::inherit());
+        return crate::attest::run_compiler(command, args, Path::new(&capture));
     }
-    wrapper_with(args, std::env::var_os(INNER_WRAPPER_VAR), Command::status)
-}
-
-fn wrapper_with(
-    args: &[OsString],
-    inner: Option<OsString>,
-    run: impl FnOnce(&mut Command) -> std::io::Result<ExitStatus>,
-) -> Result<ExitCode> {
-    let (rustc, rustc_args) = args
+    let (rustc, arguments) = args
         .split_first()
         .into_app_err("rustc wrapper was invoked without a compiler path")?;
-    let mut command = wrapper_command(inner, rustc);
-    command
-        .args(evidence_rustc_args(rustc_args))
-        .args(["--force-warn", LINT])
-        .env_remove(WRAPPER_VAR)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    let status = run(&mut command).into_app_err("failed to run rustc from the compile-evidence wrapper")?;
-
-    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    let probing = env::var_os(crate::attest::PLATFORM_PROBE_VAR).is_some();
+    let effective = if probing {
+        arguments.to_vec()
+    } else {
+        evidence_rustc_args(arguments)
+            .into_iter()
+            .map(Cow::into_owned)
+            .chain([OsString::from("--force-warn"), OsString::from(LINT)])
+            .collect()
+    };
+    if let Some(inner) = env::var_os(INNER_WRAPPER_VAR) {
+        let executable = env::current_exe().into_app_err("cannot resolve compiler attestation executable")?;
+        let expected = serde_json::to_string(&effective).into_app_err("cannot attest workspace wrapper arguments")?;
+        let handshake = tempfile::tempdir_in(&capture).into_app_err("cannot create workspace wrapper receipt directory")?;
+        let receipt = handshake.path().join("forwarded");
+        let status = Command::new(&inner)
+            .arg(executable)
+            .args(effective)
+            .env_remove(INNER_WRAPPER_VAR)
+            .env(INNER_COMPILER_VAR, rustc)
+            .env(INNER_ARGUMENTS_VAR, expected)
+            .env(INNER_RECEIPT_VAR, &receipt)
+            .status()
+            .into_app_err("cannot run chained workspace wrapper")?;
+        if !receipt.try_exists().into_app_err("cannot check workspace wrapper forwarding")? {
+            ohno::bail!(
+                "workspace rustc wrapper {} did not invoke the supplied compiler; \
+                 cargo-unused-deps requires it to forward the compiler and arguments unchanged. \
+                 Unset RUSTC_WORKSPACE_WRAPPER or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER and retry",
+                Path::new(&inner).display()
+            );
+        }
+        return Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    }
+    let mut command = Command::new(rustc);
+    command.args(effective).env_remove(WRAPPER_VAR).stdin(Stdio::inherit());
+    crate::attest::run_compiler(command, arguments, Path::new(&capture))
 }
 
 /// Remove separate unused-extern notification modes so rustc emits the lint diagnostics consumed by the evidence parser.
@@ -253,18 +231,6 @@ fn evidence_rustc_arg(arg: &OsString) -> Option<Cow<'_, OsStr>> {
         .collect::<Vec<_>>()
         .join(",");
     (!options.is_empty()).then(|| Cow::Owned(format!("--json={options}").into()))
-}
-
-/// Construct the wrapper chain before appending rustc's ordinary arguments.
-fn wrapper_command(inner: Option<OsString>, rustc: &OsString) -> Command {
-    match inner {
-        Some(wrapper) => {
-            let mut command = Command::new(wrapper);
-            command.arg(rustc);
-            command
-        }
-        None => Command::new(rustc),
-    }
 }
 
 /// Render compiler diagnostics from Cargo's JSON stream alongside Cargo errors.

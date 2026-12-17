@@ -5,10 +5,7 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use super::{
-    cargo_home_in, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics, has_workspace_wrapper_config, wrapper, wrapper_command,
-    wrapper_with,
-};
+use super::{cargo_home_in, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics, has_workspace_wrapper_config, wrapper};
 
 #[test]
 fn either_workspace_wrapper_environment_key_is_detected_independently() {
@@ -27,32 +24,14 @@ fn either_workspace_wrapper_environment_key_is_detected_independently() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "uses filesystem paths and attempts to spawn a missing compiler")]
-fn compiler_wrapper_missing_and_invalid_executables_return_contextual_errors() {
-    let missing = wrapper(&[]).expect_err("a missing compiler path is an error");
+fn compiler_wrapper_requires_a_capture_directory() {
+    let missing = wrapper(&[OsString::from("rustc")]).expect_err("a wrapper without a capture directory is an error");
     assert!(
-        missing.to_string().contains("rustc wrapper was invoked without a compiler path"),
+        missing
+            .to_string()
+            .contains("compile-evidence wrapper was invoked without a capture directory"),
         "{missing}"
     );
-    let directory = tempfile::TempDir::new().expect("test workspace can be created");
-    let absent = directory.path().join("not-an-executable").into_os_string();
-    let failed = wrapper(&[absent]).expect_err("an absent executable is an error");
-    assert!(
-        failed.to_string().contains("failed to run rustc from the compile-evidence wrapper"),
-        "{failed}"
-    );
-}
-
-#[test]
-fn compiler_wrapper_chains_an_existing_wrapper() {
-    let rustc = OsString::from("rustc");
-    let direct = wrapper_command(None, &rustc);
-    assert_eq!(direct.get_program(), "rustc");
-    assert_eq!(direct.get_args().count(), 0);
-
-    let chained = wrapper_command(Some("sccache".into()), &rustc);
-    assert_eq!(chained.get_program(), "sccache");
-    assert_eq!(chained.get_args().collect::<Vec<_>>(), ["rustc"]);
 }
 
 #[test]
@@ -115,40 +94,27 @@ fn compiler_wrapper_filters_the_complete_json_argument_stream() {
 
 #[test]
 fn compiler_wrapper_json_modes_preserve_unused_dependency_evidence() {
-    #[cfg(unix)]
-    use std::os::unix::process::ExitStatusExt as _;
-    #[cfg(windows)]
-    use std::os::windows::process::ExitStatusExt as _;
-
     for notification in ["unused-externs", "unused-externs-silent"] {
         for json_args in [
             vec![format!("--json={notification}")],
             vec!["--json".to_owned(), notification.to_owned()],
         ] {
-            let mut compiler_args = vec![OsString::from("scripted-rustc"), "--cfg".into(), "custom_evidence".into()];
+            let mut compiler_args = vec![OsString::from("--cfg"), "custom_evidence".into()];
             compiler_args.extend(json_args.into_iter().map(OsString::from));
             compiler_args.extend(["--extern=dead=libdead.rlib".into(), "--extern=used=libused.rlib".into()]);
-            let mut invoked = false;
-            let code = wrapper_with(&compiler_args, None, |command| {
-                invoked = true;
-                assert_eq!(command.get_program(), "scripted-rustc");
-                assert_eq!(
-                    command.get_args().collect::<Vec<_>>(),
-                    [
-                        "--cfg",
-                        "custom_evidence",
-                        "--extern=dead=libdead.rlib",
-                        "--extern=used=libused.rlib",
-                        "--force-warn",
-                        "unused_crate_dependencies",
-                    ]
-                );
-                assert_eq!(command.get_envs().collect::<Vec<_>>(), [(OsStr::new(super::WRAPPER_VAR), None)]);
-                Ok(super::ExitStatus::from_raw(0))
-            })
-            .expect("scripted compiler invocation succeeds");
-            assert!(invoked, "the wrapper must invoke the scripted compiler");
-            assert_eq!(code, super::ExitCode::SUCCESS);
+            assert_eq!(
+                evidence_rustc_args(&compiler_args)
+                    .into_iter()
+                    .map(Cow::into_owned)
+                    .collect::<Vec<_>>(),
+                [
+                    "--cfg",
+                    "custom_evidence",
+                    "--extern=dead=libdead.rlib",
+                    "--extern=used=libused.rlib"
+                ],
+                "compiler arguments: {compiler_args:?}"
+            );
         }
     }
 }

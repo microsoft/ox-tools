@@ -268366,7 +268366,7 @@ files:
     test: normal_and_build_duplicates_are_judged_from_independent_evidence
   - package: cargo-unused-deps
     target: evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: target_specific_misplaced_finding_preserves_the_predicate
   - package: cargo-unused-deps
     target: integration_tests
     test: a_declaration_that_does_not_inherit_does_not_count
@@ -268522,7 +268522,7 @@ files:
     test: misplaced_finding_does_not_collect_unneeded_doctest_evidence
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: target_specific_misplaced_finding_preserves_the_predicate
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: unknown_package_selection_fails_loudly
@@ -310548,7 +310548,7 @@ generalized:
     test: dependencies_required_by_features_are_not_reported
   - package: cargo-unused-deps
     target: evidence_tests
-    test: duplicate_target_declarations_are_not_judged_from_shared_extern_evidence
+    test: inactive_duplicate_does_not_hide_an_active_unused_declaration
   - package: cargo-unused-deps
     target: evidence_tests
     test: filtered_success_does_not_claim_every_dependency_is_used
@@ -310575,7 +310575,7 @@ generalized:
     test: target_specific_findings_name_the_manifest_table
   - package: cargo-unused-deps
     target: evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: target_specific_misplaced_finding_preserves_the_predicate
   - package: cargo-unused-deps
     target: evidence_tests
     test: the_allow_list_suppresses_a_finding
@@ -310950,7 +310950,7 @@ generalized:
     test: several_development_targets_each_testify_separately
   - package: cargo-unused-deps
     target: test:evidence_tests
-    test: target_specific_misplaced_remediation_preserves_the_predicate
+    test: target_specific_misplaced_finding_preserves_the_predicate
   - package: cargo-unused-deps
     target: test:evidence_tests
     test: the_allow_list_suppresses_a_finding

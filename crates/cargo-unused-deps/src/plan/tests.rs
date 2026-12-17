@@ -7,6 +7,43 @@ use crate::edges::{Declaration, Kind, Resolution};
 const NATIVE: &str = "aarch64-pc-windows-msvc";
 
 #[test]
+fn source_identities_drop_url_user_information() {
+    assert_eq!(
+        portable_source("git+ssh://git@github.com/org/repo.git?branch=main#abc"),
+        "git+ssh://github.com/org/repo.git?branch=main#abc"
+    );
+    assert_eq!(portable_source("git+https://user:token@host/repo"), "git+https://host/repo");
+    assert_eq!(
+        portable_source("registry+https://github.com/rust-lang/crates.io-index"),
+        "registry+https://github.com/rust-lang/crates.io-index"
+    );
+    assert_eq!(portable_source("git+https://host/a@b"), "git+https://host/a@b");
+    assert_eq!(portable_source("opaque"), "opaque");
+}
+
+#[test]
+fn target_options_read_inline_and_array_of_tables_declarations() {
+    let target = Target {
+        package: "fixture".into(),
+        kind: vec!["test".into()],
+        name: "b".into(),
+        source: "tests/b.rs".into(),
+    };
+    for manifest in [
+        "[[test]]\nname = \"a\"\n[[test]]\nname = \"b\"\nharness = false\n",
+        "test = [{ name = \"a\" }, { name = \"b\", harness = false }]\n",
+        "test = [{ path = \"tests/b.rs\", harness = false }]\n",
+    ] {
+        let document = manifest.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(target_option(&document, &target, "harness"), Some(false), "{manifest}");
+    }
+    let document = "test = [{ name = \"a\", harness = false }]\n"
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(target_option(&document, &target, "harness"), None);
+}
+
+#[test]
 fn check_build_directories_are_isolated_by_phase() {
     let root = Path::new(r#"evidence "quoted"\separator"#);
     let recipe = Recipe {
@@ -328,7 +365,7 @@ fn repeated_externs_bind_only_to_one_cargo_artifact_record() {
         command
     };
     let metadata = cargo_metadata::MetadataCommand::new().manifest_path(&manifest).exec().unwrap();
-    let packages = Packages::new(&metadata).unwrap();
+    let packages = Packages::new(&metadata);
     let owner = &packages.ids[&metadata.root_package().unwrap().id.repr];
     let selected = BTreeSet::from([owner.clone()]);
     let mut graph = unit_graph(command("build").env("RUSTC_BOOTSTRAP", "1")).unwrap();

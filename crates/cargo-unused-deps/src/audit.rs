@@ -250,7 +250,7 @@ pub(super) fn run_native(
 ) -> Result<bool> {
     validate_ordinary_config()?;
     let cargo = metadata(manifest)?;
-    let packages = Packages::new(&cargo)?;
+    let packages = Packages::new(&cargo);
     let selected = cargo
         .workspace_packages()
         .into_iter()

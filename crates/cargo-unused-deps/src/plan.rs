@@ -85,24 +85,28 @@ pub(super) fn portable_path(root: &Path, path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Drops URL user information (such as `git@` or credentials) so source identities are portable.
+fn portable_source(repr: &str) -> String {
+    let Some((scheme, tail)) = repr.split_once("://") else {
+        return repr.to_owned();
+    };
+    let authority = tail.split('/').next().unwrap_or(tail);
+    authority
+        .rfind('@')
+        .map_or_else(|| repr.to_owned(), |at| format!("{scheme}://{}", &tail[at + 1..]))
+}
+
 pub(super) struct Packages<'a> {
     pub metadata: &'a Metadata,
     pub ids: BTreeMap<String, String>,
 }
 
 impl<'a> Packages<'a> {
-    pub(super) fn new(metadata: &'a Metadata) -> Result<Self> {
+    pub(super) fn new(metadata: &'a Metadata) -> Self {
         let mut ids = BTreeMap::new();
         for package in &metadata.packages {
             let id = if let Some(source) = &package.source {
-                let authority = source
-                    .repr
-                    .split_once("://")
-                    .map_or("", |(_, tail)| tail.split('/').next().unwrap_or(""));
-                if authority.contains('@') {
-                    ohno::bail!("package source URL contains non-portable user information");
-                }
-                format!("{}#{}@{}", source.repr, package.name, package.version)
+                format!("{}#{}@{}", portable_source(&source.repr), package.name, package.version)
             } else {
                 let path = portable_path(metadata.workspace_root.as_std_path(), package.manifest_path.as_std_path())
                     .unwrap_or_else(|_| package.manifest_path.to_string());
@@ -110,7 +114,7 @@ impl<'a> Packages<'a> {
             };
             ids.insert(package.id.repr.clone(), id);
         }
-        Ok(Self { metadata, ids })
+        Self { metadata, ids }
     }
 
     fn package(&self, id: &str) -> Result<&Package> {
@@ -447,7 +451,17 @@ fn requested_harness(package: &Package, target: &Target, tested: bool) -> Result
 fn target_option(document: &toml_edit::DocumentMut, target: &Target, key: &str) -> Option<bool> {
     for kind in ["bin", "example", "test", "bench"] {
         if target.kind.iter().any(|value| value == kind) {
-            let explicit = document.get(kind)?.as_array_of_tables()?.iter().find(|table| {
+            let item = document.get(kind)?;
+            // Cargo accepts both `[[test]]` tables and an inline `test = [{ ... }]` array.
+            let tables: Vec<&dyn toml_edit::TableLike> = match item.as_array_of_tables() {
+                Some(tables) => tables.iter().map(|table| table as &dyn toml_edit::TableLike).collect(),
+                None => item
+                    .as_array()?
+                    .iter()
+                    .filter_map(|value| value.as_inline_table().map(|table| table as &dyn toml_edit::TableLike))
+                    .collect(),
+            };
+            let explicit = tables.into_iter().find(|table| {
                 table.get("name").and_then(toml_edit::Item::as_str).map_or_else(
                     || {
                         table
@@ -465,9 +479,10 @@ fn target_option(document: &toml_edit::DocumentMut, target: &Target, key: &str) 
 }
 
 fn artifact_matches(variant: &Variant, artifact: &Artifact, packages: &Packages<'_>) -> Result<bool> {
-    Ok(packages.target(&artifact.package_id, &artifact.target)? == variant.target
-        && artifact.features == variant.features
-        && profile(&artifact.profile)? == variant.profile)
+    // Compare cheap fields first; resolving the target canonicalizes its source path.
+    Ok(artifact.features == variant.features
+        && profile(&artifact.profile)? == variant.profile
+        && packages.target(&artifact.package_id, &artifact.target)? == variant.target)
 }
 
 fn mode_matches(planned: &str, observed: Option<EmitMode>) -> bool {
