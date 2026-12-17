@@ -498,10 +498,10 @@ pub struct MeasureArgs {
     #[arg(long, help_heading = "Memory")]
     pub no_relaunch: bool,
 
-    /// Which Cargo profile to build with.
+    /// Which Cargo profile to build with. Default: gamma-default (opt-level 2, development checks).
     ///
-    /// Worth more here than in a per-mutant tool: the build is paid once and then thousands of
-    /// mutants run against it, so an optimized profile usually pays for itself many times over.
+    /// Gamma supplies its default without changing Cargo.toml. It inherits dev and preserves
+    /// debug assertions and overflow checks. Use `--profile test` for ordinary test builds.
     ///
     /// `release` also turns `debug_assertions` off, so a mutant that only a `debug_assert!` would
     /// have caught survives instead. Scores from two profiles are not comparable for that reason.
@@ -678,6 +678,15 @@ pub struct RunArgs {
     /// How the build and the baseline are measured.
     #[command(flatten)]
     pub measure: MeasureArgs,
+
+    /// Stop direct-libtest mutant runs at the first test failure using nightly libtest.
+    ///
+    /// Build the test binaries with nightly; cargo-gamma itself may be built with stable.
+    /// Unsupported or unproven libtest harnesses are rejected before testing mutants.
+    /// Gamma does not inject these flags into baselines or controls; forwarded harness flags still apply.
+    /// This option has no effect with `--nextest`.
+    #[arg(long, help_heading = "Running tests")]
+    pub unstable_libtest_fail_fast: bool,
 
     /// How long the build may take.
     #[command(flatten)]
@@ -1207,6 +1216,23 @@ mod tests {
     #[test]
     fn estimate_is_not_a_run_option() {
         Cli::try_parse_from(["cargo-gamma", "run", "--estimate"]).expect_err("the removed estimate flag must not parse");
+    }
+
+    #[test]
+    fn unstable_libtest_fail_fast_is_explicit_and_run_only() {
+        let cli = Cli::try_parse_from(["cargo-gamma", "run", "--unstable-libtest-fail-fast"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(super::super::run::run_config(&args, crate::report::Styler::new(false)).unstable_libtest_fail_fast);
+        assert!(!RunArgs::default().unstable_libtest_fail_fast);
+        for argv in [
+            ["cargo-gamma", "list", "mutants", "--unstable-libtest-fail-fast"].as_slice(),
+            ["cargo-gamma", "hints", "--unstable-libtest-fail-fast"].as_slice(),
+        ] {
+            let error = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{argv:?}: {error}");
+        }
     }
 
     #[test]

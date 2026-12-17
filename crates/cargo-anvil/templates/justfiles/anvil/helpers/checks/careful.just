@@ -4,19 +4,4 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 
-anvil_careful_prefix := if anvil_impact_mode == "off" {
-    ""
-} else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" {
-    "# "
-} else {
-    ""
-}
-anvil_careful_target_dir := if anvil_careful_prefix == "" {
-    "target" / "anvil" / "careful" / sha256(
-        shell("rustup run " + rust_nightly + " rustc -vV")
-        + "\n"
-        + sha256_file(require("cargo-careful"))
-    )
-} else {
-    ""
-}
+anvil_careful_target_root := "target" / "anvil" / "careful"

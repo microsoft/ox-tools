@@ -97,7 +97,7 @@ runs once per selected object.
   decide which tools a repository needs, select binary versus source
   installation, inspect Git, collect coverage, or understand Anvil tiers.
 - **Producing JSON input.** The caller owns discovery, compilation, and output
-  redirection. cargo-each consumes completed JSON Lines input; it does not add
+  redirection. cargo-each consumes completed JSON input; it does not add
   a prepare phase or own the producer's command, flags, and environment.
 - **A public library API.** `cargo-each` ships as an executable only. Its
   modules are crate-internal (`pub(crate)`), so there is no semver-committed
@@ -347,7 +347,8 @@ domain-specific target rules.
 | *(default)* | **per-package**: run `<COMMAND>` once per selected member, in name order, with placeholders substituted. |
 | `--once` | **once**: run `<COMMAND>` exactly once when the set is non-empty (skip when empty). Use `{packages}` to inject the selection. |
 | `--json-lines <JSONL>` | **JSON-record mode**: parse one JSON object per nonempty line in the provided value and run `<COMMAND>` once per record. Repeatable. Mutually exclusive with Cargo package selection, filters, target/once modes, `--chdir`, `--manifest-path`, and workspace Rust-version behavior. |
-| `--json-lines-file <PATH>` | Read JSON records from UTF-8 files instead of command-line values. Repeatable and may be combined with `--json-lines`; inline values are processed first, followed by files in argument order within each source. |
+| `--json-lines-file <PATH>` | Read one JSON object per nonempty line from a UTF-8 file. Repeatable and may be combined with other JSON inputs. |
+| `--json-array-file <PATH>` | Read one JSON array of objects from a UTF-8 file. Repeatable and may be combined with other JSON inputs. `[]` contributes no records. |
 | `--json-filter <EXPR>` | Retain JSON records matching the Boolean expression. Repeatable; expressions are AND-combined. Atoms are dotted paths (present and non-null) or typed scalar equality checks such as `reason=compiler-artifact`, `profile.test=true`, `count=2`, or `name="two words"`. Uses the shared `not` / `and` / `or` / parentheses grammar. Requires JSON input. |
 | `--json-work-dir <DOTTED_PATH>` | Run each selected JSON record from the directory named by this string field. Requires JSON input and conflicts with `--json-work-dir-parent`. |
 | `--json-work-dir-parent <DOTTED_PATH>` | Run each selected JSON record from the parent directory of the path in this string field. Requires JSON input and conflicts with `--json-work-dir`. |
@@ -400,8 +401,14 @@ not resolve it. Substitution is textual: the empty value does not remove its
 argv element or surrounding text, so callers gate commands that require a
 declared version.
 
-JSON-record mode does not load Cargo metadata or require a `Cargo.toml`. Each
-nonempty input line must be a JSON object. Objects may contain arbitrary JSON
+JSON-record mode does not load Cargo metadata or require a `Cargo.toml`.
+It reads inline JSON Lines first, then JSON Lines files, then JSON array
+files, preserving argument order within each input kind. Each nonempty JSON
+Lines input line must be an object. An array file must contain exactly one
+array of objects with no trailing JSON values. It may start with a single
+UTF-8 byte-order mark. Array syntax diagnostics identify the file, line, and
+column; array record diagnostics identify the file and one-based element number.
+Objects may contain arbitrary JSON
 values, but every field referenced by `{json:dotted.path}` or a working-directory
 option must exist at that dotted path and be a string in every selected record.
 `--json-work-dir-parent` additionally requires the string path to have a parent
@@ -609,7 +616,7 @@ On a cold setup, a parent recipe first installs cargo-each and then invokes this
 private recipe in a child Just process. The child boundary ensures the lazy
 backtick is evaluated only after cargo-each is available.
 
-A caller can discover records separately and execute one command per JSON line
+A caller can discover records separately and execute one command per JSON object
 without loading Cargo metadata:
 
 ```text

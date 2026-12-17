@@ -129,7 +129,7 @@ pub(crate) fn run_with_locks(
     built.session.phases.initial_hints = Some(super::session::InitialHints::capture(&plan, &killers));
 
     // The package/binary shape stays fixed throughout the sweep.
-    let reach = Reachability::build(&plan, &built.session.binaries, &scope);
+    let reach = Reachability::build(&plan, &built.session.binaries, &scope).with_functions(&built.session.functions, narrowed);
 
     if let Some(record) = record {
         let state = super::testing_state::TestingState::start(
@@ -200,7 +200,8 @@ pub(crate) fn resume_testing(
     workspace.retain_sweep_cost(state.session.phases.sweep.clone());
     workspace.retain_initial_hints(state.session.phases.initial_hints.clone());
     events.sweep_planning(&state.plan, state.session.binaries.len(), state.settings.jobs);
-    let reach = Reachability::build(&state.plan, &state.session.binaries, &scope);
+    let reach =
+        Reachability::build(&state.plan, &state.session.binaries, &scope).with_functions(&state.session.functions, state.settings.narrowed);
 
     announce_measurement(events, &state.plan, &state.session);
     let started = Instant::now();
@@ -371,6 +372,7 @@ struct SessionContext {
 
 fn session_before_sweep(baseline: Baseline, build: Build, work: &Workspace, context: SessionContext, stall: Option<Duration>) -> Session {
     Session {
+        profile: work.reporting_profile().map(str::to_owned),
         baseline: baseline.elapsed,
         baseline_wall: baseline.wall,
         tests: baseline.tests,
@@ -385,6 +387,7 @@ fn session_before_sweep(baseline: Baseline, build: Build, work: &Workspace, cont
         rounds: build.rounds,
         rounds_taken: build.history,
         binaries: build.binaries,
+        functions: build.functions,
         scratch: work.base().to_owned(),
         filtered: context.filtered,
         widened: build.widened,
@@ -794,6 +797,10 @@ fn measure_with_locks(
 
         return Err(error);
     }
+    if let Err(error) = arm_libtest_fail_fast(&mut work, &build.binaries, config, listing_memory_request(&memory)) {
+        failed.plan = Some(plan);
+        return Err(error);
+    }
     // Marker enumeration requires that finalized launch environment. Install the resulting policy
     // before baseline measurement so baseline, mutant, and confirmation launches all use
     // the same admission rules.
@@ -911,6 +918,14 @@ fn restrict_binaries(binaries: &mut Vec<TestBinary>, plan: &Plan, scope: &TestSc
         return Err(error!("`--include-test` and `--exclude-test` left no test target to decide a verdict").usage());
     }
     Ok(filtered)
+}
+
+pub(super) fn arm_libtest_fail_fast(work: &mut Workspace, binaries: &[TestBinary], config: &Config, request: MemoryRequest) -> Result<()> {
+    if config.unstable_libtest_fail_fast && !config.nextest {
+        super::test_listing::validate_libtest_fail_fast(work, binaries, request)?;
+        work.unstable_libtest_fail_fast = true;
+    }
+    Ok(())
 }
 
 fn arm_selected_runner(work: &mut Workspace, build: &Build, config: &Config) -> Result<()> {
@@ -2329,7 +2344,7 @@ mod tests {
             },
             || {
                 super::super::build::with_compiler(
-                    move |work, _arguments, _timeout, _events| Ok(Some(retained_compiler_output(work, &executable))),
+                    move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
                     || {
                         run_with_locks(
                             &survey,
@@ -2354,14 +2369,7 @@ mod tests {
         assert!(record.base.join("testing-verdicts.jsonl").is_dir());
     }
 
-    fn retained_compiler_output(work: &Workspace, executable: &Utf8Path) -> std::process::Output {
-        fs::create_dir_all(&work.target).unwrap();
-        let retained = work.target.join(executable.file_name().unwrap());
-        fs::copy(executable, &retained).unwrap();
-        successful_compiler_output(work, &retained, true)
-    }
-
-    /// Publishes testing state for resume, retaining its executable and arming the durable journal.
+    /// Publishes testing state for resume with the shared helper and arms the durable journal.
     /// Compilation is scripted; publication, native baseline and subsequent resume remain real.
     fn prepared_testing_fixture(
         survey: &Survey,
@@ -2372,7 +2380,7 @@ mod tests {
         let record = prepared_record(survey, config);
         let executable = crate::testing::helper().path;
         let measured = super::super::build::with_compiler(
-            move |work, _arguments, _timeout, _events| Ok(Some(retained_compiler_output(work, &executable))),
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
             || measure(survey, selection, config, &mut Recorder::default()),
         )
         .unwrap();
@@ -2423,7 +2431,7 @@ mod tests {
         let record = prepared_record(&survey, &config);
         let executable = crate::testing::helper().path;
         let result = super::super::build::with_compiler(
-            move |work, _arguments, _timeout, _events| Ok(Some(retained_compiler_output(work, &executable))),
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
             || {
                 run_with_locks(
                     &survey,
@@ -2470,7 +2478,7 @@ mod tests {
                 let result = super::super::build::with_compiler(
                     move |work, _, _, _| {
                         initial.store(work.base(), &population);
-                        Ok(Some(retained_compiler_output(work, &executable)))
+                        Ok(Some(successful_compiler_output(work, &executable, true)))
                     },
                     || {
                         run_with_locks(
@@ -2641,110 +2649,153 @@ mod tests {
     #[expect(clippy::too_many_lines, reason = "the capture scenario keeps its nested preflight setup together")]
     #[test]
     fn gamma_executable_measurement_starts_the_shared_capture_generation() {
-        let mut survey = Survey::from_checked_fixture();
-        // Narrow the copy root to the dedicated immutable fixture directory so parallel tests
-        // creating temporary directories under CARGO_MANIFEST_DIR cannot race with the copy walk.
-        let fixture_root = survey.root.join("tests/fixtures/completed-recovery");
-        let fixture_file = fixture_root.join("lib.rs");
-        survey.root = fixture_root.clone();
-        survey.target = fixture_root.join("target");
-        survey.files[0].path = "lib.rs".into();
-        survey.files[0].absolute = fixture_file;
-        let selection = Selection::parse("relational.lt_to_le").unwrap();
-        let output_dir = crate::testing::private_system_tempdir("measure-capture-output-");
-        let cache_dir = Utf8PathBuf::from_path_buf(output_dir.path().join("cache")).unwrap();
-        let config = Config {
-            jobs: 3,
-            test_lib: false,
-            nextest: false,
-            baseline: false,
-            memory: MemoryPolicy {
-                control: MemoryControl::Off,
-                ..MemoryPolicy::default()
-            },
-            ..Config::default()
-        };
-        let fake_gamma = std::path::PathBuf::from(if cfg!(windows) {
-            format!(r"C:\synthetic\bin\cargo-gamma{}", std::env::consts::EXE_SUFFIX)
-        } else {
-            format!("/synthetic/bin/cargo-gamma{}", std::env::consts::EXE_SUFFIX)
-        });
-        let synthetic_test_bin = Utf8PathBuf::from("/synthetic/alpha-test-bin");
-        let package_id = "path+file:///synthetic#alpha@0.1.0";
-        let measured = crate::testing::with_cache_home_at(cache_dir, || {
-            super::super::rustc_wrapper::with_current_exe(fake_gamma, || {
-                crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
-                    super::super::loader::with_toolchain_libraries(Vec::new(), || {
-                        super::super::workspace::tests::with_capture_text(
-                            move |command, what| {
-                                assert_eq!(what, "cargo metadata");
-                                let root = Utf8Path::from_path(command.get_current_dir().expect("cargo metadata runs in workspace root"))
-                                    .expect("UTF-8 workspace root");
-                                Ok(synthetic_alpha_metadata(root, package_id))
-                            },
-                            || {
-                                super::super::build::with_compiler(
-                                    move |work, _, _, _| {
-                                        let captures = work
-                                            .rustc_captures()
-                                            .expect("the Gamma executable must start a fresh capture generation before preflight");
-                                        assert!(
-                                            captures.is_dir(),
-                                            "the capture generation directory must exist before preflight: {captures}"
-                                        );
-                                        let stdout = json!({
-                                            "reason": "compiler-artifact",
-                                            "profile": {"test": true},
-                                            "package_id": package_id,
-                                            "manifest_path": work.root.join("Cargo.toml"),
-                                            "target": {"name": "alpha", "kind": ["lib"], "test": true},
-                                            "executable": synthetic_test_bin,
-                                            "filenames": [synthetic_test_bin],
-                                        })
-                                        .to_string()
-                                        .into_bytes();
-                                        #[cfg(unix)]
-                                        let status = std::process::ExitStatus::from_raw(0);
-                                        #[cfg(windows)]
-                                        let status = std::process::ExitStatus::from_raw(0);
-                                        Ok(Some(std::process::Output {
-                                            status,
-                                            stdout,
-                                            stderr: Vec::new(),
-                                        }))
-                                    },
-                                    || {
-                                        super::super::sync::native_test_util::with_untracked_source(&survey.root, || {
-                                            super::super::test_listing::with_listing_runner(
-                                                |_, _, _| Some(Vec::new()),
-                                                || {
-                                                    super::super::test_environment::with_native_queries(
-                                                        BTreeMap::from([(String::from("CARGO"), OsString::from("/synthetic/bin/cargo"))]),
-                                                        |command| {
-                                                            assert!(
-                                                                command.get_program() == OsStr::new("rustup")
-                                                                    && command
-                                                                        .get_args()
-                                                                        .eq([OsStr::new("show"), OsStr::new("active-toolchain")]),
-                                                                "unexpected native command query"
-                                                            );
-                                                            Ok((false, Vec::new()))
-                                                        },
-                                                        || measure(&survey, &selection, &config, &mut Recorder::default()),
-                                                    )
-                                                },
-                                            )
-                                        })
-                                    },
-                                )
-                            },
-                        )
+        for (unstable_libtest_fail_fast, baseline) in [(false, false), (true, false), (true, true)] {
+            let mut survey = Survey::from_checked_fixture();
+            // Narrow the copy root to the dedicated immutable fixture directory so parallel tests
+            // creating temporary directories under CARGO_MANIFEST_DIR cannot race with the copy walk.
+            let fixture_root = survey.root.join("tests/fixtures/completed-recovery");
+            let fixture_file = fixture_root.join("lib.rs");
+            survey.root = fixture_root.clone();
+            survey.target = fixture_root.join("target");
+            survey.files[0].path = "lib.rs".into();
+            survey.files[0].absolute = fixture_file;
+            let selection = Selection::parse("relational.lt_to_le").unwrap();
+            let output_dir = crate::testing::private_system_tempdir("measure-capture-output-");
+            let cache_dir = Utf8PathBuf::from_path_buf(output_dir.path().join("cache")).unwrap();
+            let config = Config {
+                jobs: 3,
+                test_lib: false,
+                nextest: false,
+                baseline,
+                unstable_libtest_fail_fast,
+                memory: MemoryPolicy {
+                    control: MemoryControl::Off,
+                    ..MemoryPolicy::default()
+                },
+                ..Config::default()
+            };
+            let fake_gamma = std::path::PathBuf::from(if cfg!(windows) {
+                format!(r"C:\synthetic\bin\cargo-gamma{}", std::env::consts::EXE_SUFFIX)
+            } else {
+                format!("/synthetic/bin/cargo-gamma{}", std::env::consts::EXE_SUFFIX)
+            });
+            let synthetic_test_bin = Utf8PathBuf::from("/synthetic/alpha-test-bin");
+            let package_id = "path+file:///synthetic#alpha@0.1.0";
+            let mut failed = FailedMeasurement::default();
+            let built_paths = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let compiler_paths = std::rc::Rc::clone(&built_paths);
+            let measured = crate::testing::with_cache_home_at(cache_dir, || {
+                super::super::rustc_wrapper::with_current_exe(fake_gamma, || {
+                    crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
+                        super::super::loader::with_toolchain_libraries(Vec::new(), || {
+                            super::super::workspace::tests::with_capture_text(
+                                move |command, what| {
+                                    assert_eq!(what, "cargo metadata");
+                                    let root =
+                                        Utf8Path::from_path(command.get_current_dir().expect("cargo metadata runs in workspace root"))
+                                            .expect("UTF-8 workspace root");
+                                    Ok(synthetic_alpha_metadata(root, package_id))
+                                },
+                                || {
+                                    super::super::build::with_compiler(
+                                        move |work, _, _, _| {
+                                            compiler_paths.replace(Some((work.root.clone(), work.target.clone())));
+                                            let captures = work
+                                                .rustc_captures()
+                                                .expect("the Gamma executable must start a fresh capture generation before preflight");
+                                            assert!(
+                                                captures.is_dir(),
+                                                "the capture generation directory must exist before preflight: {captures}"
+                                            );
+                                            let stdout = json!({
+                                                "reason": "compiler-artifact",
+                                                "profile": {"test": true},
+                                                "package_id": package_id,
+                                                "manifest_path": work.root.join("Cargo.toml"),
+                                                "target": {"name": "alpha", "kind": ["lib"], "test": true},
+                                                "executable": synthetic_test_bin,
+                                                "filenames": [synthetic_test_bin],
+                                            })
+                                            .to_string()
+                                            .into_bytes();
+                                            #[cfg(unix)]
+                                            let status = std::process::ExitStatus::from_raw(0);
+                                            #[cfg(windows)]
+                                            let status = std::process::ExitStatus::from_raw(0);
+                                            Ok(Some(std::process::Output {
+                                                status,
+                                                stdout,
+                                                stderr: Vec::new(),
+                                            }))
+                                        },
+                                        || {
+                                            super::super::sync::native_test_util::with_untracked_source(&survey.root, || {
+                                                super::super::test_listing::with_listing_runner(
+                                                    |_, _, _| Some(Vec::new()),
+                                                    || {
+                                                        super::super::test_environment::with_native_queries(
+                                                            BTreeMap::from([(
+                                                                String::from("CARGO"),
+                                                                OsString::from("/synthetic/bin/cargo"),
+                                                            )]),
+                                                            |command| {
+                                                                assert!(
+                                                                    command.get_program() == OsStr::new("rustup")
+                                                                        && command
+                                                                            .get_args()
+                                                                            .eq([OsStr::new("show"), OsStr::new("active-toolchain")]),
+                                                                    "unexpected native command query"
+                                                                );
+                                                                Ok((false, Vec::new()))
+                                                            },
+                                                            || {
+                                                                measure_with_locks(
+                                                                    &survey,
+                                                                    &selection,
+                                                                    &config,
+                                                                    &mut Recorder::default(),
+                                                                    None,
+                                                                    &mut failed,
+                                                                )
+                                                            },
+                                                        )
+                                                    },
+                                                )
+                                            })
+                                        },
+                                    )
+                                },
+                            )
+                        })
                     })
                 })
-            })
-        })
-        .unwrap();
-        assert!(measured.built.is_some());
+            });
+            if unstable_libtest_fail_fast {
+                let error = measured.expect_err("the synthetic compiler artifact has no proven libtest provenance");
+                let (root, target) = built_paths.borrow().clone().expect("the scripted compiler records its workspace");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                     `/synthetic/alpha-test-bin` has unproven harness provenance; compiler wrappers, response files, \
+                     crate-root attributes, or missing compiler captures can prevent proof; \
+                     rebuild the test binaries without these blockers. If cached binaries remain fresh, \
+                     run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`\
+                     \n\nThe workspace at `{root}` and build artifacts at `{target}` have been retained for diagnosis."
+                    )
+                );
+                assert!(
+                    !failed
+                        .plan
+                        .expect("a refused harness must retain its converged population for resume")
+                        .mutants
+                        .is_empty()
+                );
+                assert!(failed.session.is_none(), "preflight refusal must occur before baseline or scoring");
+            } else {
+                assert!(measured.unwrap().built.is_some());
+            }
+        }
     }
 
     struct PublicationCollision {
@@ -2818,12 +2869,12 @@ mod tests {
     }
 
     fn startup_failure_arguments() -> Vec<String> {
-        let marker = core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).unwrap();
+        let marker = core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap();
         vec![
             "--gamma-step=when-arg:--list|print:covered: test".to_owned(),
             "--gamma-step=when-arg:--list|exit:0".to_owned(),
-            format!("--gamma-step=when-env:{}|print:{marker}", gamma_rt::ACTIVE_VAR),
-            format!("--gamma-step=when-env:{}|exit:1", gamma_rt::ACTIVE_VAR),
+            format!("--gamma-step=when-env:{}|print:{marker}", gamma_runtime::ACTIVE_VAR),
+            format!("--gamma-step=when-env:{}|exit:1", gamma_runtime::ACTIVE_VAR),
             "--gamma-step=print:running 1 test".to_owned(),
             "--gamma-step=print:test covered ... ok".to_owned(),
             "--gamma-step=exit:0".to_owned(),
@@ -2904,6 +2955,43 @@ mod tests {
         .unwrap();
         let built = measured.built.unwrap();
         assert_ne!(built.work.required_resources(&built.session.binaries[0], Only::All).len(), 0);
+    }
+
+    #[test]
+    fn unstable_fail_fast_refuses_unproven_harnesses_before_scoring_even_without_a_baseline() {
+        for baseline in [false, true] {
+            for provenance in [None, Some(false)] {
+                let mut work = Workspace::adopt("unproven-harness".into(), "unproven-harness/target".into());
+                let mut binary = crate::testing::test_binary("unproven-test-binary");
+                binary.libtest = provenance;
+                let config = Config {
+                    unstable_libtest_fail_fast: true,
+                    baseline,
+                    ..Config::default()
+                };
+                let failure = super::super::test_listing::with_listing_runner(
+                    |_, _, _| panic!("unproven harnesses must be refused before any process is launched"),
+                    || arm_libtest_fail_fast(&mut work, &[binary], &config, MemoryRequest::default()),
+                )
+                .unwrap_err();
+                let detail = if provenance == Some(false) {
+                    "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+                } else {
+                    "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                     or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                     If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
+                };
+                assert_eq!(
+                    failure.to_string(),
+                    format!(
+                        "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                         `unproven-test-binary` {detail}\n\nThe workspace at `unproven-harness` and build artifacts at \
+                         `unproven-harness/target` have been retained for diagnosis."
+                    )
+                );
+                assert!(!work.unstable_libtest_fail_fast);
+            }
+        }
     }
 
     #[test]
@@ -3209,6 +3297,7 @@ mod tests {
                 };
                 let build = Build {
                     history: Vec::new(),
+                    functions: HashMap::default(),
                     binaries: vec![crate::testing::test_binary("subject")],
                     packages: None,
                     artifacts: String::new(),

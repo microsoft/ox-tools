@@ -191,6 +191,10 @@ pub struct Host {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    /// The effective Cargo profile, subject to identifier redaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_profile: Option<String>,
+
     /// The mutators that were selected, in registry order.
     pub mutators: Vec<String>,
 
@@ -628,6 +632,9 @@ pub struct Breakdown {
 /// Everything the bundle needs that is not on the plan or the session.
 #[derive(Debug, Clone)]
 pub struct Context<'a> {
+    /// The effective profile when the run did not produce a session.
+    pub cargo_profile: Option<&'a str>,
+
     /// The parallelism the host makes available to this process.
     pub cores: usize,
 
@@ -704,6 +711,9 @@ fn bundle_with_environment(
             rustflags_set: rustflags.is_some(),
         },
         config: Config {
+            cargo_profile: session
+                .map_or(context.cargo_profile, |session| session.profile.as_deref())
+                .and_then(|profile| context.redaction.apply(profile)),
             mutators: context.mutators.iter().map(|name| (*name).to_owned()).collect(),
             jobs: context.jobs,
             stall_ms: session.and_then(|session| session.stall).map(millis),
@@ -1355,6 +1365,7 @@ mod tests {
 
     fn context() -> Context<'static> {
         Context {
+            cargo_profile: None,
             cores: 3,
             jobs: 4,
             wall: Duration::from_secs(100),
@@ -1386,6 +1397,8 @@ mod tests {
     /// caller supplies the phase profile so a test can say what did and did not run.
     fn session_with(phases: crate::exec::Phases) -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             baseline: Duration::from_millis(1500),
             baseline_wall: Duration::from_millis(500),
             tests: Some(12),
@@ -1405,6 +1418,24 @@ mod tests {
             widened: false,
             ordering: crate::exec::OrderingHints::default(),
             phases,
+        }
+    }
+
+    #[test]
+    fn effective_cargo_profile_obeys_diagnostic_redaction() {
+        let mut session = session_with(crate::exec::Phases::default());
+        session.profile = Some("private-profile".to_owned());
+        for policy in [Redaction::Names, Redaction::Hashed, Redaction::Omitted] {
+            let mut context = context();
+            context.cargo_profile = Some("requested-profile");
+            context.redaction = policy;
+            let built = bundle_with_environment(&plan(), Some(&session), &context, None, None);
+            assert_eq!(built.config.cargo_profile, policy.apply("private-profile"));
+            let unbuilt = bundle_with_environment(&plan(), None, &context, None, None);
+            assert_eq!(unbuilt.config.cargo_profile, policy.apply("requested-profile"));
+            let legacy = session_with(crate::exec::Phases::default());
+            let resumed = bundle_with_environment(&plan(), Some(&legacy), &context, None, None);
+            assert_eq!(resumed.config.cargo_profile, None);
         }
     }
 
@@ -1486,6 +1517,34 @@ mod tests {
     #[test]
     fn a_run_that_built_nothing_has_no_phases_at_all() {
         assert!(bundle(&plan(), None, &context()).phases.is_none());
+    }
+
+    #[test]
+    fn failed_baseline_diagnostics_preserve_already_unviable_outcomes_without_a_session() {
+        let mut plan = plan();
+        for outcome in [Outcome::CompileError, Outcome::Pending] {
+            let mut mutant = fixtures::mutant();
+            mutant.outcome = outcome;
+            plan.mutants.push(mutant);
+        }
+        let diagnostics = bundle(&plan, None, &context());
+        let document: serde_json::Value = serde_json::from_str(&crate::diag::to_json(&diagnostics)).unwrap();
+        assert_eq!(document["population"]["mutants"], 2);
+        assert_eq!(
+            document["outcomes"],
+            serde_json::json!({
+                "killed": 0,
+                "survived": 0,
+                "timeout": 0,
+                "outOfMemory": 0,
+                "flaky": 0,
+                "unviable": 1,
+                "ignored": 0,
+                "uncovered": 0,
+                "notBuilt": 0,
+                "pending": 1
+            })
+        );
     }
 
     /// The one relationship the bundle guarantees by construction: the baseline restated in the

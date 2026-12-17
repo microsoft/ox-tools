@@ -15,6 +15,7 @@ use super::indexes::{ScopePath, block_id};
 use super::values::{Kind, resolve_type, strip};
 use crate::HashSet;
 use crate::cfg::CfgSet;
+pub(super) use crate::cfg::expression_attributes as expr_attrs;
 
 /// Returns whether borrowing an expression relies on it being promoted to static storage.
 ///
@@ -751,29 +752,6 @@ pub(super) const fn is_assign_op(op: &BinOp) -> bool {
 /// Returns whether a function's return type is syntactically a `Result`.
 pub(super) fn returns_result(output: &ReturnType) -> bool {
     matches!(output, ReturnType::Type(_, ty) if resolve_type(ty) == Kind::Result)
-}
-
-/// The attributes written on one expression.
-///
-/// `syn` gives every expression variant an `attrs` field but no way to reach it without naming the
-/// variant, and the collector has to ask the question of an `Expr` it has not matched on. The
-/// fallthrough is the empty slice, which reads as "nothing configured it out" — the fail-open answer
-/// every other predicate here takes for a shape it cannot identify.
-pub(super) fn expr_attrs(expression: &Expr) -> &[Attribute] {
-    macro_rules! attrs_of {
-        ($($variant:ident),+ $(,)?) => {
-            match expression {
-                $(Expr::$variant(node) => &node.attrs,)+
-                _ => &[],
-            }
-        };
-    }
-
-    attrs_of!(
-        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const, Continue, Field, ForLoop, Group, If, Index, Infer,
-        Let, Lit, Loop, Macro, Match, MethodCall, Paren, Path, Range, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple, Unary,
-        Unsafe, While, Yield,
-    )
 }
 
 /// The attributes written on one statement.
