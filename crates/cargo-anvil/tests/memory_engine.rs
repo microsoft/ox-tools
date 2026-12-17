@@ -1349,6 +1349,25 @@ fn nested_predecessor_refusal_prefers_the_current_manifest_when_both_exist() {
 }
 
 #[test]
+fn unmatched_inventory_preserves_member_identity_resolution_errors_without_mutation() {
+    let mut io = FailingIo {
+        manifests: Some(vec![
+            "rust/Cargo.toml".into(),
+            "rust/app/Cargo.toml".into(),
+            "other/Cargo.toml".into(),
+        ]),
+        directory: Some(String::new()),
+        ..FailingIo::default()
+    };
+    io.repository.insert("rust/Cargo.toml", "[workspace]\nmembers = ['app']\n");
+    io.repository.insert("rust/app/Cargo.toml", CARGO);
+    io.repository.insert("other/Cargo.toml", CARGO);
+    let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert!(format!("{error:?}").contains("scripted directory failure"), "{error:?}");
+    assert_eq!(io.repository.mutations, Vec::<String>::new());
+}
+
+#[test]
 fn manifest_inventory_is_deduplicated_and_deleted_entries_do_not_stop_discovery() {
     let mut io = FailingIo {
         manifests: Some(vec![

@@ -330,12 +330,19 @@ mod tests {
     use super::*;
     use crate::UpdateIo as _;
 
-    #[cfg(unix)]
     #[test]
     fn invalid_native_repository_paths_never_reach_mutation() {
+        #[cfg(unix)]
         use std::os::unix::ffi::OsStrExt as _;
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt as _;
 
+        #[cfg(unix)]
         let path = Path::new(std::ffi::OsStr::from_bytes(b"invalid-\xff"));
+        #[cfg(windows)]
+        let native = std::ffi::OsString::from_wide(&[0xD800]);
+        #[cfg(windows)]
+        let path = Path::new(&native);
         let error = write_repository_file_with(
             Path::new("memory"),
             path,
