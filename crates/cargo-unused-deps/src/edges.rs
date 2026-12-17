@@ -298,3 +298,7 @@ impl Applicability<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
