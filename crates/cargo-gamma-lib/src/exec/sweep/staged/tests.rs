@@ -2271,7 +2271,7 @@ fn recheck_timeouts_tags_slow_when_recheck_passes() {
 }
 
 #[test]
-fn recheck_timeouts_preserves_larger_binary_budget() {
+fn recheck_timeouts_caps_larger_binary_budget_to_recheck_budget() {
     let mut binaries = binaries(1);
     binaries[0].budget = Some(std::time::Duration::from_secs(120));
     let (work, mut plan, binaries) = scripted_harness(binaries);
