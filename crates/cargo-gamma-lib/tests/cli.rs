@@ -351,6 +351,85 @@ fn json_mutants_carry_a_stable_id() {
 }
 
 #[test]
+fn explicit_mutant_selection_distinguishes_suppressed_and_absent_ids() {
+    let dir = workspace(
+        "// #[gamma::skip(all, reason = \"equivalent\")]\n\
+         pub fn skipped(value: u32) -> bool { value > 3 }\n\
+         pub fn runnable(value: u32) -> bool { value < 5 }\n",
+    );
+    let (code, host) = invoke(&dir, &["list", "mutants", "--json", "--mutators", "relational"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let listed: serde_json::Value = serde_json::from_str(&host.out()).expect("the listing is JSON");
+    let mutants = listed.as_array().expect("the listing is an array");
+    let ids = |outcome: &str| -> Vec<&str> {
+        mutants
+            .iter()
+            .filter(|mutant| mutant["outcome"] == outcome)
+            .map(|mutant| mutant["id"].as_str().expect("every mutant has an id"))
+            .collect()
+    };
+    let mut suppressed = ids("Ignored");
+    suppressed.sort_unstable();
+    assert!(suppressed.len() >= 2, "{listed}");
+    let suppressed = &suppressed[..2];
+    let pending = ids("Pending");
+    let runnable = pending.first().expect("the unannotated function has runnable mutants");
+    let absent = ["000000000000", "ffffffffffff"];
+    assert!(
+        mutants
+            .iter()
+            .all(|mutant| !absent.contains(&mutant["id"].as_str().expect("every mutant has an id"))),
+        "{listed}"
+    );
+    let relist = "Re-run `cargo gamma list mutants --json`";
+
+    for (selected, expected_suppressed, expected_absent) in [
+        (vec![suppressed[1], suppressed[0]], suppressed.to_vec(), vec![]),
+        (vec![absent[1], absent[0]], vec![], absent.to_vec()),
+        (
+            vec![absent[1], suppressed[1], runnable, absent[0], suppressed[0]],
+            suppressed.to_vec(),
+            absent.to_vec(),
+        ),
+    ] {
+        let mut args = vec!["run", "--dry-run", "--mutators", "relational"];
+        for id in &selected {
+            args.extend(["--mutant", id]);
+        }
+        let (code, host) = invoke(&dir, &args);
+        let error = host.err();
+        assert_eq!(code, EXIT_USAGE, "{selected:?}: {error}");
+        let suppressed_group = format!("suppressed mutant IDs cannot be requested: {}.", expected_suppressed.join(", "));
+        let absent_group = format!(
+            "mutant IDs absent from the current source and filters: {}. {relist}",
+            expected_absent.join(", ")
+        );
+        assert_eq!(error.contains("suppressed mutant IDs"), !expected_suppressed.is_empty(), "{error}");
+        assert_eq!(error.contains("mutant IDs absent"), !expected_absent.is_empty(), "{error}");
+        assert!(expected_suppressed.is_empty() || error.contains(&suppressed_group), "{error}");
+        assert!(expected_absent.is_empty() || error.contains(&absent_group), "{error}");
+        assert_eq!(error.contains(relist), !expected_absent.is_empty(), "{error}");
+        assert!(!error.contains(runnable), "{error}");
+    }
+
+    let (code, host) = invoke(&dir, &["run", "--dry-run", "--mutators", "relational", "--mutant", runnable]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.err().contains("1 explicit mutant"), "{}", host.err());
+}
+
+#[test]
+fn explicit_mutant_help_explains_the_suppression_restriction() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "run", "--help"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let help = host.out();
+    let option = help.split("--mutant").nth(1).expect("run help documents --mutant");
+    let option = option.split("\n      --").next().expect("the option has help text");
+    let option = option.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(option.contains("Suppressed mutants cannot be requested"), "{option}");
+}
+
+#[test]
 fn listing_files_reports_the_library() {
     let dir = workspace(SUBJECT);
     let (code, host) = invoke(&dir, &["list", "files"]);

@@ -1066,27 +1066,32 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
 
         let mut ordinals = 0;
         let scanned = survey.scan(None, &selection, &mut ordinals)?;
-        let found: crate::HashSet<crate::model::MutantId> = scanned
-            .mutants
-            .iter()
-            .filter(|mutant| mutant.outcome == Outcome::Pending)
-            .map(|mutant| mutant.id.clone())
-            .collect();
-        let mut missing: Vec<&str> = requested
-            .iter()
-            .filter(|id| !found.contains(id.as_inner()))
-            .map(super::CanonicalMutantId::as_str)
-            .collect();
+        let found: crate::HashMap<_, _> = scanned.mutants.iter().map(|mutant| (&mutant.id, mutant.outcome)).collect();
+        let mut suppressed = Vec::new();
+        let mut missing = Vec::new();
+        for id in &requested {
+            match found.get(id.as_inner()) {
+                Some(Outcome::Ignored) => suppressed.push(id.as_str()),
+                None => missing.push(id.as_str()),
+                Some(_) => {}
+            }
+        }
+        suppressed.sort_unstable();
         missing.sort_unstable();
 
+        let mut diagnostics = Vec::new();
+        if !suppressed.is_empty() {
+            diagnostics.push(format!("suppressed mutant IDs cannot be requested: {}.", suppressed.join(", ")));
+        }
         if !missing.is_empty() {
-            return Err(error!(
-                "the requested mutant {} could not be selected from the current source and filters: {}. \
+            diagnostics.push(format!(
+                "mutant IDs absent from the current source and filters: {}. \
                  Re-run `cargo gamma list mutants --json` to obtain current IDs.",
-                if missing.len() == 1 { "ID" } else { "IDs" },
                 missing.join(", ")
-            )
-            .usage());
+            ));
+        }
+        if !diagnostics.is_empty() {
+            return Err(error!("{}", diagnostics.join(" ")).usage());
         }
 
         let purpose = if args.dry_run {
