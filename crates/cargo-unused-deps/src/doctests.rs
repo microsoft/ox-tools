@@ -90,12 +90,34 @@ pub(super) struct Coverage {
 }
 
 fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
+    attest_shim_with(
+        args,
+        capture,
+        Command::new(selected_rustc(|key| std::env::var_os(key))),
+        |mut compiler| compiler.stdin(Stdio::inherit()).output(),
+        std::env::current_dir,
+        &mut std::io::stdout(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+/// Runs the doctest `compiler` through `run` with the lint forced, then judges, forwards and records its result in `capture`.
+fn attest_shim_with(
+    args: &[OsString],
+    capture: &Path,
+    mut compiler: Command,
+    run: impl FnOnce(Command) -> std::io::Result<Output>,
+    current_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> Result<ExitCode> {
     let start = tempfile::Builder::new()
         .prefix("start-")
+        .disable_cleanup(true)
         .tempfile_in(capture)
-        .into_app_err("cannot start doctest compiler attestation")?;
-    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure to persist the temporary file just created in the same directory, which cannot be induced in-process.")]
-    let (_, start) = start.keep().into_app_err("cannot persist doctest compiler start")?;
+        .into_app_err("cannot start doctest compiler attestation")?
+        .path()
+        .to_owned();
     let basename = start
         .file_name()
         .expect("tempfile created a file with a generated basename")
@@ -116,18 +138,12 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         }
     }
     let expanded = stable_diagnostic_args(&expanded);
-    let mut compiler = Command::new(selected_rustc(|key| std::env::var_os(key)));
     compiler
         .args(&expanded)
         .args(["--force-warn", crate::attest::LINT, "--error-format=json"]);
     let args = expanded.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only launches the real compiler and forwards a launch failure; the result is judged by complete_shim, which is tested in-process with injected compiler output.")]
-    let output = compiler
-        .stdin(Stdio::inherit())
-        .output()
-        .into_app_err("cannot run doctest compiler")?;
-    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure to read this process's working directory, which cannot be induced in-process.")]
-    let cwd = std::env::current_dir().into_app_err("cannot resolve doctest compiler directory")?;
+    let output = run(compiler).into_app_err("cannot run doctest compiler")?;
+    let cwd = current_dir().into_app_err("cannot resolve doctest compiler directory")?;
     let completion = Compilation {
         id: id.into(),
         args,
@@ -135,7 +151,7 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         cwd,
         success: output.status.success(),
     };
-    complete_shim(completion, &output, &mut std::io::stdout(), &mut std::io::stderr().lock(), capture)
+    complete_shim(completion, &output, stdout, stderr, capture)
 }
 
 /// Judges the compiler's `output`, forwards it as rustdoc expects, and records `completion` in `capture`.
@@ -172,17 +188,31 @@ fn complete_shim(
         .write(true)
         .open(capture.join(format!("done-{}", completion.id)))
         .into_app_err("cannot complete doctest compiler attestation")?;
-    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure to write the file just created, which cannot be induced in-process; serializing a Compilation cannot fail.")]
     serde_json::to_writer(file, &completion).into_app_err("cannot write doctest compiler record")?;
     Ok(if completion.success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only reads this process's environment and executable path and binds rustdoc_with to the real rustdoc launch and stderr; rustdoc_with is tested in-process with injected rustdoc output.")]
 fn attest_rustdoc(args: &[OsString]) -> Result<ExitCode> {
-    let capture = std::env::var_os(CAPTURE_VAR).map(std::path::PathBuf::from);
-    let shim = std::env::current_exe().into_app_err("cannot resolve rustdoc test builder")?;
-    let inner = std::env::var_os(INNER_RUSTDOC_VAR);
-    rustdoc_with(args, capture, &shim, inner, |mut rustdoc| rustdoc.output(), &mut std::io::stderr())
+    attest_rustdoc_with(
+        args,
+        |key| std::env::var_os(key),
+        std::env::current_exe,
+        |mut rustdoc| rustdoc.output(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// Resolves the wrapper's environment through `lookup` and this executable through `current_exe`, then runs [`rustdoc_with`].
+fn attest_rustdoc_with(
+    args: &[OsString],
+    lookup: impl Fn(&str) -> Option<OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+    run: impl FnOnce(Command) -> std::io::Result<Output>,
+    stderr: &mut impl std::io::Write,
+) -> Result<ExitCode> {
+    let capture = lookup(CAPTURE_VAR).map(std::path::PathBuf::from);
+    let shim = current_exe().into_app_err("cannot resolve rustdoc test builder")?;
+    rustdoc_with(args, capture, &shim, lookup(INNER_RUSTDOC_VAR), run, stderr)
 }
 
 /// Runs rustdoc compile-only through `run` with `shim` as its test builder and records its results in `capture`.
@@ -293,21 +323,28 @@ fn rustdoc_results(capture: &Path) -> Result<impl Iterator<Item = Compilation>> 
     if !capture.join("rustdoc-start").is_file() {
         ohno::bail!("missing rustdoc start");
     }
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "read_dir of the capture directory is the native call itself; it only fails when the directory cannot be listed, yet reading rustdoc-completed and finding rustdoc-start inside that same directory already succeeded just above, and denying list access without denying file reads is not portable. The record validation that follows is covered in-process by rustdoc_capture_records_report_unreadable_entries and the rustdoc_capture_reader tests.", tag = "native-boundary")]
+    let entries = std::fs::read_dir(capture).into_app_err("cannot enumerate doctest captures")?;
+    let entries = entries.map(|entry| entry.map(|entry| (entry.file_name(), entry.path())));
+    rustdoc_records(suite.passed, entries)
+}
+
+/// Validates the capture directory `entries` (file name and path) and returns the completions of `passed` doctests.
+fn rustdoc_records(
+    passed: usize,
+    entries: impl Iterator<Item = std::io::Result<(OsString, std::path::PathBuf)>>,
+) -> Result<impl Iterator<Item = Compilation>> {
     let mut started = std::collections::BTreeSet::new();
     let mut completed = std::collections::BTreeMap::new();
-    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "The directory was just shown to contain rustdoc-start, so only an OS failure can stop its enumeration, which cannot be induced in-process.")]
-    let entries = std::fs::read_dir(capture).into_app_err("cannot enumerate doctest captures")?;
     for entry in entries {
-        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure while enumerating an already opened directory, which cannot be induced in-process.")]
-        let entry = entry.into_app_err("cannot read doctest capture entry")?;
-        let name = entry
-            .file_name()
+        let (name, path) = entry.into_app_err("cannot read doctest capture entry")?;
+        let name = name
             .into_string()
             .map_err(|name| ohno::app_err!("invalid doctest capture name: {name:?}"))?;
         if name.starts_with("start-") {
             started.insert(name);
         } else if let Some(id) = name.strip_prefix("done-") {
-            let record: Compilation = serde_json::from_slice(&std::fs::read(entry.path()).into_app_err("cannot read doctest capture")?)
+            let record: Compilation = serde_json::from_slice(&std::fs::read(path).into_app_err("cannot read doctest capture")?)
                 .into_app_err("invalid doctest compiler completion")?;
             if record.id != id || completed.insert(record.id.clone(), record).is_some() {
                 ohno::bail!("duplicate or mislabeled doctest compiler completion");
@@ -316,7 +353,7 @@ fn rustdoc_results(capture: &Path) -> Result<impl Iterator<Item = Compilation>> 
             ohno::bail!("unexpected doctest record {name}");
         }
     }
-    if !started.iter().eq(completed.keys()) || completed.len() != suite.passed {
+    if !started.iter().eq(completed.keys()) || completed.len() != passed {
         ohno::bail!("incomplete doctest compiler capture");
     }
     Ok(completed.into_values())
@@ -358,9 +395,25 @@ trait DoctestSteps {
 /// Doctest collection through the real Cargo, rustdoc and this executable as their wrapper.
 struct CargoDoctests<'a> {
     manifest: &'a Path,
-    shim: std::path::PathBuf,
+    shim: &'a Path,
     cargo: OsString,
     rustdoc: OsString,
+}
+
+impl<'a> CargoDoctests<'a> {
+    /// Selects the tools for `recipe` from the environment `lookup`, asking rustc through `run` for its sysroot when needed.
+    fn new(
+        recipe: &crate::plan::Recipe<'a>,
+        mut lookup: impl FnMut(&str) -> Option<OsString>,
+        run: impl FnOnce(Command) -> std::io::Result<Output>,
+    ) -> Result<Self> {
+        Ok(Self {
+            manifest: recipe.manifest,
+            shim: recipe.executable,
+            rustdoc: selected_rustdoc_with(&mut lookup, run)?,
+            cargo: selected_cargo(lookup),
+        })
+    }
 }
 
 impl DoctestSteps for CargoDoctests<'_> {
@@ -369,7 +422,7 @@ impl DoctestSteps for CargoDoctests<'_> {
             self.manifest,
             package_spec,
             target_dir,
-            &self.shim,
+            self.shim,
             self.cargo.clone(),
             self.rustdoc.clone(),
             capture,
@@ -383,10 +436,9 @@ impl DoctestSteps for CargoDoctests<'_> {
         packages: &crate::plan::Packages<'_>,
         package_id: &str,
     ) -> Result<(Job, crate::edges::Platforms)> {
-        crate::plan::ordinary_doctest_job(&mut command, capture, packages, package_id)
+        crate::plan::ordinary_doctest_job(&mut command, self.shim, capture, packages, package_id)
     }
 
-    // #[gamma::skip(all, tag = "native-boundary", reason = "Only launches `cargo test --doc` through compile_doctests; collect_with's use of the compiled artifacts is tested in-process with injected steps.")]
     fn compile(&mut self, command: Command) -> Result<Vec<crate::plan::Artifact>> {
         compile_doctests(command)
     }
@@ -403,7 +455,6 @@ impl DoctestSteps for CargoDoctests<'_> {
     }
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only resolves the native rustdoc, cargo and this executable from the process environment and binds collect_with to them; collect_with is tested in-process with injected steps.")]
 pub(super) fn collect(
     recipe: &crate::plan::Recipe<'_>,
     workspace: &crate::Workspace,
@@ -411,13 +462,9 @@ pub(super) fn collect(
     selected: &std::collections::BTreeSet<String>,
     app: &Applicability<'_>,
     pending: &std::collections::BTreeSet<usize>,
+    lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<(Vec<Coverage>, std::collections::BTreeSet<usize>)> {
-    let mut steps = CargoDoctests {
-        manifest: recipe.manifest,
-        rustdoc: selected_rustdoc()?,
-        shim: std::env::current_exe().into_app_err("cannot resolve rustdoc wrapper")?,
-        cargo: selected_cargo(|key| std::env::var_os(key)),
-    };
+    let mut steps = CargoDoctests::new(recipe, lookup, |mut command| command.output())?;
     collect_with(workspace, packages, selected, app, pending, &mut steps)
 }
 
@@ -525,10 +572,6 @@ fn doctest_command(
 /// The sysroot is asked of rustc rather than of rustup because not every
 /// toolchain is managed by rustup, and it keeps rustdoc from the same toolchain
 /// as the compiler the shim runs.
-pub(super) fn selected_rustdoc() -> Result<OsString> {
-    selected_rustdoc_with(|key| std::env::var_os(key), |mut command| command.output())
-}
-
 fn selected_rustdoc_with(
     mut lookup: impl FnMut(&str) -> Option<OsString>,
     run: impl FnOnce(Command) -> std::io::Result<Output>,
@@ -566,7 +609,7 @@ fn selected_rustc(lookup: impl FnOnce(&str) -> Option<OsString>) -> OsString {
     tool_or_default(lookup("RUSTC"), "rustc")
 }
 
-fn selected_cargo(lookup: impl FnOnce(&str) -> Option<OsString>) -> OsString {
+pub(crate) fn selected_cargo(lookup: impl FnOnce(&str) -> Option<OsString>) -> OsString {
     tool_or_default(lookup("CARGO"), "cargo")
 }
 

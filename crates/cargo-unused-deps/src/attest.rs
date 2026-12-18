@@ -388,25 +388,22 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
     Ok(stream)
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches rustc, forwards its output to this process's stdout and stderr, and binds attest_output to the real environment and capture directory. The attestation decisions are tested in-process by compiler_output_* tests with injected output, environment, forwarding and retention.")]
 pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture: &Path) -> Result<ExitCode> {
     let output = command.output().into_app_err("failed to run rustc for compiler attestation")?;
-    let forward = || {
-        std::io::stdout()
-            .write_all(&output.stdout)
-            .into_app_err("failed to forward rustc stdout")?;
-        std::io::stderr()
-            .write_all(&output.stderr)
-            .into_app_err("failed to forward rustc stderr")
-    };
     attest_output(
         &output,
         arguments,
         |key| std::env::var_os(key),
         std::env::current_dir,
-        forward,
+        || forward_output(&output, &mut std::io::stdout(), &mut std::io::stderr()),
         |record| retain(record, capture),
     )
+}
+
+/// Relays rustc's captured `output` to this wrapper's `stdout` and `stderr`, as Cargo expects from rustc.
+fn forward_output(output: &Output, stdout: &mut impl std::io::Write, stderr: &mut impl std::io::Write) -> Result<()> {
+    stdout.write_all(&output.stdout).into_app_err("failed to forward rustc stdout")?;
+    stderr.write_all(&output.stderr).into_app_err("failed to forward rustc stderr")
 }
 
 /// Decide what a finished rustc invocation attests: `forward` relays its output and `retain` keeps the record.
@@ -470,13 +467,14 @@ fn attest_output(
     Ok(ExitCode::SUCCESS)
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only persists an already validated record as a fresh file in the capture directory; readers accept any file name there. What is recorded is tested in-process through attest_output's injected retention.")]
 fn retain(record: &Invocation, capture: &Path) -> Result<()> {
     let file = tempfile::Builder::new()
+        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "the prefix only labels the file for people inspecting a capture directory: compiler_records reads and decodes every entry regardless of its name, and the random suffix keeps names unique with any prefix", tag = "equivalent")]
         .prefix("rustc-")
         .tempfile_in(capture)
         .into_app_err("cannot create compiler attestation")?;
     serde_json::to_writer(file.as_file(), record).into_app_err("cannot write compiler attestation")?;
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "NamedTempFile::keep fails only when the OS refuses to release the cleanup of a file this process just created and wrote; no in-process input provokes that, while retain's naming, write and decode failures are covered by retained_attestations_decode_and_unwritable_records_fail in attest/tests.rs", tag = "native-boundary")]
     file.keep().into_app_err("cannot retain completed compiler attestation")?;
     Ok(())
 }

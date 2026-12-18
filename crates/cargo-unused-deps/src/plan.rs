@@ -396,7 +396,7 @@ fn plain_roots(graph: &Graph, packages: &Packages<'_>, selected: &BTreeSet<Strin
         }
         for target in &package.targets {
             let kind: Vec<_> = target.kind.iter().map(ToString::to_string).collect();
-            // #[gamma::skip(iter.any_to_all, reason = "Cargo metadata gives every target a nonempty kind list that is either entirely production crate types (lib, rlib, dylib, cdylib, staticlib, proc-macro) or a single bin, example, test, bench or custom-build kind, so any and all agree", tag = "equivalent")]
+            // #[gamma::skip(iter.any_to_all, reason = "Cargo metadata gives every target a nonempty kind list that is either entirely production crate types (library, Rust library, dynamic library, C dynamic library, static library, proc-macro) or a single bin, example, test, bench or custom-build kind, so any and all agree", tag = "equivalent")]
             if !kind.iter().any(|kind| production_kind(kind)) {
                 continue;
             }
@@ -730,7 +730,7 @@ fn compiler_records<'a>(artifacts: &'a [Artifact], captures: &Path) -> Result<(V
     };
     let mut records = Vec::new();
     for entry in fs::read_dir(captures).into_app_err("cannot read compiler captures")? {
-        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure while enumerating an already opened directory, which cannot be induced in-process. Decoding and binding each capture are tested in-process by the compiler_records tests.")]
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "ReadDir yields an entry error only when the OS fails mid-enumeration of a directory it already opened; no in-process input can provoke that, and the decoding, binding and replay checks on each entry are covered by the compiler_records tests in plan/tests.rs", tag = "native-boundary")]
         let entry = entry.into_app_err("cannot enumerate compiler captures")?;
         let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
             .into_app_err("cannot decode compiler capture")?;
@@ -866,12 +866,13 @@ pub(super) fn bind_doctest(
 pub(super) struct Recipe<'a> {
     pub manifest: &'a Path,
     pub selectors: &'a [OsString],
+    /// This checker's executable, installed as Cargo's workspace compiler wrapper.
+    pub executable: &'a Path,
 }
 
 impl Recipe<'_> {
     fn command(&self, phase: Phase) -> Command {
-        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only names the native Cargo executable to launch when CARGO is unset; cargo test always sets CARGO, so this fallback is reachable only by launching the tool outside Cargo. Commands built from it are only run by check and ordinary_graph, native boundaries.")]
-        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut command = Command::new(crate::doctests::selected_cargo(|key| std::env::var_os(key)));
         command
             .arg("check")
             .arg("--manifest-path")
@@ -885,7 +886,6 @@ impl Recipe<'_> {
     }
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches Cargo's unit-graph query and forwards its output to decode_graph, which is tested in-process.")]
 fn unit_graph(command: &mut Command) -> Result<Graph> {
     decode_graph(&run(
         command.args(["-Z", "unstable-options", "--unit-graph"]),
@@ -897,9 +897,7 @@ fn decode_graph(graph: &[u8]) -> Result<Graph> {
     serde_json::from_slice(graph).into_app_err("malformed Cargo unit graph")
 }
 
-fn install_workspace_wrapper(command: &mut Command, captures: &Path) -> Result<()> {
-    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards the OS failure to report this process's executable path, which cannot be induced in-process.")]
-    let executable = std::env::current_exe().into_app_err("cannot resolve checker executable")?;
+fn install_workspace_wrapper(command: &mut Command, executable: &Path, captures: &Path) {
     command
         .env("RUSTC_WORKSPACE_WRAPPER", executable)
         .env(attest::CAPTURE_VAR, captures);
@@ -911,15 +909,23 @@ fn install_workspace_wrapper(command: &mut Command, captures: &Path) -> Result<(
     if let Some(inner) = inner {
         command.env(crate::evidence::INNER_WRAPPER_VAR, inner);
     }
-    Ok(())
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only prepares the probe log, launches Cargo's unit-graph query with probing forced and forwards the graph and log to probed_graph, which is tested in-process.")]
-fn ordinary_graph(command: &mut Command, captures: &Path) -> Result<(Graph, Platforms)> {
+fn ordinary_graph(command: &mut Command, executable: &Path, captures: &Path) -> Result<(Graph, Platforms)> {
     let probes = tempfile::tempdir_in(captures).into_app_err("cannot create Cargo platform probe scope")?;
+    // #[gamma::skip(literal.str_to_xyzzy, reason = "the log is created inside the fresh private probe directory above and is both handed to the wrapper and read back through this same `log` path, so any nonempty file name yields the same probes", tag = "equivalent")]
     let log = probes.path().join("platforms.jsonl");
-    install_workspace_wrapper(command, captures)?;
-    let graph = unit_graph(command.env("CARGO_CACHE_RUSTC_INFO", "0").env(attest::PLATFORM_PROBE_VAR, &log))?;
+    install_workspace_wrapper(command, executable, captures);
+    let graph = unit_graph(
+        command
+            .env(
+                // #[gamma::skip(literal.str_to_xyzzy, reason = "every caller runs this graph as the first Cargo command in a target directory freshly created under the per-run evidence tempdir (plain, all-targets, doctests/<spec>), so Cargo's rustc-info cache is empty and the probes run even when this variable is not recognized", tag = "equivalent")]
+                "CARGO_CACHE_RUSTC_INFO",
+                // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "every caller runs this graph as the first Cargo command in a target directory freshly created under the per-run evidence tempdir (plain, all-targets, doctests/<spec>), so Cargo's rustc-info cache is empty and the probes run whether or not caching is disabled", tag = "equivalent")]
+                "0",
+            )
+            .env(attest::PLATFORM_PROBE_VAR, &log),
+    )?;
     probed_graph(graph, fs::read_to_string(log))
 }
 
@@ -967,14 +973,18 @@ fn read_platforms(records: &str) -> Result<Platforms> {
         .collect())
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only runs ordinary_graph, which launches Cargo, and forwards its graph to project_doctest, which is tested in-process.")]
 pub(super) fn ordinary_doctest_job(
     command: &mut Command,
+    executable: &Path,
     captures: &Path,
     packages: &Packages<'_>,
     package: &str,
 ) -> Result<(Job, Platforms)> {
-    let (graph, platforms) = ordinary_graph(command, captures)?;
+    doctest_job(ordinary_graph(command, executable, captures)?, packages, package)
+}
+
+/// Projects the doctest job of `package` from its probed ordinary graph.
+fn doctest_job((graph, platforms): (Graph, Platforms), packages: &Packages<'_>, package: &str) -> Result<(Job, Platforms)> {
     Ok((project_doctest(graph, packages, package)?, platforms))
 }
 
@@ -993,7 +1003,6 @@ pub(crate) fn isolate_cargo_build(command: &mut Command, target: &Path) -> Resul
     Ok(())
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only creates the capture directory, launches Cargo's unit-graph query and `cargo check` under the compiler wrapper, and binds check_with to them. The planning and binding decisions are tested in-process by the check_with_* tests with injected graphs and Cargo output.")]
 pub(super) fn check(
     recipe: &Recipe<'_>,
     target: &Path,
@@ -1002,18 +1011,20 @@ pub(super) fn check(
     app: &Applicability<'_>,
     phase: Phase,
 ) -> Result<(CheckEvidence, Platforms)> {
+    // #[gamma::skip(literal.str_to_xyzzy, reason = "the capture directory is private to this check's target directory and this same `captures` path is handed to the wrapper and read back below, so any nonempty name that Cargo itself does not use yields the same records", tag = "equivalent")]
     let captures = target.join("captures");
     fs::create_dir_all(&captures).into_app_err("cannot create compiler capture directory")?;
     let command = |mut command: Command| -> Result<Command> {
         isolate_cargo_build(&mut command, target)?;
-        install_workspace_wrapper(&mut command, &captures)?;
+        install_workspace_wrapper(&mut command, recipe.executable, &captures);
         Ok(command)
     };
-    let (graph, platforms) = ordinary_graph(&mut command(recipe.command(phase))?, &captures)?;
+    let (graph, platforms) = ordinary_graph(&mut command(recipe.command(phase))?, recipe.executable, &captures)?;
     let app = Applicability {
         platforms: Some(&platforms),
         ..*app
     };
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "`command` fails only in isolate_cargo_build, which depends solely on `target`; the identical call for the graph above already succeeded, so this one cannot fail", tag = "equivalent")]
     let messages = || run(command(recipe.command(phase))?.arg("--message-format=json"), "`cargo check`");
     let evidence = check_with(graph, &captures, packages, selected, &app, phase, messages)?;
     Ok((evidence, platforms))

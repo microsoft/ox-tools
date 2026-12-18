@@ -170,6 +170,129 @@ fn selected_tools_use_exact_environment_keys_and_conventional_defaults() {
 }
 
 #[test]
+fn doctest_tools_come_from_the_recipe_and_environment() {
+    let recipe = crate::plan::Recipe {
+        manifest: Path::new("Cargo.toml"),
+        selectors: &[],
+        executable: Path::new("checker"),
+    };
+    let steps = super::CargoDoctests::new(
+        &recipe,
+        |key| match key {
+            "RUSTDOC" => Some("custom-doc".into()),
+            "CARGO" => Some("custom-cargo".into()),
+            _ => None,
+        },
+        |_| panic!("an explicit rustdoc needs no sysroot"),
+    )
+    .expect("explicit tools are selected");
+    assert_eq!(
+        (steps.manifest, steps.shim, steps.cargo.as_os_str(), steps.rustdoc.as_os_str()),
+        (
+            Path::new("Cargo.toml"),
+            Path::new("checker"),
+            OsStr::new("custom-cargo"),
+            OsStr::new("custom-doc")
+        )
+    );
+    let Err(error) = super::CargoDoctests::new(&recipe, |_| None, |_| Err(std::io::Error::other("compiler unavailable"))) else {
+        panic!("sysroot discovery failure is returned");
+    };
+    assert!(error.to_string().contains("failed to ask rustc for its sysroot"), "{error}");
+}
+
+#[test]
+fn rustdoc_capture_records_report_unreadable_entries() {
+    let entries = [Err(std::io::Error::other("entry vanished"))];
+    let Err(error) = super::rustdoc_records(0, entries.into_iter()) else {
+        panic!("an unreadable entry is an error");
+    };
+    assert!(error.to_string().contains("cannot read doctest capture entry"), "{error}");
+}
+
+#[test]
+fn rustdoc_wrapper_reports_an_unresolvable_test_builder() {
+    let error = super::attest_rustdoc_with(
+        &[],
+        |_| None,
+        || Err(std::io::Error::other("no executable")),
+        |_| panic!("rustdoc must not run without a test builder"),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot resolve rustdoc test builder"), "{error}");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compiler_shim_reports_unrunnable_compilers_and_unknown_directories() {
+    let shim = |run: std::io::Result<Output>, cwd: std::io::Result<PathBuf>| {
+        let capture = tempfile::tempdir().unwrap();
+        let error = super::attest_shim_with(
+            &[],
+            capture.path(),
+            Command::new("rustc"),
+            |_| run,
+            || cwd,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        let [start] = capture_entries(capture.path()).try_into().unwrap();
+        assert!(start.starts_with("start-"), "the start record outlives the failure: {start}");
+        error
+    };
+    let error = shim(Err(std::io::Error::other("missing compiler")), Ok("work".into()));
+    assert!(error.contains("cannot run doctest compiler"), "{error}");
+    let error = shim(Ok(output(0, "", "")), Err(std::io::Error::other("directory removed")));
+    assert!(error.contains("cannot resolve doctest compiler directory"), "{error}");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compiler_shim_runs_the_selected_compiler_and_completes_its_start_record() {
+    let capture = tempfile::tempdir().unwrap();
+    let mut launched = None;
+    let status = super::attest_shim_with(
+        &["--edition=2021".into()],
+        capture.path(),
+        Command::new("custom-rustc"),
+        |command| {
+            launched = Some((
+                command.get_program().to_owned(),
+                command.get_args().map(OsStr::to_owned).collect::<Vec<_>>(),
+            ));
+            Ok(output(0, "", ""))
+        },
+        || Ok("work".into()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(status, ExitCode::SUCCESS);
+    let (program, args) = launched.expect("the compiler ran");
+    assert_eq!(program, "custom-rustc");
+    assert!(args.iter().any(|arg| arg == crate::attest::LINT), "{args:?}");
+    let [done, start] = capture_entries(capture.path()).try_into().unwrap();
+    let record = read_record(&capture.path().join(&done));
+    assert_eq!(
+        (record.id.as_str(), record.cwd.as_path(), record.success),
+        (start.as_str(), Path::new("work"), true)
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compiler_shim_rejects_an_unrecordable_completion() {
+    let capture = tempfile::tempdir().unwrap();
+    let mut record = compilation("start-unrecordable", true);
+    record.cwd = PathBuf::from(non_unicode("work"));
+    let error = complete_shim(record, &output(0, "", ""), &mut Vec::new(), &mut Vec::new(), capture.path()).unwrap_err();
+    assert!(error.to_string().contains("cannot write doctest compiler record"), "{error}");
+}
+
+#[test]
 fn doctest_collection_forwards_every_argument() {
     let target = Path::new("evidence").join("doctests").join("_f_ixture");
     let capture = target.join("captures");
@@ -981,6 +1104,34 @@ fn declaration(owner: &str, kind: Kind, target: Option<&str>, activators: Option
         requirement: "^1".to_owned(),
         exclusion: None,
     }
+}
+
+#[test]
+fn doctest_collection_reports_an_undiscoverable_rustdoc_before_compiling() {
+    let members = Members::new();
+    let workspace = members.workspace(&["app"]);
+    let recipe = crate::plan::Recipe {
+        manifest: Path::new("Cargo.toml"),
+        selectors: &[],
+        executable: Path::new("checker"),
+    };
+    let app = Applicability {
+        declarations: &[],
+        resolve: &[],
+        platforms: None,
+    };
+    let Err(error) = super::collect(
+        &recipe,
+        &workspace,
+        &Packages::new(&members.metadata),
+        &BTreeSet::from([members.id("app")]),
+        &app,
+        &BTreeSet::from([0]),
+        |key| (key == "RUSTC").then(|| "cargo-unused-deps-missing-rustc".into()),
+    ) else {
+        panic!("a rustc that cannot report its sysroot stops doctest collection");
+    };
+    assert!(error.to_string().contains("failed to ask rustc for its sysroot"), "{error}");
 }
 
 #[test]

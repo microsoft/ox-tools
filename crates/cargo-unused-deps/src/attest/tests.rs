@@ -913,3 +913,70 @@ fn compiler_wrapper_rejects_non_unicode_arguments() {
     let error = run_compiler(command, &[invalid], capture.path()).unwrap_err();
     assert!(error.to_string().contains("non-Unicode rustc argument"), "{error}");
 }
+
+struct ClosedStream;
+
+impl std::io::Write for ClosedStream {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("stream closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn forwarding_relays_both_streams_and_names_the_stream_that_failed() {
+    let output = Output {
+        status: std::process::ExitStatus::default(),
+        stdout: b"out".to_vec(),
+        stderr: b"err".to_vec(),
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    forward_output(&output, &mut stdout, &mut stderr).unwrap();
+    assert_eq!((stdout.as_slice(), stderr.as_slice()), (&b"out"[..], &b"err"[..]));
+    let error = forward_output(&output, &mut ClosedStream, &mut Vec::new()).unwrap_err();
+    assert!(error.to_string().contains("failed to forward rustc stdout"), "{error}");
+    let error = forward_output(&output, &mut Vec::new(), &mut ClosedStream).unwrap_err();
+    assert!(error.to_string().contains("failed to forward rustc stderr"), "{error}");
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn retained_attestations_decode_and_unwritable_records_fail() {
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt as _;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt as _;
+        OsString::from_wide(&[0xD800])
+    };
+    let capture = tempfile::tempdir().unwrap();
+    let mut record: Invocation = serde_json::from_value(serde_json::json!({
+        "manifest_dir": "crate", "cwd": "work", "args": ["--crate-name=app"], "outputs": ["app.d"], "unused": ["alias"],
+    }))
+    .unwrap();
+    retain(&record, capture.path()).unwrap();
+    let retained: Vec<_> = std::fs::read_dir(capture.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [path] = retained.as_slice() else {
+        panic!("expected one retained attestation: {retained:?}");
+    };
+    let decoded: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(decoded, serde_json::to_value(&record).unwrap());
+
+    record.manifest_dir = PathBuf::from(invalid);
+    let error = retain(&record, capture.path()).unwrap_err();
+    assert!(error.to_string().contains("cannot write compiler attestation"), "{error}");
+    assert_eq!(
+        std::fs::read_dir(capture.path()).unwrap().count(),
+        1,
+        "a failed record must not be retained"
+    );
+}

@@ -51,6 +51,7 @@ fn check_build_directories_are_isolated_by_phase() {
     let recipe = Recipe {
         manifest: Path::new("Cargo.toml"),
         selectors: &[],
+        executable: Path::new("checker"),
     };
     for (phase, name) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
         let target = root.join(name);
@@ -82,6 +83,7 @@ fn compile_evidence_uses_safe_windows_cargo_path_spellings() {
         let recipe = Recipe {
             manifest: Path::new(manifest),
             selectors: &[],
+            executable: Path::new("checker"),
         };
         for phase in [Phase::Plain, Phase::AllTargets] {
             let command = recipe.command(phase);
@@ -1157,6 +1159,14 @@ fn plans_skip_unselected_units_build_script_runs_and_non_doctests() {
     assert!(error.to_string().contains("got 2"), "{error}");
     let error = project_doctest(graph(&[], &[]), &packages, &ws.id("app")).unwrap_err();
     assert!(error.to_string().contains("missing or unsupported Cargo unit graph"), "{error}");
+
+    let (job, platforms) = doctest_job((doctests(1), Platforms::new()), &packages, &ws.id("app")).unwrap();
+    assert_eq!(job.consumer.mode, "doctest");
+    assert!(platforms.is_empty());
+    let Err(error) = doctest_job((doctests(2), Platforms::new()), &packages, &ws.id("app")) else {
+        panic!("two doctest units are rejected");
+    };
+    assert!(error.to_string().contains("exactly one doctest target"), "{error}");
 }
 
 #[test]
@@ -1753,6 +1763,7 @@ fn non_unicode_sources_and_target_directories_are_rejected() {
     let recipe = Recipe {
         manifest: &manifest,
         selectors: &[],
+        executable: Path::new("checker"),
     };
     let app = Applicability {
         declarations: &[],
@@ -1775,6 +1786,7 @@ fn cargo_commands_select_all_features_and_report_setup_failures() {
     let recipe = Recipe {
         manifest: &manifest,
         selectors: &selectors,
+        executable: Path::new("checker"),
     };
     let args = |command: &Command| command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
     let path = manifest.display().to_string();
@@ -1806,9 +1818,9 @@ fn cargo_commands_select_all_features_and_report_setup_failures() {
     let error = unit_graph(&mut missing()).err().unwrap();
     assert!(error.to_string().contains("could not run Cargo check unit graph"), "{error}");
     let absent = ws.root.join("absent");
-    let error = ordinary_graph(&mut missing(), &absent).err().unwrap();
+    let error = ordinary_graph(&mut missing(), recipe.executable, &absent).err().unwrap();
     assert!(error.to_string().contains("cannot create Cargo platform probe scope"), "{error}");
-    let error = ordinary_doctest_job(&mut missing(), &absent, &ws.packages(), &ws.id("app"))
+    let error = ordinary_doctest_job(&mut missing(), recipe.executable, &absent, &ws.packages(), &ws.id("app"))
         .err()
         .unwrap();
     assert!(error.to_string().contains("cannot create Cargo platform probe scope"), "{error}");

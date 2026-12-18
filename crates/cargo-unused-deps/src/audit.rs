@@ -19,7 +19,6 @@ use crate::edges::{Applicability, Declaration, Exclusion, Kind, Phase, Platforms
 use crate::plan::{self, CheckEvidence, Packages};
 use crate::{Check, Result, Workspace};
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches `cargo metadata` and decodes its output. The audit logic consuming the metadata is tested in-process by audit_with_* tests on synthetic metadata.")]
 fn metadata(manifest: &Path) -> Result<Metadata> {
     MetadataCommand::new()
         .manifest_path(dunce::simplified(manifest))
@@ -200,24 +199,25 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
     Ok(rows.into_iter().collect())
 }
 
-// #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only names the native Cargo executable to launch when CARGO is unset; cargo test always sets CARGO, so this fallback is reachable only by launching the tool outside Cargo. Commands built from it are only run by cargo_config, a native boundary.")]
 fn cargo() -> Command {
-    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    Command::new(crate::doctests::selected_cargo(|key| std::env::var_os(key)))
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches `cargo config get` and decodes its JSON output. The decisions about that config are tested in-process by ordinary_checks_reject_cargo_config_that_bypasses_or_widens_compiler_interposition.")]
-fn cargo_config() -> Result<serde_json::Value> {
-    let output = plan::run(
-        cargo().args(["-Z", "unstable-options", "config", "get", "--format=json"]),
+fn cargo_config(mut cargo: Command) -> Result<serde_json::Value> {
+    decode_config(&plan::run(
+        cargo.args(["-Z", "unstable-options", "config", "get", "--format=json"]),
         "effective Cargo config",
-    )?;
-    serde_json::from_slice(&output).into_app_err("cannot decode effective Cargo config")
+    )?)
 }
 
-fn validate_ordinary_config() -> Result<()> {
+fn decode_config(output: &[u8]) -> Result<serde_json::Value> {
+    serde_json::from_slice(output).into_app_err("cannot decode effective Cargo config")
+}
+
+/// Rejects effective Cargo configuration, as reported by `cargo`, that ordinary checking cannot honor.
+fn validate_ordinary_config(cargo: Command) -> Result<()> {
     crate::evidence::ensure_no_configured_workspace_wrapper()?;
-    // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Only forwards the native `cargo config get` result. check_ordinary_config is tested in-process by ordinary_checks_reject_cargo_config_that_bypasses_or_widens_compiler_interposition.")]
-    check_ordinary_config(&cargo_config()?)
+    check_ordinary_config(&cargo_config(cargo)?)
 }
 
 fn check_ordinary_config(config: &serde_json::Value) -> Result<()> {
@@ -252,7 +252,6 @@ pub(super) fn parse_probe_cfg(lines: &[String]) -> Result<Vec<Cfg>> {
         .collect()
 }
 
-// #[gamma::skip(all, tag = "native-boundary", reason = "Only reads the native Cargo config and metadata and binds audit_with to the real cargo check, doctest and stdout operations. The audit itself is tested in-process by the audit_with_* tests with injected operations.")]
 pub(super) fn run_native(
     manifest: &Path,
     flags: &[OsString],
@@ -260,11 +259,25 @@ pub(super) fn run_native(
     selected_paths: &BTreeSet<PathBuf>,
     checks: &[Check],
 ) -> Result<bool> {
-    validate_ordinary_config()?;
+    validate_ordinary_config(cargo())?;
+    audit_native(manifest, flags, workspace, selected_paths, checks, std::env::current_exe)
+}
+
+/// Audit `manifest` through the real Cargo, with this checker resolved by `current_exe` as its compiler wrapper.
+fn audit_native(
+    manifest: &Path,
+    flags: &[OsString],
+    workspace: &Workspace,
+    selected_paths: &BTreeSet<PathBuf>,
+    checks: &[Check],
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<bool> {
     let cargo = metadata(manifest)?;
+    let executable = current_exe().into_app_err("cannot resolve checker executable")?;
     let recipe = plan::Recipe {
         manifest,
         selectors: flags,
+        executable: &executable,
     };
     audit_with(
         &cargo,
@@ -272,7 +285,9 @@ pub(super) fn run_native(
         selected_paths,
         checks,
         |target, packages, selected, app, phase| plan::check(&recipe, target, packages, selected, app, phase),
-        |packages, candidates, app, pending| crate::doctests::collect(&recipe, workspace, packages, candidates, app, pending),
+        |packages, candidates, app, pending| {
+            crate::doctests::collect(&recipe, workspace, packages, candidates, app, pending, |key| std::env::var_os(key))
+        },
         &mut std::io::stdout(),
     )
 }
@@ -724,6 +739,49 @@ mod tests {
         assert!(error(json!({"build": {"rustc": "r"}})).contains("Cargo build.rustc;"));
         assert!(error(json!({"build": {"rustdoc": "d"}})).contains("Cargo build.rustdoc;"));
         assert!(error(json!({"build": {"rustc": "r", "rustdoc": "d"}})).contains("Cargo build.rustc;"));
+    }
+
+    #[test]
+    fn effective_cargo_config_must_decode_as_json() {
+        assert_eq!(
+            decode_config(br#"{"build": {"target": ["t"]}}"#).unwrap(),
+            json!({"build": {"target": ["t"]}})
+        );
+        let error = decode_config(b"not json").unwrap_err().to_string();
+        assert!(error.contains("cannot decode effective Cargo config"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot spawn processes")]
+    fn native_audits_report_cargo_and_checker_setup_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = validate_ordinary_config(Command::new(dir.path().join("no-such-cargo")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not run effective Cargo config"), "{error}");
+
+        let workspace = Workspace {
+            packages: Vec::new(),
+            allowed: BTreeSet::new(),
+            evidence_target_dir: tempfile::tempdir().unwrap(),
+        };
+        let audit = |manifest: &Path, current_exe: fn() -> std::io::Result<PathBuf>| {
+            audit_native(manifest, &[], &workspace, &BTreeSet::new(), &[], current_exe)
+                .unwrap_err()
+                .to_string()
+        };
+        let error = audit(&dir.path().join("Cargo.toml"), || Ok(PathBuf::from("checker")));
+        assert!(error.contains("cannot resolve workspace dependency metadata"), "{error}");
+
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("lib.rs"), "").unwrap();
+        let error = audit(&dir.path().join("Cargo.toml"), || Err(std::io::Error::other("no executable")));
+        assert!(error.contains("cannot resolve checker executable"), "{error}");
     }
 
     type CheckCall = (Phase, PathBuf, BTreeSet<String>);
