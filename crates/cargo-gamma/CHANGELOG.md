@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-17
+
+- ✨ Features
+
+  - gamma: add opt-in nightly libtest fail-fast ([#478](https://github.com/microsoft/ox-tools/pull/478))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: honor NEXTEST_PROFILE in nextest test runs ([#505](https://github.com/microsoft/ox-tools/pull/505))
+
+- ⚡ Performance
+
+  - cargo-gamma: reduce repeated work in mutation test runs ([#476](https://github.com/microsoft/ox-tools/pull/476))
+
 ## [0.9.2] - 2026-12-14
 
 - 🐛 Bug Fixes

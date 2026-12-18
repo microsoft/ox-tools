@@ -2,10 +2,11 @@
 
 ## [Unreleased]
 
-## [0.35.4] - 2026-12-18
+## [0.35.5] - 2026-12-18
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve literal extension bodies and portable paths
   - cargo-anvil: preserve native workspace manifest identities
   - cargo-anvil: preserve literal workspace cache inputs
   - cargo-anvil: retain nested Spellotron word-list references
@@ -44,11 +45,17 @@
   - preserve nested workspace behavior with current main
   - reconcile nested workspace support with current main
 
-## [0.35.3] - 2026-12-17
+## [0.35.4] - 2026-12-18
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: wait for impact files before scoped checks read them ([#496](https://github.com/microsoft/ox-tools/pull/496))
+  - cargo-anvil: pin cargo-gamma 0.9.3
+
+## [0.35.3] - 2026-12-16
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: wait for impact files before scoped checks read them
 
 ## [0.35.2] - 2026-12-15
 

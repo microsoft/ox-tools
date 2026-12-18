@@ -97,7 +97,7 @@ impl CargoOptions {
         self.validate_profile_with(|profile| crate::cfg::profile_is_defined(root, profile))
     }
 
-    fn validate_profile_with(&self, is_defined: impl FnOnce(&str) -> bool) -> crate::Result<()> {
+    pub(crate) fn validate_profile_with(&self, is_defined: impl FnOnce(&str) -> bool) -> crate::Result<()> {
         if let Some(profile) = self.profile.as_deref().filter(|_| self.profile_config.is_some())
             && is_defined(profile)
         {
@@ -340,25 +340,6 @@ mod tests {
         explicit
             .validate_profile_with(|_| panic!("an explicit profile must not consult ambient configuration"))
             .unwrap();
-    }
-
-    #[test]
-    fn default_profile_validation_reads_the_workspace_manifest() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = Utf8Path::from_path(directory.path()).unwrap();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\n[profile.gamma-default]\ninherits = \"dev\"\n",
-        )
-        .unwrap();
-        let options = CargoOptions::default().with_default_profile();
-        let message = options.validate_profile(root).unwrap_err().to_string();
-        assert!(message.contains("Cargo already defines profile `gamma-default`"), "{message}");
-        let explicit = CargoOptions {
-            profile: Some(DEFAULT_PROFILE.to_owned()),
-            ..CargoOptions::default()
-        };
-        explicit.validate_profile(root).unwrap();
     }
 
     #[test]

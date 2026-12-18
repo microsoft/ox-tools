@@ -373,7 +373,7 @@ fn released_domain_tool_versions_are_pinned() {
         "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.1\"",
         "cargo_each_version := \"0.9.0\"",
-        "cargo_gamma_version := \"0.9.2\"",
+        "cargo_gamma_version := \"0.9.3\"",
         "cargo_unused_deps_version := \"0.3.4\"",
     ] {
         assert!(recipes.contains(pin), "missing released tool pin: {pin}");
