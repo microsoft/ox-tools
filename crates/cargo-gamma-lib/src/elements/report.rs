@@ -432,6 +432,14 @@ const fn status_of(outcome: Outcome) -> &'static str {
     }
 }
 
+const fn timeout_recheck_tag(recheck: crate::model::TimeoutRecheck) -> &'static str {
+    match recheck {
+        crate::model::TimeoutRecheck::Slow => "(slow)",
+        crate::model::TimeoutRecheck::Hang => "(hang)",
+        crate::model::TimeoutRecheck::Killed => "(recheck)",
+    }
+}
+
 /// Explains a verdict in one sentence, for the viewer's detail pane.
 fn reason_for(mutant: &Mutant) -> Option<String> {
     if let Some(suppression) = mutant.suppression.as_ref() {
@@ -449,7 +457,7 @@ fn reason_for(mutant: &Mutant) -> Option<String> {
         return Some(text);
     }
 
-    match mutant.outcome {
+    let reason = match mutant.outcome {
         Outcome::Killed => mutant
             .killed_by
             .as_ref()
@@ -494,6 +502,16 @@ fn reason_for(mutant: &Mutant) -> Option<String> {
                 .to_owned(),
         ),
         _ => None,
+    };
+
+    match (reason, mutant.timeout_recheck) {
+        (Some(mut text), Some(recheck)) => {
+            text.push(' ');
+            text.push_str(timeout_recheck_tag(recheck));
+            Some(text)
+        }
+        (None, Some(recheck)) => Some(timeout_recheck_tag(recheck).to_owned()),
+        (reason, None) => reason,
     }
 }
 
@@ -3089,5 +3107,34 @@ mod tests {
         assert_eq!(mutants[0]["timeoutRecheck"], "hang");
         assert_eq!(mutants[1]["id"], "untagged");
         assert!(mutants[1].get("timeoutRecheck").is_none());
+    }
+
+    #[test]
+    fn timeout_recheck_appends_tag_to_existing_status_reason() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut hang = mutant(Outcome::Timeout, 9..14);
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        assert_eq!(
+            render(&hang, &source).status_reason.as_deref(),
+            Some("timed out: the test run exceeded its budget (hang)")
+        );
+
+        let mut killed = mutant(Outcome::Killed, 9..14);
+        killed.killed_by = Some("test_a".to_owned());
+        killed.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        assert_eq!(render(&killed, &source).status_reason.as_deref(), Some("failed `test_a` (recheck)"));
+    }
+
+    #[test]
+    fn timeout_recheck_sets_status_reason_when_outcome_has_none_and_leaves_untagged_empty() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut slow = mutant(Outcome::Survived, 9..14);
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+        assert_eq!(render(&slow, &source).status_reason.as_deref(), Some("(slow)"));
+
+        let untagged = mutant(Outcome::Survived, 9..14);
+        assert_eq!(render(&untagged, &source).status_reason, None);
     }
 }

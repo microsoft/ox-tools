@@ -334,14 +334,8 @@ pub(super) fn run_binary_observed(
     }
 
     #[cfg(test)]
-    if OBSERVATION_RUNNER.with_borrow(Option::is_some) || SHARED_OBSERVATION_RUNNER.with_borrow(Option::is_some) {
-        let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, budget, |attempt| {
-            OBSERVATION_RUNNER
-                .with_borrow_mut(|runner| runner.as_mut().map(|runner| runner(binary, attempt)))
-                .or_else(|| SHARED_OBSERVATION_RUNNER.with_borrow(|runner| runner.as_ref().map(|runner| runner(binary, attempt))))
-                .expect("guarded by is_some() check on OBSERVATION_RUNNER or SHARED_OBSERVATION_RUNNER above")
-        });
-        return (finish_binary_run(binary, attempt.only, run), confirmations);
+    if let Some(observed) = run_observation_runner(binary, attempt, budget) {
+        return observed;
     }
 
     let _resources = work.acquire_resources(binary, attempt.only);
@@ -427,16 +421,34 @@ std::thread_local! {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn run_observation_runner(binary: &TestBinary, attempt: Attempt<'_>, budget: ConfirmBudget) -> Option<(BinaryRun, usize)> {
+    if !OBSERVATION_RUNNER.with_borrow(Option::is_some) && !SHARED_OBSERVATION_RUNNER.with_borrow(Option::is_some) {
+        return None;
+    }
+    let (run, confirmations) = run_binary_with_confirm_budget(&SimpleClock::new_system(), attempt, budget, |attempt| {
+        OBSERVATION_RUNNER
+            .with_borrow_mut(|runner| runner.as_mut().map(|runner| runner(binary, attempt)))
+            .or_else(|| SHARED_OBSERVATION_RUNNER.with_borrow(|runner| runner.as_ref().map(|runner| runner(binary, attempt))))
+            .expect("guarded by is_some() check on OBSERVATION_RUNNER or SHARED_OBSERVATION_RUNNER above")
+    });
+    Some((finish_binary_run(binary, attempt.only, run), confirmations))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn shared_observation_runner() -> Option<SharedObservationRunner> {
     SHARED_OBSERVATION_RUNNER.with_borrow(Clone::clone)
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn set_shared_observation_runner(runner: Option<SharedObservationRunner>) {
     SHARED_OBSERVATION_RUNNER.with_borrow_mut(|slot| *slot = runner);
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn with_shared_observation_runner<T>(runner: SharedObservationRunner, body: impl FnOnce() -> T) -> T {
     struct Reset(Option<SharedObservationRunner>);
     impl Drop for Reset {
@@ -496,6 +508,7 @@ pub(super) fn with_binary_runner<T>(runner: impl FnMut(&TestBinary, Attempt<'_>)
 /// Supplies raw per-attempt observations so tests exercise `run_binary_with_confirm_budget` and
 /// `settle_suspicions` through `run_binary_observed` without spawning child processes.
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn with_observation_runner<T>(
     runner: impl FnMut(&TestBinary, Attempt<'_>) -> Observation + 'static,
     body: impl FnOnce() -> T,
