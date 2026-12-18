@@ -630,6 +630,10 @@ invocation with its `--extern` slots and the unused-crate diagnostics, and the t
 binds those records to the planned jobs and their compiler artifacts as described in
 [Compiler-edge evidence](#compiler-edge-evidence). The output is one fact per
 planned extern slot: which declarations it serves and whether the consumer used it.
+A build script can run a nested Cargo, which inherits the wrapper environment. Its
+records whose `CARGO_MANIFEST_DIR` is not the directory of any package in the
+workspace's resolved metadata cannot belong to the outer plan and are ignored;
+every other record must still bind to exactly one compiler artifact.
 
 **3. Gather doctest evidence.**
 

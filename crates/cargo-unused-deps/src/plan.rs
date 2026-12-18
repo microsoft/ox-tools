@@ -725,7 +725,11 @@ fn verify_compiler_input(capture: &Invocation, artifact: &Artifact) -> Result<()
 
 type CompilerRecord<'a> = (OsString, Invocation, &'a Artifact);
 
-fn compiler_records<'a>(artifacts: &'a [Artifact], captures: &Path) -> Result<(Vec<CompilerRecord<'a>>, CompilerArtifacts<'a>)> {
+fn compiler_records<'a>(
+    artifacts: &'a [Artifact],
+    captures: &Path,
+    packages: &Packages<'_>,
+) -> Result<(Vec<CompilerRecord<'a>>, CompilerArtifacts<'a>)> {
     let mut index = CompilerArtifacts {
         by_output: index_artifacts(artifacts)?,
         modes: BTreeMap::new(),
@@ -736,6 +740,16 @@ fn compiler_records<'a>(artifacts: &'a [Artifact], captures: &Path) -> Result<(V
         let entry = entry.into_app_err("cannot enumerate compiler captures")?;
         let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
             .into_app_err("cannot decode compiler capture")?;
+        // A build script may run a nested Cargo that inherits the wrapper environment. Units of a
+        // package absent from this workspace's resolved metadata cannot belong to the outer plan.
+        if !packages.metadata.packages.iter().any(|package| {
+            package
+                .manifest_path
+                .parent()
+                .is_some_and(|parent| dunce::simplified(parent.as_std_path()) == dunce::simplified(&capture.manifest_dir))
+        }) {
+            continue;
+        }
         let artifact = bind_output(&capture, &index.by_output)?;
         if artifact.fresh
             || index
@@ -1045,7 +1059,7 @@ fn check_with(
     let plan = Plan::parse(graph, packages, selected, phase)?;
     let messages = messages()?;
     let artifacts = artifacts(&messages)?;
-    let (records, index) = compiler_records(&artifacts, captures)?;
+    let (records, index) = compiler_records(&artifacts, captures, packages)?;
     // Every compiler record binds to an artifact, so records imply artifacts.
     if plan.empty_plain && !artifacts.is_empty() {
         ohno::bail!("unexpected compiler records for empty Cargo plain plan");

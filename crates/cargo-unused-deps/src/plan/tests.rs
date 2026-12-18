@@ -465,7 +465,7 @@ fn assert_non_unicode_capture_is_rejected(
         OsString::from_wide(&[u16::from(b'r'), 0xd800])
     };
     fs::write(captures.join(filename), serde_json::to_vec(observation).unwrap()).unwrap();
-    let (records, index) = compiler_records(compiled, &captures).unwrap();
+    let (records, index) = compiler_records(compiled, &captures, packages).unwrap();
     let error = bind(plan, records, &index, packages, app, selected, Phase::Plain).err().unwrap();
     assert!(error.to_string().contains("invalid compiler invocation token"), "{error}");
 }
@@ -2191,22 +2191,30 @@ fn panic_and_platform_selection_need_unambiguous_compiler_options() {
 #[cfg_attr(miri, ignore = "isolated Miri cannot read synthetic capture directories")]
 fn compiler_captures_bind_once_to_indexed_artifacts() {
     let fixture = BindFixture::new(&unit_profile());
+    let packages = fixture.ws.packages();
     let root = &fixture.ws.root;
     let captures = root.join("captures");
-    let error = compiler_records(&fixture.compiled, &captures).err().unwrap();
+    let error = compiler_records(&fixture.compiled, &captures, &packages).err().unwrap();
     assert!(error.to_string().contains("cannot read compiler captures"), "{error}");
     let capture = json!({
         "manifest_dir": root, "cwd": root, "args": ["--emit=metadata"], "outputs": [fixture.app_output], "unused": []
     })
     .to_string();
     write_file(&captures.join("rustc-1"), &capture);
-    let (records, index) = compiler_records(&fixture.compiled, &captures).unwrap();
+    // A nested Cargo run by a build script reuses the wrapper for a package this workspace never resolved.
+    let foreign = json!({
+        "manifest_dir": root.join("helper"), "cwd": root, "args": ["--emit=metadata"],
+        "outputs": [root.join("target").join("helper").join("libhelper.rmeta")], "unused": []
+    });
+    write_file(&captures.join("rustc-0"), &foreign.to_string());
+    let (records, index) = compiler_records(&fixture.compiled, &captures, &packages).unwrap();
     let [(id, _, artifact)] = records.as_slice() else {
         panic!("one capture produces one record");
     };
     assert_eq!(id.to_str(), Some("rustc-1"));
     assert!(std::ptr::eq(*artifact, &raw const fixture.compiled[0]));
     assert_eq!(index.modes.values().collect::<Vec<_>>(), [&Some(EmitMode::Check)]);
+    fs::remove_file(captures.join("rustc-0")).unwrap();
 
     let second = captures.join("rustc-2");
     for (contents, expected) in [
@@ -2214,30 +2222,30 @@ fn compiler_captures_bind_once_to_indexed_artifacts() {
         ("not json", "cannot decode compiler capture"),
     ] {
         write_file(&second, contents);
-        let error = compiler_records(&fixture.compiled, &captures).err().unwrap();
+        let error = compiler_records(&fixture.compiled, &captures, &packages).err().unwrap();
         assert!(error.to_string().contains(expected), "{expected}: {error}");
     }
     fs::remove_file(&second).unwrap();
     fs::create_dir(&second).unwrap();
-    let error = compiler_records(&fixture.compiled, &captures).err().unwrap();
+    let error = compiler_records(&fixture.compiled, &captures, &packages).err().unwrap();
     assert!(error.to_string().contains("cannot read compiler capture"), "{error}");
     fs::remove_dir(&second).unwrap();
     write_file(&second, &capture.replace("libapp.rmeta", "unbound.rmeta"));
-    let error = compiler_records(&fixture.compiled, &captures).err().unwrap();
+    let error = compiler_records(&fixture.compiled, &captures, &packages).err().unwrap();
     assert!(error.to_string().contains("cannot bind distinct compiler output"), "{error}");
     fs::remove_file(&second).unwrap();
 
     let mut fresh = fixture.compiled;
     fresh[0].fresh = true;
-    let error = compiler_records(&fresh, &captures).err().unwrap();
+    let error = compiler_records(&fresh, &captures, &packages).err().unwrap();
     assert!(error.to_string().contains("fresh or replayed compiler artifact for app"), "{error}");
 
     let mut duplicate = BindFixture::new(&unit_profile());
     duplicate.compiled[1].filenames = duplicate.compiled[0].filenames.clone();
-    let error = compiler_records(&duplicate.compiled, &captures).err().unwrap();
+    let error = compiler_records(&duplicate.compiled, &captures, &packages).err().unwrap();
     assert!(error.to_string().contains("more than once"), "{error}");
     duplicate.compiled[1].filenames = vec![root.join("missing.rmeta")];
-    let error = compiler_records(&duplicate.compiled, &captures).err().unwrap();
+    let error = compiler_records(&duplicate.compiled, &captures, &packages).err().unwrap();
     assert!(error.to_string().contains("cannot resolve compiler artifact path"), "{error}");
 }
 

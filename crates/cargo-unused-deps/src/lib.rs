@@ -991,6 +991,10 @@ mod source_campaign_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+mod in_memory_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod selection_tests;
 
 #[cfg(test)]
