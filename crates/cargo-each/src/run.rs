@@ -2047,6 +2047,7 @@ mod tests {
             (failed_status(7), failed_status(9), ExitCode::from(7)),
         ] {
             let mut pending = [Some(outcome("alpha", alpha)), Some(outcome("beta", beta))];
+            let mut first_launch = None;
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = execute_parallel_with(
@@ -2054,10 +2055,24 @@ mod tests {
                 false,
                 NonZeroUsize::new(2).expect("literal two is nonzero"),
                 None,
-                |launch, _, _| {
+                |launch, invocation, _| {
+                    assert_eq!(invocation.argv, plan.invocations[launch].argv);
                     // Swapping launch slots makes the later plan entry the scheduler's first observed completion.
                     let index = 1 - launch;
                     let outcome = pending[index].take().expect("each plan entry launches once");
+                    if launch == 0 {
+                        // The first worker cannot complete until the second launches, so a scheduler that
+                        // waited between launches would never observe it.
+                        let (sender, receiver) = mpsc::channel();
+                        first_launch = Some((sender, outcome));
+                        return Ok(RunningWorker {
+                            index,
+                            receiver,
+                            thread: thread::spawn(|| {}),
+                        });
+                    }
+                    let (sender, first) = first_launch.take().expect("the first worker launched before the second");
+                    sender.send(first).expect("the scheduler keeps the first receiver alive");
                     Ok(completed_worker(index, outcome))
                 },
                 |invocation, outcome| emit_buffered_to(invocation, outcome, &mut stdout, &mut stderr),
@@ -2160,7 +2175,11 @@ mod tests {
         })
         .expect_err("a NUL byte in a later record is a plan error");
         let rendered = error.to_string();
-        assert!(rendered.contains("field contains a NUL byte"), "{rendered}");
+        assert!(rendered.contains("cannot expand `{json:value}` for "), "{rendered}");
+        assert!(
+            rendered.contains(" line 2: field contains a NUL byte, which cannot be passed in a process argument"),
+            "{rendered}"
+        );
     }
 
     #[test]

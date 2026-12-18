@@ -1489,12 +1489,20 @@ fn auto_jobs_is_accepted() {
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
 #[test]
-fn genuinely_parallel_children_receive_null_stdin() {
+fn only_genuinely_parallel_children_receive_null_stdin() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
     each(&manifest)
+        .args(["-p", "alpha", "--jobs", "2", "--"])
+        .arg(&probe)
+        .args(["stdin", "{name}"])
+        .write_stdin("inherited-input")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alpha:stdin:inherited-input"));
+    each(&manifest)
         .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--"])
-        .arg(probe)
+        .arg(&probe)
         .args(["stdin", "{name}"])
         .write_stdin("must-not-reach-children")
         .assert()
@@ -1508,25 +1516,34 @@ fn genuinely_parallel_children_receive_null_stdin() {
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
 #[test]
-fn parallel_without_timeout_preserves_ordinary_background_descendants() {
+fn successful_leaders_preserve_ordinary_background_descendants() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    let marker = tmp.path().join("background-completed");
-    each(&manifest)
-        .args(["-p", "alpha", "--jobs", "2", "--"])
-        .arg(probe)
-        .arg("background-parent")
-        .arg(&marker)
-        .assert()
-        .success();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !marker.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // Streamed plain child, genuinely parallel process group, and timed process group.
+    for (case, selection) in [
+        ("streamed", &["-p", "alpha", "--jobs", "2"][..]),
+        ("parallel", &["-p", "alpha", "-p", "beta", "--jobs", "2"][..]),
+        ("timed", &["-p", "alpha", "--timeout", "10s"][..]),
+    ] {
+        let marker = tmp.path().join(format!("{case}-{{name}}-completed"));
+        each(&manifest)
+            .args(selection)
+            .arg("--")
+            .arg(&probe)
+            .arg("background-parent")
+            .arg(&marker)
+            .assert()
+            .success();
+        let marker = tmp.path().join(format!("{case}-alpha-completed"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            marker.exists(),
+            "{case} execution must not kill an ordinary background descendant after leader success"
+        );
     }
-    assert!(
-        marker.exists(),
-        "parallel execution without --timeout must not kill an ordinary background descendant"
-    );
 }
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
