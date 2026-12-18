@@ -1277,6 +1277,7 @@ fn disabling_a_backend_removes_only_unchanged_owned_files() {
 #[derive(Default)]
 struct FailingIo {
     repository: MemoryRepository,
+    read_alias: Option<(std::path::PathBuf, std::path::PathBuf)>,
     read: Option<String>,
     read_skip: Cell<usize>,
     directory: Option<String>,
@@ -1309,6 +1310,11 @@ impl UpdateIo for FailingIo {
             }
             self.read_skip.set(self.read_skip.get() - 1);
         }
+        let path = self
+            .read_alias
+            .as_ref()
+            .filter(|(alias, _)| alias == path)
+            .map_or(path, |(_, actual)| actual.as_path());
         self.repository.read_file(path)
     }
 
@@ -1392,6 +1398,22 @@ fn nested_predecessor_refusal_prefers_the_current_manifest_when_both_exist() {
         "{error}"
     );
     assert_eq!(io.repository.mutations, Vec::<String>::new());
+}
+
+#[test]
+fn inventory_case_alias_is_recognized_as_an_existing_workspace_member() {
+    let mut io = FailingIo {
+        manifests: Some(vec!["rust/Cargo.toml".into(), "RUST/app/Cargo.toml".into()]),
+        read_alias: Some(("RUST/app/Cargo.toml".into(), "rust/app/Cargo.toml".into())),
+        ..FailingIo::default()
+    };
+    io.repository.insert("rust/Cargo.toml", "[workspace]\nmembers = ['app']\n");
+    io.repository.insert("rust/app/Cargo.toml", CARGO);
+    let result = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap();
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.repository.files["rust/app/Cargo.toml"].contains("[lints]\nworkspace = true"));
+    assert!(!io.repository.files.contains_key("RUST/app/Cargo.toml"));
+    assert!(update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap().in_sync);
 }
 
 #[test]
