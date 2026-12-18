@@ -34,12 +34,21 @@ fn chained_compiler_invocations_require_a_fresh_receipt_and_an_argument_attestat
         wrapper_error(capture.path(), &["--crate-name", "app"], variables)
     };
 
+    let attestation = |name: &str, contents: &str| {
+        let path = capture.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        (INNER_ARGUMENTS_VAR, path.into_os_string())
+    };
+
     assert!(error(std::slice::from_ref(&compiler)).contains("missing workspace wrapper receipt path"));
     let missing = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt())]);
     assert!(missing.contains("missing wrapper argv attestation"), "{missing}");
-    let invalid = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), (INNER_ARGUMENTS_VAR, "[".into())]);
+    let absent = (INNER_ARGUMENTS_VAR, capture.path().join("absent").into_os_string());
+    let unreadable = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), absent]);
+    assert!(unreadable.contains("cannot read wrapper argv attestation"), "{unreadable}");
+    let invalid = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), attestation("invalid", "[")]);
     assert!(invalid.contains("invalid wrapper argv attestation"), "{invalid}");
-    let changed = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), (INNER_ARGUMENTS_VAR, "[]".into())]);
+    let changed = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), attestation("changed", "[]")]);
     assert!(changed.contains("workspace wrapper changed compiler arguments"), "{changed}");
 
     std::fs::write(receipt(), "").unwrap();

@@ -237,6 +237,9 @@ outside this one, and an environment-selected workspace wrapper is invoked behin
 The workspace wrapper must invoke the supplied compiler with the supplied arguments
 unchanged. A driver that compiles in-process, such as `clippy-driver`, cannot be
 attested through this chain. Unset the workspace wrapper for this check.
+The expected arguments travel to the inner end of the chain as a file in a private
+handshake directory, not as an environment value, so long compiler command lines are
+not bounded by per-variable environment limits such as Linux's 128 KiB.
 If Cargo requests `unused-externs` or `unused-externs-silent` JSON output, the wrapper
 removes those options. The wrapper handles both `--json=...` and `--json ...`.
 Rustc otherwise emits separate unused-extern records instead of

@@ -136,10 +136,9 @@ fn wrapper_with(
     if let Some(rustc) = environment(INNER_COMPILER_VAR) {
         let receipt = environment(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
         fs::File::create_new(receipt).into_app_err("cannot record workspace wrapper forwarding")?;
-        let attestation = environment(INNER_ARGUMENTS_VAR)
-            .and_then(|value| value.into_string().ok())
-            .into_app_err("missing wrapper argv attestation")?;
-        let expected: Vec<OsString> = serde_json::from_str(&attestation).into_app_err("invalid wrapper argv attestation")?;
+        let attestation = environment(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?;
+        let attestation = fs::read(attestation).into_app_err("cannot read wrapper argv attestation")?;
+        let expected: Vec<OsString> = serde_json::from_slice(&attestation).into_app_err("invalid wrapper argv attestation")?;
         if expected != args {
             ohno::bail!("workspace wrapper changed compiler arguments");
         }
@@ -173,12 +172,17 @@ fn wrapper_with(
         let handshake = tempfile::tempdir_in(&capture).into_app_err("cannot create workspace wrapper receipt directory")?;
         // #[gamma::skip(literal.str_to_xyzzy, reason = "the receipt name is only a fresh path inside the private handshake directory; this process hands the same joined path to the inner wrapper and checks that same path, so any non-empty name behaves identically", tag = "equivalent")]
         let receipt = handshake.path().join("forwarded");
+        // The argv attestation travels as a file: a single environment value is capped (128 KiB on Linux).
+        // #[gamma::skip(literal.str_to_xyzzy, reason = "the attestation name is only a fresh path inside the private handshake directory, distinct from the receipt name; this process writes that joined path and hands the same path to the inner wrapper, so any other non-empty name behaves identically", tag = "equivalent")]
+        let arguments = handshake.path().join("arguments");
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "the mutated code is the native file write itself: it creates a fresh name inside the private directory this process created one line earlier, so it can fail only on host resource exhaustion (disk full, quota, I/O error), which no in-process test can induce without a filesystem fault-injection layer; the surrounding handshake (missing, unreadable, invalid and changed attestations, missing receipt) is covered by chained_compiler_invocations_require_a_fresh_receipt_and_an_argument_attestation and outer_compiler_invocations_need_a_compiler_and_a_runnable_inner_wrapper", tag = "native-boundary")]
+        fs::write(&arguments, expected).into_app_err("cannot write workspace wrapper argv attestation")?;
         let status = Command::new(&inner)
             .arg(executable)
             .args(effective)
             .env_remove(INNER_WRAPPER_VAR)
             .env(INNER_COMPILER_VAR, rustc)
-            .env(INNER_ARGUMENTS_VAR, expected)
+            .env(INNER_ARGUMENTS_VAR, &arguments)
             .env(INNER_RECEIPT_VAR, &receipt)
             .status()
             .into_app_err("cannot run chained workspace wrapper")?;

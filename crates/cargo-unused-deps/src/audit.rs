@@ -94,7 +94,8 @@ fn inventory(workspace: &Workspace, packages: &Packages<'_>, selected: &BTreeSet
             };
             rows.push(Declaration {
                 owner: packages.ids[&package.id.repr].clone(),
-                manifest: plan::portable_path(packages.metadata.workspace_root.as_std_path(), manifest)?,
+                manifest: plan::portable_path(packages.metadata.workspace_root.as_std_path(), manifest)
+                    .unwrap_or_else(|_| manifest.display().to_string()),
                 name: declared.name.clone(),
                 kind,
                 target: declared.target.clone(),
@@ -587,12 +588,17 @@ mod tests {
         optional.optional = true;
         assert!(error(vec![optional], &[""]).contains("Cargo optionality differs for serde in"));
         assert!(error(vec![declared("broken", Section::Normal, Some("cfg("))], &[""]).contains("unsupported Cargo platform for broken"));
+    }
 
-        // `package.workspace` lets a member live outside the workspace root; its manifest has no portable path.
+    #[test]
+    fn inventory_reports_members_outside_the_workspace_root_by_absolute_manifest() {
+        // `package.workspace` lets a member live outside the workspace root; its manifest is reported by absolute path.
         let mut outside = Fixture::new(&Value::Null);
         outside.metadata.workspace_root = outside.metadata.workspace_root.join("root");
-        let error = outside.inventory(app_declared(), &[""]).unwrap_err().to_string();
-        assert!(error.contains("Cargo path escapes its declared source root"), "{error}");
+        let rows = outside.inventory(app_declared(), &[""]).unwrap();
+        let absolute = outside.root.join("Cargo.toml").display().to_string();
+        assert_eq!(rows.len(), app_declared().len());
+        assert!(rows.iter().all(|row| row.manifest == absolute), "{absolute}");
     }
 
     #[test]
