@@ -185,7 +185,11 @@ fn timeout_recheck_serializes_with_expected_tag_and_omits_when_absent() {
     assert_eq!(decoded.files["src/lib.rs"].mutants[0].timeout_recheck, None);
 
     legacy["files"]["src/lib.rs"]["mutants"][0]["timeoutRecheck"] = "bogus".into();
-    let _ = serde_json::from_value::<Report>(legacy).expect_err("unknown timeoutRecheck tag must fail");
+    let error = serde_json::from_value::<Report>(legacy).expect_err("unknown timeoutRecheck tag must fail");
+    assert_eq!(
+        error.to_string(),
+        "unknown variant `bogus`, expected one of `killed`, `hang`, `slow`"
+    );
 }
 
 #[test]

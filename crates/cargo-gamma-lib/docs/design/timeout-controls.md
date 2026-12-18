@@ -58,6 +58,7 @@ When `recheck_timeouts` is `Some(recheck_budget)`, `sweep_phase` and `resume_tes
 - `MutantResult` is annotated with `#[serde(rename_all = "camelCase")]`, and `timeout_recheck` uses `#[serde(default, skip_serializing_if = "Option::is_none")]`. The JSON property name is `timeoutRecheck`; it is omitted for untagged mutants and defaults to `None` when deserializing legacy reports that lack the field.
 - During `cargo gamma merge`, `rebuild_mutant` in `crates/cargo-gamma-lib/src/merge/union.rs` constructs the merged `MutantResult` with `timeout_recheck: verdict.mutant.timeout_recheck`, taking the tag from the winning verdict alongside `status`, `status_reason`, `duration`, and `killed_by`, while taking rendering fields (`mutator_name`, `location`, `replacement`, `description`) from the selected presentation.
 - Completed campaign records (`last-gamma-run.json`, `crates/cargo-gamma-lib/src/discover/record.rs`) store `timeout_recheck: Option<TimeoutRecheck>` per `Entry` (JSON key `timeout_recheck`, omitted when `None` and defaulting to `None` on legacy records), and `RecordedOutcome` exposes it via `RunRecord::outcomes()`.
+- `surviving_mutants` (`crates/cargo-gamma-lib/src/elements/digest.rs`), used by `--only-survivors`, admits `Survived` mutants tagged `TimeoutRecheck::Slow` alongside untagged `Survived` mutants while keeping timeout and out-of-memory resource outcomes excluded.
 
 ## Resume and journal replay
 

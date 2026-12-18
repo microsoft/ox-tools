@@ -2606,6 +2606,30 @@ mod tests {
     }
 
     #[test]
+    fn survivor_selection_admits_rendered_slow_survivors() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut slow = mutant(Outcome::Survived, 9..14);
+        slow.id = "slow-survivor".to_owned().into();
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+
+        let mut hang = mutant(Outcome::Timeout, 9..14);
+        hang.id = "hang-timeout".to_owned().into();
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+
+        let report = fixtures::report_with(None, 100, vec![render(&slow, &source), render(&hang, &source)]);
+        let encoded = to_json(&report).expect("serializes");
+        let decoded: Report = from_str(&encoded).expect("deserializes");
+
+        assert_eq!(decoded.files["src/lib.rs"].mutants[0].status_reason.as_deref(), Some("(slow)"));
+
+        let survivors = surviving_mutants(&decoded).expect("the cargo-gamma report is compatible");
+        let ids: Vec<&str> = survivors.iter().map(MutantId::as_str).collect();
+
+        assert_eq!(ids, ["slow-survivor"]);
+    }
+
+    #[test]
     fn survivor_selection_rejects_an_incompatible_identity_scheme() {
         let mut report = fixtures::report_with(None, 0, Vec::new());
         report.config.as_mut().expect("the fixture has run metadata").mutant_id_version = Some(MUTANT_ID_VERSION + 1);

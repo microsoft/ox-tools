@@ -63,6 +63,7 @@ struct Execution<'a> {
 
 /// Runs one stage, retaining probe evidence and returning a judgement only when that stage settles it.
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 #[expect(clippy::too_many_arguments, reason = "execution stages share borrowed campaign and probe state")]
 pub(super) fn judge(
     work: &Workspace,
