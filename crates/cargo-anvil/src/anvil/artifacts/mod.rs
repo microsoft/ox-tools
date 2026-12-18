@@ -29,8 +29,10 @@ use crate::catalog::{Artifact, ComposedHost};
 
 fn root_artifact(template: Artifact) -> Artifact {
     let workspace = crate::workspace::Workspace {
+        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "Rendering uses only the prefix before /Cargo.toml; any filename without that suffix selects the same repository-root directory.")]
         manifest_relpath: "Cargo.toml".to_owned(),
         members: Vec::new(),
+        // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "Workspace rendering depends only on the manifest directory, not whether the manifest declares a workspace table.")]
         has_workspace_table: false,
     };
     let body = workspace.render(template.body());
@@ -38,6 +40,7 @@ fn root_artifact(template: Artifact) -> Artifact {
 }
 
 pub(crate) fn workspace_templates() -> impl Iterator<Item = (Artifact, Artifact)> {
+    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Each template matches a distinct artifact identity; rendering preserves catalog order and checksum entries are sorted independently.")]
     [
         justfile::entry_template(),
         justfile::impact_template(),

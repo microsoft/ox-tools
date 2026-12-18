@@ -1036,6 +1036,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checksum_records_private_templates_in_addition_to_public_default_bodies() {
+        let catalog = Catalog::builder(CliMeta::new("t"))
+            .with_artifact(crate::anvil::artifacts::region::delta())
+            .build()
+            .unwrap();
+        assert_eq!(
+            catalog.checksum(),
+            "sha256:f5de9d9a08209a8053a2cef06fdc1aa9a28a2c99f0f0c5ae569260ca8b11ced5"
+        );
+    }
+
     #[cfg_attr(
         miri,
         ignore = "hashes the full embedded anvil catalog; pure safe Rust with no leak/UB to exercise, covered by the native run"

@@ -227,7 +227,10 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
 }
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
-    let workspace = discover_workspace(io)?;
+    validate_workspace_paths(discover_workspace(io)?)
+}
+
+fn validate_workspace_paths(workspace: Workspace) -> Result<Workspace, AppError> {
     crate::manifest::ensure_contained(&workspace.manifest_relpath, "workspace manifest")?;
     for member in &workspace.members {
         crate::manifest::ensure_contained(&member.manifest_relpath, "workspace member manifest")?;
@@ -689,6 +692,34 @@ mod tests {
 
     struct ManifestInventory<'a> {
         entries: &'a [(&'a str, Option<&'a str>)],
+    }
+
+    #[test]
+    fn portable_workspace_paths_return_manifest_specific_errors_on_every_platform() {
+        let invalid = "rust\\literal/Cargo.toml";
+        for invalid_member in [false, true] {
+            let workspace = Workspace {
+                manifest_relpath: if invalid_member { "Cargo.toml" } else { invalid }.to_owned(),
+                members: if invalid_member {
+                    vec![WorkspaceMember {
+                        manifest_relpath: invalid.to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                has_workspace_table: invalid_member,
+            };
+            let error = validate_workspace_paths(workspace).unwrap_err();
+            let context = if invalid_member {
+                "workspace member manifest"
+            } else {
+                "workspace manifest"
+            };
+            assert_eq!(
+                error.message(),
+                format!("{context} '{invalid}' must be a relative path inside the repository")
+            );
+        }
     }
 
     #[test]
