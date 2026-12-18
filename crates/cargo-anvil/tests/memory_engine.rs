@@ -112,7 +112,7 @@ fn nonportable_member_paths_refuse_before_mutation() {
     let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
     assert!(error.to_string().contains("workspace member manifest"), "{error}");
     assert_eq!(io.files, before);
-    assert!(io.mutations.is_empty());
+    assert_eq!(io.mutations, Vec::<String>::new());
 }
 
 #[test]
