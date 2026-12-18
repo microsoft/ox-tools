@@ -286,7 +286,7 @@ fn effective_worker_count(requested: NonZeroUsize, plan_size: usize) -> NonZeroU
 }
 
 fn execute_sequential(plan: &Plan, keep_going: bool, timeout: Option<Duration>) -> ExitCode {
-    // Unlocked stderr: the streamed child inherits it while each invocation runs.
+    // Unbuffered: labels and diagnostics must reach the shared stderr before the child, which writes to it directly, runs.
     execute_sequential_with(plan, keep_going, timeout, &mut io::stderr(), |invocation, timeout| {
         run_sequential_invocation_with(invocation, timeout, run_streamed, run_streamed_with_timeout)
     })
@@ -324,14 +324,15 @@ fn execute_sequential_with(
                 any_failed = true;
             }
             InvocationResult::TimedOut(duration) => {
-                let _ = writeln!(stderr, "cargo each: invocation timed out after {}", display_duration(duration));
+                writeln!(stderr, "cargo each: invocation timed out after {}", display_duration(duration))
+                    .expect("failed printing to stderr, as eprintln! would");
                 if !keep_going {
                     return ExitCode::from(1);
                 }
                 any_failed = true;
             }
             InvocationResult::Infrastructure(message) => {
-                let _ = writeln!(stderr, "cargo each: {message}");
+                writeln!(stderr, "cargo each: {message}").expect("failed printing to stderr, as eprintln! would");
                 if !keep_going {
                     return ExitCode::from(2);
                 }
@@ -2075,17 +2076,21 @@ mod tests {
                         // The first worker reports only after the second launches. A scheduler that waited
                         // between launches gets no report before the safety deadline, so it fails instead of hanging.
                         let (release, released) = mpsc::channel::<()>();
+                        let (queued, queued_ack) = mpsc::channel::<()>();
                         let (sender, receiver) = mpsc::channel();
-                        release_first = Some(release);
+                        release_first = Some((release, queued_ack));
                         let thread = thread::spawn(move || {
                             if released.recv_timeout(Duration::from_secs(10)).is_ok() {
                                 let _receiver_gone = sender.send(outcome);
+                                let _launcher_gone = queued.send(());
                             }
                         });
                         return Ok(RunningWorker { index, receiver, thread });
                     }
-                    let release = release_first.take().expect("the first worker launched before the second");
+                    let (release, queued_ack) = release_first.take().expect("the first worker launched before the second");
                     let _first_gave_up = release.send(());
+                    // Both outcomes are queued before the scheduler polls, so it observes the later plan entry first.
+                    let _worker_gave_up = queued_ack.recv_timeout(Duration::from_secs(10));
                     Ok(completed_worker(index, outcome))
                 },
                 |invocation, outcome| emit_buffered_to(invocation, outcome, &mut stdout, &mut stderr),

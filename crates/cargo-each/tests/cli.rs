@@ -1537,7 +1537,8 @@ fn successful_leaders_preserve_ordinary_background_descendants() {
             &["-p", "alpha", "-p", "beta", "--jobs", "2"][..],
             &["alpha", "beta"][..],
         ),
-        ("timed", &["-p", "alpha", "--timeout", "500ms"][..], &["alpha"][..]),
+        // Far below the descendant's own deadline, yet generous enough for a loaded host to observe the leader.
+        ("timed", &["-p", "alpha", "--timeout", "5s"][..], &["alpha"][..]),
     ] {
         let marker = tmp.path().join(format!("{case}-{{name}}-completed"));
         let release = tmp.path().join(format!("{case}-release"));
@@ -1586,19 +1587,31 @@ fn successful_leaders_preserve_ordinary_background_descendants() {
 fn timeout_kills_an_ordinary_descendant_in_the_process_group() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    let marker = tmp.path().join("grandchild-survived");
-    let output = each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--timeout", "50ms", "--"])
-        .arg(probe)
-        .arg("tree-parent")
-        .arg(&marker)
-        .output()
-        .expect("run cargo-each tree timeout");
-    assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out after 50ms"));
+    let mut markers = Vec::new();
+    // A single worker takes the sequential runner; two take the parallel scheduler.
+    for (case, selection) in [
+        ("sequential", &["-p", "alpha"][..]),
+        ("parallel", &["-p", "alpha", "-p", "beta", "--jobs", "2"][..]),
+    ] {
+        let marker = tmp.path().join(format!("{case}-grandchild-survived"));
+        let output = each(&manifest)
+            .args(selection)
+            .args(["--timeout", "50ms", "--"])
+            .arg(&probe)
+            .arg("tree-parent")
+            .arg(&marker)
+            .output()
+            .expect("run cargo-each tree timeout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{case} stderr: {stderr}");
+        assert!(stderr.contains("timed out after 50ms"), "{case} stderr: {stderr}");
+        markers.push((case, marker));
+    }
     std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(
-        !marker.exists(),
-        "a timed-out ordinary descendant must be terminated with its process group"
-    );
+    for (case, marker) in markers {
+        assert!(
+            !marker.exists(),
+            "{case}: a timed-out ordinary descendant must be terminated with its process group"
+        );
+    }
 }
