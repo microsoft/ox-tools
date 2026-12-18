@@ -5,7 +5,60 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use super::{cargo_home_in, evidence_rustc_arg, evidence_rustc_args, failure_diagnostics, has_workspace_wrapper_config, wrapper};
+use super::{
+    INNER_ARGUMENTS_VAR, INNER_COMPILER_VAR, INNER_RECEIPT_VAR, INNER_WRAPPER_VAR, cargo_home_in, evidence_rustc_arg, evidence_rustc_args,
+    failure_diagnostics, has_workspace_wrapper_config, wrapper, wrapper_with,
+};
+
+/// Runs the wrapper with only `variables` set, plus the capture directory.
+fn wrapper_error(capture: &Path, args: &[&str], variables: &[(&str, OsString)]) -> String {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let environment = |key: &str| {
+        if key == crate::attest::CAPTURE_VAR {
+            return Some(capture.as_os_str().to_owned());
+        }
+        variables.iter().find(|(name, _)| *name == key).map(|(_, value)| value.clone())
+    };
+    wrapper_with(&args, environment)
+        .expect_err("the wrapper invocation is incomplete")
+        .to_string()
+}
+
+#[test]
+fn chained_compiler_invocations_require_a_fresh_receipt_and_an_argument_attestation() {
+    let capture = tempfile::tempdir().unwrap();
+    let receipt = || capture.path().join("receipt").into_os_string();
+    let compiler = (INNER_COMPILER_VAR, OsString::from("rustc"));
+    let error = |variables: &[(&str, OsString)]| {
+        let _ = std::fs::remove_file(receipt());
+        wrapper_error(capture.path(), &["--crate-name", "app"], variables)
+    };
+
+    assert!(error(std::slice::from_ref(&compiler)).contains("missing workspace wrapper receipt path"));
+    let missing = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt())]);
+    assert!(missing.contains("missing wrapper argv attestation"), "{missing}");
+    let invalid = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), (INNER_ARGUMENTS_VAR, "[".into())]);
+    assert!(invalid.contains("invalid wrapper argv attestation"), "{invalid}");
+    let changed = error(&[compiler.clone(), (INNER_RECEIPT_VAR, receipt()), (INNER_ARGUMENTS_VAR, "[]".into())]);
+    assert!(changed.contains("workspace wrapper changed compiler arguments"), "{changed}");
+
+    std::fs::write(receipt(), "").unwrap();
+    let args = wrapper_error(capture.path(), &[], &[compiler, (INNER_RECEIPT_VAR, receipt())]);
+    assert!(args.contains("cannot record workspace wrapper forwarding"), "{args}");
+}
+
+#[test]
+fn outer_compiler_invocations_need_a_compiler_and_a_runnable_inner_wrapper() {
+    let capture = tempfile::tempdir().unwrap();
+    let error = wrapper_error(capture.path(), &[], &[]);
+    assert!(error.contains("rustc wrapper was invoked without a compiler path"), "{error}");
+
+    let inner = (INNER_WRAPPER_VAR, capture.path().join("missing-wrapper").into_os_string());
+    let error = wrapper_error(capture.path(), &["rustc", "-vV"], std::slice::from_ref(&inner));
+    assert!(error.contains("cannot run chained workspace wrapper"), "{error}");
+    let error = wrapper_error(&capture.path().join("missing"), &["rustc", "-vV"], &[inner]);
+    assert!(error.contains("cannot create workspace wrapper receipt directory"), "{error}");
+}
 
 #[test]
 fn either_workspace_wrapper_environment_key_is_detected_independently() {

@@ -123,14 +123,19 @@ fn has_workspace_wrapper_config(config: &str) -> Result<bool> {
 /// outer `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` remains outside this
 /// workspace wrapper, while an existing workspace wrapper is chained inside it.
 pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
+    wrapper_with(args, |key| env::var_os(key))
+}
+
+fn wrapper_with(args: &[OsString], environment: impl Fn(&str) -> Option<OsString>) -> Result<ExitCode> {
     let capture =
-        env::var_os(crate::attest::CAPTURE_VAR).into_app_err("compile-evidence wrapper was invoked without a capture directory")?;
-    if let Some(rustc) = env::var_os(INNER_COMPILER_VAR) {
-        let receipt = env::var_os(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
+        environment(crate::attest::CAPTURE_VAR).into_app_err("compile-evidence wrapper was invoked without a capture directory")?;
+    if let Some(rustc) = environment(INNER_COMPILER_VAR) {
+        let receipt = environment(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
         fs::File::create_new(receipt).into_app_err("cannot record workspace wrapper forwarding")?;
-        let expected: Vec<OsString> =
-            serde_json::from_str(&env::var(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?)
-                .into_app_err("invalid wrapper argv attestation")?;
+        let attestation = environment(INNER_ARGUMENTS_VAR)
+            .and_then(|value| value.into_string().ok())
+            .into_app_err("missing wrapper argv attestation")?;
+        let expected: Vec<OsString> = serde_json::from_str(&attestation).into_app_err("invalid wrapper argv attestation")?;
         if expected != args {
             ohno::bail!("workspace wrapper changed compiler arguments");
         }
@@ -147,7 +152,7 @@ pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
     let (rustc, arguments) = args
         .split_first()
         .into_app_err("rustc wrapper was invoked without a compiler path")?;
-    let probing = env::var_os(crate::attest::PLATFORM_PROBE_VAR).is_some();
+    let probing = environment(crate::attest::PLATFORM_PROBE_VAR).is_some();
     let effective = if probing {
         arguments.to_vec()
     } else {
@@ -157,7 +162,7 @@ pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
             .chain([OsString::from("--force-warn"), OsString::from(LINT)])
             .collect()
     };
-    if let Some(inner) = env::var_os(INNER_WRAPPER_VAR) {
+    if let Some(inner) = environment(INNER_WRAPPER_VAR) {
         let executable = env::current_exe().into_app_err("cannot resolve compiler attestation executable")?;
         let expected = serde_json::to_string(&effective).into_app_err("cannot attest workspace wrapper arguments")?;
         let handshake = tempfile::tempdir_in(&capture).into_app_err("cannot create workspace wrapper receipt directory")?;
