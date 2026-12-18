@@ -798,8 +798,9 @@ Local failure artifacts can retain bounded output and execution context.
 Contained command capture drains both streams concurrently with explicit byte
 limits. Gamma rejects oversized stdout instead of parsing it as complete metadata.
 Gamma retains a bounded tail of stderr diagnostics.
-Gamma encodes error chains, including embedded line breaks, as terminal data.
-It styles its own error label separately.
+Gamma prints an error chain one line per embedded line break and encodes every
+other control character in each line, including a carriage return that does not
+end a line, as terminal data. It styles its own error label separately.
 
 An advisory systemd scope launch requires the child's startup acknowledgment.
 Refusal before acknowledgment leaves the original process's explicit or inherited

@@ -151,9 +151,8 @@ fn dispatched_with<H: Host>(
         Err(cause) => {
             let code = if cause.is_usage() { EXIT_USAGE } else { EXIT_CANNOT_PROCEED };
             let label = styler.error("error:");
-            let mut stream = host.error();
 
-            let _ = writeln!(stream, "{label} {}", encode_controls(&cause.to_string()));
+            write_error(&mut host.error(), &label, &cause.to_string());
 
             code
         }
@@ -162,6 +161,34 @@ fn dispatched_with<H: Host>(
     say_notes(host, styler);
 
     code
+}
+
+/// Writes a failure's message after `prefix`, keeping the line breaks the message was written with.
+///
+/// The message is this tool's own sentence with repository-controlled values inside it, and some
+/// messages span several lines: a tree that does not compile is explained and then followed by the
+/// compiler's own diagnostics. Encoding the whole message at once would print each of those breaks
+/// as a literal `\n` and put the compiler's output on one line. Each line is encoded on its own
+/// instead, so every other control character, including a carriage return that does not end a line
+/// and the escape that would erase one, is still shown rather than obeyed. A `\r\n` ending counts
+/// as one line break, as it does for [`str::lines`].
+fn write_error(stream: &mut impl Write, prefix: &str, message: &str) {
+    let mut lines = message.split('\n').enumerate().peekable();
+
+    while let Some((index, line)) = lines.next() {
+        // Only a `\r` with a `\n` after it is part of a line ending; the last piece has none.
+        let line = if lines.peek().is_some() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
+
+        let _ = if index == 0 {
+            writeln!(stream, "{prefix} {}", encode_controls(line))
+        } else {
+            writeln!(stream, "{}", encode_controls(line))
+        };
+    }
 }
 
 /// Says whatever was raised from below the output seam, through the `Host` like everything else.
@@ -408,12 +435,8 @@ fn finish_run_command<H: Host>(
 ) -> crate::Result<i32> {
     let (code, promotion_error) = finish_campaign(campaign, update_hints, || promote(host))?;
     if let Some(error) = promotion_error {
-        let _ = writeln!(
-            host.error(),
-            "{} could not update hints: {}",
-            styler.error("error:"),
-            encode_controls(&error.to_string())
-        );
+        let prefix = format!("{} could not update hints:", styler.error("error:"));
+        write_error(&mut host.error(), &prefix, &error.to_string());
     }
     Ok(code)
 }
@@ -761,16 +784,52 @@ mod tests {
                     .caused_by(std::io::Error::other(format!("underlying {hostile}"))))
             });
             assert_eq!(code, EXIT_CANNOT_PROCEED);
+
+            // The `\r\n` is the one thing that ends a line; the escapes on either side of it are
+            // still encoded, so neither line can address the terminal.
+            let (head, tail) = hostile.split_once("\r\n").expect("the hostile value contains a line ending");
             assert_eq!(
                 host.err(),
                 format!(
-                    "{} invalid path `{}`: underlying {}\n",
+                    "{} invalid path `{}\n{}`: underlying {}\n{}\n",
                     Styler::new(color).error("error:"),
-                    encode_controls(hostile),
-                    encode_controls(hostile)
+                    encode_controls(head),
+                    encode_controls(tail),
+                    encode_controls(head),
+                    encode_controls(tail)
                 )
             );
         }
+    }
+
+    #[test]
+    fn multi_line_errors_keep_their_line_breaks_and_encode_everything_else() {
+        let mut host = crate::testing::Sink::default();
+        let code = dispatched_with(&mut host, ["cargo-gamma", "--color", "never", "clean"], |_, _, _| {
+            Err(crate::error::Error::new(
+                "this tree does not compile.\nThese are the compiler's own errors.\r\n\nerror[E0308]: mismatched \
+                 types\n  |\x1b[2K\rforged",
+            ))
+        });
+        assert_eq!(code, EXIT_CANNOT_PROCEED);
+        assert_eq!(
+            host.err(),
+            "error: this tree does not compile.\n\
+             These are the compiler's own errors.\n\
+             \n\
+             error[E0308]: mismatched types\n  \
+             |\\e[2K\\rforged\n"
+        );
+    }
+
+    #[test]
+    fn a_carriage_return_that_ends_the_message_is_shown() {
+        let mut host = crate::testing::Sink::default();
+        let code = dispatched_with(&mut host, ["cargo-gamma", "--color", "never", "clean"], |_, _, _| {
+            Err(crate::error::Error::new("first\r\nfailure\r"))
+        });
+        assert_eq!(code, EXIT_CANNOT_PROCEED);
+        assert_eq!(host.err(), "error: first\nfailure\\r\n");
     }
 
     #[test]
@@ -871,6 +930,20 @@ mod tests {
         .unwrap();
         assert_eq!(code, EXIT_GATE_FAILED);
         assert_eq!(host.err, b"error: could not update hints: promotion broke\n");
+    }
+
+    #[test]
+    fn hint_promotion_failure_keeps_its_line_breaks() {
+        let mut host = crate::testing::Sink::default();
+        let code = finish_run_command(&mut host, Ok(EXIT_GATE_FAILED), true, Styler::new(false), |_| {
+            Err(crate::error::error!("promotion broke\nfix the hints file\x07"))
+        })
+        .unwrap();
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert_eq!(
+            host.err,
+            b"error: could not update hints: promotion broke\nfix the hints file\\u{07}\n"
+        );
     }
 
     /// A crate small enough to enumerate mutants in, with whatever configuration the test needs.
