@@ -227,7 +227,12 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
 }
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
-    discover_workspace(io)
+    let workspace = discover_workspace(io)?;
+    crate::manifest::ensure_contained(&workspace.manifest_relpath, "workspace manifest")?;
+    for member in &workspace.members {
+        crate::manifest::ensure_contained(&member.manifest_relpath, "workspace member manifest")?;
+    }
+    Ok(workspace)
 }
 
 fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) -> Result<Workspace, AppError> {

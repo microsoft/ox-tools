@@ -96,7 +96,7 @@ fn nested_workspace_member_case_alias_is_not_an_independent_package() {
 
 #[cfg(unix)]
 #[test]
-fn nested_workspace_preserves_literal_backslashes_in_native_components() {
+fn nested_workspace_rejects_literal_backslashes_before_mutation() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let directory = root.join("rust\\literal");
@@ -107,19 +107,14 @@ fn nested_workspace_preserves_literal_backslashes_in_native_components() {
     );
     write(&directory.join("app/src/lib.rs"), "");
     git_init_with_origin(root, "https://example.invalid/repository");
-    anvil(root, &["--no-backends"]).assert().success();
-    assert!(
-        std::fs::read_to_string(directory.join("Cargo.toml"))
-            .unwrap()
-            .contains("[workspace.lints.rust]")
-    );
-    assert!(
-        std::fs::read_to_string(directory.join("app/Cargo.toml"))
-            .unwrap()
-            .contains("[lints]\nworkspace = true")
-    );
-    assert!(!root.join("rust/literal").exists());
-    anvil(root, &["--no-backends", "--dry-run"]).assert().success();
+    let before = snapshot_tree(root);
+    for args in [vec!["--no-backends"], vec!["--no-backends", "--dry-run"]] {
+        anvil(root, &args)
+            .assert()
+            .failure()
+            .stderr(contains("workspace manifest").and(contains("must be a relative path inside the repository")));
+        assert_eq!(snapshot_tree(root), before);
+    }
 }
 
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {

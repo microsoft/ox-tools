@@ -2,10 +2,14 @@
 
 ## [Unreleased]
 
-## [0.35.4] - 2026-12-17
+## [0.35.4] - 2026-12-18
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve native workspace manifest identities
+  - cargo-anvil: preserve literal workspace cache inputs
+  - cargo-anvil: retain nested Spellotron word-list references
+  - cargo-anvil: quote recursive Just invocations and reject rooted globs
   - cargo-anvil: render workspace tokens only from original templates
   - cargo-anvil: remove obsolete dependency and redundant fallback
   - cargo-anvil: honor Cargo membership and ancestor inputs

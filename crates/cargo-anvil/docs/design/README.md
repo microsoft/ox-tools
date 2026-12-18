@@ -26,6 +26,10 @@ credentials, runner pools, and additional checks.
   A root `Cargo.toml` takes precedence. Otherwise discovery uses Git's tracked
   and non-ignored untracked manifest inventory and requires one workspace
   or standalone package.
+  Workspace and member manifest paths must fit the portable ownership format:
+  repository-relative UTF-8 paths, without literal backslashes or drive prefixes.
+  Incompatible paths are rejected before generation writes any files, including
+  literal backslash components that Unix permits.
   Multiple independent workspaces, including standalone packages outside the
   selected workspace's members, are rejected rather than selected arbitrarily.
   Member discovery respects workspace exclusions and follows local path

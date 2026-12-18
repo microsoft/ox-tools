@@ -422,7 +422,15 @@ pub mod groups {
 /// Header and `anvil` alias for the composed recipe file.
 #[must_use]
 pub fn entry() -> Artifact {
+    super::root_artifact(entry_template())
+}
+
+pub(super) fn entry_template() -> Artifact {
     section(ANVIL_JUST_PATH, "alias:anvil", ENTRY_JUST)
+}
+
+pub(super) fn impact_template() -> Artifact {
+    template_section(HELPERS_JUST_PATH, "justfiles/anvil/helpers/impact.just", IMPACT_HELPERS_JUST)
 }
 
 /// Generated-content headers for the non-container composed recipe files.
@@ -492,7 +500,7 @@ pub mod setup {
 
 /// Shared helper artifacts.
 pub mod helpers {
-    use super::{Artifact, HELPERS_JUST, HELPERS_JUST_PATH, IMPACT_HELPERS_JUST, template_section};
+    use super::{Artifact, HELPERS_JUST, HELPERS_JUST_PATH, template_section};
 
     /// Common private definitions shared across generated recipes.
     #[must_use]
@@ -503,7 +511,7 @@ pub mod helpers {
     /// Shared impact definitions.
     #[must_use]
     pub fn impact() -> Artifact {
-        template_section(HELPERS_JUST_PATH, "justfiles/anvil/helpers/impact.just", IMPACT_HELPERS_JUST)
+        super::super::root_artifact(super::impact_template())
     }
 
     /// Check-specific private helper sections.

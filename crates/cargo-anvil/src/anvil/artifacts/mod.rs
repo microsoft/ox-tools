@@ -27,6 +27,28 @@ pub mod region;
 
 use crate::catalog::{Artifact, ComposedHost};
 
+fn root_artifact(template: Artifact) -> Artifact {
+    let workspace = crate::workspace::Workspace {
+        manifest_relpath: "Cargo.toml".to_owned(),
+        members: Vec::new(),
+        has_workspace_table: false,
+    };
+    let body = workspace.render(template.body());
+    template.with_body(body)
+}
+
+pub(crate) fn workspace_templates() -> impl Iterator<Item = (Artifact, Artifact)> {
+    [
+        justfile::entry_template(),
+        justfile::impact_template(),
+        region::delta_template(),
+        github::setup_action_template(),
+        ado::setup_step_template(),
+    ]
+    .into_iter()
+    .map(|template| (root_artifact(template.clone()), template))
+}
+
 /// The impact-scoping mode a group's CI job runs under -- the word emitted into
 /// `export ANVIL_IMPACT=<mode>` in the group's action/step template.
 ///

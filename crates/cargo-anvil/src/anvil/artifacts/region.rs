@@ -285,6 +285,10 @@ pub fn rustfmt() -> Artifact {
 /// `.delta.toml` / `anvil-delta`.
 #[must_use]
 pub fn delta() -> Artifact {
+    super::root_artifact(delta_template())
+}
+
+pub(super) fn delta_template() -> Artifact {
     path_region(DELTA_PATH, DELTA_REGION_ID, DELTA_BODY)
 }
 

@@ -102,22 +102,16 @@ published only after artifact operations succeed.
 
 ## Provenance
 
-Artifact bodies may use `@ANVIL_WORKSPACE_DIR_JSON@` (a quoted JSON string,
-also suitable for Just and YAML) or `@ANVIL_WORKSPACE_DIR_XML@` (escaped XML
-text). The engine substitutes the discovered repository-relative workspace
-directory, or `.` for a root workspace, before planning. Artifact paths and
-ownership identities stay repository-relative.
-`@ANVIL_WORKSPACE_DIR_ADO_JSON@` instead prefixes the quoted directory with
-`$(Build.SourcesDirectory)/` for absolute Azure Pipelines working directories.
-`@ANVIL_WORKSPACE_DIR_JUST_SETTING@` emits the global Just `working-directory`
-setting and its trailing newline for a nested workspace, or an empty string
-for a root workspace.
-Managed JSON and TOML array-region entries must already parse when the catalog
-is built, before workspace discovery. A bare quoted-value placeholder cannot be
-used as an array entry; use a whole-file artifact when that substitution is needed.
+Public built-in artifact bodies contain usable root-workspace content, including
+parseable TOML. Unmodified built-ins adapt to the selected workspace during
+generation. Caller-provided and replaced bodies remain literal, including text
+that resembles internal workspace markers. A fork replacing a built-in body
+supplies the complete content it wants emitted; it is responsible for any paths
+in that replacement. Artifact paths and ownership identities stay
+repository-relative.
 
 The fully composed catalog determines the catalog checksum, including
-artifact identities and template bodies, before workspace substitution.
+artifact identities, bodies, and internal templates for unchanged built-ins.
 Workspace-specific rendered content is used for planning and per-artifact
 checksums, not the reusable catalog's identity. CLI identity determines `tool` and
 `tool_version`. `--version` reports both the version and checksum so builds

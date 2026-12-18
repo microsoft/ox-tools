@@ -61,18 +61,58 @@ fn workspace_catalog() -> Catalog {
 }
 
 #[test]
-fn cargo_input_only_artifacts_are_rendered_for_the_selected_workspace() {
+fn public_builtin_bodies_are_usable_without_workspace_rendering() {
+    let delta = region::delta();
+    let doc = delta.body().parse::<toml_edit::DocumentMut>().unwrap();
+    assert!(doc["trip_wire_patterns"].as_array().unwrap().iter().all(toml_edit::Value::is_str));
+    for artifact in [
+        delta,
+        justfile::entry(),
+        justfile::helpers::impact(),
+        github::setup_action(),
+        ado::setup_step(),
+    ] {
+        assert!(!artifact.body().contains("@ANVIL_WORKSPACE_"), "{}", artifact.body());
+    }
+}
+
+#[test]
+fn caller_bodies_preserve_literal_workspace_markers() {
+    let literal = "@ANVIL_WORKSPACE_DIR_JSON@ @ANVIL_WORKSPACE_DIR_XML@ @ANVIL_WORKSPACE_CARGO_INPUTS@\n";
+    let replacement = format!("trip-wires = ['{}']\n", literal.trim());
+    for manifest in ["Cargo.toml", "rust/Cargo.toml"] {
+        let mut io = MemoryRepository::default();
+        io.insert(manifest, CARGO);
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_artifact(Artifact::owned_file("literal.txt", literal))
+            .with_artifact(Artifact::owned_file_section("sections.txt", "literal", literal))
+            .with_artifact(region::delta())
+            .replace_artifact(region::delta().with_body(&replacement))
+            .with_artifact(justfile::entry())
+            .build()
+            .unwrap();
+        let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+        assert!(result.refusals.is_empty(), "{}", result.summary);
+        assert_eq!(io.files["literal.txt"], literal);
+        assert_eq!(io.files["sections.txt"], literal);
+        assert!(io.files[".delta.toml"].contains(&replacement));
+        let directory = if manifest == "Cargo.toml" { "." } else { "rust" };
+        assert!(io.files[".anvil/anvil.just"].contains(&format!("justfile_directory() / \"{directory}\"")));
+        assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nonportable_member_paths_refuse_before_mutation() {
     let mut io = MemoryRepository::default();
-    io.insert("rust/Cargo.toml", CARGO);
-    let catalog = Catalog::builder(CliMeta::new("anvil"))
-        .with_artifact(Artifact::owned_file("cache.txt", "@ANVIL_WORKSPACE_CARGO_INPUTS@"))
-        .build()
-        .unwrap();
-    let result = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
-    assert!(result.refusals.is_empty(), "{}", result.summary);
-    assert!(io.files["cache.txt"].contains("'./rust/.cargo/config.toml'"));
-    assert!(!io.files["cache.txt"].contains("@ANVIL_WORKSPACE_"));
-    assert!(update(&catalog, &UpdateOptions::default(), &mut io).unwrap().in_sync);
+    io.insert("Cargo.toml", "[workspace]\nmembers = ['app\\literal']\n");
+    io.insert("app\\literal/Cargo.toml", CARGO);
+    let before = io.files.clone();
+    let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
+    assert!(error.to_string().contains("workspace member manifest"), "{error}");
+    assert_eq!(io.files, before);
+    assert!(io.mutations.is_empty());
 }
 
 #[test]

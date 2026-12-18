@@ -33,15 +33,12 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Expand bodies for this update's planning only, retaining the reusable
-    /// template catalog's checksum.
+    /// Expand unchanged built-ins for this update's planning only.
     pub(crate) fn for_workspace(&self, workspace: &crate::workspace::Workspace) -> Self {
         let mut catalog = self.clone();
-        for artifact in &mut catalog.artifacts {
-            // #[gamma::skip(cond.always_true, literal.str_to_empty, tag = "equivalent", reason = "This guard only avoids rendering bodies without workspace placeholders; rendering those bodies returns identical bytes.")]
-            if artifact.body().contains("@ANVIL_WORKSPACE_") {
-                let body = workspace.render(artifact.body());
-                *artifact = artifact.clone().with_body(body);
+        for (default, template) in crate::anvil::artifacts::workspace_templates() {
+            if let Some(artifact) = catalog.artifacts.iter_mut().find(|artifact| **artifact == default) {
+                *artifact = template.clone().with_body(workspace.render(template.body()));
             }
         }
         catalog
@@ -142,6 +139,11 @@ impl Catalog {
                 canonical_repr(artifact, ordinal)
             })
             .collect();
+        entries.extend(
+            crate::anvil::artifacts::workspace_templates()
+                .filter(|(default, _)| self.artifacts.contains(default))
+                .map(|(_, template)| format!("workspace-template{SEP}{}", canonical_repr(&template, Some(0)))),
+        );
         entries.extend(
             self.json_array_paths
                 .iter()
