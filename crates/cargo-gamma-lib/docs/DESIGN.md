@@ -211,7 +211,7 @@ macro, or an attribute expansion can shadow `include` is unresolved. This check
 is conservative: any file-level import, glob import or expanding attribute in
 that scope counts, so a live literal `include!` there still disables exclusion.
 A named import inside a block or inline module only marks the included file as
-shadowed. Version 0.9.2 ignored
+shadowed, unless it imports a name `include`, `std` or `core`. Version 0.9.2 ignored
 `include!` for test-module exclusion. This
 uncertainty follows module ancestry and resolved inclusion edges, and respects
 module and block boundaries, so unrelated scopes retain trusted built-in inclusions.
