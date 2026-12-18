@@ -18,6 +18,8 @@ use cargo_gamma_process::{MemoryRequest, MemoryUsage, PlatformError, PreparedCom
 use serde::Serialize;
 use tick::{SimpleClock, Stopwatch};
 
+use crate::HashSet;
+
 mod hubs;
 
 #[cfg(test)]
@@ -1702,7 +1704,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 pub(super) struct Observation {
     pub(super) verdict: Verdict,
 
-    pub(super) functions: Option<crate::HashSet<u32>>,
+    pub(super) functions: Option<HashSet<u32>>,
 
     /// Whether the active mutation guard was observed during this same subprocess.
     pub(super) reach: ReachObservation,
@@ -1756,7 +1758,7 @@ fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, ret
         watch(work),
         attempt,
         retain_failure,
-        |active| ReachCapture::new_with_sequence(work, active, &NEXT_REACH_CAPTURE),
+        || ReachCapture::path_with_sequence(work, &NEXT_REACH_CAPTURE),
         |progress, reach| run_with_observation(work, binary, attempt, progress, retain_failure, reach, ask_after),
         ReachCapture::finish_with_functions,
     )
@@ -1765,13 +1767,16 @@ fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, ret
 fn observe_using(
     watch: Watch,
     attempt: Attempt<'_>,
-    retain_failure: bool,
-    capture: impl FnOnce(Option<u32>) -> Option<ReachCapture>,
+    baseline: bool,
+    capture_path: impl FnOnce() -> Utf8PathBuf,
     run: impl FnOnce(&Arc<Mutex<Progress>>, Option<&Utf8Path>) -> (Verdict, MemoryUsage, Option<FailureEvidence>),
-    finish: impl FnOnce(ReachCapture) -> (ReachObservation, Option<crate::HashSet<u32>>),
+    finish: impl FnOnce(ReachCapture) -> (ReachObservation, Option<HashSet<u32>>),
 ) -> Observation {
-    let active = ReachCapture::active(attempt, retain_failure);
-    let capture = capture(active);
+    let active = ReachCapture::active(attempt, baseline);
+    let capture = active.map(|ordinal| ReachCapture {
+        path: capture_path(),
+        ordinal,
+    });
     let progress = Arc::new(Mutex::new(Progress::new(watch)));
     let (verdict, usage, failure) = run(&progress, capture.as_ref().map(|capture| capture.path.as_path()));
     let (reach, functions) = capture.map_or((ReachObservation::Unknown, None), finish);
@@ -1800,29 +1805,22 @@ struct ReachCapture {
 
 impl ReachCapture {
     fn active(attempt: Attempt<'_>, baseline: bool) -> Option<u32> {
+        // NONE requests function records for a baseline without activating a mutant.
         attempt.active.or_else(|| baseline.then_some(gamma_runtime::NONE))
     }
 
-    #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn new(work: &Workspace, attempt: Attempt<'_>, baseline: bool) -> Option<Self> {
-        let active = Self::active(attempt, baseline);
-        Self::new_with_sequence(work, active, &NEXT_REACH_CAPTURE)
-    }
-
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn new_with_sequence(work: &Workspace, active: Option<u32>, next: &AtomicUsize) -> Option<Self> {
-        let ordinal = active?;
+    fn path_with_sequence(work: &Workspace, next: &AtomicUsize) -> Utf8PathBuf {
         let sequence = next.fetch_add(1, Ordering::Relaxed);
         let path = work.target.join(format!(".gamma-reach-{}-{sequence}.bin", std::process::id()));
         let _created = fs::create_dir_all(work.target.as_std_path());
         let _removed = fs::remove_file(path.as_std_path());
 
-        Some(Self { path, ordinal })
+        path
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn finish_with_functions(self) -> (ReachObservation, Option<crate::HashSet<u32>>) {
+    fn finish_with_functions(self) -> (ReachObservation, Option<HashSet<u32>>) {
         self.finish_using(|path| {
             let bytes = fs::read(path.as_std_path());
             let _removed = fs::remove_file(path.as_std_path());
@@ -1830,7 +1828,7 @@ impl ReachCapture {
         })
     }
 
-    fn finish_using(self, read: impl FnOnce(&Utf8Path) -> io::Result<Vec<u8>>) -> (ReachObservation, Option<crate::HashSet<u32>>) {
+    fn finish_using(self, read: impl FnOnce(&Utf8Path) -> io::Result<Vec<u8>>) -> (ReachObservation, Option<HashSet<u32>>) {
         let Ok(bytes) = read(&self.path) else {
             return (ReachObservation::Unknown, None);
         };
@@ -1845,7 +1843,7 @@ impl ReachCapture {
     }
 }
 
-fn functions_from_records(bytes: &[u8]) -> Option<crate::HashSet<u32>> {
+fn functions_from_records(bytes: &[u8]) -> Option<HashSet<u32>> {
     let (words, tail) = bytes.as_chunks::<{ core::mem::size_of::<u32>() }>();
     let (first, rest) = words.split_first()?;
     let (last, entries) = rest.split_last()?;
@@ -1857,7 +1855,7 @@ fn functions_from_records(bytes: &[u8]) -> Option<crate::HashSet<u32>> {
     if entries.len() >= usize::try_from(gamma_runtime::FUNCTION_LIMIT).ok()? {
         return None;
     }
-    let mut functions = crate::HashSet::default();
+    let mut functions = HashSet::default();
     // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "Capacity is internal. Subsequent insertions produce the same validated function-id set.")]
     functions.reserve(entries.len());
     for entry in entries {
@@ -1872,6 +1870,8 @@ fn functions_from_records(bytes: &[u8]) -> Option<crate::HashSet<u32>> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod function_coverage_tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[test]
@@ -1880,6 +1880,7 @@ mod function_coverage_tests {
             (true, None, Some(gamma_runtime::NONE)),
             (false, None, None),
             (false, Some(7), Some(7)),
+            (true, Some(11), Some(11)),
         ] {
             let attempt = Attempt {
                 active,
@@ -1889,18 +1890,14 @@ mod function_coverage_tests {
                 only: Only::All,
             };
             let path = Utf8Path::new("memory/function-records.bin");
-            let calls = std::cell::RefCell::new(Vec::new());
+            let calls = RefCell::new(Vec::new());
             let observed = observe_using(
                 Watch::Libtest,
                 attempt,
                 baseline,
-                |ordinal| {
-                    assert_eq!(ordinal, expected_capture);
+                || {
                     calls.borrow_mut().push("capture");
-                    ordinal.map(|ordinal| ReachCapture {
-                        path: path.to_owned(),
-                        ordinal,
-                    })
+                    path.to_owned()
                 },
                 |_, capture| {
                     calls.borrow_mut().push("run");
@@ -1908,6 +1905,7 @@ mod function_coverage_tests {
                     (Verdict::Passed, MemoryUsage::default(), None)
                 },
                 |capture| {
+                    assert_eq!(Some(capture.ordinal), expected_capture);
                     capture.finish_using(|actual| {
                         calls.borrow_mut().push("read");
                         assert_eq!(actual, path);
@@ -1920,13 +1918,13 @@ mod function_coverage_tests {
             );
             assert_eq!(observed.verdict, Verdict::Passed);
             assert_eq!(observed.reach, ReachObservation::Unknown);
-            assert_eq!(observed.functions, expected_capture.map(|_| crate::HashSet::from_iter([3, 9])));
+            assert_eq!(observed.functions, expected_capture.map(|_| HashSet::from_iter([3, 9])));
             assert_eq!(
                 calls.into_inner(),
                 if expected_capture.is_some() {
                     vec!["capture", "run", "read"]
                 } else {
-                    vec!["capture", "run"]
+                    vec!["run"]
                 }
             );
         }
@@ -1947,11 +1945,11 @@ mod function_coverage_tests {
         let bytes = |records: &[u32]| records.iter().flat_map(|record| record.to_le_bytes()).collect::<Vec<_>>();
         assert_eq!(
             functions_from_records(&bytes(&[gamma_runtime::FUNCTIONS, 3, 9, gamma_runtime::SEAL])),
-            Some(crate::HashSet::from_iter([3, 9]))
+            Some(HashSet::from_iter([3, 9]))
         );
         assert_eq!(
             functions_from_records(&bytes(&[gamma_runtime::FUNCTIONS, gamma_runtime::SEAL])),
-            Some(crate::HashSet::default())
+            Some(HashSet::default())
         );
         for records in [
             vec![],
@@ -4244,22 +4242,19 @@ mod final_survivor_tests {
         let directory = tempfile::tempdir_in(".").unwrap();
         let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
         let work = Workspace::adopt(root.clone(), root.join("target"));
-        let attempt = Attempt {
-            active: Some(37),
-            timeout: None,
-            stall: Stall::NONE,
-            request: MemoryRequest::default(),
-            only: Only::All,
+        let sequence = AtomicUsize::new(0);
+        let capture = || ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &sequence),
+            ordinal: 37,
         };
-        let first = ReachCapture::new(&work, attempt, false).expect("an active mutant run needs its own capture");
+        let first = capture();
         fs::write(&first.path, 37_u32.to_le_bytes()).unwrap();
-        let second = ReachCapture::new(&work, attempt, false).expect("a second in-flight run needs an independent capture");
+        let second = capture();
         assert_ne!(first.path, second.path);
         assert_eq!(fs::read(&first.path).unwrap(), 37_u32.to_le_bytes());
         fs::write(&second.path, gamma_runtime::SEAL.to_le_bytes()).unwrap();
         assert_eq!(first.finish(), ReachObservation::Reached);
         assert_eq!(second.finish(), ReachObservation::NotReached);
-        assert!(ReachCapture::new(&work, Attempt { active: None, ..attempt }, false).is_none());
     }
 
     #[test]
@@ -4267,19 +4262,21 @@ mod final_survivor_tests {
         let directory = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
         let work = Workspace::adopt(root.clone(), root.join("target"));
-        let attempt = Attempt {
-            active: Some(37),
-            timeout: None,
-            stall: Stall::NONE,
-            request: MemoryRequest::default(),
-            only: Only::All,
-        };
         let previous = AtomicUsize::new(1);
-        let live = ReachCapture::new_with_sequence(&work, attempt.active, &previous).unwrap();
+        let live = ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &previous),
+            ordinal: 37,
+        };
         fs::write(&live.path, 37_u32.to_le_bytes()).unwrap();
         let next = AtomicUsize::new(usize::MAX);
-        let last = ReachCapture::new_with_sequence(&work, attempt.active, &next).unwrap();
-        let wrapped = ReachCapture::new_with_sequence(&work, attempt.active, &next).unwrap();
+        let last = ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &next),
+            ordinal: 37,
+        };
+        let wrapped = ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &next),
+            ordinal: 37,
+        };
         assert_ne!(wrapped.path, live.path);
         assert_ne!(last.path, wrapped.path);
         assert_eq!(live.finish(), ReachObservation::Reached);
@@ -4741,6 +4738,32 @@ mod tests {
 
         assert_eq!(run.verdict, Verdict::Passed);
         assert_eq!(run.reach, ReachObservation::Reached);
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn baseline_capture_collects_function_records_through_the_native_child_handoff() {
+        let directive = format!(
+            "write-le:{}|{}|3|9|{}",
+            gamma_runtime::REACH_VAR,
+            gamma_runtime::FUNCTIONS,
+            gamma_runtime::SEAL,
+        );
+        let (_directory, work) = crate::testing::helper_workspace("baseline-function-observation", &[&directive]);
+        let binary = crate::testing::helper();
+        let observed = observe_baseline(
+            &work,
+            &binary,
+            Attempt {
+                active: None,
+                timeout: Some(Duration::from_secs(10)),
+                stall: Stall::NONE,
+                request: MemoryRequest::default(),
+                only: Only::All,
+            },
+        );
+        assert_eq!(observed.verdict, Verdict::Passed);
+        assert_eq!(observed.functions, Some(HashSet::from_iter([3, 9])));
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-17
+
+- ⚡ Performance
+
+  - cargo-gamma: reduce repeated work in mutation test runs ([#476](https://github.com/microsoft/ox-tools/pull/476))
+
 ## [0.9.1] - 2026-12-10
 
 - ✔️ Tasks

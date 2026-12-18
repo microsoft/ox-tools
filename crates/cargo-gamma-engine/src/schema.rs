@@ -45,11 +45,8 @@ use crate::error::Error;
 #[cfg(test)]
 use crate::model::MutantDefinition;
 use crate::ops::collect::Shape;
+use crate::schema::promotion::Promotion;
 use crate::{HashMap, Result};
-
-mod functions;
-mod promotion;
-mod syntax;
 
 /// The crate path of the guard predicate, as it appears in instrumented source.
 pub const GUARD_PATH: &str = "::gamma_rt::a";
@@ -383,7 +380,7 @@ fn instrument_schema(
 
     let original_roots = build_tree(&sites)?;
     let syntax = syntax::Syntax::of(text);
-    let prefix = promotion::fresh_prefix(text);
+    let mut prefix = None;
     let mut promotions = HashMap::default();
     let lifted = sites
         .iter()
@@ -394,7 +391,12 @@ fn instrument_schema(
                 .filter(|borrow| **borrow != *site.span)?;
             let promotion = match promotions.entry(borrow) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(promotion::Promotion::new(text, borrow, &sites, &prefix)),
+                Entry::Vacant(entry) => entry.insert(Promotion::new(
+                    text,
+                    borrow,
+                    &sites,
+                    prefix.get_or_insert_with(|| promotion::fresh_prefix(text)),
+                )),
             };
             Some((borrow, promotion.replacement(site.span, site.replacement)))
         })
@@ -555,7 +557,7 @@ fn render(
     spans: &mut HashMap<u32, (Range<usize>, Range<usize>)>,
     returns: Option<&Returns>,
     syntax: &syntax::Syntax<'_>,
-    promotions: &HashMap<&Range<usize>, promotion::Promotion>,
+    promotions: &HashMap<&Range<usize>, Promotion>,
 ) {
     if let Some(function) = node.function {
         let _ = write!(out, "{{ ::gamma_rt::f({function}u32); ");
@@ -817,6 +819,10 @@ fn write_return_text(text: &str, range: Range<usize>, out: &mut String, returns:
     }
     out.push_str(copy(text, cursor..range.end));
 }
+
+mod functions;
+mod promotion;
+mod syntax;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

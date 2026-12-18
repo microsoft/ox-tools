@@ -16,6 +16,7 @@ use super::host::Host;
 use super::verdict_log::VerdictLog;
 use super::when::When;
 use crate::config::Config;
+use crate::diag::{Bundle, Context, bundle, bundle_with_environment, to_json};
 use crate::discover::Plan;
 use crate::error::{Error, error};
 use crate::exec::{self, RecordPreparation};
@@ -2049,8 +2050,9 @@ fn write_diag_bundle_to(
     path: &Utf8Path,
 ) -> crate::Result<()> {
     let jobs = exec::resolve_jobs(args.measure.jobs);
-    let context = crate::diag::Context {
-        cargo_profile: None,
+    let cargo = diagnostic_cargo_options(args);
+    let context = Context {
+        cargo_profile: cargo.effective_profile(),
         cores: exec::available_parallelism(),
         jobs,
         wall: started.elapsed(),
@@ -2067,16 +2069,9 @@ fn write_diag_bundle_to(
         version: env!("CARGO_PKG_VERSION"),
     };
 
-    let bundle = diagnostic_bundle(
-        args,
-        plan,
-        session,
-        context,
-        crate::discover::toolchain(),
-        crate::discover::rustflags().as_deref(),
-    );
+    let bundle = bundle(plan, session, &context);
 
-    crate::elements::write(path, &crate::diag::to_json(&bundle))
+    crate::elements::write(path, &to_json(&bundle))
         .map_err(|cause| crate::error::error!("could not write the diagnostics bundle to `{path}`").caused_by(cause))?;
 
     Ok(())
@@ -2084,27 +2079,36 @@ fn write_diag_bundle_to(
 
 /// Builds run diagnostics from supplied execution and environment inputs.
 ///
-/// The effective Cargo profile comes from `args`. The supplied `context.cargo_profile` is ignored.
+/// A supplied session determines the reported profile, even when its recorded profile is absent.
+/// Without a session, the effective profile comes from `args`. The supplied `context.cargo_profile` is ignored.
+///
+/// `toolchain` must use the report format from `discover::toolchain()`. Named compiler, Cargo, and
+/// wrapper fields follow the redaction policy. Version lines remain intact.
+/// Missing supplied observations stay missing, without probing the host.
 #[must_use]
 pub fn diagnostic_bundle(
     args: &RunArgs,
     plan: &Plan,
     session: Option<&exec::Session>,
-    context: crate::diag::Context<'_>,
+    context: Context<'_>,
     toolchain: Option<String>,
     rustflags: Option<&str>,
-) -> crate::diag::Bundle {
-    let cargo = exec::CargoOptions {
+) -> Bundle {
+    let cargo = diagnostic_cargo_options(args);
+    let context = Context {
+        cargo_profile: cargo.effective_profile(),
+        ..context
+    };
+    bundle_with_environment(plan, session, &context, toolchain, rustflags)
+}
+
+fn diagnostic_cargo_options(args: &RunArgs) -> exec::CargoOptions {
+    exec::CargoOptions {
         profile: args.measure.profile.clone(),
         extra: args.measure.cargo_args.clone(),
         ..exec::CargoOptions::default()
     }
-    .with_default_profile();
-    let context = crate::diag::Context {
-        cargo_profile: cargo.effective_profile(),
-        ..context
-    };
-    crate::diag::bundle_with_environment(plan, session, &context, toolchain, rustflags)
+    .with_default_profile()
 }
 
 /// Writes the Markdown diagnosis.
@@ -2806,6 +2810,7 @@ mod tests {
 
     use super::super::cli::MeasureArgs;
     use super::*;
+    use crate::diag::Redaction;
     use crate::discover::{RunRecord, Survey, TargetFile};
     use crate::exec::Session;
     use crate::testing::{Broken, Sink, fails_at_every_line, private_system_tempdir, workdir};
@@ -5150,6 +5155,39 @@ mod tests {
             widened: false,
             ordering: exec::OrderingHints::default(),
             phases: exec::Phases::default(),
+        }
+    }
+
+    #[test]
+    fn diagnostic_bundle_preserves_the_supplied_session_profile_and_legacy_absence() {
+        let plan = fixtures::plan(Vec::new());
+        let mut measured = session();
+        let mut args = RunArgs::default();
+        args.measure.profile = Some("requested-profile".to_owned());
+
+        for profile in [Some("recorded-profile"), None] {
+            measured.profile = profile.map(str::to_owned);
+            let built = diagnostic_bundle(
+                &args,
+                &plan,
+                Some(&measured),
+                Context {
+                    cargo_profile: Some("ignored-profile"),
+                    cores: 4,
+                    jobs: 2,
+                    wall: Duration::ZERO,
+                    mutators: Vec::new(),
+                    shard: None,
+                    scratch_bytes: None,
+                    redaction: Redaction::Names,
+                    version: "fixture",
+                },
+                None,
+                None,
+            );
+            assert_eq!(built.config.cargo_profile.as_deref(), profile);
+            let json: Value = from_str(&to_json(&built)).unwrap();
+            assert_eq!(json["config"]["cargoProfile"], json!(profile));
         }
     }
 

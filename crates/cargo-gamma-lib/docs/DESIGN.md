@@ -353,6 +353,7 @@ Resume uses those frozen values. Older snapshots retain their original profile b
 Diagnostics retain the effective profile under the selected identifier redaction policy.
 Runs without a session retain the profile resolved from their arguments.
 Resumed sessions keep their frozen profile rather than using current defaults.
+Legacy sessions with no recorded profile keep that value absent.
 Optimization increases compilation cost and can change verdicts.
 Scores from different profiles are not directly comparable.
 
