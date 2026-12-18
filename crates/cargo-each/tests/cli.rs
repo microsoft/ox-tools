@@ -194,11 +194,12 @@ fn main() {
             Command::new(env::current_exe().expect("current exe"))
                 .arg("background-child")
                 .arg(&args[2])
+                .arg(&args[3])
                 .spawn()
                 .expect("spawn background child");
         }
         "background-child" => {
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(args[3].parse().expect("delay in milliseconds")));
             fs::write(&args[2], "completed").expect("write background marker");
         }
         other => panic!("unknown probe mode: {other}"),
@@ -1519,26 +1520,46 @@ fn only_genuinely_parallel_children_receive_null_stdin() {
 fn successful_leaders_preserve_ordinary_background_descendants() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    // Streamed plain child, genuinely parallel process group, and timed process group.
+    // Streamed plain child, genuinely parallel process group, and timed process group. The descendant
+    // outlives the timed deadline, so waiting on the whole group instead of the leader either reports a
+    // timeout or returns only after the marker exists.
+    let mut markers = Vec::new();
     for (case, selection) in [
         ("streamed", &["-p", "alpha", "--jobs", "2"][..]),
         ("parallel", &["-p", "alpha", "-p", "beta", "--jobs", "2"][..]),
-        ("timed", &["-p", "alpha", "--timeout", "10s"][..]),
+        ("timed", &["-p", "alpha", "--timeout", "500ms"][..]),
     ] {
         let marker = tmp.path().join(format!("{case}-{{name}}-completed"));
-        each(&manifest)
+        // Null stdio keeps the descendant from holding a harness pipe open, which would make the harness
+        // itself wait for the descendant.
+        let status = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cargo-each"))
+            .arg("each")
+            .arg("--manifest-path")
+            .arg(&manifest)
             .args(selection)
             .arg("--")
             .arg(&probe)
             .arg("background-parent")
             .arg(&marker)
-            .assert()
-            .success();
+            .arg("1500")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run cargo-each with an ordinary background descendant");
+        assert!(status.success(), "{case} execution failed: {status}");
         let marker = tmp.path().join(format!("{case}-alpha-completed"));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        assert!(
+            !marker.exists(),
+            "{case} execution waited for an ordinary background descendant instead of its leader"
+        );
+        markers.push((case, marker));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while markers.iter().any(|(_, marker)| !marker.exists()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for (case, marker) in markers {
         assert!(
             marker.exists(),
             "{case} execution must not kill an ordinary background descendant after leader success"

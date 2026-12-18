@@ -2175,10 +2175,14 @@ mod tests {
         })
         .expect_err("a NUL byte in a later record is a plan error");
         let rendered = error.to_string();
-        assert!(rendered.contains("cannot expand `{json:value}` for "), "{rendered}");
-        assert!(
-            rendered.contains(" line 2: field contains a NUL byte, which cannot be passed in a process argument"),
-            "{rendered}"
+        let normalized = rendered
+            .rsplit_once(" (at ")
+            .map(|(message, _location)| message)
+            .expect("AppError context always includes its captured source location");
+        assert_eq!(
+            normalized,
+            "cannot expand `{json:value}` for --json-lines #1 line 2: field contains a NUL byte, which cannot be \
+             passed in a process argument\n> failed to build command plan"
         );
     }
 
