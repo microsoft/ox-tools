@@ -228,6 +228,9 @@ mod tests {
         assert!(generate.contains("persist-credentials: false"));
         assert!(generate.contains("cargo search \"$package\""));
         assert!(generate.contains("--version \"=$latest,>$current\""));
+        assert!(generate.contains("rendered_by=\"$(sed"));
+        assert!(generate.contains("tool=\"${tool#cargo-}\""));
+        assert!(generate.contains("does not identify an Anvil tool and version"));
         assert!(!generate.contains("sort -V"));
         assert!(generate.contains("--limit 1000 --json title,headRefName"));
         assert!(generate.contains("existing=\"$("));

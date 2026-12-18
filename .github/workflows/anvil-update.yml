@@ -48,6 +48,12 @@ jobs:
           [[ -f "$manifest" ]] || manifest=.anvil.lock
           tool="$(sed -nE 's/^tool *= *"([^"]+)".*/\1/p' "$manifest")"
           current="$(sed -nE 's/^tool_version *= *"([^"]+)".*/\1/p' "$manifest")"
+          rendered_by="$(sed -nE 's/^rendered_by *= *"([^"]+)".*/\1/p' "$manifest")"
+          [[ -n "$tool" ]] || tool="${rendered_by%% *}"
+          tool="${tool#cargo-}"
+          [[ -n "$current" ]] || current="${rendered_by##* }"
+          [[ -n "$tool" && -n "$current" ]] ||
+            { echo "Manifest $manifest does not identify an Anvil tool and version." >&2; exit 1; }
           package="cargo-$tool"
           search="$(cargo search "$package" --registry "$ANVIL_REGISTRY" --limit 100 --color never)"
           latest="$(sed -nE "s/^$package = \"([^\"]+)\".*/\1/p" <<<"$search")"

@@ -935,6 +935,12 @@ stages:
               [[ -f "$manifest" ]] || manifest=.anvil.lock
               tool="$(sed -nE 's/^tool *= *"([^"]+)".*/\1/p' "$manifest")"
               current="$(sed -nE 's/^tool_version *= *"([^"]+)".*/\1/p' "$manifest")"
+              rendered_by="$(sed -nE 's/^rendered_by *= *"([^"]+)".*/\1/p' "$manifest")"
+              [[ -n "$tool" ]] || tool="${rendered_by%% *}"
+              tool="${tool#cargo-}"
+              [[ -n "$current" ]] || current="${rendered_by##* }"
+              [[ -n "$tool" && -n "$current" ]] ||
+                { echo "Manifest $manifest does not identify an Anvil tool and version." >&2; exit 1; }
               package="cargo-$tool"
 
               search="$(cargo search "$package" --registry "$ANVIL_REGISTRY" --limit 100 --color never)"
@@ -964,7 +970,8 @@ stages:
               target="$(jq -rn --arg value "$default_branch" '$value|@uri')"
               existing="$(curl -fsS -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
                 "$repo_api/pullrequests?searchCriteria.status=active&searchCriteria.targetRefName=$target&api-version=7.1" |
-                jq --arg title "$ANVIL_UPDATE_TITLE" '[.value[] | select(.title == $title)] | length')"
+                jq --arg title "$ANVIL_UPDATE_TITLE" --arg source "refs/heads/$ANVIL_UPDATE_BRANCH" \
+                  '[.value[] | select(.title == $title or .sourceRefName == $source)] | length')"
               if [[ "$existing" != 0 ]]; then
                 echo "##vso[task.setvariable variable=ANVIL_UPDATE_SKIP]true"
               fi
@@ -972,6 +979,7 @@ stages:
             condition: and(succeeded(), ne(variables['ANVIL_UPDATE_SKIP'], 'true'))
             env:
               SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              ANVIL_UPDATE_BRANCH: $(ANVIL_UPDATE_BRANCH)
               ANVIL_UPDATE_TITLE: $(ANVIL_UPDATE_TITLE)
           - bash: |
               set -euo pipefail

@@ -327,6 +327,11 @@ mod tests {
         assert!(generate.contains("persistCredentials: false"));
         assert!(generate.contains("cargo search \"$package\""));
         assert!(generate.contains("--version \"=$ANVIL_UPDATE_TARGET_VERSION,>$ANVIL_UPDATE_CURRENT_VERSION\""));
+        assert!(generate.contains("rendered_by=\"$(sed"));
+        assert!(generate.contains("tool=\"${tool#cargo-}\""));
+        assert!(generate.contains("does not identify an Anvil tool and version"));
+        assert!(generate.contains(".sourceRefName == $source"));
+        assert!(generate.contains("ANVIL_UPDATE_BRANCH: $(ANVIL_UPDATE_BRANCH)"));
         assert!(!generate.contains("sort -V"));
         assert!(generate.contains(r"^(\.anvil/github/|\.github/workflows/anvil-"));
         assert!(generate.contains(r"^(\.anvil/ado/|\.pipelines/anvil-"));
