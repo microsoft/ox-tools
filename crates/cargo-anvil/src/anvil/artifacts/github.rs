@@ -231,6 +231,8 @@ mod tests {
         assert!(!generate.contains("sort -V"));
         assert!(generate.contains("--limit 1000 --json title,headRefName"));
         assert!(generate.contains("existing=\"$("));
+        assert!(generate.contains(r"^(\.anvil/github/|\.github/workflows/anvil-"));
+        assert!(generate.contains(r"^(\.anvil/ado/|\.pipelines/anvil-"));
         assert!(generate.contains("backend_args+=(--backend github)"));
         assert!(generate.contains("backend_args+=(--backend ado)"));
         assert!(generate.contains("backend_args+=(--no-backends)"));

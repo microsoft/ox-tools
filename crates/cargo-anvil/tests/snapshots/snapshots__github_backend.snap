@@ -4920,10 +4920,13 @@ jobs:
 
           cargo install --locked --version "=$latest,>$current" \
             --registry "$ANVIL_REGISTRY" "$package"
+          manifest_paths="$(sed -nE 's/^path = "([^"]+)".*/\1/p' "$manifest")"
           backend_args=()
-          grep -Fq 'path = ".github/workflows/anvil-pr.yml"' "$manifest" &&
+          grep -Eq '^(\.anvil/github/|\.github/workflows/anvil-(pr|scheduled|update)\.yml$|\.github/skills/code-review/|codecov\.yml$)' \
+            <<<"$manifest_paths" &&
             backend_args+=(--backend github)
-          grep -Fq 'path = ".pipelines/anvil-pr.yml"' "$manifest" &&
+          grep -Eq '^(\.anvil/ado/|\.pipelines/anvil-(pr|scheduled)\.yml$)' \
+            <<<"$manifest_paths" &&
             backend_args+=(--backend ado)
           ((${#backend_args[@]})) || backend_args+=(--no-backends)
           cargo "$tool" "${backend_args[@]}"
