@@ -138,17 +138,22 @@ fn report_findings(
     used: &BTreeMap<(usize, String), BTreeSet<Use>>,
 ) -> bool {
     let findings = findings(declarations, checks, active, used);
-    if !findings.is_empty() {
-        eprintln!(
-            "Found {} dependency {}:",
-            findings.len(),
-            if findings.len() == 1 { "problem" } else { "problems" }
-        );
-        for finding in &findings {
-            eprintln!("{finding}");
-        }
-    }
+    eprint!("{}", summary(&findings));
     !findings.is_empty()
+}
+
+/// The stderr report for `findings`, empty when there are none.
+fn summary(findings: &[String]) -> String {
+    if findings.is_empty() {
+        return String::new();
+    }
+    let noun = if findings.len() == 1 { "problem" } else { "problems" };
+    let mut report = format!("Found {} dependency {noun}:\n", findings.len());
+    for finding in findings {
+        report.push_str(finding);
+        report.push('\n');
+    }
+    report
 }
 
 fn findings(

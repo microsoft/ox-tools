@@ -120,9 +120,12 @@ fn platforms() -> Platforms {
 
 /// Judge one declaration and report whether it produced a finding.
 fn judged(declaration: Declaration, observed: Vec<Observation>, docs: Vec<Observation>, active: &[usize]) -> bool {
-    let declarations = [declaration];
+    judge(&[declaration], observed, docs, active).unwrap()
+}
+
+fn judge(declarations: &[Declaration], observed: Vec<Observation>, docs: Vec<Observation>, active: &[usize]) -> crate::Result<bool> {
     let app = Applicability {
-        declarations: &declarations,
+        declarations,
         resolve: &[],
         platforms: None,
     };
@@ -140,7 +143,31 @@ fn judged(declaration: Declaration, observed: Vec<Observation>, docs: Vec<Observ
         active.iter().copied().collect(),
         &[],
     )
-    .unwrap()
+}
+
+#[test]
+fn ordinary_judgment_skips_settled_declarations_but_judges_the_rest() {
+    let lib = || vec![observation(OWNER, Phase::Plain, "lib", None, Vec::new())];
+    let mut optional = declaration("optional", Kind::Normal, None);
+    optional.optional = true;
+    // An optional declaration without evidence must not stop judging later declarations.
+    assert!(judge(&[optional, declaration("dep", Kind::Normal, None)], Vec::new(), Vec::new(), &[]).unwrap());
+
+    // An already active declaration is not re-judged, so its target is never evaluated.
+    let malformed = |kind| declaration("dep", kind, Some("cfg("));
+    assert!(judged(malformed(Kind::Normal), lib(), Vec::new(), &[0]));
+    // Otherwise a malformed target is reported for admitting and fallback consumers alike.
+    for kind in [Kind::Normal, Kind::Dev] {
+        let error = judge(&[malformed(kind)], lib(), Vec::new(), &[]).unwrap_err().to_string();
+        assert!(error.contains("unsupported Cargo platform cfg("), "{error}");
+    }
+}
+
+#[test]
+fn the_summary_counts_findings_and_is_silent_without_any() {
+    assert_eq!(summary(&[]), "");
+    assert_eq!(summary(&["a".to_owned()]), "Found 1 dependency problem:\na\n");
+    assert_eq!(summary(&["a".to_owned(), "b".to_owned()]), "Found 2 dependency problems:\na\nb\n");
 }
 
 #[test]
