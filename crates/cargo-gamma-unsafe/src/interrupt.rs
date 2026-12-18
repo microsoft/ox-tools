@@ -541,6 +541,62 @@ pub fn spawning() -> Spawning {
     Spawning(registry)
 }
 
+/// Defers terminal termination while already-owned Linux processes may be suspended.
+///
+/// The existing handlers must be installed before calling this. Inspect [`Cleanup::interrupted`]
+/// before suspending anything and at discovery/observation checkpoints. Complete retained
+/// kill/resume effects before dropping the guard. This is not a general I/O or spawn guard:
+/// an in-flight kernel operation and the finite retained-handle drain can delay termination.
+#[cfg(target_os = "linux")]
+#[must_use = "retained processes must be killed or resumed before cleanup ownership is released"]
+pub fn cleanup() -> Cleanup<'static> {
+    Cleanup::begin(registry())
+}
+
+/// Cleanup ownership protecting already-owned processes during a Linux suspension sweep.
+///
+/// Construct before retained-process guards, so their cleanup runs first during unwinding.
+/// Dropping the last interrupted owner re-raises the registry's recorded terminal signal.
+#[cfg(target_os = "linux")]
+pub struct Cleanup<'a>(&'a Registry);
+
+#[cfg(target_os = "linux")]
+impl<'a> Cleanup<'a> {
+    fn begin(registry: &'a Registry) -> Self {
+        registry.open();
+        Self(registry)
+    }
+
+    /// Whether a terminal signal has begun taking this run apart.
+    ///
+    /// Once true, start no new discovery or suspension and finish retained cleanup without
+    /// observation polling or sleeps before releasing ownership.
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.0.signal() != CALM
+    }
+
+    fn finish_with(&self, group: &impl Fn(i32), cgroup: &impl Fn(i32), fatal: impl FnOnce(i32)) {
+        if let Some(signal) = self.0.close_with(group, cgroup) {
+            fatal(signal);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Debug for Cleanup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cleanup").field("interrupted", &self.interrupted()).finish()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        self.finish_with(&kill_group, &kill_cgroup, die);
+    }
+}
+
 /// A spawn in flight, and the window an interrupt must not end this process in.
 ///
 /// Held from before the child is created until its group is watched. Dropping it closes the
@@ -785,6 +841,84 @@ mod ownership_tests {
     use std::thread;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_owner_defers_terminal_release_until_retained_effects_finish() {
+        use core::mem::ManuallyDrop;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Retained<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Retained<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("resume");
+            }
+        }
+        for signal in TERMINAL {
+            for case in ["before-stop", "normal", "error", "unwind"] {
+                let registry = Registry::new();
+                let owner = ManuallyDrop::new(Cleanup::begin(&registry));
+                let events = RefCell::new(Vec::new());
+                if case == "before-stop" {
+                    assert_eq!(registry.interrupt(signal, &|_| panic!("no watched groups")), None);
+                    assert!(owner.interrupted());
+                    assert!(events.borrow().is_empty());
+                } else {
+                    assert!(!owner.interrupted());
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        let _retained = Retained(&events);
+                        events.borrow_mut().push("stop");
+                        assert_eq!(registry.interrupt(signal, &|_| panic!("no watched groups")), None);
+                        assert!(owner.interrupted());
+                        match case {
+                            "unwind" => panic!("controlled cleanup unwind"),
+                            "error" => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                            _ => {
+                                events.borrow_mut().push("kill");
+                                Ok(())
+                            }
+                        }
+                    }));
+                    match case {
+                        "unwind" => assert!(result.is_err()),
+                        "error" => assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied),
+                        _ => result.unwrap().unwrap(),
+                    }
+                    let expected = if case == "normal" {
+                        vec!["stop", "kill", "resume"]
+                    } else {
+                        vec!["stop", "resume"]
+                    };
+                    assert_eq!(*events.borrow(), expected);
+                }
+                let fatal = core::cell::Cell::new(None);
+                owner.finish_with(&|_| panic!("no watched groups"), &|_| panic!("no watched cgroups"), |signal| {
+                    fatal.set(Some(signal));
+                });
+                assert_eq!(fatal.get(), Some(signal));
+                assert_eq!(registry.owners.load(Ordering::SeqCst), STOPPING);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_owner_preserves_other_owners_and_the_latest_terminal_signal() {
+        use core::mem::ManuallyDrop;
+
+        let registry = Registry::new();
+        registry.open();
+        let owner = ManuallyDrop::new(Cleanup::begin(&registry));
+        assert_eq!(format!("{:?}", *owner), "Cleanup { interrupted: false }");
+        assert_eq!(registry.interrupt(libc::SIGINT, &|_| panic!("no watched groups")), None);
+        assert_eq!(registry.interrupt(libc::SIGTERM, &|_| panic!("no watched groups")), None);
+        assert_eq!(registry.close(&|_| panic!("no watched groups")), None);
+        let fatal = core::cell::Cell::new(None);
+        owner.finish_with(&|_| panic!("no watched groups"), &|_| panic!("no watched cgroups"), |signal| {
+            fatal.set(Some(signal));
+        });
+        assert_eq!(fatal.get(), Some(libc::SIGTERM));
+    }
 
     /// A registry and a record of every group it asked to have killed.
     ///
@@ -1630,6 +1764,48 @@ pub(crate) mod loom_models {
 
     /// An arbitrary positive process-group identifier, distinct from the registry's empty marker.
     const PROCESS_GROUP: i32 = 41;
+
+    #[cfg(target_os = "linux")]
+    pub fn a_cleanup_window_never_strands_a_stopped_process() {
+        loom::model(|| {
+            let registry = Arc::new(Registry::new());
+            let stopped = Arc::new(AtomicBool::new(false));
+            let fatal_chosen = Arc::new(AtomicBool::new(false));
+            let handler = {
+                let registry = Arc::clone(&registry);
+                let stopped = Arc::clone(&stopped);
+                let fatal_chosen = Arc::clone(&fatal_chosen);
+                loom::thread::spawn(move || {
+                    let result = registry.interrupt(libc::SIGINT, &|_| panic!("no watched groups"));
+                    if result.is_some() {
+                        assert!(!stopped.load(Ordering::SeqCst));
+                        fatal_chosen.store(true, Ordering::SeqCst);
+                    }
+                    result
+                })
+            };
+            registry.open();
+            if registry.signal() == super::CALM {
+                stopped.store(true, Ordering::SeqCst);
+                assert!(
+                    !fatal_chosen.load(Ordering::SeqCst),
+                    "fatal termination cannot precede a later suspension"
+                );
+                loom::thread::yield_now();
+                stopped.store(false, Ordering::SeqCst);
+            }
+            let released = registry.close(&|_| panic!("no watched groups"));
+            if released.is_some() {
+                assert!(!stopped.load(Ordering::SeqCst));
+            }
+            let handled = handler.join().expect("the modeled handler must preserve cleanup ownership");
+            assert!(
+                released.is_some() || handled.is_some(),
+                "terminal responsibility must retain an owner"
+            );
+            assert!(released.into_iter().chain(handled).all(|signal| signal == libc::SIGINT));
+        });
+    }
 
     pub fn extracted_kills_finish_before_release_reap_and_reuse() {
         loom::model(|| {
