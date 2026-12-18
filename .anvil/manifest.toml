@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.35.1"
-catalog_checksum = "sha256:27d00b14ddb35f514fece756d1b494ea797d6c08e7aa694f0504dabd3c1fa537"
+tool_version = "0.35.4"
+catalog_checksum = "sha256:1d059d5f8dd82536e23d61e820d3e5d9a308e33d4c026e9834d87833b16910f7"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -9,7 +9,7 @@ checksum = "sha256:607eeaa37d75a2feade07c55370b277333c2fa66997f0b643c937c7a5a9ee
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:391d131168e451eb06d2688cd0b75f60b34ee00e6f3d2711862936d0ce3db1f3"
+checksum = "sha256:3093d9f3fe5271e56f204555b81fdeb3a120307e6b47d467d74e9dbd84af55b9"
 
 [[file]]
 path = ".anvil/container.just"
@@ -41,15 +41,15 @@ checksum = "sha256:957b1ccebc39b2111cb0efe8eeeab442ec515869d5505dcc13b8898df8994
 
 [[file]]
 path = ".anvil/groups.just"
-checksum = "sha256:bc83679e818053a9787b3022a45f8c36cc06bcb3cbbb6a0be5e6f0ea55f1b8de"
+checksum = "sha256:d0cddcf2839396a5224d2b014a936af1150213e8c9de10af65658b5013b5f8d8"
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:0daaf68c47ed4a40d90f9e684cc5ce84210f62ccdd658d2049066abcde7bd9b2"
+checksum = "sha256:03a4f7a6cf47dc0476b3a89e44cdb1769f0446864b762f02685044f4ea07d122"
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:ed553c2d82b1f0e256d381a65ee5e7222a13c44e175962d6b301d944a043abbe"
+checksum = "sha256:9e834ac042a5113e2d2dcf5ef3b682afaf4ee17921ea7f86593e74a865d7dc04"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
@@ -61,7 +61,7 @@ checksum = "sha256:e00f1870330aef9c693e21c36bef2155ce44d1703a87dfe8e6d92d492b049
 
 [[file]]
 path = ".github/skills/cargo-anvil-update/SKILL.md"
-checksum = "sha256:a6f1278d08a20e03f2b35f65066d64140580ab8533bd596a322448620f191305"
+checksum = "sha256:3528697ca17fd2b8198c4c215ec718ae291a8f4818659ea88e7f35142e88c4dd"
 
 [[file]]
 path = ".github/skills/code-review/SKILL.md"
@@ -89,7 +89,7 @@ checksum = "sha256:ae85e1c19d0d791dc06dbdc4f8a689997dfc5760c27b90e617101c33428a8
 
 [[file]]
 path = ".github/workflows/anvil-update.yml"
-checksum = "sha256:13fb71c5fa2870c4b44d0b25e7e9526066011b41ba175d23ffa0dea5c3a64cc2"
+checksum = "sha256:ce7ffa960e06c411806295c3b032baf73c1f33a7d166fe4b215a2fef6933fbd9"
 
 [[file]]
 path = "codecov.yml"

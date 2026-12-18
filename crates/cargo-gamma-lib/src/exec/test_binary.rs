@@ -14,6 +14,8 @@ use super::rustc_wrapper::RustcInvocation;
 use crate::discover::{Glob, Killer, Plan};
 use crate::model::{Mutant, Outcome};
 
+pub(super) mod provenance;
+
 /// A test executable and the package that produced it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TestBinary {
@@ -93,6 +95,12 @@ pub struct TestBinary {
 
     /// The memory ceiling this binary's mutant runs are held to, when one applies.
     pub memory: Option<u64>,
+
+    /// Function groups entered by this binary's complete, passing baseline.
+    ///
+    /// Missing coverage retains whole-binary execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) functions: Option<crate::HashSet<u32>>,
 }
 
 impl TestBinary {
@@ -277,6 +285,7 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
 
             binaries.push(TestBinary {
                 path: Utf8PathBuf::from(path),
+                functions: None,
                 package,
                 package_id,
                 target,
@@ -315,7 +324,11 @@ fn libtest_harness(executable: &str, target_source: &Utf8Path, captures: &[Rustc
     let [start] = starts.as_slice() else {
         return None;
     };
-    Some(captures[*start].test)
+    if captures[*start].test {
+        captures[*start].libtest
+    } else {
+        Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -772,6 +785,7 @@ pub(super) fn order_reachable(binaries: &mut [&TestBinary], mutant_package: &str
 #[derive(Debug, Default)]
 pub(super) struct Reachability<'binaries> {
     by_source: crate::HashMap<(Arc<str>, Arc<Utf8Path>), Vec<&'binaries TestBinary>>,
+    pub(super) functions: crate::HashMap<u32, u32>,
 }
 
 impl<'binaries> Reachability<'binaries> {
@@ -802,7 +816,17 @@ impl<'binaries> Reachability<'binaries> {
             let _fresh = by_source.insert(key, found);
         }
 
-        Self { by_source }
+        Self {
+            by_source,
+            functions: crate::HashMap::default(),
+        }
+    }
+
+    pub(super) fn with_functions(mut self, functions: &crate::HashMap<u32, u32>, enabled: bool) -> Self {
+        if enabled {
+            self.functions.clone_from(functions);
+        }
+        self
     }
 
     /// The binaries that can reach `package`'s mutants, or `None` when this index was never asked
@@ -1093,6 +1117,7 @@ mod tests {
             crate_name: "subject".into(),
             crate_types: vec!["bin".into()],
             test,
+            libtest: Some(test),
             source: source.into(),
             out_dir: output.into(),
             extra_filename: "-123".into(),
@@ -1117,6 +1142,16 @@ mod tests {
         assert_eq!(libtest_harness(&executable, target, &[matching.clone(), matching], root), None);
         let custom = survivor_capture("src/lib.rs", "build", false);
         assert_eq!(libtest_harness(&executable, target, &[custom], root), Some(false));
+        for provenance in [None, Some(false)] {
+            let mut custom_framework = survivor_capture("src/lib.rs", "build", true);
+            custom_framework.libtest = provenance;
+            assert_eq!(libtest_harness(&executable, target, &[custom_framework], root), provenance);
+        }
+        let capture = survivor_capture("src/lib.rs", "build", true);
+        let mut legacy = serde_json::to_value(capture).unwrap();
+        legacy.as_object_mut().unwrap().remove("libtest");
+        let legacy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(libtest_harness(&executable, target, &[legacy], root), None);
     }
 
     #[test]
@@ -1381,6 +1416,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: root.join("src/lib.rs"),
             out_dir: out.clone(),
             extra_filename: "-libhash".to_owned(),
@@ -1391,6 +1427,7 @@ mod tests {
             crate_name: "linked".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/linked.rs"),
             out_dir: out.clone(),
             extra_filename: "-linkedhash".to_owned(),
@@ -1401,6 +1438,7 @@ mod tests {
             crate_name: "independent".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/independent.rs"),
             out_dir: out.clone(),
             extra_filename: "-independenthash".to_owned(),
@@ -1455,6 +1493,7 @@ mod tests {
             crate_name: "library_tests".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: "tests/library_tests.rs".into(),
             out_dir: out.clone(),
             extra_filename: "-hash".to_owned(),
@@ -1485,6 +1524,7 @@ mod tests {
             crate_name: "opaque".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: None,
             source: root.join("tests/opaque.rs"),
             out_dir: out,
             extra_filename: "-hash".to_owned(),
@@ -1562,6 +1602,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: "src/lib.rs".into(),
             out_dir: root.join("target/deps"),
             extra_filename: "-hash".to_owned(),
@@ -1586,6 +1627,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/subject.rs"),
             out_dir: out.clone(),
             extra_filename: "-hash".to_owned(),
@@ -1649,6 +1691,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/subject.rs"),
             out_dir: out.clone(),
             extra_filename: "-hash".to_owned(),
@@ -1680,6 +1723,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: "src/lib.rs".into(),
             out_dir: "target/debug/deps".into(),
             extra_filename: "-hash".to_owned(),

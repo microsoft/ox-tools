@@ -145,6 +145,43 @@ impl Namespaces {
         modules.transparent(&module, |namespace| self.opaque(root, namespace))
     }
 
+    pub(super) fn declaration_attributes_for(&self, source: &str, inline: &[String], attributes: &[Attribute]) -> bool {
+        declaration_attributes(attributes)
+            || self.scope_for(source, inline).is_some_and(|(root, namespace)| {
+                skip_attributes(attributes).is_some_and(|paths| paths.iter().all(|path| self.verified_skip(root, namespace, path)))
+            })
+    }
+
+    pub(super) fn complete_single_source(&self, source: &str) -> bool {
+        let Some(Some((root, module))) = self.contexts.get(&source.replace('\\', "/")) else {
+            return false;
+        };
+        (
+            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "The context inventory includes the selected source, so the all predicate implies its module is empty. A context requires prior binding, and transparent independently rejects exhaustion.")]
+            (
+                // #[gamma::skip(logical.and_remove_left, logical.and_remove_right, logical.and_to_or, tag = "equivalent", reason = "A stored context requires prior binding, transparent rejects exhaustion, and the all predicate below includes this source and therefore requires its module to be empty.")]
+                (
+                    // #[gamma::skip(logical.and_remove_left, logical.and_remove_right, tag = "equivalent", reason = "Only bind creates contexts and sets bound first. The final transparent query independently rejects exhausted inventories.")]
+                    self.bound && !self.exhausted
+                ) && module.is_empty()
+            ) && self
+                .contexts
+                .values()
+                .flatten()
+                .all(|(candidate, path)| candidate != root || path.is_empty())
+        ) && self.transparent(source, &[])
+    }
+
+    fn verified_skip(&self, root: &str, namespace: &Namespace, path: &[String]) -> bool {
+        matches!(path, [alias, name] if name == "skip"
+            && !namespace.wildcard && !namespace.macro_names.contains(alias)
+            && !namespace.values.contains(alias) && direct_alias(namespace, alias)
+            && self.modules(root).is_some_and(|modules| modules.scopes.values().flatten().all(|scope| {
+                !scope.wildcard && !scope.macro_names.contains(alias) && !scope.imports.contains_key(alias)
+            }))
+            && self.dependency(root, alias, "mutants", "0.0.4"))
+    }
+
     pub(super) fn function(&self, source: &str, inline: &[String], path: &[String]) -> Option<Function<'_>> {
         let (root, module) = if self.bound {
             let (root, prefix) = self.contexts.get(&source.replace('\\', "/"))?.as_ref()?;
@@ -201,10 +238,26 @@ impl Namespaces {
     }
 
     pub(super) fn numeric_scope_for(&self, source: &str, inline: &[String]) -> bool {
-        self.primitive_scope_for(source, inline)
-            && self.scope_for(source, inline).is_some_and(|(_, namespace)| {
-                // #[gamma::skip(collection.reverse_array, reason = "Every primitive is checked by an immutable all predicate; iteration order does not affect the result.", tag = "equivalent")]
-                ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "isize"]
+        if !self.bound {
+            return self.numeric_scope("", inline);
+        }
+        let Some(Some((root, prefix))) = self.contexts.get(&source.replace('\\', "/")) else {
+            return false;
+        };
+        self.numeric_scope(root, &prefix.iter().chain(inline).cloned().collect::<Vec<_>>())
+    }
+
+    pub(super) fn numeric_scope(&self, root: &str, module: &[String]) -> bool {
+        self.primitive_scope(root, module)
+            && self
+                .modules(root)
+                .and_then(|modules| modules.scopes.get(module))
+                .and_then(Option::as_ref)
+                .is_some_and(|namespace| {
+                    // #[gamma::skip(collection.reverse_array, reason = "Every primitive is checked by an immutable all predicate; iteration order does not affect the result.", tag = "equivalent")]
+                    [
+                        "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "Default",
+                    ]
                     .iter()
                     .all(|name| {
                         !namespace.nominal.contains(*name)
@@ -212,7 +265,7 @@ impl Namespaces {
                             && !namespace.imports.contains_key(*name)
                             && !namespace.functions.contains_key(&vec![(*name).to_owned()])
                     })
-            })
+                })
     }
 
     pub(super) fn width_contract_for(&self, source: &str, inline: &[String]) -> bool {
@@ -595,7 +648,7 @@ impl Namespaces {
                 .costs
                 .values()
                 .try_fold(0usize, |sum, cost| sum.checked_add(*cost))
-                .is_none_or(|cost| cost > 8 * 1024 * 1024);
+                .is_none_or(|cost| cost > 64 * 1024 * 1024);
         if self.exhausted {
             self.local = Modules::default();
             self.pending.clear();
@@ -633,6 +686,7 @@ impl Namespaces {
     /// Unknown derive expansion could introduce declarations or traits that invalidate the proof.
     fn opaque(&self, root: &str, namespace: &Namespace) -> bool {
         namespace.opaque
+            || namespace.skips.iter().any(|path| !self.verified_skip(root, namespace, path))
             || namespace
                 .generated_modules
                 .iter()
@@ -711,6 +765,8 @@ impl Modules {
                     && serde_input(item)
                 {
                     namespace.serde.push(derives);
+                } else if let Some(paths) = skip_attributes(attributes) {
+                    namespace.skips.extend(paths);
                 } else {
                     namespace.opaque = true;
                 }
@@ -804,7 +860,7 @@ impl Modules {
                 Item::Static(item) if potentially_active(cfg, &item.attrs) => {
                     let _new = namespace.values.insert(item.ident.to_string());
                 }
-                Item::Fn(function) if potentially_active(cfg, &function.attrs) && declaration_attributes(&function.attrs) => {
+                Item::Fn(function) if potentially_active(cfg, &function.attrs) && skip_attributes(&function.attrs).is_some() => {
                     if cfg_invariant(&function.attrs) {
                         namespace.function(
                             vec![function.sig.ident.to_string()],
@@ -970,6 +1026,7 @@ struct Namespace {
     trait_methods: HashMap<String, Option<HashSet<String>>>,
     serde: Vec<Vec<Vec<String>>>,
     serde_nominal: HashSet<String>,
+    skips: Vec<Vec<String>>,
 }
 
 impl Namespace {
@@ -1054,6 +1111,45 @@ pub(super) fn declaration_attributes(attributes: &[Attribute]) -> bool {
                         })
             })
     })
+}
+
+fn skip_attributes(attributes: &[Attribute]) -> Option<Vec<Vec<String>>> {
+    fn collect(meta: &Meta, paths: &mut Vec<Vec<String>>, remaining: &mut usize) -> Option<()> {
+        *remaining = remaining.checked_sub(1)?;
+        if meta.path().is_ident("cfg_attr") {
+            let parts = meta
+                .require_list()
+                .ok()?
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .ok()?;
+            if parts.len() < 2 {
+                return None;
+            }
+            for part in parts.iter().skip(1) {
+                collect(part, paths, remaining)?;
+            }
+        } else if !inert_meta(meta) {
+            let path = meta.path();
+            let unsupported = path.leading_colon.is_some()
+                || path.segments.len() != 2
+                || path.segments[1].ident != "skip"
+                || matches!(meta, Meta::NameValue(_));
+            // #[gamma::skip(logical.or_remove_right, iter.any_to_all, tag = "equivalent", reason = "Syn parses attribute paths without generic arguments. When the prefix admits a path, it has exactly two argument-free segments, so both any and all return false.")]
+            if unsupported || path.segments.iter().any(|part| !matches!(part.arguments, syn::PathArguments::None)) {
+                return None;
+            }
+            paths.push(path.segments.iter().map(|part| part.ident.to_string()).collect());
+        }
+        Some(())
+    }
+    let mut paths = Vec::new();
+    let mut remaining = 64;
+    for attribute in attributes {
+        if !declaration_attributes(std::slice::from_ref(attribute)) {
+            collect(&attribute.meta, &mut paths, &mut remaining)?;
+        }
+    }
+    Some(paths)
 }
 
 fn imports(tree: &UseTree, prefix: &mut Vec<String>, namespace: &mut Namespace) {
@@ -1373,7 +1469,13 @@ fn cfg_invariant(attributes: &[Attribute]) -> bool {
             && (!attribute.path().is_ident("cfg_attr")
                 || attribute
                     .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                    .is_ok_and(|parts| parts.iter().skip(1).all(|part| part.path().is_ident("coverage"))))
+                    .is_ok_and(|parts| {
+                        parts.iter().skip(1).all(|part| {
+                            part.path().is_ident("coverage")
+                                || matches!(part, Meta::Path(path) | Meta::List(syn::MetaList { path, .. })
+                                if path.segments.len() == 2 && path.segments[1].ident == "skip")
+                        })
+                    }))
     })
 }
 
@@ -1572,10 +1674,15 @@ fn nonconflicting_trait(methods: Option<&HashSet<String>>) -> bool {
                     | "max"
                     | "min"
                     | "get"
+                    | "get_mut"
+                    | "first"
+                    | "first_mut"
                     | "chars"
+                    | "char_indices"
                     | "next"
                     | "by_ref"
                     | "push"
+                    | "push_str"
                     | "width"
                     | "iter"
                     | "position"
@@ -1610,6 +1717,18 @@ fn nonconflicting_trait(methods: Option<&HashSet<String>>) -> bool {
             ) && !matches!(
                 method.as_str(),
                 "expect" | "unwrap_or" | "len_utf8" | "as_str" | "saturating_add" | "chunks" | "clone_from" | "contains"
+            ) && !matches!(
+                method.as_str(),
+                "as_bytes"
+                    | "find"
+                    | "is_some"
+                    | "is_none"
+                    | "is_some_and"
+                    | "is_ascii"
+                    | "is_ascii_whitespace"
+                    | "is_ascii_digit"
+                    | "is_whitespace"
+                    | "is_alphanumeric"
             )
         })
     })
@@ -1673,6 +1792,103 @@ mod tests {
             .attrs
     }
 
+    #[test]
+    fn conditional_skip_attributes_require_complete_bounded_attribute_lists() {
+        for (attribute, expected) in [
+            ("#[cfg_attr(flag)]".into(), None),
+            ("#[cfg_attr(flag, =)]".into(), None),
+            ("#[cfg_attr(flag, gamma::skip)]".into(), Some(vec![path(&["gamma", "skip"])])),
+            (
+                "#[cfg_attr(flag, allow(dead_code), cfg_attr(other, gamma::skip))]".into(),
+                Some(vec![path(&["gamma", "skip"])]),
+            ),
+            (format!("#[cfg_attr(flag,{})]", "gamma::skip,".repeat(65)), None),
+        ] {
+            let attrs = attributes(&format!("{attribute} struct Owner;"));
+            assert_eq!(skip_attributes(&attrs), expected, "{attribute}");
+        }
+    }
+
+    #[test]
+    fn skip_attribute_inventory_preserves_each_path_and_ignores_builtin_declarations() {
+        for (source, expected) in [
+            (
+                "#[inline] #[mutations::skip] #[other::skip] struct Owner;",
+                Some(vec![path(&["mutations", "skip"]), path(&["other", "skip"])]),
+            ),
+            (
+                "#[cfg_attr(flag, mutations::skip, other::skip)] struct Owner;",
+                Some(vec![path(&["mutations", "skip"]), path(&["other", "skip"])]),
+            ),
+            ("#[::mutations::skip] struct Owner;", None),
+            ("#[mutations::keep] struct Owner;", None),
+            ("#[mutations::skip = \"ignored\"] struct Owner;", None),
+            ("#[cfg_attr = \"ignored\"] struct Owner;", None),
+        ] {
+            assert_eq!(skip_attributes(&attributes(source)), expected, "{source}");
+        }
+        for count in [63, 64, 65] {
+            let source = format!("{}struct Owner;", "#[mutations::skip]".repeat(count));
+            let expected = (count <= 64).then(|| vec![path(&["mutations", "skip"]); count]);
+            assert_eq!(skip_attributes(&attributes(&source)), expected, "count={count}");
+        }
+    }
+
+    #[test]
+    fn declaration_attribute_evidence_requires_every_skip_alias_to_be_verified() {
+        let mut ns = namespaces("");
+        ns.label("source.rs");
+        ns.bind(&[("source.rs".into(), "root.rs".into(), Vec::new())]);
+        let mut edge = dependency("mutations", "mutants", "0.0.4");
+        edge.crate_root = "root.rs".into();
+        ns.dependencies(&[edge]);
+        for (source, inline, attrs, expected) in [
+            ("missing.rs", Vec::new(), "#[inline] struct Owner;", true),
+            ("source.rs", Vec::new(), "#[mutations::skip] struct Owner;", true),
+            ("source.rs", Vec::new(), "#[mutations::skip] #[other::skip] struct Owner;", false),
+            ("source.rs", Vec::new(), "#[mutations::skip = \"ignored\"] struct Owner;", false),
+            ("source.rs", path(&["missing"]), "#[mutations::skip] struct Owner;", false),
+            ("missing.rs", Vec::new(), "#[mutations::skip] struct Owner;", false),
+        ] {
+            assert_eq!(
+                ns.declaration_attributes_for(source, &inline, &attributes(attrs)),
+                expected,
+                "{source}: {attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_source_evidence_normalizes_paths_and_excludes_other_modules_in_the_same_root() {
+        let mut ns = namespaces("fn selected(){}");
+        assert!(!ns.complete_single_source("source/file.rs"));
+        ns.label("source/file.rs");
+        ns.bind(&[("source/file.rs".into(), "root.rs".into(), Vec::new())]);
+        for source in ["source/file.rs", "source\\file.rs"] {
+            assert!(ns.complete_single_source(source), "{source}");
+        }
+        assert!(!ns.complete_single_source("missing.rs"));
+
+        let mut other = namespaces("fn another(){}");
+        other.label("other.rs");
+        ns.absorb(other);
+        ns.bind(&[("other.rs".into(), "other-root.rs".into(), path(&["nested"]))]);
+        assert!(ns.complete_single_source("source/file.rs"));
+        assert!(!ns.complete_single_source("other.rs"));
+
+        let mut module = namespaces("fn child(){}");
+        module.label("child.rs");
+        ns.absorb(module);
+        ns.bind(&[("child.rs".into(), "root.rs".into(), path(&["child"]))]);
+        assert!(!ns.complete_single_source("source/file.rs"));
+        assert!(!ns.complete_single_source("child.rs"));
+
+        let mut opaque = namespaces("unknown!();");
+        opaque.label("opaque.rs");
+        opaque.bind(&[("opaque.rs".into(), "opaque.rs".into(), Vec::new())]);
+        assert!(!opaque.complete_single_source("opaque.rs"));
+    }
+
     fn macro_item(source: &str) -> Macro {
         syn::parse_str::<syn::ItemMacro>(source)
             .expect("checked-in macro fixture parses")
@@ -1699,7 +1915,9 @@ mod tests {
 
     #[test]
     fn numeric_contract_rejects_each_shadowing_namespace_without_poisoning_sibling_scopes() {
-        for name in ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "isize"] {
+        for name in [
+            "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "Default",
+        ] {
             for declaration in [
                 format!("struct {name};"),
                 format!("const {name}: usize = 0;"),
@@ -1709,7 +1927,6 @@ mod tests {
                 let source = format!("mod shadowed {{ {declaration} }} mod clean {{}}");
                 let mut ns = namespaces(&source);
                 assert!(ns.numeric_scope_for("", &path(&["clean"])));
-                assert!(ns.primitive_scope_for("", &path(&["shadowed"])), "{declaration}");
                 assert!(!ns.numeric_scope_for("", &path(&["shadowed"])), "{declaration}");
                 ns.label("crate\\lib.rs");
                 ns.bind(&[("crate\\lib.rs".into(), "crate\\lib.rs".into(), Vec::new())]);
@@ -2308,6 +2525,7 @@ mod tests {
             "min",
             "get",
             "chars",
+            "char_indices",
             "next",
             "by_ref",
             "push",
@@ -2333,6 +2551,9 @@ mod tests {
             "pop",
             "last",
             "last_mut",
+            "first",
+            "first_mut",
+            "get_mut",
             "is_empty",
             "extend",
             "clear",
@@ -2791,7 +3012,7 @@ mod tests {
         ns.costs(&other);
         assert_eq!(ns.costs.get("source"), Some(&110));
         ns.costs.clear();
-        ns.costs.insert("limit".to_owned(), 8 * 1024 * 1024);
+        ns.costs.insert("limit".to_owned(), 64 * 1024 * 1024);
         ns.limit();
         assert!(ns.function("", &[], &path(&["selected"])).is_some());
         ns.costs.insert("overflow".to_owned(), 1);

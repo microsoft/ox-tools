@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.35.1] - 2026-12-14
+## [0.35.4] - 2026-12-18
 
 - ✨ Features
 
@@ -11,6 +11,9 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve updater failure semantics
+  - cargo-anvil: harden update publication
+  - cargo-anvil: delegate updates through agent tasks
   - cargo-anvil: derive frontmatter delimiter length
   - cargo-anvil: mark ADO update template as generated
 
@@ -21,6 +24,28 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: simplify update automation
+
+## [0.35.3] - 2026-12-16
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: wait for impact files before scoped checks read them
+
+## [0.35.2] - 2026-12-15
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: quote mutation diff arguments correctly on Windows
+
+## [0.35.1] - 2026-12-14
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-gamma 0.9.2 and cargo-unused-deps 0.3.4
+
+- ✔️ Tasks
+
+  - cargo-anvil: generate 0.34.1 changelog
 
 ## [0.35.0] - 2026-12-14
 

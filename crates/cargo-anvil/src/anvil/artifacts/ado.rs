@@ -201,7 +201,7 @@ pub fn scheduled_stages() -> Artifact {
 /// Opt-in Anvil update stage template, emitted at `.anvil/ado/update.yml`.
 ///
 /// Include this template from `.anvil/ado/custom/scheduled-stages.yml`. It
-/// generates a patch without writer credentials, publishes a draft PR in a
+/// generates a patch without writer credentials, publishes a PR in a
 /// separate job, and then runs optional repository-provided `agentSteps`.
 #[must_use]
 pub fn update_stages() -> Artifact {
@@ -349,9 +349,11 @@ mod tests {
         assert!(publish.contains("git apply --index"));
         assert!(publish.contains("ANVIL_UPDATE_PR_ID"));
         assert!(publish.contains("ANVIL_UPDATE_PR_URL"));
+        assert!(publish.contains("ANVIL_UPDATE_GENERATOR_ARGS"));
         assert!(publish.contains("agentSteps"));
         assert!(publish.find("ANVIL_UPDATE_PR_ID").unwrap() < publish.rfind("parameters.agentSteps").unwrap());
-        assert!(spec.body.contains("isDraft:true"));
+        assert!(spec.body.contains("isDraft:false"));
+        assert!(!spec.body.contains("isDraft:true"));
         assert!(spec.body.contains("publishSteps"));
         assert!(!spec.body.contains(".ps1"));
         assert!(!spec.body.contains("autoCompleteSetBy"));

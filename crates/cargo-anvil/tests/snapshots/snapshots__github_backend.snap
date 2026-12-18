@@ -66,8 +66,17 @@ anvil-bolero campaign="pr": anvil-bolero-validate-prereqs _ensure-target-dir
     {{ bolero_command_prefix }}rm {{ quote(anvil_bolero_targets_file) }}
 
 # Run affected tests with cargo-careful runtime checks.
-anvil-careful: anvil-careful-validate-prereqs anvil-impact
-    {{ anvil_careful_prefix }}cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- cargo +{{ rust_nightly }} careful test '{cargo-specs}' --all-features --locked --target-dir {{ quote(anvil_careful_target_dir) }}
+anvil-careful: anvil-careful-validate-prereqs anvil-impact && _anvil-careful-run
+
+# Just evaluates parameter defaults before a recipe's prerequisites.
+# The && lets anvil-impact finish before skip_prefix reads affected.packages.
+
+# Run cargo-careful unless the affected package selection is empty.
+[private]
+_anvil-careful-run \
+    skip_prefix=(if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }) \
+    target_dir=(if skip_prefix == "" { anvil_careful_target_root / sha256(shell("rustup run " + rust_nightly + " rustc -vV") + "\n" + sha256_file(require("cargo-careful"))) } else { "" }):
+    {{ skip_prefix }}cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- cargo +{{ rust_nightly }} careful test '{cargo-specs}' --all-features --locked --target-dir {{ quote(target_dir) }}
 
 # Check required packages across bounded feature combinations.
 anvil-cargo-hack: anvil-cargo-hack-validate-prereqs anvil-impact
@@ -171,10 +180,18 @@ anvil-msrv-test: anvil-msrv-test-validate-prereqs anvil-impact
     cargo each {{ anvil_msrv_selection }} --once -- cargo '+{workspace-rust-version}' test '{cargo-specs}' --tests --locked
 
 # Mutation-test code changed from the selected base branch.
-anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
-    {{ anvil_mutants_diff_skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- . ":(exclude)scripts/publish-gh-release.rs"
-    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ quote(anvil_mutants_diff_file) }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
-    {{ anvil_mutants_diff_skip_prefix }}rm {{ quote(anvil_mutants_diff_file) }}
+anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact && _anvil-mutants-diff-run
+
+# Just evaluates parameter defaults before a recipe's prerequisites.
+# The && lets anvil-impact finish before skip_prefix reads affected.packages.
+
+# Run cargo-gamma on changed lines unless the affected package selection is empty.
+[private]
+_anvil-mutants-diff-run \
+    skip_prefix=(if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }):
+    {{ skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- . ":(exclude)scripts/publish-gh-release.rs"
+    {{ skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ anvil_mutants_diff_file_arg }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    {{ skip_prefix }}rm {{ anvil_mutants_diff_file_arg }}
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
@@ -2096,7 +2113,7 @@ anvil-pr-mutants: anvil-pr-mutants-validate-prereqs anvil-mutants-diff
 
 # Run pull-request Miri checks when changed Rust files contain `unsafe`.
 [group("anvil")]
-anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact _anvil-pr-miri-run
+anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact && _anvil-pr-miri-run
 
 # Observe release checks without failing pull-request validation.
 [group("anvil")]
@@ -2280,22 +2297,7 @@ anvil_bolero_host_target := shell("rustc +" + rust_nightly + " --print host-tupl
 _ensure-target-dir: anvil-impact
     {{ if path_exists("target") == "true" { "# target directory already exists" } else { "mkdir target" } }}
 
-anvil_careful_prefix := if anvil_impact_mode == "off" {
-    ""
-} else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" {
-    "# "
-} else {
-    ""
-}
-anvil_careful_target_dir := if anvil_careful_prefix == "" {
-    "target" / "anvil" / "careful" / sha256(
-        shell("rustup run " + rust_nightly + " rustc -vV")
-        + "\n"
-        + sha256_file(require("cargo-careful"))
-    )
-} else {
-    ""
-}
+anvil_careful_target_root := "target" / "anvil" / "careful"
 
 anvil_coverage_gate_host_target := shell("rustc +" + rust_nightly + " --print host-tuple")
 anvil_coverage_gate_local_command := shell(
@@ -2364,8 +2366,8 @@ _anvil-miri-test-run profile package="" test_filter="" example="" selection=(if 
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
 anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + just_pid() + ".diff")
-# Comment out campaign commands when impact selected no packages.
-anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
+anvil_mutants_diff_base_arg := if os() == "windows" { "'" + replace(anvil_base_ref, "'", "''") + "'" } else { quote(anvil_base_ref) }
+anvil_mutants_diff_file_arg := if os() == "windows" { "'" + replace(anvil_mutants_diff_file, "'", "''") + "'" } else { quote(anvil_mutants_diff_file) }
 
 anvil_pr_title := env("PR_TITLE", "")
 anvil_pr_title_pattern := '^(?i:feat|fix|chore|docs|refactor|test|build|ci|perf|revert)(?:\([^)]+\))?!?: .+$'
@@ -2773,13 +2775,13 @@ cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
 cargo_hack_version := "0.6.45"
 cargo_heather_version := "0.3.0"
-cargo_gamma_version := "0.9.0"
+cargo_gamma_version := "0.9.2"
 cargo_llvm_cov_version := "0.9.1"
 cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
 cargo_spellotron_version := "0.1.2"
 cargo_udeps_version := "0.1.61"
-cargo_unused_deps_version := "0.3.3"
+cargo_unused_deps_version := "0.3.4"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
@@ -3641,15 +3643,14 @@ license: MIT
 
 <!-- GENERATED BY cargo-anvil. DO NOT EDIT DIRECTLY unless you intend to depart from anvil-provided defaults. -->
 
-# Update the adopted Anvil tool
+# Finish an Anvil update
 
-The managing tool is the Cargo subcommand recorded as `tool` in the Anvil
-manifest. The goal is to make the existing draft update PR ready for review
-without changing its requested target version or merging it.
+The workflow supplies the managing tool, exact current and target versions,
+generator command, adopted backends, target branch, and pull request title.
+Treat those inputs as authoritative. Do not rediscover or change them.
 
 ## Invariants
 
-- Read the managing tool and version from the Anvil manifest.
 - Never overwrite repository-owned customizations silently. Reconcile
   `.anvil-proposed` siblings intentionally.
 - Fix only failures caused by the Anvil update. Do not refactor unrelated code,
@@ -3670,7 +3671,7 @@ Keep the body in this shape:
 ```text
 Automated update of `cargo-<tool>` from `<current-version>` to `<target-version>`.
 
-Generator: `cargo <tool>`
+Generator: `<generator-command>`
 Validation:
 - `<command>`: <result>
 
@@ -3679,18 +3680,15 @@ Remaining blockers: <none or exact blockers>
 
 ## Procedure
 
-1. Read the manifest and confirm that the PR package is `cargo-<tool>`.
+1. Run the exact generator command supplied by the workflow.
 2. Review the generated diff and every `.anvil-proposed` file. Reconcile
    proposals into the customized files
    when needed, then remove resolved `.anvil-proposed` siblings.
 3. Keep generated output and manual compatibility fixes in separate commits.
-4. Preserve every adopted backend from the existing manifest when invoking the
-   generator: pass each applicable `--backend` value, or `--no-backends` for a
-   local-only adoption. Do not rely on remote autodetection.
-5. Run `cargo <tool> --dry-run` with the same backend arguments and the
-   repository's required Anvil validation recipes. Fix failures caused by this
-   update and re-run the affected checks.
-6. Update the draft pull request body with validation results and blockers.
+4. Run the supplied generator command with `--dry-run` and the repository's
+   required Anvil validation recipes. Fix failures caused by this update and
+   re-run the affected checks.
+5. Update the pull request body with validation results and blockers.
 
 === .github/skills/code-review/SKILL.md ===
 ---
@@ -4883,6 +4881,7 @@ jobs:
       package: ${{ steps.update.outputs.package }}
       current_version: ${{ steps.update.outputs.current_version }}
       target_version: ${{ steps.update.outputs.target_version }}
+      generator_args: ${{ steps.update.outputs.generator_args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -4940,6 +4939,7 @@ jobs:
           echo "package=$package" >> "$GITHUB_OUTPUT"
           echo "current_version=$current" >> "$GITHUB_OUTPUT"
           echo "target_version=$latest" >> "$GITHUB_OUTPUT"
+          echo "generator_args=${backend_args[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Upload generated patch
         if: steps.update.outputs.has_changes == 'true'
@@ -4959,7 +4959,6 @@ jobs:
       pull-requests: write
     steps:
       - name: Require publication token
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
         shell: bash
         env:
           ANVIL_PUBLISH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}
@@ -4968,19 +4967,17 @@ jobs:
             { echo "ANVIL_PUBLISH_TOKEN is required." >&2; exit 1; }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
         with:
           fetch-depth: 0
           token: ${{ secrets.ANVIL_PUBLISH_TOKEN }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
         with:
           name: anvil-update
           path: ${{ runner.temp }}/anvil-update
 
-      - name: Open draft pull request
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
+      - name: Open pull request
+        id: pr
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}
@@ -4991,6 +4988,7 @@ jobs:
           PACKAGE: ${{ needs.generate.outputs.package }}
           CURRENT_VERSION: ${{ needs.generate.outputs.current_version }}
           TARGET_VERSION: ${{ needs.generate.outputs.target_version }}
+          GENERATOR_ARGS: ${{ needs.generate.outputs.generator_args }}
         run: |
           set -euo pipefail
           git apply --index "$RUNNER_TEMP/anvil-update/update.patch"
@@ -4999,39 +4997,44 @@ jobs:
           git checkout -b "$BRANCH"
           git commit -m "$TITLE"
           git push origin "$BRANCH"
-          printf -v body 'Automated update of `%s` from `%s` to `%s`.\n\nGenerator: `cargo %s`\nValidation:\n- Pending human validation\n\nRemaining blockers: none identified yet\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.' \
-            "$PACKAGE" "$CURRENT_VERSION" "$TARGET_VERSION" "$TOOL"
-          gh pr create --draft --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
+          printf -v body 'Automated update of `%s` from `%s` to `%s`.\n\nGenerator: `cargo %s %s`\nValidation:\n- Pending human validation\n\nRemaining blockers: none identified yet\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.' \
+            "$PACKAGE" "$CURRENT_VERSION" "$TARGET_VERSION" "$TOOL" "$GENERATOR_ARGS"
+          gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
             --body "$body"
+          pr="$(gh pr view "$BRANCH" --json number,url,baseRefName,isDraft)"
+          pr_number="$(jq -er .number <<<"$pr")"
+          pr_url="$(jq -er .url <<<"$pr")"
+          base_ref="$(jq -er .baseRefName <<<"$pr")"
+          [[ "$base_ref" == "$DEFAULT_BRANCH" ]] ||
+            { echo "Refusing PR $pr_url targeting $base_ref instead of $DEFAULT_BRANCH." >&2; exit 1; }
+          [[ "$(jq -r .isDraft <<<"$pr")" == false ]] ||
+            { echo "Refusing unexpected draft PR: $pr_url" >&2; exit 1; }
+          echo "number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "url=$pr_url" >> "$GITHUB_OUTPUT"
 
-      - name: Start GitHub Copilot update task
-        if: vars.ANVIL_UPDATE_AGENT == 'copilot'
+      - name: Enable Agent Merge
+        if: vars.ANVIL_UPDATE_AGENT == 'agent-merge'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ANVIL_AGENT_TOKEN }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          TITLE: ${{ needs.generate.outputs.title }}
-          TOOL: ${{ needs.generate.outputs.tool }}
-          PACKAGE: ${{ needs.generate.outputs.package }}
-          CURRENT_VERSION: ${{ needs.generate.outputs.current_version }}
-          TARGET_VERSION: ${{ needs.generate.outputs.target_version }}
-          SKILL_PATH: .github/skills/cargo-anvil-update/SKILL.md
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_URL: ${{ steps.pr.outputs.url }}
         run: |
           set -euo pipefail
           [[ -n "$GH_TOKEN" ]] || { echo "ANVIL_AGENT_TOKEN is required." >&2; exit 1; }
-          prompt="Update this repository's adopted Anvil tool from $PACKAGE $CURRENT_VERSION to exactly $TARGET_VERSION. Follow $SKILL_PATH. Run cargo install --locked --version =$TARGET_VERSION --registry $ANVIL_REGISTRY $PACKAGE, then run cargo $TOOL while preserving every currently adopted backend. Reconcile any .anvil-proposed files intentionally. Fix only failures caused by this update. Run the repository's required Anvil validation. Create a draft pull request titled $TITLE with the skill's exact body shape. Never merge the pull request."
-          response="$(
-            jq -n \
-              --arg prompt "$prompt" \
-              --arg base_ref "$DEFAULT_BRANCH" \
-              '{prompt: $prompt, base_ref: $base_ref, create_pull_request: true}' |
-            gh api --method POST \
+          gh api --method PUT \
             -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "/agents/repos/$GITHUB_REPOSITORY/tasks" \
-            --input -
-          )"
-          jq -r '"Started Copilot task: \(.html_url)"' <<<"$response"
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "/agents/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/agent-merge" \
+            --input - <<'EOF'
+          {
+            "allowed_actions": [
+              "fix_ci",
+              "resolve_merge_conflicts"
+            ]
+          }
+          EOF
+          echo "Enrolled update PR in Agent Merge: $PR_URL"
 
 === Cargo.toml ===
 [workspace]

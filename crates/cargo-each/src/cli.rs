@@ -27,7 +27,7 @@ pub(crate) enum CargoCli {
     version,
     about = "Run a command over Cargo workspace members or JSON records",
     long_about = "Resolve either a cargo-style package selection (-p/--package, --workspace, --exclude) \
-                  with optional Cargo metadata filters, or JSON Lines records, then run a command once per member, \
+                  with optional Cargo metadata filters, or JSON records, then run a command once per member, \
                   matching Cargo target, whole selected set, or JSON record."
 )]
 #[expect(clippy::struct_excessive_bools, reason = "each bool is an independent clap CLI flag")]
@@ -66,6 +66,11 @@ pub(crate) struct EachArgs {
     /// combined with --json-lines; inline values are processed before files.
     #[arg(long = "json-lines-file", value_name = "PATH")]
     pub(crate) json_lines_files: Vec<PathBuf>,
+
+    /// Read one JSON array of objects from a UTF-8 file. Repeatable; array
+    /// files are processed after any JSON Lines inputs.
+    #[arg(long = "json-array-file", value_name = "PATH")]
+    pub(crate) json_array_files: Vec<PathBuf>,
 
     /// Keep only JSON records matching this Boolean expression. Repeatable;
     /// expressions are AND-combined. Atoms are dotted paths (`executable`)

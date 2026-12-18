@@ -7,11 +7,11 @@
 
 //! Compiler-backed regression contracts for mutation generation, with no child processes.
 
-extern crate gamma_rt as runtime;
+extern crate gamma_runtime as runtime;
 extern crate self as gamma_rt;
 
-// An older Gamma can substitute its own runtime while testing this release. The checkout
-// agreement test pins this distributable oracle to the helpers this release actually generates.
+// Compiled fixtures retain the generated helpers' bodies. The checkout agreement test
+// pins this distributable oracle to the helpers this release actually generates.
 #[path = "fixtures/correctness/runtime_mutation.rs"]
 mod mutation_runtime;
 

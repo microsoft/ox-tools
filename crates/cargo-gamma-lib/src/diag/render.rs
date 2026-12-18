@@ -608,6 +608,8 @@ mod tests {
 
     fn session(binaries: Vec<TestBinary>) -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: Vec::new(),
             baseline: Duration::from_secs(5),
             baseline_wall: Duration::from_secs(2),
@@ -1068,6 +1070,8 @@ mod tests {
     #[test]
     fn a_live_run_reports_why_its_mutants_were_withdrawn() {
         let live = Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: vec![
                 crate::exec::Withdrawal {
                     package: "cargo-gamma-lib".to_owned(),
@@ -1134,6 +1138,8 @@ mod tests {
     #[test]
     fn withdrawal_diagnostics_bound_rows_and_account_for_the_omitted_tail() {
         let live = Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: (0..TOP + 2)
                 .map(|index| crate::exec::Withdrawal {
                     package: format!("package-{index}"),

@@ -501,12 +501,24 @@ impl Walk<'_> {
 
     pub(super) fn on_item_macro(&mut self, node: &syn::ItemMacro) {
         if node.ident.is_some() {
-            self.indexes.local_calls.macro_definition(&self.scope_path);
+            self.indexes
+                .local_calls
+                .macro_definition(&self.scope_path, node, self.cfg.guaranteed_for(&node.attrs));
         } else {
             self.on_macro(&node.mac);
         }
         if !LocalCalls::nontransforming_attributes(&node.attrs) {
             self.on_opaque_macro();
+        }
+    }
+
+    /// A possibly present named macro can invalidate an earlier proof, but its skipped body cannot establish one.
+    pub(super) fn on_skipped_item(&mut self, node: &Item) {
+        if let Item::Macro(definition) = node
+            && definition.ident.is_some()
+            && self.cfg.may_be_present(&definition.attrs)
+        {
+            self.indexes.local_calls.macro_definition(&self.scope_path, definition, false);
         }
     }
 
@@ -722,6 +734,7 @@ impl Walk<'_> {
             }
 
             UseTree::Glob(_) => {
+                self.indexes.local_calls.imported("*", &self.scope_path);
                 let _previous = self.indexes.imports.insert("*".to_owned(), None);
                 if self.scope_path.is_empty() {
                     let _previous = self.indexes.root_imports.insert("*".to_owned(), None);
@@ -766,7 +779,7 @@ impl Walk<'_> {
     /// costs a withdrawn mutant rather than a wrong score. Importing the same path twice is not a
     /// disagreement and does not demote.
     fn imported(&mut self, name: String, prefix: &[String]) {
-        self.indexes.local_calls.imported(&name);
+        self.indexes.local_calls.imported(&name, &self.scope_path);
         Self::merge_import(&mut self.indexes.imports, name.clone(), prefix);
         if self.scope_path.is_empty() {
             Self::merge_import(&mut self.indexes.root_imports, name, prefix);
@@ -969,7 +982,9 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     /// separately in each of `visit_item_struct`, `visit_item_use`, `visit_item_const`, and
     /// `visit_item_static`, keeps one skipped item from reaching any of them.
     fn visit_item(&mut self, node: &'ast Item) {
-        if !self.cfg.skip_gate(item_attrs(node)) {
+        if self.cfg.skip_gate(item_attrs(node)) {
+            self.on_skipped_item(node);
+        } else {
             if let Item::Mod(module) = node {
                 self.on_item_mod(module);
             }
@@ -1010,6 +1025,8 @@ impl<'ast> Visit<'ast> for Walk<'_> {
                 self.on_macro(&expression.mac);
             }
             visit::visit_stmt(self, node);
+        } else if let Stmt::Item(item) = node {
+            self.on_skipped_item(item);
         }
     }
 

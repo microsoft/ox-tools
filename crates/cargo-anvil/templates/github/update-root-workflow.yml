@@ -26,6 +26,7 @@ jobs:
       package: ${{ steps.update.outputs.package }}
       current_version: ${{ steps.update.outputs.current_version }}
       target_version: ${{ steps.update.outputs.target_version }}
+      generator_args: ${{ steps.update.outputs.generator_args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +84,7 @@ jobs:
           echo "package=$package" >> "$GITHUB_OUTPUT"
           echo "current_version=$current" >> "$GITHUB_OUTPUT"
           echo "target_version=$latest" >> "$GITHUB_OUTPUT"
+          echo "generator_args=${backend_args[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Upload generated patch
         if: steps.update.outputs.has_changes == 'true'
@@ -102,7 +104,6 @@ jobs:
       pull-requests: write
     steps:
       - name: Require publication token
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
         shell: bash
         env:
           ANVIL_PUBLISH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}
@@ -111,19 +112,17 @@ jobs:
             { echo "ANVIL_PUBLISH_TOKEN is required." >&2; exit 1; }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
         with:
           fetch-depth: 0
           token: ${{ secrets.ANVIL_PUBLISH_TOKEN }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
         with:
           name: anvil-update
           path: ${{ runner.temp }}/anvil-update
 
-      - name: Open draft pull request
-        if: vars.ANVIL_UPDATE_AGENT != 'copilot'
+      - name: Open pull request
+        id: pr
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}
@@ -134,6 +133,7 @@ jobs:
           PACKAGE: ${{ needs.generate.outputs.package }}
           CURRENT_VERSION: ${{ needs.generate.outputs.current_version }}
           TARGET_VERSION: ${{ needs.generate.outputs.target_version }}
+          GENERATOR_ARGS: ${{ needs.generate.outputs.generator_args }}
         run: |
           set -euo pipefail
           git apply --index "$RUNNER_TEMP/anvil-update/update.patch"
@@ -142,36 +142,41 @@ jobs:
           git checkout -b "$BRANCH"
           git commit -m "$TITLE"
           git push origin "$BRANCH"
-          printf -v body 'Automated update of `%s` from `%s` to `%s`.\n\nGenerator: `cargo %s`\nValidation:\n- Pending human validation\n\nRemaining blockers: none identified yet\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.' \
-            "$PACKAGE" "$CURRENT_VERSION" "$TARGET_VERSION" "$TOOL"
-          gh pr create --draft --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
+          printf -v body 'Automated update of `%s` from `%s` to `%s`.\n\nGenerator: `cargo %s %s`\nValidation:\n- Pending human validation\n\nRemaining blockers: none identified yet\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.' \
+            "$PACKAGE" "$CURRENT_VERSION" "$TARGET_VERSION" "$TOOL" "$GENERATOR_ARGS"
+          gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
             --body "$body"
+          pr="$(gh pr view "$BRANCH" --json number,url,baseRefName,isDraft)"
+          pr_number="$(jq -er .number <<<"$pr")"
+          pr_url="$(jq -er .url <<<"$pr")"
+          base_ref="$(jq -er .baseRefName <<<"$pr")"
+          [[ "$base_ref" == "$DEFAULT_BRANCH" ]] ||
+            { echo "Refusing PR $pr_url targeting $base_ref instead of $DEFAULT_BRANCH." >&2; exit 1; }
+          [[ "$(jq -r .isDraft <<<"$pr")" == false ]] ||
+            { echo "Refusing unexpected draft PR: $pr_url" >&2; exit 1; }
+          echo "number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "url=$pr_url" >> "$GITHUB_OUTPUT"
 
-      - name: Start GitHub Copilot update task
-        if: vars.ANVIL_UPDATE_AGENT == 'copilot'
+      - name: Enable Agent Merge
+        if: vars.ANVIL_UPDATE_AGENT == 'agent-merge'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ANVIL_AGENT_TOKEN }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          TITLE: ${{ needs.generate.outputs.title }}
-          TOOL: ${{ needs.generate.outputs.tool }}
-          PACKAGE: ${{ needs.generate.outputs.package }}
-          CURRENT_VERSION: ${{ needs.generate.outputs.current_version }}
-          TARGET_VERSION: ${{ needs.generate.outputs.target_version }}
-          SKILL_PATH: .github/skills/cargo-anvil-update/SKILL.md
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_URL: ${{ steps.pr.outputs.url }}
         run: |
           set -euo pipefail
           [[ -n "$GH_TOKEN" ]] || { echo "ANVIL_AGENT_TOKEN is required." >&2; exit 1; }
-          prompt="Update this repository's adopted Anvil tool from $PACKAGE $CURRENT_VERSION to exactly $TARGET_VERSION. Follow $SKILL_PATH. Run cargo install --locked --version =$TARGET_VERSION --registry $ANVIL_REGISTRY $PACKAGE, then run cargo $TOOL while preserving every currently adopted backend. Reconcile any .anvil-proposed files intentionally. Fix only failures caused by this update. Run the repository's required Anvil validation. Create a draft pull request titled $TITLE with the skill's exact body shape. Never merge the pull request."
-          response="$(
-            jq -n \
-              --arg prompt "$prompt" \
-              --arg base_ref "$DEFAULT_BRANCH" \
-              '{prompt: $prompt, base_ref: $base_ref, create_pull_request: true}' |
-            gh api --method POST \
+          gh api --method PUT \
             -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "/agents/repos/$GITHUB_REPOSITORY/tasks" \
-            --input -
-          )"
-          jq -r '"Started Copilot task: \(.html_url)"' <<<"$response"
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "/agents/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/agent-merge" \
+            --input - <<'EOF'
+          {
+            "allowed_actions": [
+              "fix_ci",
+              "resolve_merge_conflicts"
+            ]
+          }
+          EOF
+          echo "Enrolled update PR in Agent Merge: $PR_URL"

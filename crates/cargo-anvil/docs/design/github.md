@@ -77,9 +77,8 @@ The adoption skill, update skill, and repository-wide Anvil instructions under
 `.github/workflows/anvil-update.yml` runs only on `workflow_dispatch` by
 default; add a schedule when ready. Its read-only `generate` job checks the
 registry, runs the exact newer generator, and uploads a binary Git patch. Its
-`publish` job either applies that patch without running repository code and
-opens a draft pull request, or starts a GitHub Copilot task from the default
-branch.
+`publish` job applies that patch without running repository code and opens a
+pull request against the repository default branch.
 
 The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
 Repositories using another registry customize the root workflow to authenticate
@@ -91,14 +90,14 @@ Without an agent, configure `ANVIL_PUBLISH_TOKEN` with a publication-only
 writer token that can push generated workflow changes and open pull requests.
 The token is available only in `publish`; generator commands never receive it.
 
-Set repository variable `ANVIL_UPDATE_AGENT` to `copilot` and configure secret
-`ANVIL_AGENT_TOKEN` to let GitHub Copilot create and finish the draft update PR.
-The token must be a user-to-server token accepted by the Agent Tasks API and
-authorized for the repository; GitHub App installation tokens are not
-supported. The workflow passes the default branch, exact target version, and
-generated skill path. It waits only for task acceptance; the agent continues
-asynchronously. If task creation fails, no PR is created and the workflow fails
-visibly. Existing update PRs are not dispatched again.
+Set repository variable `ANVIL_UPDATE_AGENT` to `agent-merge` and configure
+secret `ANVIL_AGENT_TOKEN` to attach Agent Merge after publication. The token
+must identify an eligible Copilot user with repository write access. Agent
+Merge keeps handling review feedback and is allowed to fix failing CI and
+resolve merge conflicts. It is not authorized to merge the PR. A wrong target
+branch, publication failure, or Agent Merge enrollment failure fails the
+workflow visibly while leaving any already-created PR open. Existing update PRs
+are not dispatched again.
 
 ## Impact scoping
 

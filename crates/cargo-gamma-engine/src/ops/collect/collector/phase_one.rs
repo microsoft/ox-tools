@@ -102,15 +102,17 @@ impl<'ast> Visit<'ast> for PhaseOne<'_> {
     ///
     /// [`CfgSet::skip_gate`] rather than [`CfgSet::holds_for`], because the collector excludes test
     /// code as well as configured-out code, and either kind is code no candidate will be offered
-    /// in — so neither may fail a run over a stated value nor inform a guess about the code that
-    /// remains.
+    /// in. Skipped bodies cannot establish evidence or fail a stated-value audit.
+    /// [`Walk::on_skipped_item`] retains only their ability to invalidate earlier macro evidence.
     ///
     /// `visit_item` is the single dispatch point every top-level and nested item passes through —
     /// including a local item declared inside a function body — so gating here, rather than
     /// separately in each of the item-kind methods below, keeps one skipped item from reaching
     /// any of them.
     fn visit_item(&mut self, node: &'ast Item) {
-        if !self.cfg.skip_gate(item_attrs(node)) {
+        if self.cfg.skip_gate(item_attrs(node)) {
+            self.walk.on_skipped_item(node);
+        } else {
             visit::visit_item(self, node);
         }
     }
@@ -151,6 +153,7 @@ impl<'ast> Visit<'ast> for PhaseOne<'_> {
     /// The collector descends a block statement by statement for exactly this reason, so without
     /// this the pre-pass would index a `#[cfg(windows)] let n: usize = 0;` that a Unix build
     /// discards, and that evidence would then answer for the `n` the build actually has.
+    /// Skipped item statements retain the negative-only effect of [`Walk::on_skipped_item`].
     fn visit_stmt(&mut self, node: &'ast Stmt) {
         if !self.cfg.skip_gate(stmt_attrs(node)) {
             self.walk.on_local_attributes(stmt_attrs(node));
@@ -158,6 +161,8 @@ impl<'ast> Visit<'ast> for PhaseOne<'_> {
                 self.walk.on_macro(&expression.mac);
             }
             visit::visit_stmt(self, node);
+        } else if let Stmt::Item(item) = node {
+            self.walk.on_skipped_item(item);
         }
     }
 

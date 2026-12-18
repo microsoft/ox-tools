@@ -256,7 +256,7 @@ impl Walk<'_> {
         let mut start = self.to_byte(span.start.index());
         let end = self.to_byte(span.end.index());
 
-        // Parser 0.3 spans include anchor/tag properties, which are not scalar text.
+        // Parser spans include anchor/tag properties, which are not scalar text.
         while let Some(raw) = self.source.get(start..end) {
             let property_end = if raw.starts_with("!<") {
                 raw.find('>').map(|offset| offset + 1)
@@ -264,18 +264,30 @@ impl Walk<'_> {
                 // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A character-array pattern tests set membership; reversing the array leaves the matched set unchanged.")]
                 ['&', '!'],
             ) {
-                raw.find(char::is_whitespace)
+                raw.find(
+                    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A character-array pattern tests set membership; reversing the array leaves the matched set unchanged.")]
+                    [' ', '\t', '\r', '\n'],
+                )
             } else {
                 // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "Continuing past a scalar with no property re-examines the same unchanged text forever.")]
                 break;
             };
-            // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "A property with no whitespace after it leaves the text unchanged, so continuing re-examines it forever.")]
-            let Some(property_end) = property_end else { break };
-            // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without the advance the text still starts with the property, so the loop re-examines it forever.")]
-            start += property_end;
+            let previous = start;
+            // A property filling the parser span leaves no editable scalar bytes.
+            start += property_end.unwrap_or(raw.len());
+            assert!(
+                start > previous,
+                "a recognized YAML property must advance the cursor from byte {previous}, got {start}"
+            );
             loop {
                 let rest = &self.source[start..end];
-                start += rest.len() - rest.trim_start().len();
+                start += rest.len()
+                    - rest
+                        .trim_start_matches(
+                            // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "A character-array pattern tests set membership; reversing the array leaves the matched set unchanged.")]
+                            [' ', '\t', '\r', '\n'],
+                        )
+                        .len();
                 // #[gamma::skip(cond.always_true, cond.negate, tag = "timeout", reason = "Treating text that does not start with `#` as a comment advances start to end, where the empty remainder is again treated as a comment and advanced by zero forever.")]
                 if self.source[start..end].starts_with('#') {
                     // #[gamma::skip(stmt.delete_assign, fallback.unwrap_or_to_default, tag = "timeout", reason = "Not advancing past the comment leaves the text starting with #, so the comment loop never exits.")]
@@ -316,9 +328,10 @@ impl Walk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use cargo_spellotron_engine::{Segment, SegmentKind};
+    use cargo_spellotron_engine::{Segment, SegmentKind, Span};
+    use saphyr_parser::{Marker, ScalarStyle, Span as YamlSpan};
 
-    use super::extract;
+    use super::{Walk, extract};
     use crate::views::Select;
 
     fn run(source: &str, selects: &[Select]) -> Vec<Segment> {
@@ -357,6 +370,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_anchored_scalars_do_not_expose_anchor_names_as_prose() {
+        for anchor in ["wrold", "wrold\u{3000}", "wrold\u{a0}"] {
+            for tag in ["", "!!str "] {
+                let source = format!("key: {tag}&{anchor}\nother: *{anchor}\nafter: visible prose\n");
+                assert_eq!(prose(&source, "**"), ["visible prose"], "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_property_only_span_at_byte_zero_is_consumed_completely() {
+        for source in ["&anchor", "!!str", "!<tag:example.org,2026:value>"] {
+            let mut out = Vec::new();
+            let walk = Walk {
+                selects: &[],
+                source,
+                bytes: &[],
+                out: &mut out,
+                stack: Vec::new(),
+                path: Vec::new(),
+                key_depth: 0,
+            };
+            let span = YamlSpan::new(Marker::new(0, 1, 0), Marker::new(source.len(), 1, source.len()));
+            assert_eq!(
+                walk.narrow(span, ScalarStyle::Plain),
+                Span::new(source.len(), source.len()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn quoted_scalars_narrow_to_the_text_between_their_quotes() {
         assert_eq!(prose("a: ''\n", "**"), Vec::<String>::new());
         assert_eq!(prose("'wrold'", "**"), ["wrold"]);
@@ -365,8 +410,38 @@ mod tests {
     #[test]
     fn a_comment_after_a_property_is_not_scalar_text() {
         assert_eq!(prose("&anchor # comment\ncafé", "**"), ["café"]);
-        assert_eq!(prose("k: &a\u{3000}# c\n", "**"), Vec::<String>::new());
+        assert_eq!(prose("k: &a\u{3000}# c\n", "**"), ["c"]);
     }
+
+    #[test]
+    fn unicode_whitespace_inside_anchor_names_does_not_narrow_scalar_bytes() {
+        assert_eq!(prose("&amp;\u{a0}\u{fffc} ''", "**"), Vec::<String>::new());
+        for character in ['\u{85}', '\u{a0}', '\u{1680}', '\u{2003}', '\u{2028}', '\u{2029}', '\u{3000}'] {
+            let source = format!("&anchor{character}name 'café'");
+            let selected = run(&source, &[Select::for_test("**", "prose", false, false)]);
+            assert_eq!(selected.len(), 1, "{source:?}");
+            assert_eq!(selected[0].text(&source), Some("café"), "{source:?}");
+            let start = source.find("café").unwrap();
+            assert_eq!(selected[0].span(), cargo_spellotron_engine::Span::new(start, start + "café".len()));
+        }
+    }
+
+    #[test]
+    fn yaml_separators_end_properties_before_quoted_scalar_text() {
+        for separator in [" ", "\t", "\r", "\n", "\r\n", "\n \t"] {
+            let source = format!("&anchor{separator}'café'");
+            let selected = run(&source, &[Select::for_test("**", "prose", false, false)]);
+            assert_eq!(selected.len(), 1, "{source:?}");
+            let start = source.find("café").unwrap();
+            assert_eq!(
+                selected[0].span(),
+                cargo_spellotron_engine::Span::new(start, start + "café".len()),
+                "{source:?}"
+            );
+            assert_eq!(selected[0].text(&source), Some("café"), "{source:?}");
+        }
+    }
+
     #[test]
     fn regression_sequence_zero_and_plain_unicode_scalar_spans_are_exact() {
         let source = "items:\n  - café\n  - second\n";

@@ -243,16 +243,20 @@ mod tests {
         assert!(publish.contains("GH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}"));
         assert!(publish.contains("git apply --index"));
         assert!(publish.contains("printf -v body"));
-        assert!(publish.contains("vars.ANVIL_UPDATE_AGENT != 'copilot'"));
-        assert!(publish.contains("ANVIL_UPDATE_AGENT == 'copilot'"));
+        assert!(publish.contains("id: pr"));
+        assert!(publish.contains("baseRefName,isDraft"));
+        assert!(publish.contains("ANVIL_UPDATE_AGENT == 'agent-merge'"));
         assert!(publish.contains("secrets.ANVIL_AGENT_TOKEN"));
-        assert!(publish.contains("/agents/repos/$GITHUB_REPOSITORY/tasks"));
-        assert!(publish.contains("create_pull_request: true"));
+        assert!(!publish.contains("/agents/repos/$GITHUB_REPOSITORY/tasks"));
+        assert!(publish.contains("/pulls/$PR_NUMBER/agent-merge"));
+        assert!(publish.contains("\"fix_ci\""));
+        assert!(publish.contains("\"resolve_merge_conflicts\""));
         assert!(!publish.contains("copilot-swe-agent[bot]"));
         assert!(!publish.contains("/issues/$PR_NUMBER/assignees"));
         assert!(publish.contains(".github/skills/cargo-anvil-update/SKILL.md"));
         assert!(spec.body.contains("cargo \"$tool\""));
-        assert!(spec.body.contains("gh pr create --draft"));
+        assert!(spec.body.contains("gh pr create --base"));
+        assert!(!spec.body.contains("gh pr create --draft"));
         assert!(!spec.body.contains(".ps1"));
         assert!(!spec.body.contains("pulls.merge"));
     }

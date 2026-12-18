@@ -16,6 +16,7 @@ use super::host::Host;
 use super::verdict_log::VerdictLog;
 use super::when::When;
 use crate::config::Config;
+use crate::diag::{Bundle, Context, bundle, bundle_with_environment, to_json};
 use crate::discover::Plan;
 use crate::error::{Error, error};
 use crate::exec::{self, RecordPreparation};
@@ -688,7 +689,7 @@ fn report_cache<H: Host>(host: &mut H, adopted: usize, styler: Styler) -> crate:
 /// the cache is then neither read nor written. That costs the run the time it would have saved,
 /// which is the right side to fail on for a cache whose entries are believed rather than re-checked.
 // #[gamma::skip(all, reason = "process toolchain and rustflags discovery is process-global and cannot be replaced safely in parallel tests; record-context hashing is tested independently with injected values")]
-fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
+fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::discover::ContextDigest> {
     let features = &args.select.features;
     let toolchain = crate::discover::toolchain();
     let rustflags = crate::discover::rustflags();
@@ -697,8 +698,8 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         features: &features.features,
         all_features: features.all_features,
         no_default_features: features.no_default_features,
-        profile: args.measure.profile.as_deref(),
-        extra: &args.measure.cargo_args,
+        profile: cargo.effective_profile(),
+        extra: &cargo.effective_extra(),
         rustflags: rustflags.as_deref(),
         toolchain: toolchain.as_deref(),
         test_packages: &args.measure.test_packages,
@@ -708,6 +709,7 @@ fn cache_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
         test_workspace: args.measure.test_workspace,
         whole_test_binaries: args.measure.whole_test_binaries,
         nextest: args.measure.nextest,
+        unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         cargo_test_args: &args.measure.cargo_test_args,
         test_args: &args.measure.test_args,
         baseline: !args.no_baseline,
@@ -758,7 +760,9 @@ fn incremental_enabled(args: &RunArgs) -> bool {
 
 #[cfg(test)]
 fn incremental_context(args: &RunArgs) -> Option<crate::discover::ContextDigest> {
-    incremental_enabled(args).then(|| cache_context(args)).flatten()
+    incremental_enabled(args)
+        .then(|| cache_context(args, &run_config(args, Styler::new(false)).cargo))
+        .flatten()
 }
 
 fn postprocessing_contexts(
@@ -886,10 +890,12 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         cargo: exec::CargoOptions {
             features: args.select.features.to_cargo_args(),
             profile: args.measure.profile.clone(),
+            profile_config: None,
             extra: args.measure.cargo_args.clone(),
             test_args: test_arguments(args),
             color: styler.enabled(),
-        },
+        }
+        .with_default_profile(),
         memory: memory_policy(args),
         build: exec::BuildLimits {
             timeout: args.limits.build_timeout.map(Duration::from_secs_f64),
@@ -906,6 +912,7 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         test_workspace: args.measure.test_workspace,
         whole_test_binaries: args.measure.whole_test_binaries,
         nextest: args.measure.nextest,
+        unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         resources: args.measure.resource_concurrency.clone(),
         incremental: args.incremental.unwrap_or(exec::IncrementalMode::Build),
         timeout_floor: args
@@ -1041,7 +1048,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     // describing different builds — a dry run included, since its listing is a claim about what a
     // real run would do.
     let config = run_config(args, styler);
-    let observed_context = incremental_enabled(args).then(|| cache_context(args)).flatten();
+    let observed_context = incremental_enabled(args).then(|| cache_context(args, &config.cargo)).flatten();
     let contexts = postprocessing_contexts(args, observed_context);
     let requested = (!args.mutants.is_empty()).then(|| requested_mutants(&args.mutants)).transpose()?;
     let mut survey =
@@ -1492,7 +1499,7 @@ fn resumed_publication(
 fn resumed_profile<'a>(work: Option<&'a exec::Workspace>, state: &'a exec::TestingState) -> Option<&'a str> {
     match work {
         Some(work) => work.reporting_profile(),
-        None => resumed_saved_profile(&state.workspace),
+        None => state.session.profile.as_deref().or_else(|| resumed_saved_profile(&state.workspace)),
     }
 }
 
@@ -2024,7 +2031,9 @@ fn write_diag_bundle_to(
     path: &Utf8Path,
 ) -> crate::Result<()> {
     let jobs = exec::resolve_jobs(args.measure.jobs);
-    let context = crate::diag::Context {
+    let cargo = diagnostic_cargo_options(args);
+    let context = Context {
+        cargo_profile: cargo.effective_profile(),
         cores: exec::available_parallelism(),
         jobs,
         wall: started.elapsed(),
@@ -2041,12 +2050,46 @@ fn write_diag_bundle_to(
         version: env!("CARGO_PKG_VERSION"),
     };
 
-    let bundle = crate::diag::bundle(plan, session, &context);
+    let bundle = bundle(plan, session, &context);
 
-    crate::elements::write(path, &crate::diag::to_json(&bundle))
+    crate::elements::write(path, &to_json(&bundle))
         .map_err(|cause| crate::error::error!("could not write the diagnostics bundle to `{path}`").caused_by(cause))?;
 
     Ok(())
+}
+
+/// Builds run diagnostics from supplied execution and environment inputs.
+///
+/// A supplied session determines the reported profile, even when its recorded profile is absent.
+/// Without a session, the effective profile comes from `args`. The supplied `context.cargo_profile` is ignored.
+///
+/// `toolchain` must use the report format from `discover::toolchain()`. Named compiler, Cargo, and
+/// wrapper fields follow the redaction policy. Version lines remain intact.
+/// Missing supplied observations stay missing, without probing the host.
+#[must_use]
+pub fn diagnostic_bundle(
+    args: &RunArgs,
+    plan: &Plan,
+    session: Option<&exec::Session>,
+    context: Context<'_>,
+    toolchain: Option<String>,
+    rustflags: Option<&str>,
+) -> Bundle {
+    let cargo = diagnostic_cargo_options(args);
+    let context = Context {
+        cargo_profile: cargo.effective_profile(),
+        ..context
+    };
+    bundle_with_environment(plan, session, &context, toolchain, rustflags)
+}
+
+fn diagnostic_cargo_options(args: &RunArgs) -> exec::CargoOptions {
+    exec::CargoOptions {
+        profile: args.measure.profile.clone(),
+        extra: args.measure.cargo_args.clone(),
+        ..exec::CargoOptions::default()
+    }
+    .with_default_profile()
 }
 
 /// Writes the Markdown diagnosis.
@@ -2083,7 +2126,12 @@ fn advice_markdown(args: &RunArgs, plan: &Plan, session: &exec::Session, wall: D
         jobs: exec::resolve_jobs(args.measure.jobs),
     };
 
-    let findings = crate::advise::analyze_run(&plan.mutants, &timing, args.measure.profile.as_deref(), &session.binaries);
+    let findings = crate::advise::analyze_run(
+        &plan.mutants,
+        &timing,
+        session.profile.as_deref().or(args.measure.profile.as_deref()),
+        &session.binaries,
+    );
 
     let summary = crate::model::Summary::of(&plan.mutants);
 
@@ -2743,6 +2791,7 @@ mod tests {
 
     use super::super::cli::MeasureArgs;
     use super::*;
+    use crate::diag::Redaction;
     use crate::discover::{RunRecord, Survey, TargetFile};
     use crate::exec::Session;
     use crate::testing::{Broken, Sink, fails_at_every_line, private_system_tempdir, workdir};
@@ -5021,6 +5070,8 @@ mod tests {
 
     fn session() -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: Vec::new(),
             baseline: Duration::from_millis(20),
             baseline_wall: Duration::from_millis(20),
@@ -5040,6 +5091,39 @@ mod tests {
             widened: false,
             ordering: exec::OrderingHints::default(),
             phases: exec::Phases::default(),
+        }
+    }
+
+    #[test]
+    fn diagnostic_bundle_preserves_the_supplied_session_profile_and_legacy_absence() {
+        let plan = fixtures::plan(Vec::new());
+        let mut measured = session();
+        let mut args = RunArgs::default();
+        args.measure.profile = Some("requested-profile".to_owned());
+
+        for profile in [Some("recorded-profile"), None] {
+            measured.profile = profile.map(str::to_owned);
+            let built = diagnostic_bundle(
+                &args,
+                &plan,
+                Some(&measured),
+                Context {
+                    cargo_profile: Some("ignored-profile"),
+                    cores: 4,
+                    jobs: 2,
+                    wall: Duration::ZERO,
+                    mutators: Vec::new(),
+                    shard: None,
+                    scratch_bytes: None,
+                    redaction: Redaction::Names,
+                    version: "fixture",
+                },
+                None,
+                None,
+            );
+            assert_eq!(built.config.cargo_profile.as_deref(), profile);
+            let json: Value = from_str(&to_json(&built)).unwrap();
+            assert_eq!(json["config"]["cargoProfile"], json!(profile));
         }
     }
 

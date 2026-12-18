@@ -973,6 +973,7 @@ fn run_cargo_with_replay<const SELECTIVE: bool>(
     };
 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    super::super::test_binary::provenance::invalidate_rebuilt(&stdout, &work.target)?;
     if SELECTIVE && output.status.success() {
         super::super::proof_context::seal(work, plan, &args, &stdout);
     }

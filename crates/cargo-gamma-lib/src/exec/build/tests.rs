@@ -5080,7 +5080,7 @@ fn guarded_workspace(prefix: &str) -> (tempfile::TempDir, Workspace) {
 
     // The tool's own runtime sources rather than stand-ins, so a change to the guard's signature
     // breaks this fixture rather than leaving it testing a shape nothing generates any more.
-    for (name, source) in gamma_rt::embedded::SOURCES {
+    for (name, source) in gamma_runtime::embedded::SOURCES {
         crate::testing::write_fixture(runtime.join("src").as_std_path(), &[(name, source)]);
     }
 
