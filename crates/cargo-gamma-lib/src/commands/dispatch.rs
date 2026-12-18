@@ -173,8 +173,15 @@ fn dispatched_with<H: Host>(
 /// and the escape that would erase one, is still shown rather than obeyed. A `\r\n` ending counts
 /// as one line break, as it does for [`str::lines`].
 fn write_error(stream: &mut impl Write, prefix: &str, message: &str) {
-    for (index, line) in message.split('\n').enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut lines = message.split('\n').enumerate().peekable();
+
+    while let Some((index, line)) = lines.next() {
+        // Only a `\r` with a `\n` after it is part of a line ending; the last piece has none.
+        let line = if lines.peek().is_some() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
 
         let _ = if index == 0 {
             writeln!(stream, "{prefix} {}", encode_controls(line))
@@ -813,6 +820,16 @@ mod tests {
              error[E0308]: mismatched types\n  \
              |\\e[2K\\rforged\n"
         );
+    }
+
+    #[test]
+    fn a_carriage_return_that_ends_the_message_is_shown() {
+        let mut host = crate::testing::Sink::default();
+        let code = dispatched_with(&mut host, ["cargo-gamma", "--color", "never", "clean"], |_, _, _| {
+            Err(crate::error::Error::new("first\r\nfailure\r"))
+        });
+        assert_eq!(code, EXIT_CANNOT_PROCEED);
+        assert_eq!(host.err(), "error: first\nfailure\\r\n");
     }
 
     #[test]
