@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output};
 
 use ohno::IntoAppError;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ fn record_probe(args: &[String], stdout: &[u8], stderr: &[u8], path: &Path) -> R
         }
         PlatformProbe::Host((*host).to_owned())
     } else if values(args, "--crate-name")? == ["___"] && values(args, "--print")?.contains(&"cfg") {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "the enclosing condition already read --print from these same arguments with values(...)? and only reaches this branch when it succeeded; values is a pure function of its inputs, so this second read cannot fail", tag = "equivalent")]
         if args.first().is_none_or(|first| first != "-")
             || values(args, "--print")? != ["file-names", "sysroot", "split-debuginfo", "crate-name", "cfg"]
         {
@@ -54,6 +55,7 @@ fn record_probe(args: &[String], stdout: &[u8], stderr: &[u8], path: &Path) -> R
     } else {
         return Ok(());
     };
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "PlatformProbe holds only Strings, an Option<String> and a Vec<String>, and serde_json::to_vec fails only for non-string map keys or I/O errors writing into its own Vec, so the error arm and its message are unreachable", tag = "equivalent")]
     let mut bytes = serde_json::to_vec(&record).into_app_err("cannot encode Cargo compiler probe")?;
     bytes.push(b'\n');
     std::fs::OpenOptions::new()
@@ -149,6 +151,7 @@ pub(super) fn panic_option(args: &[String]) -> Result<Option<PanicStrategy>> {
     let mut strategy = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
+        // #[gamma::skip(collection.reverse_array, reason = "trim_start_matches treats the array as an unordered character set, so reversing it strips exactly the same prefix", tag = "equivalent")]
         let (spec, bundled) = if matches!(arg, "-C" | "--codegen") {
             (args.next(), false)
         } else if let Some(spec) = arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")) {
@@ -162,9 +165,11 @@ pub(super) fn panic_option(args: &[String]) -> Result<Option<PanicStrategy>> {
         } else {
             continue;
         };
+        // #[gamma::skip(collection.reverse_array, reason = "starts_with treats the array as an unordered character set, so reversing it matches exactly the same specs", tag = "equivalent")]
         let Some(spec) = spec.filter(|spec| !spec.is_empty() && !spec.starts_with(['-', '='])) else {
             ohno::bail!("malformed compiler codegen option");
         };
+        // #[gamma::skip(literal.str_to_xyzzy, reason = "the default value is read only for a panic key, where PanicStrategy::parse rejects both an empty and an xyzzy value with the same unsupported strategy error", tag = "equivalent")]
         let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
         if key != "panic" {
             continue;
@@ -383,6 +388,7 @@ pub(super) fn diagnostic_stream(stderr: &[u8]) -> Result<DiagnosticStream> {
     Ok(stream)
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches rustc, forwards its output to this process's stdout and stderr, and binds attest_output to the real environment and capture directory. The attestation decisions are tested in-process by compiler_output_* tests with injected output, environment, forwarding and retention.")]
 pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture: &Path) -> Result<ExitCode> {
     let output = command.output().into_app_err("failed to run rustc for compiler attestation")?;
     let forward = || {
@@ -393,6 +399,25 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
             .write_all(&output.stderr)
             .into_app_err("failed to forward rustc stderr")
     };
+    attest_output(
+        &output,
+        arguments,
+        |key| std::env::var_os(key),
+        std::env::current_dir,
+        forward,
+        |record| retain(record, capture),
+    )
+}
+
+/// Decide what a finished rustc invocation attests: `forward` relays its output and `retain` keeps the record.
+fn attest_output(
+    output: &Output,
+    arguments: &[OsString],
+    environment: impl Fn(&str) -> Option<OsString>,
+    current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
+    mut forward: impl FnMut() -> Result<()>,
+    retain: impl FnOnce(&Invocation) -> Result<()>,
+) -> Result<ExitCode> {
     if !output.status.success() {
         forward()?;
         return Ok(output
@@ -410,7 +435,7 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
                 .ok_or_else(|| ohno::app_err!("non-Unicode rustc argument"))
         })
         .collect::<Result<_>>()?;
-    if let Some(probes) = std::env::var_os(PLATFORM_PROBE_VAR) {
+    if let Some(probes) = environment(PLATFORM_PROBE_VAR) {
         record_probe(&args, &output.stdout, &output.stderr, Path::new(&probes))?;
         forward()?;
         return Ok(ExitCode::SUCCESS);
@@ -426,29 +451,34 @@ pub(super) fn run_compiler(mut command: Command, arguments: &[OsString], capture
         artifacts: outputs,
         unused,
     } = diagnostic_stream(&output.stderr)?;
-    let cwd = std::env::current_dir().into_app_err("cannot resolve compiler working directory")?;
+    let cwd = current_dir().into_app_err("cannot resolve compiler working directory")?;
     forward()?;
     let externs = externs(&args)?;
     if outputs.is_empty() || unused.iter().any(|alias| !externs.contains_key(alias)) {
         ohno::bail!("rustc compilation lacks an output attestation or reported an unbound extern");
     }
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+    let manifest_dir = environment("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| ohno::app_err!("rustc compilation is missing CARGO_MANIFEST_DIR"))?;
-    let record = Invocation {
+    retain(&Invocation {
         manifest_dir,
         cwd,
         args,
         outputs,
         unused,
-    };
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only persists an already validated record as a fresh file in the capture directory; readers accept any file name there. What is recorded is tested in-process through attest_output's injected retention.")]
+fn retain(record: &Invocation, capture: &Path) -> Result<()> {
     let file = tempfile::Builder::new()
         .prefix("rustc-")
         .tempfile_in(capture)
         .into_app_err("cannot create compiler attestation")?;
-    serde_json::to_writer(file.as_file(), &record).into_app_err("cannot write compiler attestation")?;
+    serde_json::to_writer(file.as_file(), record).into_app_err("cannot write compiler attestation")?;
     file.keep().into_app_err("cannot retain completed compiler attestation")?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -621,6 +621,278 @@ fn compiler_wrapper_reports_launch_failures_and_forwards_non_compilations() {
     assert_eq!(std::fs::read_dir(capture.path()).unwrap().count(), 0);
 }
 
+struct Attested {
+    result: Result<ExitCode>,
+    forwarded: usize,
+    retained: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Copy)]
+struct Compiler<'a> {
+    status: std::process::ExitStatus,
+    stdout: &'a [u8],
+    stderr: &'a [u8],
+    probes: Option<&'a Path>,
+    manifest_dir: Option<&'a str>,
+    cwd: Option<&'a str>,
+    forward_fails: bool,
+    retain_fails: bool,
+}
+
+impl Default for Compiler<'_> {
+    fn default() -> Self {
+        Self {
+            status: std::process::ExitStatus::default(),
+            stdout: b"",
+            stderr: b"",
+            probes: None,
+            manifest_dir: Some("crate"),
+            cwd: Some("work"),
+            forward_fails: false,
+            retain_fails: false,
+        }
+    }
+}
+
+impl Compiler<'_> {
+    fn attest(&self, args: &[&str]) -> Attested {
+        let output = Output {
+            status: self.status,
+            stdout: self.stdout.to_vec(),
+            stderr: self.stderr.to_vec(),
+        };
+        let arguments: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let mut forwarded = 0;
+        let mut retained = None;
+        let result = attest_output(
+            &output,
+            &arguments,
+            |key| match key {
+                PLATFORM_PROBE_VAR => self.probes.map(OsString::from),
+                "CARGO_MANIFEST_DIR" => self.manifest_dir.map(OsString::from),
+                _ => None,
+            },
+            || self.cwd.map(PathBuf::from).ok_or_else(|| std::io::Error::other("cwd removed")),
+            || {
+                forwarded += 1;
+                if self.forward_fails {
+                    ohno::bail!("forwarding closed");
+                }
+                Ok(())
+            },
+            |record| {
+                retained = Some(serde_json::to_value(record).unwrap());
+                if self.retain_fails {
+                    ohno::bail!("capture full");
+                }
+                Ok(())
+            },
+        );
+        Attested {
+            result,
+            forwarded,
+            retained,
+        }
+    }
+}
+
+const ATTESTED: &[u8] = br#"{"$message_type":"artifact","artifact":"consumer.d","emit":"dep-info"}
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["alias"]}"#;
+
+#[track_caller]
+fn assert_fails(attested: &Attested, expected: &str) {
+    let error = attested.result.as_ref().unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+}
+
+#[cfg(unix)]
+fn exit_status(code: u8) -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::ExitStatus::from_raw(i32::from(code) << 8)
+}
+
+#[cfg(windows)]
+fn exit_status(code: u8) -> std::process::ExitStatus {
+    use std::os::windows::process::ExitStatusExt as _;
+    std::process::ExitStatus::from_raw(u32::from(code))
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn compiler_output_forwards_failed_compilations_with_their_exit_code() {
+    let failed = Compiler {
+        status: exit_status(3),
+        ..Compiler::default()
+    };
+    let attested = failed.attest(&["--crate-name=app", "@args"]);
+    assert_eq!(attested.result.unwrap(), ExitCode::from(3));
+    assert_eq!(attested.forwarded, 1);
+    assert!(attested.retained.is_none());
+    let closed = Compiler {
+        forward_fails: true,
+        ..failed
+    };
+    assert_fails(&closed.attest(&[]), "forwarding closed");
+}
+
+#[test]
+#[cfg(windows)]
+fn compiler_output_reports_unrepresentable_exit_codes_as_failure() {
+    use std::os::windows::process::ExitStatusExt as _;
+    let failed = Compiler {
+        status: std::process::ExitStatus::from_raw(300),
+        ..Compiler::default()
+    };
+    assert_eq!(failed.attest(&[]).result.unwrap(), ExitCode::FAILURE);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolated Miri cannot create the probe log on disk")]
+fn compiler_output_records_platform_probes_before_forwarding() {
+    let fixture = tempfile::tempdir().unwrap();
+    let log = fixture.path().join("platforms.jsonl");
+    let probe = Compiler {
+        stdout: b"rustc 1.0.0\nhost: x86_64-unknown-linux-gnu\n",
+        probes: Some(&log),
+        ..Compiler::default()
+    };
+    let attested = probe.attest(&["-vV"]);
+    assert_eq!(attested.result.unwrap(), ExitCode::SUCCESS);
+    assert_eq!(attested.forwarded, 1);
+    assert!(attested.retained.is_none());
+    assert!(std::fs::read_to_string(&log).unwrap().contains("x86_64-unknown-linux-gnu"));
+
+    let closed = Compiler {
+        forward_fails: true,
+        ..probe
+    };
+    assert_fails(&closed.attest(&["-vV"]), "forwarding closed");
+    let rejected = Compiler { stdout: b"", ..closed };
+    let attested = rejected.attest(&["-vV"]);
+    assert_fails(&attested, "did not identify one host");
+    assert_eq!(attested.forwarded, 0);
+}
+
+#[test]
+fn compiler_output_forwards_queries_without_attesting_them() {
+    for args in [
+        &["--print", "cfg", "--crate-name", "app"][..],
+        &["--crate-name=app", "--print=cfg"],
+        &["-"],
+    ] {
+        let attested = Compiler::default().attest(args);
+        assert!(attested.result.unwrap() == ExitCode::SUCCESS, "{args:?}");
+        assert_eq!(attested.forwarded, 1, "{args:?}");
+        assert!(attested.retained.is_none(), "{args:?}");
+        let closed = Compiler {
+            forward_fails: true,
+            ..Compiler::default()
+        };
+        assert_fails(&closed.attest(args), "forwarding closed");
+    }
+}
+
+#[test]
+fn compiler_output_rejects_unattestable_compilations_before_forwarding() {
+    let cases: [(Compiler<'_>, &[&str], &str); 4] = [
+        (Compiler::default(), &["--crate-name"], "compiler option --crate-name has no value"),
+        (Compiler::default(), &["--crate-name=app", "@args"], "opaque rustc response file"),
+        (
+            Compiler {
+                stderr: b"\xff",
+                ..Compiler::default()
+            },
+            &["--crate-name=app"],
+            "rustc diagnostics are not UTF-8",
+        ),
+        (
+            Compiler {
+                stderr: ATTESTED,
+                cwd: None,
+                ..Compiler::default()
+            },
+            &["--crate-name=app"],
+            "cannot resolve compiler working directory",
+        ),
+    ];
+    for (compiler, args, expected) in cases {
+        let attested = compiler.attest(args);
+        assert_fails(&attested, expected);
+        assert_eq!(attested.forwarded, 0, "{args:?}");
+        assert!(attested.retained.is_none(), "{args:?}");
+    }
+}
+
+#[test]
+fn compiler_output_requires_outputs_bound_unused_externs_and_a_manifest_dir() {
+    let attested = Compiler::default().attest(&["--crate-name=app"]);
+    assert_fails(&attested, "lacks an output attestation");
+    assert_eq!(attested.forwarded, 1);
+    let compiled = Compiler {
+        stderr: ATTESTED,
+        ..Compiler::default()
+    };
+    for (compiler, args, expected) in [
+        (
+            &compiled,
+            &["--crate-name=app", "--extern=other=libother.rlib"][..],
+            "unbound extern",
+        ),
+        (
+            &compiled,
+            &["--crate-name=app", "--extern"],
+            "compiler option --extern has no value",
+        ),
+        (
+            &Compiler {
+                manifest_dir: None,
+                stderr: ATTESTED,
+                ..Compiler::default()
+            },
+            &["--crate-name=app", "--extern=alias=liba.rlib"],
+            "missing CARGO_MANIFEST_DIR",
+        ),
+    ] {
+        let attested = compiler.attest(args);
+        assert_fails(&attested, expected);
+        assert!(attested.retained.is_none(), "{args:?}");
+    }
+}
+
+#[test]
+fn compiler_output_retains_the_attested_invocation_after_forwarding() {
+    let args = ["--crate-name=app", "--extern=alias=liba.rlib"];
+    let compiled = Compiler {
+        stderr: ATTESTED,
+        ..Compiler::default()
+    };
+    let attested = compiled.attest(&args);
+    assert_eq!(attested.result.unwrap(), ExitCode::SUCCESS);
+    assert_eq!(attested.forwarded, 1);
+    assert_eq!(
+        attested.retained.unwrap(),
+        serde_json::json!({
+            "manifest_dir": "crate",
+            "cwd": "work",
+            "args": args,
+            "outputs": ["consumer.d"],
+            "unused": ["alias"],
+        })
+    );
+    let full = Compiler {
+        retain_fails: true,
+        ..compiled
+    };
+    assert_fails(&full.attest(&args), "capture full");
+    let closed = Compiler {
+        forward_fails: true,
+        ..full
+    };
+    let attested = closed.attest(&args);
+    assert_fails(&attested, "forwarding closed");
+    assert!(attested.retained.is_none());
+}
+
 #[test]
 #[cfg(any(unix, windows))]
 #[cfg_attr(miri, ignore = "Miri cannot spawn processes")]
