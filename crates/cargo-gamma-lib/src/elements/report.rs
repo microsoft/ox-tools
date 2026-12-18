@@ -3113,24 +3113,52 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_recheck_tag_serializes_in_report_json_and_untagged_omits_it() {
+    fn timeout_recheck_tags_serialize_in_report_json_untagged_omits_and_unknown_is_rejected() {
         let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
 
-        let mut tagged = mutant(Outcome::Timeout, 9..14);
-        tagged.id = "tagged".to_owned().into();
-        tagged.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        let mut hang = mutant(Outcome::Timeout, 9..14);
+        hang.id = "hang".to_owned().into();
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+
+        let mut slow = mutant(Outcome::Survived, 9..14);
+        slow.id = "slow".to_owned().into();
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+
+        let mut killed = mutant(Outcome::Killed, 9..14);
+        killed.id = "killed".to_owned().into();
+        killed.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
 
         let mut untagged = mutant(Outcome::Timeout, 9..14);
         untagged.id = "untagged".to_owned().into();
 
-        let report = fixtures::report_with(None, 100, vec![render(&tagged, &source), render(&untagged, &source)]);
-        let json: serde_json::Value = from_str(&to_json(&report).expect("serializes")).expect("valid JSON");
+        let report = fixtures::report_with(
+            None,
+            100,
+            vec![
+                render(&hang, &source),
+                render(&slow, &source),
+                render(&killed, &source),
+                render(&untagged, &source),
+            ],
+        );
+        let mut json: serde_json::Value = from_str(&to_json(&report).expect("serializes")).expect("valid JSON");
         let mutants = json["files"]["src/lib.rs"]["mutants"].as_array().expect("mutants array");
 
-        assert_eq!(mutants[0]["id"], "tagged");
+        assert_eq!(mutants[0]["id"], "hang");
         assert_eq!(mutants[0]["timeoutRecheck"], "hang");
-        assert_eq!(mutants[1]["id"], "untagged");
-        assert!(mutants[1].get("timeoutRecheck").is_none());
+        assert_eq!(mutants[1]["id"], "slow");
+        assert_eq!(mutants[1]["timeoutRecheck"], "slow");
+        assert_eq!(mutants[2]["id"], "killed");
+        assert_eq!(mutants[2]["timeoutRecheck"], "killed");
+        assert_eq!(mutants[3]["id"], "untagged");
+        assert!(mutants[3].get("timeoutRecheck").is_none());
+
+        json["files"]["src/lib.rs"]["mutants"][0]["timeoutRecheck"] = json!("bogus");
+        let error = serde_json::from_value::<Report>(json).expect_err("unknown timeoutRecheck tag must fail");
+        assert_eq!(
+            error.to_string(),
+            "unknown variant `bogus`, expected one of `killed`, `hang`, `slow`"
+        );
     }
 
     #[test]

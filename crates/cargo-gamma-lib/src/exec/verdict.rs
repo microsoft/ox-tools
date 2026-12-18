@@ -351,6 +351,7 @@ fn finish_binary_run(binary: &TestBinary, only: Only<'_>, run: BinaryRun) -> Bin
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, observe: impl FnMut(Attempt<'_>) -> Observation) -> BinaryRun {
     run_binary_with_confirm_budget(clock, attempt, ConfirmBudget::Default, observe).0
 }
