@@ -123,13 +123,19 @@ fn has_workspace_wrapper_config(config: &str) -> Result<bool> {
 /// outer `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` remains outside this
 /// workspace wrapper, while an existing workspace wrapper is chained inside it.
 pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
-    wrapper_with(args, |key| env::var_os(key), env::current_exe)
+    wrapper_with(
+        args,
+        |key| env::var_os(key),
+        env::current_exe,
+        |path, contents| fs::write(path, contents),
+    )
 }
 
 fn wrapper_with(
     args: &[OsString],
     environment: impl Fn(&str) -> Option<OsString>,
     current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+    write_arguments: impl FnOnce(&Path, String) -> std::io::Result<()>,
 ) -> Result<ExitCode> {
     let capture =
         environment(crate::attest::CAPTURE_VAR).into_app_err("compile-evidence wrapper was invoked without a capture directory")?;
@@ -175,8 +181,7 @@ fn wrapper_with(
         // The argv attestation travels as a file: a single environment value is capped (128 KiB on Linux).
         // #[gamma::skip(literal.str_to_xyzzy, reason = "the attestation name is only a fresh path inside the private handshake directory, distinct from the receipt name; this process writes that joined path and hands the same path to the inner wrapper, so any other non-empty name behaves identically", tag = "equivalent")]
         let arguments = handshake.path().join("arguments");
-        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "the mutated code is the native file write itself: it creates a fresh name inside the private directory this process created one line earlier, so it can fail only on host resource exhaustion (disk full, quota, I/O error), which no in-process test can induce without a filesystem fault-injection layer; the surrounding handshake (missing, unreadable, invalid and changed attestations, missing receipt) is covered by chained_compiler_invocations_require_a_fresh_receipt_and_an_argument_attestation and outer_compiler_invocations_need_a_compiler_and_a_runnable_inner_wrapper", tag = "native-boundary")]
-        fs::write(&arguments, expected).into_app_err("cannot write workspace wrapper argv attestation")?;
+        write_arguments(&arguments, expected).into_app_err("cannot write workspace wrapper argv attestation")?;
         let status = Command::new(&inner)
             .arg(executable)
             .args(effective)

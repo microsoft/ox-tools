@@ -19,9 +19,11 @@ fn wrapper_error(capture: &Path, args: &[&str], variables: &[(&str, OsString)]) 
         }
         variables.iter().find(|(name, _)| *name == key).map(|(_, value)| value.clone())
     };
-    wrapper_with(&args, environment, std::env::current_exe)
-        .expect_err("the wrapper invocation is incomplete")
-        .to_string()
+    wrapper_with(&args, environment, std::env::current_exe, |path, contents| {
+        std::fs::write(path, contents)
+    })
+    .expect_err("the wrapper invocation is incomplete")
+    .to_string()
 }
 
 #[test]
@@ -74,10 +76,44 @@ fn outer_compiler_invocations_need_a_compiler_and_a_runnable_inner_wrapper() {
         _ => None,
     };
     let unresolved = || Err(std::io::Error::other("no executable path"));
-    let error = wrapper_with(&[OsString::from("rustc")], environment, unresolved)
-        .expect_err("the attestation must name this executable")
-        .to_string();
+    let error = wrapper_with(&[OsString::from("rustc")], environment, unresolved, |_, _| {
+        unreachable!("resolution fails first")
+    })
+    .expect_err("the attestation must name this executable")
+    .to_string();
     assert!(error.contains("cannot resolve compiler attestation executable"), "{error}");
+}
+
+#[test]
+fn an_unwritable_argument_attestation_stops_before_the_inner_wrapper_runs() {
+    let capture = tempfile::tempdir().unwrap();
+    // Spawning this missing wrapper would fail with a different error, so the result proves nothing ran.
+    let inner = capture.path().join("missing-wrapper").into_os_string();
+    let environment = |key: &str| match key {
+        crate::attest::CAPTURE_VAR => Some(capture.path().as_os_str().to_owned()),
+        INNER_WRAPPER_VAR => Some(inner.clone()),
+        _ => None,
+    };
+    let mut attested = None;
+    let error = wrapper_with(
+        &[OsString::from("rustc"), OsString::from("--crate-name"), OsString::from("app")],
+        environment,
+        std::env::current_exe,
+        |path, contents| {
+            attested = Some((path.to_path_buf(), contents));
+            Err(std::io::Error::other("disk full"))
+        },
+    )
+    .expect_err("an unwritable attestation must stop the wrapper")
+    .to_string();
+
+    assert!(error.contains("cannot write workspace wrapper argv attestation"), "{error}");
+    assert!(!error.contains("cannot run chained workspace wrapper"), "{error}");
+    let (path, contents) = attested.expect("the attestation was offered to the writer");
+    assert!(path.starts_with(capture.path()), "{}", path.display());
+    let arguments: Vec<OsString> = serde_json::from_str(&contents).expect("the attestation is the serialized argv");
+    assert_eq!(arguments.first().map(OsString::as_os_str), Some(OsStr::new("--crate-name")));
+    assert!(arguments.iter().any(|argument| argument == "--force-warn"), "{arguments:?}");
 }
 
 #[test]
