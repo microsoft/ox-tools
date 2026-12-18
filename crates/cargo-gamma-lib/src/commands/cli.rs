@@ -700,6 +700,7 @@ pub struct RunArgs {
     ///
     /// Repeat the option to rerun a set of findings. Every requested ID must resolve under the
     /// current source selection, and explicit selections always receive fresh verdicts.
+    /// Suppressed mutants cannot be requested.
     #[arg(
         long = "mutant",
         value_name = "ID",

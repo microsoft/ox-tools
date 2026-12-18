@@ -351,6 +351,18 @@ fn json_mutants_carry_a_stable_id() {
 }
 
 #[test]
+fn explicit_mutant_help_explains_the_suppression_restriction() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "run", "--help"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let help = host.out();
+    let option = help.split("--mutant").nth(1).expect("run help documents --mutant");
+    let option = option.split("\n      --").next().expect("the option has help text");
+    let option = option.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(option.contains("Suppressed mutants cannot be requested"), "{option}");
+}
+
+#[test]
 fn listing_files_reports_the_library() {
     let dir = workspace(SUBJECT);
     let (code, host) = invoke(&dir, &["list", "files"]);

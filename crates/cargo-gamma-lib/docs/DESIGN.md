@@ -23,6 +23,11 @@ profile flags in `cargo-args` before comparing a representative shard.
 
 ## Boundaries
 
+- `run --mutant` validates explicit IDs against the current source and filters
+  before preparing or executing mutations. Suppressed IDs remain visible in
+  listings but cannot be requested. A rejected selection reports suppressed and
+  absent IDs in separate, sorted groups, including both for mixed requests.
+  Only absent IDs receive advice to list current IDs again.
 - `run --unstable-libtest-fail-fast` opts direct mutant attempts into native
   libtest `-Z unstable-options --fail-fast`. Every selected binary must have
   compiler-proven libtest provenance and accept a bounded, contained listing

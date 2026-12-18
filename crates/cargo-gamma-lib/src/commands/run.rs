@@ -894,6 +894,38 @@ fn requested_mutants(values: &[String]) -> crate::Result<crate::HashSet<super::C
     Ok(requested)
 }
 
+fn validate_requested_mutants(requested: &crate::HashSet<super::CanonicalMutantId>, mutants: &[Mutant]) -> crate::Result<()> {
+    let found: crate::HashMap<_, _> = mutants.iter().map(|mutant| (&mutant.id, mutant.outcome)).collect();
+    let mut suppressed = Vec::new();
+    let mut missing = Vec::new();
+    for id in requested {
+        match found.get(id.as_inner()) {
+            Some(Outcome::Ignored) => suppressed.push(id.as_str()),
+            None => missing.push(id.as_str()),
+            Some(_) => {}
+        }
+    }
+    suppressed.sort_unstable();
+    missing.sort_unstable();
+
+    let mut diagnostics = Vec::new();
+    if !suppressed.is_empty() {
+        diagnostics.push(format!("suppressed mutant IDs cannot be requested: {}.", suppressed.join(", ")));
+    }
+    if !missing.is_empty() {
+        diagnostics.push(format!(
+            "mutant IDs absent from the current source and filters: {}. \
+             Re-run `cargo gamma list mutants --json` to obtain current IDs.",
+            missing.join(", ")
+        ));
+    }
+    if !diagnostics.is_empty() {
+        return Err(error!("{}", diagnostics.join(" ")).usage());
+    }
+
+    Ok(())
+}
+
 /// Settles everything the measured run needs from the command line.
 pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
     exec::Config {
@@ -1085,28 +1117,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
 
         let mut ordinals = 0;
         let scanned = survey.scan(None, &selection, &mut ordinals)?;
-        let found: crate::HashSet<crate::model::MutantId> = scanned
-            .mutants
-            .iter()
-            .filter(|mutant| mutant.outcome == Outcome::Pending)
-            .map(|mutant| mutant.id.clone())
-            .collect();
-        let mut missing: Vec<&str> = requested
-            .iter()
-            .filter(|id| !found.contains(id.as_inner()))
-            .map(super::CanonicalMutantId::as_str)
-            .collect();
-        missing.sort_unstable();
-
-        if !missing.is_empty() {
-            return Err(error!(
-                "the requested mutant {} could not be selected from the current source and filters: {}. \
-                 Re-run `cargo gamma list mutants --json` to obtain current IDs.",
-                if missing.len() == 1 { "ID" } else { "IDs" },
-                missing.join(", ")
-            )
-            .usage());
-        }
+        validate_requested_mutants(&requested, &scanned.mutants)?;
 
         let purpose = if args.dry_run {
             "for a selection preview"
@@ -2239,6 +2250,71 @@ mod miri_tests {
         let _ = requested_mutants(&["DEADBEEFCAFE".to_owned()]).expect_err("uppercase is not canonical");
         let _ = requested_mutants(&["short".to_owned()]).expect_err("short IDs are invalid");
         let _ = requested_mutants(&["deadbeefcafe".to_owned(), "deadbeefcafe".to_owned()]).expect_err("duplicate IDs are ambiguous");
+    }
+
+    #[test]
+    fn explicit_mutant_selection_distinguishes_suppressed_and_absent_ids() {
+        let mutants = [
+            Mutant {
+                id: "000000000002".into(),
+                outcome: Outcome::Ignored,
+                ..fixtures::mutant()
+            },
+            Mutant {
+                id: "000000000003".into(),
+                outcome: Outcome::Pending,
+                ..fixtures::mutant()
+            },
+            Mutant {
+                id: "000000000001".into(),
+                outcome: Outcome::Ignored,
+                ..fixtures::mutant()
+            },
+        ];
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["000000000002", "000000000001"],
+                "suppressed mutant IDs cannot be requested: 000000000001, 000000000002.",
+            ),
+            (
+                &["ffffffffffff", "000000000000"],
+                "mutant IDs absent from the current source and filters: 000000000000, ffffffffffff. \
+                 Re-run `cargo gamma list mutants --json` to obtain current IDs.",
+            ),
+            (
+                &["ffffffffffff", "000000000002", "000000000003", "000000000000", "000000000001"],
+                "suppressed mutant IDs cannot be requested: 000000000001, 000000000002. \
+                 mutant IDs absent from the current source and filters: 000000000000, ffffffffffff. \
+                 Re-run `cargo gamma list mutants --json` to obtain current IDs.",
+            ),
+        ];
+        for &(selected, expected) in cases {
+            let values = selected.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+            let requested = requested_mutants(&values).expect("case IDs are distinct canonical hexadecimal strings");
+            let failure = validate_requested_mutants(&requested, &mutants).expect_err("every case requests an invalid selection");
+
+            assert!(failure.is_usage(), "{selected:?}: {failure}");
+            assert_eq!(failure.to_string(), expected, "{selected:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_mutant_selection_accepts_a_runnable_id_among_suppressed_mutants() {
+        let mutants = [
+            Mutant {
+                id: "000000000001".into(),
+                outcome: Outcome::Ignored,
+                ..fixtures::mutant()
+            },
+            Mutant {
+                id: "000000000003".into(),
+                outcome: Outcome::Pending,
+                ..fixtures::mutant()
+            },
+        ];
+        let requested = requested_mutants(&["000000000003".to_owned()]).expect("the selected ID is canonical");
+
+        validate_requested_mutants(&requested, &mutants).expect("only the requested runnable mutant is validated");
     }
 
     #[test]
