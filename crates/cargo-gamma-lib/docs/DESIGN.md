@@ -196,8 +196,9 @@ These members include associated constants and types. A live inclusion
 with a computed, missing, custom, or shadowed path prevents exclusion because it
 may supply an alternative production reference. Only a call spelled `include!` is an inclusion. Gamma does not expand other
 macros, so a renamed `include` (`use std::include as load;`), a macro that
-wraps or generates `include!`, and attribute or derive expansions never keep a
-test-only module live. Version 0.9.2 had the same limitation.
+wraps or generates `include!` or `mod` declarations, and attribute or derive
+expansions do not themselves keep a test-only module live. Version 0.9.2 had
+the same limitation.
 A live inclusion outside the parsed declaration inventory also prevents
 exclusion because its contents can include another production source.
 File-backed modules inside included sources depend on the inclusion's module directory.
@@ -206,7 +207,10 @@ inside included sources retain unresolved targets. The included file itself reta
 its known ownership, but it cannot prove ownership of guessed module descendants.
 Missing module targets also remain unresolved rather than disappearing from the graph.
 An `include!` call in a scope where a local definition, an import, an opaque
-macro, or an attribute expansion can shadow `include` is unresolved. This
+macro, or an attribute expansion can shadow `include` is unresolved. This check
+is conservative: any import or expanding attribute in that scope counts, so a
+live literal `include!` there still disables exclusion. Version 0.9.2 ignored
+`include!` for test-module exclusion. This
 uncertainty follows module ancestry and resolved inclusion edges, and respects
 module and block boundaries, so unrelated scopes retain trusted built-in inclusions.
 An ordinary `include` macro definition shadows calls only in its owning scope and

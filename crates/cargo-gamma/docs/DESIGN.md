@@ -285,10 +285,14 @@ ownership check, Gamma does not resolve `include!` arguments, expand macros, or
 follow modules outside the inventory.
 
 Gamma does not expand macros. Only a call spelled `include!` keeps an included
-file reachable from production code. Attribute macros, derive macros, and macros
-that wrap or rename `include!` do not prevent the exclusion of a test-only
-module. A spelled `include!` whose target Gamma cannot resolve, or whose name
-may be shadowed, prevents exclusion and keeps every candidate source eligible.
+file reachable from production code. Attribute macros, derive macros, macros
+that wrap or rename `include!`, and macros that expand to `mod` declarations do
+not keep a test-only module live. A live spelled `include!` whose target Gamma
+cannot resolve, or whose name may be shadowed, prevents exclusion and keeps
+every candidate source eligible. Gamma conservatively treats any import, opaque
+macro call, or expanding attribute in the scope of a live `include!` as a
+possible shadow of `include`.
+
 ### Source policy
 
 Source suppressions and configured exclusions express reviewed policy.
