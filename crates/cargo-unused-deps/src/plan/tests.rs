@@ -28,6 +28,7 @@ fn target_options_read_inline_and_array_of_tables_declarations() {
     let target = Target {
         package: "fixture".into(),
         kind: vec!["test".into()],
+        crate_types: vec!["bin".into()],
         name: "b".into(),
         source: "tests/b.rs".into(),
     };
@@ -101,7 +102,7 @@ fn compile_evidence_uses_safe_windows_cargo_path_spellings() {
 fn artifact_stream_distinguishes_text_diagnostics_and_artifacts() {
     let messages = br#"macro stdout
 {"reason":"compiler-message","message":{"message":"a warning"}}
-{"reason":"compiler-artifact","package_id":"fixture","manifest_path":"Cargo.toml","target":{"kind":["lib"],"name":"fixture","src_path":"src/lib.rs","test":false},"profile":{"test":false},"features":[],"filenames":["libfixture.rmeta"],"fresh":false}
+{"reason":"compiler-artifact","package_id":"fixture","manifest_path":"Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"fixture","src_path":"src/lib.rs","test":false},"profile":{"test":false},"features":[],"filenames":["libfixture.rmeta"],"fresh":false}
 {"reason":"compiler-artifact" is just text
 {"reason":["compiler-artifact"]}
 {"nested":{"reason":"compiler-artifact"}}
@@ -329,7 +330,7 @@ fn executable_copy_binding_requires_a_single_cargo_artifact_identity() {
     let artifact = |name, filenames: &[&PathBuf]| {
         serde_json::json!({
             "reason": "compiler-artifact", "package_id": name, "manifest_path": root.join("Cargo.toml"),
-            "target": {"kind": ["bin"], "name": name, "src_path": root.join("main.rs"), "test": false},
+            "target": {"kind": ["bin"], "crate_types": ["bin"], "name": name, "src_path": root.join("main.rs"), "test": false},
             "profile": {"test": false}, "features": [], "filenames": filenames, "fresh": false
         })
     };
@@ -540,6 +541,7 @@ fn plan_fixture() -> (Plan, CheckEvidence) {
             target: Target {
                 package: "app".into(),
                 kind: vec![kind.into()],
+                crate_types: vec![kind.into()],
                 name: "app".into(),
                 source: source.into(),
             },
@@ -725,6 +727,7 @@ fn all_targets_observations() -> [Observation; 2] {
         target: Target {
             package: package.into(),
             kind: vec!["lib".into()],
+            crate_types: vec!["lib".into()],
             name: package.into(),
             source: "src/lib.rs".into(),
         },
@@ -1037,6 +1040,15 @@ fn write_file(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
+/// The crate type Cargo reports for a target of this single kind.
+fn crate_type(kind: &str) -> &str {
+    if crate::edges::linkable(kind) || matches!(kind, "cdylib" | "staticlib") {
+        kind
+    } else {
+        "bin"
+    }
+}
+
 fn package_json(name: &str, base: &Path, targets: &[TargetSpec<'_>], features: &[&str]) -> Value {
     let targets: Vec<_> = targets
         .iter()
@@ -1044,7 +1056,7 @@ fn package_json(name: &str, base: &Path, targets: &[TargetSpec<'_>], features: &
             let src_path = base.join(path);
             write_file(&src_path, "");
             json!({
-                "kind": [kind], "crate_types": [if kind == "lib" { "lib" } else { "bin" }], "name": target,
+                "kind": [kind], "crate_types": [crate_type(kind)], "name": target,
                 "src_path": src_path, "edition": "2021", "doc": true, "doctest": false, "test": true,
                 "required-features": required
             })
@@ -1111,7 +1123,7 @@ impl Workspace {
             .map(|(index, name)| json!({"index": index, "extern_crate_name": name, "public": false, "noprelude": false, "nounused": false}))
             .collect();
         json!({
-            "pkg_id": package, "target": {"kind": [kind], "name": name, "src_path": base.join(path), "test": test},
+            "pkg_id": package, "target": {"kind": [kind], "crate_types": [crate_type(kind)], "name": name, "src_path": base.join(path), "test": test},
             "profile": unit_profile(), "platform": null, "mode": mode, "features": [], "dependencies": dependencies
         })
     }
@@ -1344,7 +1356,7 @@ impl BindFixture {
         let artifact = |package: &str, base: &Path, profile: &Value, output: &Path| {
             json!({
                 "reason": "compiler-artifact", "package_id": package, "manifest_path": base.join("Cargo.toml"),
-                "target": {"kind": ["lib"], "name": package, "src_path": base.join("src").join("lib.rs"), "test": false},
+                "target": {"kind": ["lib"], "crate_types": ["lib"], "name": package, "src_path": base.join("src").join("lib.rs"), "test": false},
                 "profile": profile, "features": [], "filenames": [output], "fresh": false
             })
         };
@@ -1597,8 +1609,11 @@ fn extern_slots_must_match_planned_edge_modifiers_and_producers() {
     assert!(!matches(&featured, &[slot("dep")], &index));
 
     let mut proc_macro = job.clone();
-    proc_macro.consumer.target.kind = vec!["proc-macro".into()];
+    proc_macro.consumer.target.crate_types = vec!["proc-macro".into()];
     let injected = [slot("dep"), "--extern=proc_macro".to_owned()];
+    assert!(matches(&proc_macro, &injected, &index));
+    // A proc-macro example keeps the kind `example`, but Cargo still injects `proc_macro` for it.
+    proc_macro.consumer.target.kind = vec!["example".into()];
     assert!(matches(&proc_macro, &injected, &index));
     assert!(!matches(job, &injected, &index));
     assert!(!matches(&proc_macro, &[slot("dep"), slot("proc_macro")], &index));
@@ -1721,6 +1736,7 @@ fn package_targets_resolve_sources_relative_to_their_package_or_workspace() {
     write_file(&foreign, "");
     let target = |src_path: PathBuf| CargoTarget {
         kind: vec!["lib".into()],
+        crate_types: vec!["lib".into()],
         name: "dep".into(),
         src_path,
         test: false,
@@ -1772,6 +1788,7 @@ fn non_unicode_sources_and_target_directories_are_rejected() {
     write_file(&odd, "");
     let source = CargoTarget {
         kind: vec!["lib".into()],
+        crate_types: vec!["lib".into()],
         name: "app".into(),
         src_path: odd,
         test: false,
@@ -1878,7 +1895,7 @@ fn unit_graphs_and_their_probes_must_decode_and_cover_every_unit_platform() {
     let records = [line(attest::PlatformProbe::Host(NATIVE.into())), cfg(None), cfg(Some("first"))].join("\n");
     let unit = |platform: Option<&str>| {
         json!({
-            "pkg_id": "app", "target": {"kind": ["lib"], "name": "app", "src_path": "src/lib.rs", "test": false},
+            "pkg_id": "app", "target": {"kind": ["lib"], "crate_types": ["lib"], "name": "app", "src_path": "src/lib.rs", "test": false},
             "profile": unit_profile(), "platform": platform, "mode": "check", "features": [], "dependencies": []
         })
     };
@@ -1931,7 +1948,7 @@ fn checks_plan_before_running_cargo_and_bind_its_compiler_records() {
     write_file(&rmeta, "");
     let artifact = json!({
         "reason": "compiler-artifact", "package_id": "app", "manifest_path": ws.root.join("Cargo.toml"),
-        "target": {"kind": ["lib"], "name": "app", "src_path": ws.root.join("src/lib.rs"), "test": false},
+        "target": {"kind": ["lib"], "crate_types": ["lib"], "name": "app", "src_path": ws.root.join("src/lib.rs"), "test": false},
         "profile": {"test": false}, "features": [], "filenames": [rmeta], "fresh": false
     })
     .to_string();
@@ -2181,6 +2198,7 @@ fn panic_and_platform_selection_need_unambiguous_compiler_options() {
     let target = Target {
         package: "app".into(),
         kind: vec!["bin".into()],
+        crate_types: vec!["bin".into()],
         name: "cli".into(),
         source: "src/main.rs".into(),
     };
@@ -2352,7 +2370,7 @@ fn compiler_outputs_bind_to_one_artifact_or_an_identical_executable_copy() {
     let artifact = |name: &str, output: &Path| {
         json!({
             "reason": "compiler-artifact", "package_id": name, "manifest_path": root.join("Cargo.toml"),
-            "target": {"kind": ["bin"], "name": name, "src_path": root.join("main.rs"), "test": false},
+            "target": {"kind": ["bin"], "crate_types": ["bin"], "name": name, "src_path": root.join("main.rs"), "test": false},
             "profile": {"test": false}, "features": [], "filenames": [output], "fresh": false
         })
         .to_string()

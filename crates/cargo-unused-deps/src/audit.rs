@@ -147,18 +147,21 @@ fn resolutions(packages: &Packages<'_>, declarations: &mut [Declaration]) -> Res
             .map(str::parse::<cargo_platform::Platform>)
             .transpose()
             .into_app_err("invalid declaration platform")?;
-        let renamed = packages
+        let sibling_renames: Vec<&str> = packages
             .metadata
             .packages
             .iter()
             .find(|package| package.id == owner.id)
-            .is_some_and(|package| {
-                package.dependencies.iter().any(|dependency| {
-                    dependency.rename.as_deref() == Some(declaration.name.as_str())
-                        && from_cargo(dependency.kind) == Some(declaration.kind)
-                        && dependency.target == predicate
-                })
-            });
+            .map(|package| {
+                package
+                    .dependencies
+                    .iter()
+                    .filter(|dependency| from_cargo(dependency.kind) == Some(declaration.kind) && dependency.target == predicate)
+                    .filter_map(|dependency| dependency.rename.as_deref())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let renamed = sibling_renames.contains(&declaration.name.as_str());
         // Metadata resolves every feature and platform, so Cargo omits or ignores an edge only when the producer has no
         // linkable library. Only an edge under the declaration's own extern name is its evidence: a linkable producer
         // reached under another alias belongs to a different declaration.
@@ -189,7 +192,9 @@ fn resolutions(packages: &Packages<'_>, declarations: &mut [Declaration]) -> Res
             if renamed && dependency.name != declaration.name.replace('-', "_") {
                 continue;
             }
-            if !renamed && dependency.name != alias {
+            // An unrenamed declaration never owns an edge named after a sibling's rename, even when that sibling's
+            // producer library carries the same name.
+            if !renamed && (dependency.name != alias || sibling_renames.iter().any(|rename| rename.replace('-', "_") == dependency.name)) {
                 continue;
             }
             linkable = true;
@@ -660,6 +665,43 @@ mod tests {
         );
         let missing: Vec<_> = declarations.iter().map(|row| (row.name.as_str(), row.missing_lib)).collect();
         assert_eq!(missing, [("library", false), ("tool", true)]);
+    }
+
+    #[test]
+    fn unrenamed_declarations_leave_edges_named_after_a_sibling_rename_alone() {
+        // `helper` and `helper-v2 = { package = "helper" }` resolve two `helper` versions; the second one's library
+        // is also named `helper_v2`, so only the rename tells its edge apart.
+        let normal = json!([{"kind": null, "target": null}]);
+        let resolve = app_node(&[node_dep("helper", "helper1", &normal), node_dep("helper_v2", "helper2", &normal)]);
+        let fixture = Fixture::with(&resolve, |root, dependencies, producers| {
+            dependencies.push(dependency("helper", None, None));
+            let mut renamed = dependency("helper", None, None);
+            renamed["rename"] = json!("helper-v2");
+            dependencies.push(renamed);
+            for (id, lib) in [("helper1", "helper"), ("helper2", "helper_v2")] {
+                let mut helper = package_json(root, "helper", &format!("vendor/{id}"), ("lib", lib), &[], &json!({}));
+                helper["id"] = json!(id);
+                producers.push(helper);
+            }
+        });
+        let declared = ["helper", "helper-v2"].map(|name| declared(name, Section::Normal, None));
+        let mut declarations = fixture.inventory(declared.to_vec(), &[""]).unwrap();
+
+        assert_eq!(
+            fixture.resolutions(&mut declarations).unwrap(),
+            [
+                Resolution {
+                    declaration: 0,
+                    producer: producer("helper1", "helper"),
+                    alias: "helper".into(),
+                },
+                Resolution {
+                    declaration: 1,
+                    producer: producer("helper2", "helper"),
+                    alias: "helper_v2".into(),
+                },
+            ]
+        );
     }
 
     #[test]

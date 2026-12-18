@@ -51,6 +51,7 @@ fn variant(package: &str, kind: &str, platform: Option<&str>) -> Variant {
         target: Target {
             package: package.into(),
             kind: vec![kind.into()],
+            crate_types: vec![kind.into()],
             name: kind.into(),
             source: "src/lib.rs".into(),
         },

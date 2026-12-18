@@ -81,7 +81,8 @@ packages, and it builds a dependency that offers only a static or C dynamic
 library without passing it as an extern. A declaration whose own resolved
 dependency edges (those under its extern name or rename) reach no linkable
 library therefore needs no planned extern and is judged unused, never used; a
-linkable edge under another declaration's alias is not its evidence. Such an
+linkable edge under another declaration's alias is not its evidence, and an
+unrenamed declaration never claims an edge named after a sibling's rename. Such an
 optional declaration has no extern to activate it, so it is active wherever an
 admitting consumer enables one of its activating features. Because metadata is
 resolved for every feature and platform, any other applicable declaration

@@ -46,8 +46,17 @@ pub(super) enum Phase {
 pub(super) struct Target {
     pub package: String,
     pub kind: Vec<String>,
+    pub crate_types: Vec<String>,
     pub name: String,
     pub source: String,
+}
+
+impl Target {
+    /// Whether rustc compiles it as a proc-macro crate, which Cargo also gives a pathless `--extern proc_macro`.
+    /// Its crate types decide this: a proc-macro example keeps the kind `example`.
+    pub(super) fn proc_macro(&self) -> bool {
+        self.crate_types.iter().any(|crate_type| crate_type == "proc-macro")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -299,7 +308,7 @@ impl Applicability<'_> {
         let names = &observation.lint_unused;
         if names.iter().any(|name| {
             !(observation.job.edges.iter().any(|edge| edge.alias == *name)
-                || name == "proc_macro" && observation.job.consumer.target.kind.iter().any(|kind| kind == "proc-macro"))
+                || name == "proc_macro" && observation.job.consumer.target.proc_macro())
         }) || observation.slots.iter().any(|slot| slot.unused != names.contains(&slot.edge.alias))
         {
             ohno::bail!("unused extern diagnostics do not match compiler job {}", observation.id);

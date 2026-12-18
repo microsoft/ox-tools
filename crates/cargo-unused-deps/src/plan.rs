@@ -50,6 +50,7 @@ struct Dependency {
 #[derive(Debug, Deserialize)]
 struct CargoTarget {
     kind: Vec<String>,
+    crate_types: Vec<String>,
     name: String,
     src_path: PathBuf,
     test: bool,
@@ -146,6 +147,7 @@ impl<'a> Packages<'a> {
         Ok(Target {
             package: self.ids[id].clone(),
             kind: target.kind.clone(),
+            crate_types: target.crate_types.clone(),
             name: target.name.clone(),
             source,
         })
@@ -419,11 +421,12 @@ fn plain_roots(graph: &Graph, packages: &Packages<'_>, selected: &BTreeSet<Strin
                 .iter()
                 .any(|root| root.package == packages.ids[id] && root.kind == kind && root.name == target.name)
             {
-                // #[gamma::skip(bool_expr.negate, reason = "Packages::target builds the target identity only from kind, name and src_path and never reads the test flag, so negating it cannot change the inserted target", tag = "equivalent")]
+                // #[gamma::skip(bool_expr.negate, reason = "Packages::target builds the target identity only from kind, crate types, name and src_path and never reads the test flag, so negating it cannot change the inserted target", tag = "equivalent")]
                 metadata_roots.insert(packages.target(
                     id,
                     &CargoTarget {
                         kind,
+                        crate_types: target.crate_types.iter().map(ToString::to_string).collect(),
                         name: target.name.clone(),
                         src_path: target.src_path.clone().into_std_path_buf(),
                         test: target.test,
@@ -576,10 +579,9 @@ fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_
         }
     }
     // An edge aliased proc_macro already returned above unless its slot had a path.
-    // #[gamma::skip(iter.any_to_all, reason = "Cargo reports a proc-macro library target with the single kind proc-macro, so any and all agree on every target kind list", tag = "equivalent")]
-    let injected = slots.get("proc_macro").is_some_and(|slot| {
-        slot.paths.is_empty() && slot.modifiers.is_empty() && job.consumer.target.kind.iter().any(|kind| kind == "proc-macro")
-    });
+    let injected = slots
+        .get("proc_macro")
+        .is_some_and(|slot| slot.paths.is_empty() && slot.modifiers.is_empty() && job.consumer.target.proc_macro());
     if slots.len() != job.edges.len() + usize::from(injected) {
         return Ok(false);
     }

@@ -10,6 +10,7 @@ fn variant(package: &str, kinds: &[&str]) -> Variant {
         target: Target {
             package: package.into(),
             kind: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+            crate_types: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
             name: package.into(),
             source: format!("{package}/src/lib.rs"),
         },
@@ -382,6 +383,14 @@ fn only_proc_macro_consumers_may_report_the_proc_macro_crate_unused() {
         ..observation(Phase::Plain, kinds, false)
     };
     app.validate(&reporting(&["proc-macro"], "proc_macro")).unwrap();
+    // A proc-macro example keeps the kind `example`; its crate type makes it a proc-macro crate.
+    let mut example = Observation {
+        phase: Phase::AllTargets,
+        ..reporting(&["example"], "proc_macro")
+    };
+    assert!(error(app.validate(&example)).contains("unused extern diagnostics"));
+    example.job.consumer.target.crate_types = vec!["proc-macro".into()];
+    app.validate(&example).unwrap();
     for (kinds, name) in [(&["proc-macro"][..], "ghost"), (&["lib"], "proc_macro"), (&[], "proc_macro")] {
         let rejected = error(app.validate(&reporting(kinds, name)));
         assert!(rejected.contains("unused extern diagnostics"), "{kinds:?} {name}: {rejected}");

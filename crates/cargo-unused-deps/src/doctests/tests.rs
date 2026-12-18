@@ -921,6 +921,7 @@ impl DoctestSteps for Steps {
                 target: Target {
                     package: package_id.to_owned(),
                     kind: vec!["lib".to_owned()],
+                    crate_types: vec!["lib".to_owned()],
                     name,
                     source: "src/lib.rs".to_owned(),
                 },
