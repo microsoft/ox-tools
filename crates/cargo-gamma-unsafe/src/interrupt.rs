@@ -549,7 +549,7 @@ pub fn spawning() -> Spawning {
 /// an in-flight kernel operation and the finite retained-handle drain can delay termination.
 #[cfg(target_os = "linux")]
 #[must_use = "retained processes must be killed or resumed before cleanup ownership is released"]
-pub fn cleanup() -> Cleanup {
+pub fn cleanup() -> Cleanup<'static> {
     Cleanup::begin(registry())
 }
 
@@ -558,11 +558,11 @@ pub fn cleanup() -> Cleanup {
 /// Construct before retained-process guards, so their cleanup runs first during unwinding.
 /// Dropping the last interrupted owner re-raises the registry's recorded terminal signal.
 #[cfg(target_os = "linux")]
-pub struct Cleanup(&'static Registry);
+pub struct Cleanup<'a>(&'a Registry);
 
 #[cfg(target_os = "linux")]
-impl Cleanup {
-    fn begin(registry: &'static Registry) -> Self {
+impl<'a> Cleanup<'a> {
+    fn begin(registry: &'a Registry) -> Self {
         registry.open();
         Self(registry)
     }
@@ -584,14 +584,14 @@ impl Cleanup {
 }
 
 #[cfg(target_os = "linux")]
-impl fmt::Debug for Cleanup {
+impl fmt::Debug for Cleanup<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cleanup").field("interrupted", &self.interrupted()).finish()
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for Cleanup {
+impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         self.finish_with(&kill_group, &kill_cgroup, die);
     }
@@ -856,8 +856,8 @@ mod ownership_tests {
         }
         for signal in TERMINAL {
             for case in ["before-stop", "normal", "error", "unwind"] {
-                let registry = Box::leak(Box::new(Registry::new()));
-                let owner = ManuallyDrop::new(Cleanup::begin(registry));
+                let registry = Registry::new();
+                let owner = ManuallyDrop::new(Cleanup::begin(&registry));
                 let events = RefCell::new(Vec::new());
                 if case == "before-stop" {
                     assert_eq!(registry.interrupt(signal, &|_| panic!("no watched groups")), None);
@@ -906,9 +906,9 @@ mod ownership_tests {
     fn cleanup_owner_preserves_other_owners_and_the_latest_terminal_signal() {
         use core::mem::ManuallyDrop;
 
-        let registry = Box::leak(Box::new(Registry::new()));
+        let registry = Registry::new();
         registry.open();
-        let owner = ManuallyDrop::new(Cleanup::begin(registry));
+        let owner = ManuallyDrop::new(Cleanup::begin(&registry));
         assert_eq!(format!("{:?}", *owner), "Cleanup { interrupted: false }");
         assert_eq!(registry.interrupt(libc::SIGINT, &|_| panic!("no watched groups")), None);
         assert_eq!(registry.interrupt(libc::SIGTERM, &|_| panic!("no watched groups")), None);
