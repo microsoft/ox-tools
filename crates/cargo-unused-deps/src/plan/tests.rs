@@ -1172,6 +1172,7 @@ fn plan_parsing_rejects_unsupported_graphs_modes_and_units() {
         (future, Phase::Plain, "missing or unsupported Cargo unit graph"),
         (graph(&[], &[]), Phase::AllTargets, "missing or unsupported Cargo unit graph"),
         (graph(&lib(), &[]), Phase::Plain, "missing or unsupported Cargo unit graph"),
+        (graph(&[], &[0]), Phase::Plain, "unknown Cargo plain unit index"),
         (
             graph(&[ws.unit("app", LIB, "rustdoc", false, &[])], &[0]),
             Phase::Plain,
@@ -1823,6 +1824,91 @@ fn cargo_commands_select_all_features_and_report_setup_failures() {
     assert!(error.to_string().contains("cannot create compiler capture directory"), "{error}");
     let error = artifacts(b"\xff").err().unwrap();
     assert!(error.to_string().contains("Cargo JSON output is not UTF-8"), "{error}");
+}
+
+#[test]
+fn unit_graphs_and_their_probes_must_decode_and_cover_every_unit_platform() {
+    let error = decode_graph(b"not json").err().unwrap();
+    assert!(error.to_string().contains("malformed Cargo unit graph"), "{error}");
+    let decoded = decode_graph(br#"{"version":1,"units":[],"roots":[]}"#).unwrap();
+    assert_eq!((decoded.version, decoded.units.len()), (1, 0));
+
+    let line = |probe: attest::PlatformProbe| serde_json::to_string(&probe).unwrap();
+    let cfg = |target: Option<&str>| {
+        line(attest::PlatformProbe::Cfg {
+            target: target.map(str::to_owned),
+            lines: vec!["unix".into()],
+        })
+    };
+    let records = [line(attest::PlatformProbe::Host(NATIVE.into())), cfg(None), cfg(Some("first"))].join("\n");
+    let unit = |platform: Option<&str>| {
+        json!({
+            "pkg_id": "app", "target": {"kind": ["lib"], "name": "app", "src_path": "src/lib.rs", "test": false},
+            "profile": unit_profile(), "platform": platform, "mode": "check", "features": [], "dependencies": []
+        })
+    };
+    let units = [unit(None), unit(Some("first"))];
+    let (planned, platforms) = probed_graph(graph(&units, &[0, 1]), Ok(records.clone())).unwrap();
+    assert_eq!(planned.units.len(), 2);
+    assert_eq!(platform_context(&platforms, Some("first")).unwrap().tuple, "first");
+
+    let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "no log");
+    let error = probed_graph(graph(&units, &[0]), Err(missing)).err().unwrap();
+    assert!(error.to_string().contains("missing Cargo target-info probes"), "{error}");
+    let error = probed_graph(graph(&units, &[0]), Ok(String::new())).err().unwrap();
+    assert!(error.to_string().contains("missing Cargo compiler host identity probe"), "{error}");
+    let unprobed = [unit(Some("unprobed"))];
+    let error = probed_graph(graph(&unprobed, &[0]), Ok(records)).err().unwrap();
+    assert!(error.to_string().contains("missing Cargo compiler cfg probe"), "{error}");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolated Miri cannot canonicalize synthetic workspace files")]
+fn checks_plan_before_running_cargo_and_bind_its_compiler_records() {
+    let ws = Workspace::new("", &[("test", "it", "tests/it.rs", &[])], &[], false);
+    let packages = ws.packages();
+    let selected = BTreeSet::from([ws.id("app")]);
+    let app = Applicability {
+        declarations: &[],
+        resolve: &[],
+        platforms: None,
+    };
+    let captures = ws.root.join("captures");
+    fs::create_dir_all(&captures).unwrap();
+    let check = |graph: Graph, captures: &Path, messages: Result<&[u8]>| {
+        check_with(graph, captures, &packages, &selected, &app, Phase::Plain, || {
+            messages.map(<[u8]>::to_vec)
+        })
+    };
+
+    let mut future = graph(&[], &[]);
+    future.version = 2;
+    let unreachable = || -> Result<Vec<u8>> { panic!("an unsupported plan must be rejected before running Cargo") };
+    let error = check_with(future, &captures, &packages, &selected, &app, Phase::Plain, unreachable).unwrap_err();
+    assert!(error.to_string().contains("missing or unsupported Cargo unit graph"), "{error}");
+    let error = check(graph(&[], &[]), &captures, Err(ohno::app_err!("cargo check failed"))).unwrap_err();
+    assert!(error.to_string().contains("cargo check failed"), "{error}");
+    let error = check(graph(&[], &[]), &captures, Ok(b"\xff".as_slice())).unwrap_err();
+    assert!(error.to_string().contains("Cargo JSON output is not UTF-8"), "{error}");
+    let error = check(graph(&[], &[]), &ws.root.join("absent"), Ok(b"".as_slice())).unwrap_err();
+    assert!(error.to_string().contains("cannot read compiler captures"), "{error}");
+    let rmeta = ws.root.join("libapp.rmeta");
+    write_file(&rmeta, "");
+    let artifact = json!({
+        "reason": "compiler-artifact", "package_id": "app", "manifest_path": ws.root.join("Cargo.toml"),
+        "target": {"kind": ["lib"], "name": "app", "src_path": ws.root.join("src/lib.rs"), "test": false},
+        "profile": {"test": false}, "features": [], "filenames": [rmeta], "fresh": false
+    })
+    .to_string();
+    let error = check(graph(&[], &[]), &captures, Ok(artifact.as_bytes())).unwrap_err();
+    assert!(
+        error.to_string().contains("unexpected compiler records for empty Cargo plain plan"),
+        "{error}"
+    );
+
+    let evidence = check(graph(&[], &[]), &captures, Ok(b"".as_slice())).unwrap();
+    assert_eq!(evidence.phase, Phase::Plain);
+    assert!(evidence.observed.is_empty() && evidence.expected.is_empty() && evidence.harnesses.is_empty());
 }
 
 #[test]

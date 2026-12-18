@@ -182,11 +182,9 @@ impl CheckEvidence {
         }
         let mut counts = BTreeMap::new();
         let mut harnesses = BTreeMap::new();
-        let mut ids = BTreeSet::new();
         for (index, observation) in self.observed.iter().enumerate() {
             if observation.phase != self.phase
                 || observation.id != format!("{index}")
-                || !ids.insert(&observation.id)
                 || !matches!(observation.job.consumer.mode.as_str(), "check" | "build" | "test")
             {
                 ohno::bail!("duplicate or wrong-phase compiler job {}", observation.id);
@@ -228,9 +226,9 @@ fn profile(info: &Value) -> Result<String> {
         {
             ohno::bail!("unsupported Cargo compile profile field {key}");
         }
-        fields.push(field);
+        fields.push(field.clone());
     }
-    serde_json::to_string(&fields).into_app_err("cannot represent compile profile")
+    Ok(Value::Array(fields).to_string())
 }
 
 struct Plan {
@@ -244,7 +242,8 @@ struct Plan {
 
 impl Plan {
     fn parse(graph: Graph, packages: &Packages<'_>, selected: &BTreeSet<String>, phase: Phase) -> Result<Self> {
-        let empty_plain = phase == Phase::Plain && graph.roots.is_empty() && graph.units.is_empty();
+        // Roots in a graph without units fail as unknown plain unit indexes below.
+        let empty_plain = phase == Phase::Plain && graph.units.is_empty();
         if graph.version != 1 || graph.roots.is_empty() && !empty_plain {
             ohno::bail!("missing or unsupported Cargo unit graph");
         }
@@ -257,7 +256,7 @@ impl Plan {
                     mode: unit.mode.clone(),
                     features: unit.features.clone(),
                     profile: profile(&unit.profile)?,
-                    plan_profile: serde_json::to_string(&unit.profile).into_app_err("cannot represent complete planned profile")?,
+                    plan_profile: unit.profile.to_string(),
                     platform: unit.platform.clone(),
                 })
             })
@@ -309,9 +308,12 @@ impl Plan {
             for index in graph.roots {
                 let unit = graph.units.get(index).ok_or_else(|| ohno::app_err!("unknown Cargo root unit"))?;
                 let target = &variants[index].target;
+                // #[gamma::skip(try.propagate_to_unwrap, reason = "packages.target already resolved this unit's pkg_id through packages.package when building its variant, and both look it up in the same immutable metadata, so this lookup cannot fail", tag = "equivalent")]
+                let package = packages.package(&unit.pkg_id)?;
+                // #[gamma::skip(iter.any_to_all, reason = "Cargo reports a build script target with exactly one kind, custom-build, and never mixes custom-build with other kinds, so any and all agree on every target kind list", tag = "equivalent")]
                 if selected.contains(&target.package)
                     && !target.kind.iter().any(|kind| kind == "custom-build")
-                    && requested_harness(packages.package(&unit.pkg_id)?, target, unit.target.test)?
+                    && requested_harness(package, target, unit.target.test)?
                 {
                     let job = jobs
                         .get(&index)
@@ -334,18 +336,16 @@ impl Plan {
     }
 
     fn verify_observations(&self, observed: &[Observation]) -> Result<()> {
-        if !self.plain_roots.is_empty() {
-            let ordinary: BTreeSet<_> = observed
-                .iter()
-                .filter(|job| job.role().is_ok_and(|role| role == Role::Ordinary))
-                .map(|job| &job.job)
-                .collect();
-            if let Some(job) = self.plain_roots.iter().find(|job| !ordinary.contains(job)) {
-                ohno::bail!(
-                    "plain phase did not cover the requested production target {}",
-                    job.consumer.target.name
-                );
-            }
+        let ordinary: BTreeSet<_> = observed
+            .iter()
+            .filter(|job| job.role().is_ok_and(|role| role == Role::Ordinary))
+            .map(|job| &job.job)
+            .collect();
+        if let Some(job) = self.plain_roots.iter().find(|job| !ordinary.contains(job)) {
+            ohno::bail!(
+                "plain phase did not cover the requested production target {}",
+                job.consumer.target.name
+            );
         }
         for job in observed.iter().filter(|job| job.test_harness) {
             let target = &job.job.consumer.target;
@@ -396,9 +396,11 @@ fn plain_roots(graph: &Graph, packages: &Packages<'_>, selected: &BTreeSet<Strin
         }
         for target in &package.targets {
             let kind: Vec<_> = target.kind.iter().map(ToString::to_string).collect();
+            // #[gamma::skip(iter.any_to_all, reason = "Cargo metadata gives every target a nonempty kind list that is either entirely production crate types (lib, rlib, dylib, cdylib, staticlib, proc-macro) or a single bin, example, test, bench or custom-build kind, so any and all agree", tag = "equivalent")]
             if !kind.iter().any(|kind| production_kind(kind)) {
                 continue;
             }
+            // #[gamma::skip(iter.any_to_all, reason = "Cargo metadata reports a binary target with the single kind bin and never lists bin beside another kind, so any and all agree on every production kind list", tag = "equivalent")]
             let binary = kind.iter().any(|kind| kind == "bin");
             // The recipe enables every local feature. Dependency feature requirements
             // depend on Cargo's exact selection and compile platforms, not the unified
@@ -415,6 +417,7 @@ fn plain_roots(graph: &Graph, packages: &Packages<'_>, selected: &BTreeSet<Strin
                 .iter()
                 .any(|root| root.package == packages.ids[id] && root.kind == kind && root.name == target.name)
             {
+                // #[gamma::skip(bool_expr.negate, reason = "Packages::target builds the target identity only from kind, name and src_path and never reads the test flag, so negating it cannot change the inserted target", tag = "equivalent")]
                 metadata_roots.insert(packages.target(
                     id,
                     &CargoTarget {
@@ -442,6 +445,7 @@ fn manifest_harness(package: &Package, target: &Target) -> Result<bool> {
 
 fn requested_harness(package: &Package, target: &Target, tested: bool) -> Result<bool> {
     let document = crate::detect::read_manifest(package.manifest_path.as_std_path())?;
+    // #[gamma::skip(iter.any_to_all, reason = "Cargo reports example and test targets with exactly one kind, and the other kind lists it reports never contain example or test, so any and all agree", tag = "equivalent")]
     let bench_default = !target.kind.iter().any(|kind| matches!(kind.as_str(), "example" | "test"));
     // --all-targets also selects benchmarks, even for test=false targets.
     let benched = target_option(&document, target, "bench").unwrap_or(bench_default);
@@ -449,6 +453,7 @@ fn requested_harness(package: &Package, target: &Target, tested: bool) -> Result
 }
 
 fn target_option(document: &toml_edit::DocumentMut, target: &Target, key: &str) -> Option<bool> {
+    // #[gamma::skip(collection.reverse_array, iter.any_to_all, reason = "Cargo reports bin, example, test and bench targets with exactly that single kind and never lists two of them together or beside a library kind, so at most one array entry matches a target and any and all agree on its kind list; iteration order cannot change which manifest section is read", tag = "equivalent")]
     for kind in ["bin", "example", "test", "bench"] {
         if target.kind.iter().any(|value| value == kind) {
             let item = document.get(kind)?;
@@ -532,7 +537,9 @@ fn missing_platforms() -> ohno::AppError {
 
 fn compiler_platform_matches(args: &[String], expected: Option<&str>) -> Result<bool> {
     let targets = attest::values(args, "--target")?;
-    Ok(targets.len() <= 1 && platform_key(targets.first().copied())? == platform_key(expected)?)
+    // #[gamma::skip(iter.first_to_last, reason = "first is compared below only after targets.len() <= 1 short-circuits, and first and last are the same element of a list with at most one entry", tag = "equivalent")]
+    let first = targets.first().copied();
+    Ok(targets.len() <= 1 && platform_key(first)? == platform_key(expected)?)
 }
 
 fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_>, artifacts: &CompilerArtifacts<'_>) -> Result<bool> {
@@ -566,11 +573,10 @@ fn extern_matches(job: &Job, args: &[String], cwd: &Path, packages: &Packages<'_
             return Ok(false);
         }
     }
+    // An edge aliased proc_macro already returned above unless its slot had a path.
+    // #[gamma::skip(iter.any_to_all, reason = "Cargo reports a proc-macro library target with the single kind proc-macro, so any and all agree on every target kind list", tag = "equivalent")]
     let injected = slots.get("proc_macro").is_some_and(|slot| {
-        slot.paths.is_empty()
-            && slot.modifiers.is_empty()
-            && job.consumer.target.kind.iter().any(|kind| kind == "proc-macro")
-            && !job.edges.iter().any(|edge| edge.alias == "proc_macro")
+        slot.paths.is_empty() && slot.modifiers.is_empty() && job.consumer.target.kind.iter().any(|kind| kind == "proc-macro")
     });
     if slots.len() != job.edges.len() + usize::from(injected) {
         return Ok(false);
@@ -605,14 +611,16 @@ fn default_unwind(cfg: &[cargo_platform::Cfg]) -> Option<PanicStrategy> {
 }
 
 fn narrow_panic_matches(choices: &mut BTreeSet<&Job>, args: &[String], app: &Applicability<'_>) -> Result<()> {
-    if choices.len() < 2 || !panic_distinguishes(choices.iter().copied()) {
+    if !panic_distinguishes(choices.iter().copied()) {
         return Ok(());
     }
     let strategy = match attest::panic_option(args) {
         Ok(Some(strategy)) => Some(strategy),
         Ok(None) => {
             // Every candidate already matched this invocation's compile kind.
-            match (app.platforms, choices.first()) {
+            // #[gamma::skip(iter.first_to_last, reason = "every choice passed compiler_platform_matches against these same arguments, so all choices share one platform_key, and platform_context resolves its context by that key alone", tag = "equivalent")]
+            let job = choices.first();
+            match (app.platforms, job) {
                 (Some(platforms), Some(job)) => default_unwind(&platform_context(platforms, job.consumer.platform.as_deref())?.cfg),
                 _ => None,
             }
@@ -651,6 +659,7 @@ fn bind(
                 choices.insert(job);
             }
         }
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "narrow_panic_matches fails only when platform_context fails, and job_matches already resolved platform_context with the same app.platforms for every choice's platform before admitting it", tag = "equivalent")]
         narrow_panic_matches(&mut choices, &capture.args, app)?;
         let choices = choices.into_iter().collect::<Vec<_>>();
         let [job] = choices.as_slice() else {
@@ -662,7 +671,9 @@ fn bind(
             );
         };
         let test_harness = capture.args.iter().any(|arg| arg == "--test");
-        let configured_harness = manifest_harness(packages.package(&artifact.package_id)?, &job.consumer.target)?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "packages.ids already contained this package_id above, and Packages::new builds ids from exactly the package ids in the same metadata that packages.package searches, so this lookup cannot fail", tag = "equivalent")]
+        let package = packages.package(&artifact.package_id)?;
+        let configured_harness = manifest_harness(package, &job.consumer.target)?;
         let test_compilation = artifact.profile["test"]
             .as_bool()
             .ok_or_else(|| ohno::app_err!("Cargo artifact is missing its test profile"))?;
@@ -719,6 +730,7 @@ fn compiler_records<'a>(artifacts: &'a [Artifact], captures: &Path) -> Result<(V
     };
     let mut records = Vec::new();
     for entry in fs::read_dir(captures).into_app_err("cannot read compiler captures")? {
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure while enumerating an already opened directory, which cannot be induced in-process. Decoding and binding each capture are tested in-process by the compiler_records tests.")]
         let entry = entry.into_app_err("cannot enumerate compiler captures")?;
         let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
             .into_app_err("cannot decode compiler capture")?;
@@ -858,6 +870,7 @@ pub(super) struct Recipe<'a> {
 
 impl Recipe<'_> {
     fn command(&self, phase: Phase) -> Command {
+        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only names the native Cargo executable to launch when CARGO is unset; cargo test always sets CARGO, so this fallback is reachable only by launching the tool outside Cargo. Commands built from it are only run by check and ordinary_graph, native boundaries.")]
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
             .arg("check")
@@ -872,17 +885,26 @@ impl Recipe<'_> {
     }
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches Cargo's unit-graph query and forwards its output to decode_graph, which is tested in-process.")]
 fn unit_graph(command: &mut Command) -> Result<Graph> {
-    let graph = run(command.args(["-Z", "unstable-options", "--unit-graph"]), "Cargo check unit graph")?;
-    serde_json::from_slice(&graph).into_app_err("malformed Cargo unit graph")
+    decode_graph(&run(
+        command.args(["-Z", "unstable-options", "--unit-graph"]),
+        "Cargo check unit graph",
+    )?)
+}
+
+fn decode_graph(graph: &[u8]) -> Result<Graph> {
+    serde_json::from_slice(graph).into_app_err("malformed Cargo unit graph")
 }
 
 fn install_workspace_wrapper(command: &mut Command, captures: &Path) -> Result<()> {
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards the OS failure to report this process's executable path, which cannot be induced in-process.")]
     let executable = std::env::current_exe().into_app_err("cannot resolve checker executable")?;
     command
         .env("RUSTC_WORKSPACE_WRAPPER", executable)
-        .env(crate::evidence::WRAPPER_VAR, "1")
         .env(attest::CAPTURE_VAR, captures);
+    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "dispatch only tests whether WRAPPER_VAR is present, so any value, including an empty one, routes the wrapper invocation identically", tag = "equivalent")]
+    command.env(crate::evidence::WRAPPER_VAR, "1");
     let inner = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER").filter(|value| !value.is_empty()));
@@ -892,12 +914,17 @@ fn install_workspace_wrapper(command: &mut Command, captures: &Path) -> Result<(
     Ok(())
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only prepares the probe log, launches Cargo's unit-graph query with probing forced and forwards the graph and log to probed_graph, which is tested in-process.")]
 fn ordinary_graph(command: &mut Command, captures: &Path) -> Result<(Graph, Platforms)> {
     let probes = tempfile::tempdir_in(captures).into_app_err("cannot create Cargo platform probe scope")?;
     let log = probes.path().join("platforms.jsonl");
     install_workspace_wrapper(command, captures)?;
     let graph = unit_graph(command.env("CARGO_CACHE_RUSTC_INFO", "0").env(attest::PLATFORM_PROBE_VAR, &log))?;
-    let records = fs::read_to_string(log).into_app_err("missing Cargo target-info probes; a compiler wrapper may have hidden them")?;
+    probed_graph(graph, fs::read_to_string(log))
+}
+
+fn probed_graph(graph: Graph, records: std::io::Result<String>) -> Result<(Graph, Platforms)> {
+    let records = records.into_app_err("missing Cargo target-info probes; a compiler wrapper may have hidden them")?;
     let platforms = read_platforms(&records)?;
     for unit in &graph.units {
         platform_context(&platforms, unit.platform.as_deref())?;
@@ -940,6 +967,7 @@ fn read_platforms(records: &str) -> Result<Platforms> {
         .collect())
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only runs ordinary_graph, which launches Cargo, and forwards its graph to project_doctest, which is tested in-process.")]
 pub(super) fn ordinary_doctest_job(
     command: &mut Command,
     captures: &Path,
@@ -965,6 +993,7 @@ pub(crate) fn isolate_cargo_build(command: &mut Command, target: &Path) -> Resul
     Ok(())
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only creates the capture directory, launches Cargo's unit-graph query and `cargo check` under the compiler wrapper, and binds check_with to them. The planning and binding decisions are tested in-process by the check_with_* tests with injected graphs and Cargo output.")]
 pub(super) fn check(
     recipe: &Recipe<'_>,
     target: &Path,
@@ -981,19 +1010,34 @@ pub(super) fn check(
         Ok(command)
     };
     let (graph, platforms) = ordinary_graph(&mut command(recipe.command(phase))?, &captures)?;
-    let plan = Plan::parse(graph, packages, selected, phase)?;
-    let messages = run(command(recipe.command(phase))?.arg("--message-format=json"), "`cargo check`")?;
     let app = Applicability {
         platforms: Some(&platforms),
         ..*app
     };
+    let messages = || run(command(recipe.command(phase))?.arg("--message-format=json"), "`cargo check`");
+    let evidence = check_with(graph, &captures, packages, selected, &app, phase, messages)?;
+    Ok((evidence, platforms))
+}
+
+/// Plans `graph`, then runs `cargo check` through `messages` and binds its compiler records from `captures`.
+fn check_with(
+    graph: Graph,
+    captures: &Path,
+    packages: &Packages<'_>,
+    selected: &BTreeSet<String>,
+    app: &Applicability<'_>,
+    phase: Phase,
+    messages: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<CheckEvidence> {
+    let plan = Plan::parse(graph, packages, selected, phase)?;
+    let messages = messages()?;
     let artifacts = artifacts(&messages)?;
-    let (records, index) = compiler_records(&artifacts, &captures)?;
-    if plan.empty_plain && (!artifacts.is_empty() || !records.is_empty()) {
+    let (records, index) = compiler_records(&artifacts, captures)?;
+    // Every compiler record binds to an artifact, so records imply artifacts.
+    if plan.empty_plain && !artifacts.is_empty() {
         ohno::bail!("unexpected compiler records for empty Cargo plain plan");
     }
-    let evidence = bind(plan, records, &index, packages, &app, selected, phase)?;
-    Ok((evidence, platforms))
+    bind(plan, records, &index, packages, app, selected, phase)
 }
 
 pub(super) fn artifacts(messages: &[u8]) -> Result<Vec<Artifact>> {
