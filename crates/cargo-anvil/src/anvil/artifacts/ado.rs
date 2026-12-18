@@ -41,6 +41,9 @@ const PR_STAGES: &str = include_str!("../../../templates/ado/pr-stages.yml");
 /// Embedded body of the scheduled-tier stages template.
 const SCHEDULED_STAGES: &str = include_str!("../../../templates/ado/scheduled-stages.yml");
 
+/// Embedded body of the opt-in Anvil update stages template.
+const UPDATE_STAGES: &str = include_str!("../../../templates/ado/update-stages.yml");
+
 /// Embedded body of the user-owned PR-tier custom-stages extension stub.
 const CUSTOM_PR_STAGES: &str = include_str!("../../../templates/ado/custom-pr-stages.yml");
 
@@ -195,6 +198,16 @@ pub fn scheduled_stages() -> Artifact {
     Artifact::backend_file(Backend::Ado, ".anvil/ado/scheduled.yml", SCHEDULED_STAGES)
 }
 
+/// Opt-in Anvil update stage template, emitted at `.anvil/ado/update.yml`.
+///
+/// Include this template from `.anvil/ado/custom/scheduled-stages.yml`. It
+/// generates a patch without writer credentials, publishes a PR in a
+/// separate job, and then runs optional repository-provided `agentSteps`.
+#[must_use]
+pub fn update_stages() -> Artifact {
+    Artifact::backend_file(Backend::Ado, ".anvil/ado/update.yml", UPDATE_STAGES)
+}
+
 /// `.anvil/ado/custom/pr-stages.yml` — the repo-owned extension point
 /// for PR-tier stages.
 ///
@@ -254,6 +267,7 @@ pub(crate) fn all() -> Vec<Artifact> {
     }
     out.push(pr_stages());
     out.push(scheduled_stages());
+    out.push(update_stages());
     out.push(custom_pr_stages());
     out.push(custom_scheduled_stages());
     out.push(pr_root_pipeline());
@@ -290,6 +304,7 @@ mod tests {
             [
                 ".anvil/ado/pr.yml",
                 ".anvil/ado/scheduled.yml",
+                ".anvil/ado/update.yml",
                 ".anvil/ado/custom/pr-stages.yml",
                 ".anvil/ado/custom/scheduled-stages.yml",
                 ".pipelines/anvil-pr.yml",
@@ -299,6 +314,56 @@ mod tests {
         ]
         .concat();
         assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn update_stage_isolates_generation_from_publication() {
+        let Artifact::OwnedFile(spec) = update_stages() else {
+            panic!("update stages must be an owned file");
+        };
+        assert_eq!(spec.gate, Some(Backend::Ado));
+        let jobs = spec.body.split_once("\n    jobs:\n").unwrap().1;
+        let (generate, publish) = jobs.split_once("\n      - job: publish\n").unwrap();
+        assert!(generate.contains("persistCredentials: false"));
+        assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("--version \"=$ANVIL_UPDATE_TARGET_VERSION,>$ANVIL_UPDATE_CURRENT_VERSION\""));
+        assert!(generate.contains("rendered_by=\"$(sed"));
+        assert!(generate.contains("tool=\"${tool#cargo-}\""));
+        assert!(generate.contains("does not identify an Anvil tool and version"));
+        assert!(generate.contains(".sourceRefName == $source"));
+        assert!(generate.contains("ANVIL_UPDATE_BRANCH: $(ANVIL_UPDATE_BRANCH)"));
+        assert!(!generate.contains("sort -V"));
+        assert!(generate.contains(r"^(\.anvil/github/|\.github/workflows/anvil-"));
+        assert!(generate.contains(r"^(\.anvil/ado/|\.pipelines/anvil-"));
+        assert!(generate.contains("backend_args+=(--backend github)"));
+        assert!(generate.contains("backend_args+=(--backend ado)"));
+        assert!(generate.contains("backend_args+=(--no-backends)"));
+        assert!(generate.contains("git diff --binary HEAD --"));
+        assert!(!generate.contains("ANVIL_UPDATE_TOKEN"));
+        let token = generate.find("SYSTEM_ACCESSTOKEN").unwrap();
+        let install = generate.find("cargo install").unwrap();
+        assert!(token < install);
+        assert!(!generate[install..].contains("SYSTEM_ACCESSTOKEN"));
+        assert_eq!(
+            generate
+                .matches("condition: and(succeeded(), ne(variables['ANVIL_UPDATE_SKIP'], 'true'))")
+                .count(),
+            2
+        );
+        assert!(generate.contains("condition: and(succeeded(), eq(variables['update.hasChanges'], 'true'))"));
+        assert!(publish.contains("acquireWriterTokenSteps"));
+        assert!(publish.contains("condition: and(succeeded(), eq(dependencies.generate.outputs['update.hasChanges'], 'true'))"));
+        assert!(publish.contains("git apply --index"));
+        assert!(publish.contains("ANVIL_UPDATE_PR_ID"));
+        assert!(publish.contains("ANVIL_UPDATE_PR_URL"));
+        assert!(publish.contains("ANVIL_UPDATE_GENERATOR_ARGS"));
+        assert!(publish.contains("agentSteps"));
+        assert!(publish.find("ANVIL_UPDATE_PR_ID").unwrap() < publish.rfind("parameters.agentSteps").unwrap());
+        assert!(spec.body.contains("isDraft:false"));
+        assert!(!spec.body.contains("isDraft:true"));
+        assert!(spec.body.contains("publishSteps"));
+        assert!(!spec.body.contains(".ps1"));
+        assert!(!spec.body.contains("autoCompleteSetBy"));
     }
 
     #[test]

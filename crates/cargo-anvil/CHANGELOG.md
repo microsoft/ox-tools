@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.35.5] - 2026-12-18
+
+- ✨ Features
+
+  - cargo-anvil: add optional update agent hooks
+  - cargo-anvil: add standalone extensible update automation
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve derived backend artifacts
+  - cargo-anvil: include retired files in update patches
+  - cargo-anvil: preserve updater failure semantics
+  - cargo-anvil: harden update publication
+  - cargo-anvil: delegate updates through agent tasks
+  - cargo-anvil: derive frontmatter delimiter length
+  - cargo-anvil: mark ADO update template as generated
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.30.1 and regenerate artifacts
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: simplify update automation
+
 ## [0.35.4] - 2026-12-18
 
 - 🐛 Bug Fixes

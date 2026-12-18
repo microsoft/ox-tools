@@ -109,3 +109,12 @@ with different catalogs can be distinguished.
 
 The checksum describes generated inputs; it is not permission to overwrite
 repository edits. Per-artifact checksums govern reconciliation.
+
+## Inherited update automation
+
+The update skill and provider templates read the manifest owner and derive the
+package as `cargo-<tool>`. Downstream catalogs therefore need no separate
+update implementation. GitHub can optionally enroll the published PR in Agent
+Merge. The ADO template exposes `agentSteps` after PR creation, so a downstream
+catalog can add an internal agent adapter without replacing the detector,
+generator, or publisher.
