@@ -289,9 +289,9 @@ file reachable from production code. Attribute macros, derive macros, macros
 that wrap or rename `include!`, and macros that expand to `mod` declarations do
 not keep a test-only module live. A live spelled `include!` whose target Gamma
 cannot resolve, or whose name may be shadowed, prevents exclusion and keeps
-every candidate source eligible. Gamma conservatively treats any import, opaque
-macro call, or expanding attribute in the scope of a live `include!` as a
-possible shadow of `include`.
+every candidate source eligible. Gamma conservatively treats any file-level
+import, any glob import, any opaque macro call, and any expanding attribute in
+the scope of a live `include!` as a possible shadow of `include`.
 
 ### Source policy
 

@@ -208,8 +208,10 @@ its known ownership, but it cannot prove ownership of guessed module descendants
 Missing module targets also remain unresolved rather than disappearing from the graph.
 An `include!` call in a scope where a local definition, an import, an opaque
 macro, or an attribute expansion can shadow `include` is unresolved. This check
-is conservative: any import or expanding attribute in that scope counts, so a
-live literal `include!` there still disables exclusion. Version 0.9.2 ignored
+is conservative: any file-level import, glob import or expanding attribute in
+that scope counts, so a live literal `include!` there still disables exclusion.
+A named import inside a block or inline module only marks the included file as
+shadowed. Version 0.9.2 ignored
 `include!` for test-module exclusion. This
 uncertainty follows module ancestry and resolved inclusion edges, and respects
 module and block boundaries, so unrelated scopes retain trusted built-in inclusions.
