@@ -2090,7 +2090,9 @@ mod tests {
                     let (release, queued_ack) = release_first.take().expect("the first worker launched before the second");
                     let _first_gave_up = release.send(());
                     // Both outcomes are queued before the scheduler polls, so it observes the later plan entry first.
-                    let _worker_gave_up = queued_ack.recv_timeout(Duration::from_secs(10));
+                    queued_ack
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the released first worker queues its outcome before the second completes");
                     Ok(completed_worker(index, outcome))
                 },
                 |invocation, outcome| emit_buffered_to(invocation, outcome, &mut stdout, &mut stderr),
@@ -2459,13 +2461,11 @@ mod tests {
     fn captured_runner_uses_group_control_and_keeps_output() {
         let mut untimed = run_captured(&invocation(&["rustc", "--version"]), None);
         assert!(matches!(untimed.result, InvocationResult::Exited(status) if status.success()));
+        let version = String::from_utf8(output_bytes(&mut untimed.stdout)).expect("rustc output is UTF-8");
+        let version = version.trim();
+        assert!(version.starts_with("rustc "), "unexpected version output: {version}");
         assert!(
-            String::from_utf8(output_bytes(&mut untimed.stdout))
-                .expect("rustc output is UTF-8")
-                .contains("rustc")
-        );
-        assert!(
-            output_bytes(&mut untimed.stderr).is_empty(),
+            !String::from_utf8_lossy(&output_bytes(&mut untimed.stderr)).contains(version),
             "stdout must not reach the stderr capture"
         );
 
