@@ -73,9 +73,12 @@ class ReleaseChecksums(unittest.TestCase):
     def test_the_pypi_package_embeds_a_module_with_exactly_these_digests(self):
         checksums = {"version": "1.2.3", "archives": self.archives}
         sources = load_script("package-pypi").package_sources(checksums)
-        namespace: dict = {}
-        exec(sources["spellotron/_checksums.py"], namespace)
-        self.assertEqual(namespace["CHECKSUMS"], checksums)
+        generated = self.assets / "_checksums.py"
+        generated.write_bytes(sources["spellotron/_checksums.py"])
+        spec = importlib.util.spec_from_file_location("spellotron_generated_checksums", generated)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.CHECKSUMS, checksums)
         self.assertNotIn("spellotron/_checksums.py", load_script("package-pypi").package_sources(None))
 
 
