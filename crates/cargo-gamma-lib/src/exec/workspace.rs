@@ -363,7 +363,15 @@ impl Workspace {
         events: &mut impl Events,
         locks: Option<CacheLocks>,
     ) -> Result<Self> {
-        Self::prepare_with_locks_observed(source, target_directory, config, events, locks, |_| {})
+        Self::prepare_with_locks_observed(
+            source,
+            target_directory,
+            config,
+            events,
+            locks,
+            |_| {},
+            CargoOptions::validate_profile,
+        )
     }
 
     fn prepare_with_locks_observed(
@@ -373,13 +381,26 @@ impl Workspace {
         events: &mut impl Events,
         locks: Option<CacheLocks>,
         observe_locks: impl FnOnce(&CacheLocks),
+        validate_profile: impl FnOnce(&CargoOptions, &Utf8Path) -> Result<()>,
     ) -> Result<Self> {
         config.cargo.validate()?;
 
         // Absolute from here on, so that the copy's own exclusion — which compares the scratch base
         // against the paths it walks — is comparing two paths of the same kind.
         let source = &absolute(source);
-        config.cargo.validate_profile(source)?;
+        // Profile validation must succeed before any side-effectful workspace preparation.
+        validate_profile(&config.cargo, source)?;
+        Self::prepare_validated(source, target_directory, config, events, locks, observe_locks)
+    }
+
+    fn prepare_validated(
+        source: &Utf8Path,
+        target_directory: &Utf8Path,
+        config: &Config,
+        events: &mut impl Events,
+        locks: Option<CacheLocks>,
+        observe_locks: impl FnOnce(&CacheLocks),
+    ) -> Result<Self> {
         let scratch = gamma_base(source, config.cache_dir.as_deref());
         let base = campaign_base(source, target_directory, config.cache_dir.as_deref());
 
@@ -5141,6 +5162,7 @@ pub(super) mod tests {
             &mut crate::testing::Recorder::default(),
             Some(locks),
             |locks| observed.set(Some(cache_lock_identity(locks))),
+            CargoOptions::validate_profile,
         )
         .unwrap();
         assert_eq!(observed.get(), Some(expected));
@@ -8601,24 +8623,40 @@ pub(super) mod tests {
 
     #[test]
     fn preparation_returns_profile_collisions_before_copying_source_files() {
-        let directory = crate::testing::workdir("exec-preparation-profile-refusal-");
-        let source = Utf8Path::from_path(directory.path()).unwrap();
-        crate::testing::write_project(
-            source.as_std_path(),
-            &[("Cargo.toml", "[workspace]\n[profile.gamma-default]\ninherits = \"dev\"\n")],
-        );
+        use std::cell::RefCell;
+
+        let directory = crate::testing::workdir("profile-collision-order-");
+        let source = absolute(Utf8Path::from_path(directory.path()).unwrap());
         let config = Config {
             cargo: CargoOptions::default().with_default_profile(),
             ..Config::default()
         };
-        let mut events = PreparationEvents::default();
-        let failure = Workspace::prepare(source, &source.join("target"), &config, &mut events).unwrap_err();
-        assert!(
-            failure.message().contains("Cargo already defines profile `gamma-default`"),
-            "{failure}"
-        );
-        assert_eq!(events.calls.len(), 0);
-        assert!(!scratch_tree(source, None).exists());
+        let calls = RefCell::new(Vec::new());
+        let mut events = PreparationEvents {
+            refuse_log: true,
+            ..PreparationEvents::default()
+        };
+        let failure = Workspace::prepare_with_locks_observed(
+            &source,
+            &source.join("target"),
+            &config,
+            &mut events,
+            None,
+            |_| panic!("profile refusal must precede cache locking"),
+            |actual, root| {
+                assert_eq!(actual.profile.as_deref(), Some("gamma-default"));
+                assert!(actual.profile_configuration().is_some());
+                assert_eq!(actual.profile_configuration(), config.cargo.profile_configuration());
+                assert_eq!(root, source);
+                calls.borrow_mut().push("validate");
+                Err(error!("scripted profile collision").usage())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "scripted profile collision");
+        assert_eq!(calls.into_inner(), ["validate"]);
+        assert_eq!(events.calls, Vec::<String>::new());
+        assert!(!scratch_tree(&source, None).exists());
     }
 
     #[test]

@@ -675,7 +675,11 @@ pub fn bundle(plan: &Plan, session: Option<&Session>, context: &Context<'_>) -> 
     )
 }
 
-fn bundle_with_environment(
+/// Assembles a bundle without probing the toolchain or `RUSTFLAGS`. Missing supplied observations stay missing.
+///
+/// `toolchain` must use the report format from `discover::toolchain()`. Named compiler, Cargo, and
+/// wrapper fields follow the redaction policy, while version lines remain intact.
+pub(crate) fn bundle_with_environment(
     plan: &Plan,
     session: Option<&Session>,
     context: &Context<'_>,

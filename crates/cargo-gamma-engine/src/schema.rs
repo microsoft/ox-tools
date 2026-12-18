@@ -36,6 +36,7 @@
 use core::fmt::Write as _;
 use core::num::{NonZeroU8, NonZeroU32};
 use core::ops::Range;
+use std::collections::hash_map::Entry;
 
 use syn::spanned::Spanned as _;
 use syn::visit::{self, Visit};
@@ -44,10 +45,8 @@ use crate::error::Error;
 #[cfg(test)]
 use crate::model::MutantDefinition;
 use crate::ops::collect::Shape;
+use crate::schema::promotion::Promotion;
 use crate::{HashMap, Result};
-
-mod functions;
-mod syntax;
 
 /// The crate path of the guard predicate, as it appears in instrumented source.
 pub const GUARD_PATH: &str = "::gamma_rt::a";
@@ -381,22 +380,25 @@ fn instrument_schema(
 
     let original_roots = build_tree(&sites)?;
     let syntax = syntax::Syntax::of(text);
+    let mut prefix = None;
+    let mut promotions = HashMap::default();
     let lifted = sites
         .iter()
         .map(|site| {
-            (site.shape == Shape::Expr)
+            let borrow = (site.shape == Shape::Expr)
                 .then(|| syntax.returned_borrow(site.span))
                 .flatten()
-                .filter(|borrow| **borrow != *site.span)
-                .map(|borrow| {
-                    let replacement = format!(
-                        "{}({}){}",
-                        copy(text, borrow.start..site.span.start),
-                        site.replacement,
-                        copy(text, site.span.end..borrow.end),
-                    );
-                    (borrow, replacement)
-                })
+                .filter(|borrow| **borrow != *site.span)?;
+            let promotion = match promotions.entry(borrow) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Promotion::new(
+                    text,
+                    borrow,
+                    &sites,
+                    prefix.get_or_insert_with(|| promotion::fresh_prefix(text)),
+                )),
+            };
+            Some((borrow, promotion.replacement(site.span, site.replacement)))
         })
         .collect::<Vec<_>>();
     let relocated = sites
@@ -435,7 +437,7 @@ fn instrument_schema(
 
     for root in &roots {
         out.push_str(copy(&text, cursor..root.span.start));
-        render(&text, root, &mut out, &mut spans, None, &syntax);
+        render(&text, root, &mut out, &mut spans, None, &syntax, &promotions);
         cursor = root.span.end;
     }
 
@@ -555,9 +557,15 @@ fn render(
     spans: &mut HashMap<u32, (Range<usize>, Range<usize>)>,
     returns: Option<&Returns>,
     syntax: &syntax::Syntax<'_>,
+    promotions: &HashMap<&Range<usize>, Promotion>,
 ) {
     if let Some(function) = node.function {
         let _ = write!(out, "{{ ::gamma_rt::f({function}u32); ");
+    }
+    let promotion = promotions.get(&node.span);
+    if let Some(promotion) = promotion {
+        out.push_str("({ ");
+        out.push_str(&promotion.definition);
     }
     let own_returns = iterator_returns(node, syntax);
     let returns = own_returns.as_ref().or(returns);
@@ -635,7 +643,7 @@ fn render(
 
     for child in &node.children {
         write_return_text(text, cursor..child.span.start, out, returns.map(Returns::view));
-        render(text, child, out, spans, returns, syntax);
+        render(text, child, out, spans, returns, syntax, promotions);
         cursor = child.span.end;
     }
 
@@ -664,6 +672,9 @@ fn render(
 
     for (ordinal, region) in mutated {
         let _ = spans.insert(ordinal, (start..end, region));
+    }
+    if promotion.is_some() {
+        out.push_str(" })");
     }
     if node.function.is_some() {
         out.push_str(" }");
@@ -808,6 +819,10 @@ fn write_return_text(text: &str, range: Range<usize>, out: &mut String, returns:
     }
     out.push_str(copy(text, cursor..range.end));
 }
+
+mod functions;
+mod promotion;
+mod syntax;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1454,6 +1469,7 @@ fn unchanged() -> u8 { 22 }
     fn returned_borrow_guards_preserve_branches_and_explicit_returns() {
         for body in [
             "&[Entry { id: 1 }]",
+            "&[Entry { id: 1 }] as &[Entry]",
             "return &[Entry { id: 1 }];",
             "if flag { &[Entry { id: 1 }] } else { &[] }",
             "match flag { true => &[Entry { id: 1 }], false => &[] }",
@@ -1462,13 +1478,11 @@ fn unchanged() -> u8 { 22 }
             let mutation = mutant(span_of(&text, "1"), 7, "2", Shape::Expr);
             let (out, guards) = instrument_with_guards(&text, &[&mutation]).unwrap();
             parse_file(&out).unwrap();
-            assert!(
-                out.contains("(if ::gamma_rt::a(7u32) { &[Entry { id: (2) }] } else { &[Entry { id: 1 }] })"),
-                "{out}"
-            );
+            assert!(out.contains("$_original:expr) => { (2) }"), "{out}");
+            assert!(out.contains("} else { &[Entry { id: 1 }] })"), "{out}");
             assert!(guards[&7].mutated.is_some());
             if body.starts_with("return") {
-                assert!(out.contains("return (if"), "{out}");
+                assert!(out.contains("return ({ macro_rules!"), "{out}");
             }
         }
     }
@@ -1490,9 +1504,12 @@ fn unchanged() -> u8 { 22 }
         parse_file(&out).unwrap();
         assert!(out.contains("if (if ::gamma_rt::a(11u32) { false } else { flag })"), "{out}");
         assert!(
-            out.contains("(if ::gamma_rt::a(7u32) { &[1,(4)] } else { (if ::gamma_rt::a(9u32) { &[(3),2] } else { &[1,2] }) })"),
+            out.find("::gamma_rt::a(7u32)").unwrap() < out.find("::gamma_rt::a(9u32)").unwrap(),
             "{out}"
         );
+        assert!(out.contains("$_original:expr) => { (3) }"), "{out}");
+        assert!(out.contains("$_original:expr) => { (4) }"), "{out}");
+        assert!(out.contains("} else { &[1,2] }) })"), "{out}");
         assert_eq!(guards.len(), 3);
     }
 

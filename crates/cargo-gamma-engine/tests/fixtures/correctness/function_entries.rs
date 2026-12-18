@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+macro_rules! __gamma_promoted0_select {
+    () => { 8 };
+}
+
 pub async fn polled(asynchronous: bool) -> bool {
     asynchronous
 }
@@ -9,8 +13,8 @@ pub unsafe fn unchecked(unchecked: bool) -> bool {
     unchecked
 }
 
-pub fn shared() -> &'static [usize] {
-    &[7, 9]
+pub fn shared() -> &'static [i32] {
+    &[7, 9] as &[i32]
 }
 
 pub fn exclusive(values: &mut [usize]) -> &mut [usize] {
