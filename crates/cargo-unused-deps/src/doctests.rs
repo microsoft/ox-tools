@@ -614,6 +614,10 @@ pub(crate) fn selected_cargo(lookup: impl FnOnce(&str) -> Option<OsString>) -> O
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod in_memory_tests;
+
+#[cfg(test)]
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
