@@ -114,6 +114,7 @@ impl Workspace {
         let replacements = [
             // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "outofmem", reason = "An empty recognition token consumes no input, so the rendering loop appends the JSON directory forever.")]
             ("@ANVIL_WORKSPACE_DIR_JSON@", json_directory.as_str()),
             // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
             ("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", trip_wires.as_str()),
