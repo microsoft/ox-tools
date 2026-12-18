@@ -74,6 +74,11 @@ normal obligation in its own configuration; an ordinary build from the
 all-targets phase cannot substitute for it. Inactive declarations do not vote.
 Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
 
+Cargo warns about and ignores a dependency whose resolved packages have no
+library target, and passes no extern for it. Such a declaration needs no
+planned extern and is judged unused, never used. Any other applicable
+declaration without its planned extern still fails the run.
+
 Both Cargo checks still run for packages with only integration tests or
 examples. Plain coverage follows the selected production roots in the
 independently generated Cargo plan rather than requiring one production

@@ -45,6 +45,7 @@ fn declaration(name: &str, kind: Kind) -> Declaration {
         features: BTreeSet::new(),
         requirement: "*".into(),
         exclusion: None,
+        missing_lib: false,
     }
 }
 
@@ -239,6 +240,35 @@ fn membership_rejects_ambiguous_or_unmatched_externs() {
     };
     let planned = job(&["lib"], vec![edge("serde", "serde")]);
     assert!(error(unprobed.membership(&planned, Role::Ordinary)).contains("missing Cargo compiler platforms"));
+}
+
+#[test]
+fn declarations_cargo_ignores_for_lacking_a_library_need_no_extern() {
+    let platforms = platforms();
+    let ignored = Declaration {
+        missing_lib: true,
+        ..declaration("tool", Kind::Normal)
+    };
+    let resolve = [resolved(1, "serde", "serde")];
+    let job = job(&["lib"], vec![edge("serde", "serde")]);
+    // Judging later declarations continues past it, and it joins no extern slot.
+    let declarations = [ignored.clone(), declaration("serde", Kind::Normal)];
+    let app = applicability(&declarations, &resolve, &platforms);
+    assert_eq!(
+        app.membership(&job, Role::Ordinary).unwrap(),
+        BTreeMap::from([(edge("serde", "serde"), vec![1])])
+    );
+
+    // A library producer without its planned extern is still missing compiler evidence.
+    let library = [
+        Declaration {
+            missing_lib: false,
+            ..ignored
+        },
+        declaration("serde", Kind::Normal),
+    ];
+    let app = applicability(&library, &resolve, &platforms);
+    assert!(error(app.membership(&job, Role::Ordinary)).contains("plan has no applicable extern for app/Cargo.toml Normal tool"));
 }
 
 #[test]

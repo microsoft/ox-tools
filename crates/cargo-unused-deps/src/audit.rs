@@ -106,6 +106,7 @@ fn inventory(workspace: &Workspace, packages: &Packages<'_>, selected: &BTreeSet
                 features: dependency.features.iter().cloned().collect(),
                 requirement: dependency.req.to_string(),
                 exclusion,
+                missing_lib: lacks_library(packages.metadata, &dependency.name),
             });
         }
     }
@@ -120,6 +121,24 @@ fn from_cargo(kind: DependencyKind) -> Option<Kind> {
         DependencyKind::Build => Some(Kind::Build),
         _ => None,
     }
+}
+
+fn is_library(target: &cargo_metadata::Target) -> bool {
+    // #[gamma::skip(iter.any_to_all, reason = "Cargo emits at least one kind per target, and a target's kinds are either all library crate types (a lib target with several crate-type entries) or exactly one non-library kind such as bin, test, example, bench or custom-build; any and all therefore agree for every target Cargo reports", tag = "equivalent")]
+    target.kind.iter().any(|kind| {
+        matches!(
+            kind.to_string().as_str(),
+            "lib" | "rlib" | "dylib" | "proc-macro" | "staticlib" | "cdylib"
+        )
+    })
+}
+
+/// Whether Cargo resolved packages named `name`, none with a library target.
+///
+/// Cargo warns about and ignores a dependency on such a package, and omits it from the resolved dependency edges.
+fn lacks_library(metadata: &Metadata, name: &str) -> bool {
+    let mut producers = metadata.packages.iter().filter(|package| package.name.as_str() == name).peekable();
+    producers.peek().is_some() && producers.all(|package| !package.targets.iter().any(is_library))
 }
 
 fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<Vec<Resolution>> {
@@ -171,18 +190,10 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
             if renamed && dependency.name != declaration.name.replace('-', "_") {
                 continue;
             }
-            // #[gamma::skip(iter.any_to_all, reason = "Cargo emits at least one kind per target, and a target's kinds are either all library crate types (a lib target with several crate-type entries) or exactly one non-library kind such as bin, test, example, bench or custom-build; any and all therefore agree for every target Cargo reports", tag = "equivalent")]
             let Some(alias) = source
                 .targets
                 .iter()
-                .find(|target| {
-                    target.kind.iter().any(|kind| {
-                        matches!(
-                            kind.to_string().as_str(),
-                            "lib" | "rlib" | "dylib" | "proc-macro" | "staticlib" | "cdylib"
-                        )
-                    })
-                })
+                .find(|target| is_library(target))
                 .map(|target| target.name.replace('-', "_"))
             else {
                 continue;
@@ -545,6 +556,7 @@ mod tests {
             features: BTreeSet::new(),
             requirement: "^1".into(),
             exclusion: None,
+            missing_lib: false,
         }
     }
 
@@ -563,18 +575,45 @@ mod tests {
         opt.exclusion = Some(Exclusion::PackageAllowed);
         let mut alias = row("alias", Kind::Normal, None, "real-name");
         alias.exclusion = Some(Exclusion::WorkspaceAllowed);
+        // Its only producer is a binary package, which Cargo ignores as a dependency.
+        let mut nolib = row("nolib", Kind::Build, None, "nolib");
+        nolib.missing_lib = true;
         let mut expected = vec![
             normal,
             row("serde", Kind::Dev, None, "serde"),
             row("log", Kind::Dev, Some("cfg(unix)"), "log"),
             opt,
             cc,
-            row("nolib", Kind::Build, None, "nolib"),
+            nolib,
             alias,
         ];
         expected.sort();
 
         assert_eq!(fixture.inventory(app_declared(), &[""]).unwrap(), expected);
+    }
+
+    #[test]
+    fn only_library_less_producers_mark_a_declaration_ignored_by_cargo() {
+        // A library under the same name, or no resolved package at all, is not something Cargo ignores.
+        let fixture = Fixture::with(&Value::Null, |root, dependencies, producers| {
+            dependencies.push(dependency("absent", None, None));
+            // A package with a library and a binary, like most tool crates.
+            let mut library = package_json(root, "nolib", "vendor/nolib2", ("lib", "nolib"), &[], &json!({}));
+            library["id"] = json!("nolib2");
+            let mut binary = library["targets"][0].clone();
+            binary["kind"] = json!(["bin"]);
+            binary["crate_types"] = json!(["bin"]);
+            library["targets"].as_array_mut().unwrap().push(binary);
+            producers.push(library);
+        });
+        let declared = vec![
+            declared("nolib", Section::Build, None),
+            declared("absent", Section::Normal, None),
+            declared("serde", Section::Normal, None),
+        ];
+        let rows = fixture.inventory(declared, &[""]).unwrap();
+        let missing: Vec<_> = rows.iter().map(|row| (row.name.as_str(), row.missing_lib)).collect();
+        assert_eq!(missing, [("absent", false), ("nolib", false), ("serde", false)]);
     }
 
     #[test]

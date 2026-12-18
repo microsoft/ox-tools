@@ -42,6 +42,7 @@ fn declaration(name: &str, kind: Kind, target: Option<&str>) -> Declaration {
         features: BTreeSet::new(),
         requirement: "*".into(),
         exclusion: None,
+        missing_lib: false,
     }
 }
 

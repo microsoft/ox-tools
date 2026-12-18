@@ -776,6 +776,7 @@ fn a_valid_positive_does_not_cover_incomplete_or_replayed_jobs() {
         features: BTreeSet::new(),
         requirement: "*".into(),
         exclusion: None,
+        missing_lib: false,
     };
     let app = Applicability {
         declarations: &[declaration],
@@ -1390,6 +1391,7 @@ impl BindFixture {
             features: BTreeSet::new(),
             requirement: "*".into(),
             exclusion: None,
+            missing_lib: false,
         }
     }
 

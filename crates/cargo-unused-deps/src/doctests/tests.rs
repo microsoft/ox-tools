@@ -1103,6 +1103,7 @@ fn declaration(owner: &str, kind: Kind, target: Option<&str>, activators: Option
         features: BTreeSet::new(),
         requirement: "^1".to_owned(),
         exclusion: None,
+        missing_lib: false,
     }
 }
 

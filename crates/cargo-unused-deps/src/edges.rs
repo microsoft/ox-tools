@@ -89,6 +89,8 @@ pub(super) struct Declaration {
     pub features: BTreeSet<String>,
     pub requirement: String,
     pub exclusion: Option<Exclusion>,
+    /// Cargo resolved it only to packages without a library target, so it ignores the declaration and passes no extern.
+    pub missing_lib: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -245,6 +247,8 @@ impl Applicability<'_> {
                 })
                 .collect();
             match matching.as_slice() {
+                // No compiler can witness a use, so judging reports it unused.
+                [] if declaration.missing_lib => {}
                 [] => ohno::bail!(
                     "plan has no applicable extern for {} {:?} {} in {}",
                     declaration.manifest,
