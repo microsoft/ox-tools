@@ -35,6 +35,7 @@ impl Stage {
 pub(super) struct ProbeState {
     pub(super) binary_runs: Vec<Option<Verdict>>,
     pub(super) passed_tests: crate::HashMap<usize, crate::HashSet<String>>,
+    pub(super) confirmations: usize,
 }
 
 /// Queued mutant bookkeeping across invocations, including accumulated execution time and evidence.
@@ -56,10 +57,13 @@ struct Execution<'a> {
     timeout_multiplier: Option<f64>,
     sweep: Sweep,
     tally: &'a Tally,
+    permit_enumeration_control: bool,
     clock: &'a SimpleClock,
 }
 
 /// Runs one stage, retaining probe evidence and returning a judgement only when that stage settles it.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 #[expect(clippy::too_many_arguments, reason = "execution stages share borrowed campaign and probe state")]
 pub(super) fn judge(
     work: &Workspace,
@@ -74,6 +78,40 @@ pub(super) fn judge(
     tally: &Tally,
     phase: Stage,
     state: &mut ProbeState,
+) -> Option<Judgement> {
+    judge_with_enumeration_control(
+        work,
+        ordinal,
+        reachable,
+        hint,
+        candidates,
+        learning,
+        negative,
+        timeout_multiplier,
+        sweep,
+        tally,
+        phase,
+        state,
+        false,
+    )
+}
+
+/// Runs one stage, optionally permitting unmutated enumeration controls when resource retries are zero.
+#[expect(clippy::too_many_arguments, reason = "execution stages share borrowed campaign and probe state")]
+pub(super) fn judge_with_enumeration_control(
+    work: &Workspace,
+    ordinal: u32,
+    reachable: &[&TestBinary],
+    hint: Option<&Killer>,
+    candidates: &[Candidate],
+    learning: Option<(&FileLearning, &str)>,
+    negative: Option<(&NegativeLearning, &SiteIdentity, bool)>,
+    timeout_multiplier: Option<f64>,
+    sweep: Sweep,
+    tally: &Tally,
+    phase: Stage,
+    state: &mut ProbeState,
+    permit_enumeration_control: bool,
 ) -> Option<Judgement> {
     if phase == Stage::Exact && hint.is_some() {
         tally.exact_candidates.fetch_add(1, Ordering::Relaxed);
@@ -99,6 +137,7 @@ pub(super) fn judge(
         timeout_multiplier,
         sweep,
         tally,
+        permit_enumeration_control,
         clock: &clock,
     };
     state.binary_runs.resize_with(reachable.len(), || None);
@@ -121,16 +160,35 @@ impl Execution<'_> {
 
     fn timeout(&self, binary: &TestBinary, case: Option<&Killer>) -> Option<Duration> {
         case.map_or_else(
-            || binary.budget_for(self.timeout_multiplier, self.sweep.timeout_floor),
+            || binary.budget_for(self.timeout_multiplier, self.sweep.timeout_floor, self.sweep.timeout_ceiling),
             |case| {
-                self.tally
-                    .case_timings
-                    .budget(binary, case, self.timeout_multiplier, self.sweep.timeout_floor)
+                self.tally.case_timings.budget(
+                    binary,
+                    case,
+                    self.timeout_multiplier,
+                    self.sweep.timeout_floor,
+                    self.sweep.timeout_ceiling,
+                )
             },
         )
     }
 
-    fn execute(&self, index: usize, only: Only<'_>, kind: Option<ProbeKind>, rank: usize) -> core::result::Result<BinaryRun, Judgement> {
+    fn confirm_budget(&self, confirmations: usize) -> ConfirmBudget {
+        match self.sweep.max_confirmations {
+            Some(0) if self.permit_enumeration_control => ConfirmBudget::EnumerationOnly,
+            Some(limit) => ConfirmBudget::Capped(limit.saturating_sub(confirmations)),
+            None => ConfirmBudget::Default,
+        }
+    }
+
+    fn execute(
+        &self,
+        index: usize,
+        only: Only<'_>,
+        kind: Option<ProbeKind>,
+        rank: usize,
+        confirmations: &mut usize,
+    ) -> core::result::Result<BinaryRun, Judgement> {
         let binary = self.reachable[index];
         let case = match only {
             Only::One(name) => Some(killer_for(binary, name)),
@@ -147,8 +205,9 @@ impl Execution<'_> {
         record_launch(self.tally);
         let tier = kind.map_or(SelectionTier::Whole, ProbeKind::selection_tier);
         execution_tier(tier, false);
+        let budget = self.confirm_budget(*confirmations);
         let started = Stopwatch::new(self.clock);
-        let run = run_binary_observed(
+        let (run, used) = run_binary_observed(
             self.work,
             binary,
             Attempt {
@@ -162,7 +221,9 @@ impl Execution<'_> {
                 },
                 only,
             },
+            budget,
         );
+        *confirmations = confirmations.saturating_add(used);
         let elapsed = started.elapsed();
         if matches!(run.verdict, Verdict::Failed(_) | Verdict::TestEnumerationFailed(_)) {
             self.tally
@@ -236,14 +297,14 @@ impl Execution<'_> {
         if !HarnessFilters::parse(self.work.test_arguments()).admits(&hint.test) {
             return None;
         }
-        let run = match self.execute(index, Only::One(&hint.test), Some(ProbeKind::Exact), 1) {
+        let run = match self.execute(index, Only::One(&hint.test), Some(ProbeKind::Exact), 1, &mut state.confirmations) {
             Ok(run) => run,
             Err(judged) => return Some(judged),
         };
         if matches!(run.verdict, Verdict::Passed) {
             state.passed_tests.entry(index).or_default().insert(hint.test.clone());
         }
-        probe_kill(self.reachable[index], run.verdict, Some(&hint.test))
+        probe_kill(self.reachable[index], run.verdict, Some(&hint.test), self.sweep.stop_on_timeout)
     }
 
     fn cases(&self, candidates: &[Candidate], state: &mut ProbeState) -> Option<Judgement> {
@@ -274,14 +335,14 @@ impl Execution<'_> {
         // Six is a conservative policy default, not a measured optimum: bound speculative
         // per-case launch costs before advancing to whole-binary inference.
         for (rank, (index, name)) in selections.into_iter().take(6).enumerate() {
-            let run = match self.execute(index, Only::One(name), Some(ProbeKind::Item), rank + 1) {
+            let run = match self.execute(index, Only::One(name), Some(ProbeKind::Item), rank + 1, &mut state.confirmations) {
                 Ok(run) => run,
                 Err(judged) => return Some(judged),
             };
             if matches!(run.verdict, Verdict::Passed) {
                 state.passed_tests.entry(index).or_default().insert(name.to_owned());
             }
-            if let Some(judged) = probe_kill(self.reachable[index], run.verdict, Some(name)) {
+            if let Some(judged) = probe_kill(self.reachable[index], run.verdict, Some(name), self.sweep.stop_on_timeout) {
                 return Some(judged);
             }
         }
@@ -332,11 +393,13 @@ impl Execution<'_> {
                 }
                 continue;
             }
-            let run = match self.execute(index, Only::All, kind, rank + 1) {
+            let run = match self.execute(index, Only::All, kind, rank + 1, &mut state.confirmations) {
                 Ok(run) => run,
                 Err(judged) => return Some(judged),
             };
-            if matches!(run.verdict, Verdict::Failed(_) | Verdict::TestEnumerationFailed(_)) {
+            if matches!(run.verdict, Verdict::Failed(_) | Verdict::TestEnumerationFailed(_))
+                || (self.sweep.stop_on_timeout && matches!(run.verdict, Verdict::TimedOut | Verdict::Stalled(_)))
+            {
                 return terminal_judgement(self.reachable[index], run.verdict);
             }
             state.binary_runs[index] = Some(run.verdict);
@@ -368,7 +431,7 @@ pub(super) fn killer_for(binary: &TestBinary, test: &str) -> Killer {
     }
 }
 
-fn probe_kill(binary: &TestBinary, verdict: Verdict, selected: Option<&str>) -> Option<Judgement> {
+fn probe_kill(binary: &TestBinary, verdict: Verdict, selected: Option<&str>, stop_on_timeout: bool) -> Option<Judgement> {
     match verdict {
         Verdict::Failed(named) => Some(Judgement::Reached(
             Outcome::Killed,
@@ -380,6 +443,7 @@ fn probe_kill(binary: &TestBinary, verdict: Verdict, selected: Option<&str>) -> 
             None,
             Some(enumeration_note(&binary.path, &output)),
         )),
+        Verdict::TimedOut | Verdict::Stalled(_) if stop_on_timeout => terminal_judgement(binary, verdict),
         _ => None,
     }
 }

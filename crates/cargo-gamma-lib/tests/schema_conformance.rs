@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use cargo_gamma_lib::internals::elements::{
     FileResult, Framework, Location, MutantResult, Position, Report, RunInfo, ShardInfo, Thresholds, to_json,
 };
+use cargo_gamma_lib::internals::model::TimeoutRecheck;
 use serde_json::Value;
 
 /// The schema document, vendored beside the viewer it describes.
@@ -67,6 +68,7 @@ fn sample() -> Report {
         status_reason: Some("suppressed by comment".to_owned()),
         duration: Some(12.0),
         killed_by: Some(vec!["tests::boundary".to_owned()]),
+        timeout_recheck: None,
     };
 
     let bare = MutantResult {
@@ -82,6 +84,7 @@ fn sample() -> Report {
         status_reason: None,
         duration: None,
         killed_by: None,
+        timeout_recheck: None,
     };
 
     let mut files = HashMap::new();
@@ -152,6 +155,41 @@ fn population_coverage_is_an_explicit_boolean_with_conservative_legacy_reads() {
     assert!(!decoded.config.unwrap().population_complete);
     legacy["config"]["populationComplete"] = "true".into();
     serde_json::from_value::<Report>(legacy).expect_err("populationComplete must be a boolean, not a string");
+}
+
+#[test]
+fn timeout_recheck_serializes_with_expected_tag_and_omits_when_absent() {
+    for (tag, expected) in [
+        (TimeoutRecheck::Killed, "killed"),
+        (TimeoutRecheck::Hang, "hang"),
+        (TimeoutRecheck::Slow, "slow"),
+    ] {
+        let mut report = sample();
+        report.files.get_mut("src/lib.rs").expect("src/lib.rs").mutants[0].timeout_recheck = Some(tag);
+
+        let encoded: Value = serde_json::from_str(&to_json(&report).expect("serializes")).expect("valid JSON");
+        assert_eq!(encoded["files"]["src/lib.rs"]["mutants"][0]["timeoutRecheck"], expected);
+        assert!(encoded["files"]["src/other.rs"]["mutants"][0].get("timeoutRecheck").is_none());
+
+        let decoded: Report = serde_json::from_value(encoded).expect("round-trips");
+        assert_eq!(decoded.files["src/lib.rs"].mutants[0].timeout_recheck, Some(tag));
+        assert_eq!(decoded.files["src/other.rs"].mutants[0].timeout_recheck, None);
+    }
+
+    let mut legacy = emitted();
+    let _ = legacy["files"]["src/lib.rs"]["mutants"][0]
+        .as_object_mut()
+        .expect("mutant object")
+        .remove("timeoutRecheck");
+    let decoded: Report = serde_json::from_value(legacy.clone()).expect("legacy without timeoutRecheck decodes");
+    assert_eq!(decoded.files["src/lib.rs"].mutants[0].timeout_recheck, None);
+
+    legacy["files"]["src/lib.rs"]["mutants"][0]["timeoutRecheck"] = "bogus".into();
+    let error = serde_json::from_value::<Report>(legacy).expect_err("unknown timeoutRecheck tag must fail");
+    assert_eq!(
+        error.to_string(),
+        "unknown variant `bogus`, expected one of `killed`, `hang`, `slow`"
+    );
 }
 
 #[test]

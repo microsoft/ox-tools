@@ -4,7 +4,7 @@
 //! Build facts and checked hints from the last run.
 
 use core::error::Error as StdError;
-use core::fmt::{self, Display, Formatter};
+use core::fmt::{self, Display, Formatter, Write};
 use std::fs::File;
 use std::process::Command;
 use std::slice::Iter;
@@ -19,7 +19,7 @@ use super::workspace_snapshot::WorkspaceSnapshot;
 use super::{Plan, input};
 use crate::cfg::Build;
 use crate::error::error;
-use crate::model::{MUTANT_ID_VERSION, Mutant, MutantId, Outcome, normalize_site_text};
+use crate::model::{MUTANT_ID_VERSION, Mutant, MutantId, Outcome, TimeoutRecheck, normalize_site_text};
 use crate::{HashMap, HashSet};
 
 /// What the cache format is; a file written by any other version is discarded rather than read.
@@ -1092,6 +1092,12 @@ struct Entry {
     /// Source identity and location needed by commands that promote persisted outcomes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site: Option<RecordedSite>,
+
+    /// Outcome of rechecking a timed-out mutant under `--recheck-timeouts`, when run.
+    ///
+    /// Optional so records written before this field remain readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_recheck: Option<TimeoutRecheck>,
 }
 
 /// Durable source identity for one recorded outcome.
@@ -1123,6 +1129,7 @@ pub(crate) struct RecordedOutcome {
     pub(crate) file_digest: String,
     pub(crate) suppression: Option<crate::model::Suppression>,
     pub(crate) site: Option<RecordedSite>,
+    pub(crate) timeout_recheck: Option<TimeoutRecheck>,
 }
 
 #[derive(Debug)]
@@ -1397,6 +1404,7 @@ impl RunRecord {
                     file_digest: file.digest.clone(),
                     suppression: entry.suppression.clone(),
                     site: entry.site.clone(),
+                    timeout_recheck: entry.timeout_recheck,
                 })
             })
             .collect()
@@ -1855,6 +1863,7 @@ impl RunRecord {
                     end_line: mutant.end_line,
                     column: mutant.column,
                 }),
+                timeout_recheck: mutant.timeout_recheck,
             });
         }
 
@@ -2372,6 +2381,18 @@ pub struct Context<'a> {
     /// The lower bound for baseline-derived test timeouts.
     pub minimum_test_timeout: Option<f64>,
 
+    /// The upper bound for baseline-derived test timeouts.
+    pub maximum_test_timeout: Option<f64>,
+
+    /// Optional per-binary budget for rechecking `Timeout` mutants after the main sweep.
+    pub recheck_timeouts: Option<f64>,
+
+    /// Optional cap on the number of kill-confirmation rounds per mutant.
+    pub max_confirmations: Option<usize>,
+
+    /// Whether probing stops on the first stalled or timed-out test verdict.
+    pub stop_on_timeout: bool,
+
     /// Requested memory-control mode.
     pub memory: Option<crate::exec::MemoryControl>,
 
@@ -2492,7 +2513,7 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         .map(|limit| (limit.name(), limit.max_concurrency()))
         .collect();
     resource_concurrency.sort_unstable();
-    let policy = format!(
+    let mut policy = format!(
         "baseline={};kill_confirmation=false;stall={};timeout_multiplier={:?};timeout_floor={:?};memory={:?};\
          memory_multiplier={:?};memory_headroom={:?};memory_limit={:?};baseline_memory_limit={:?};\
          no_relaunch={};copy_ignored={};jobs={:?};build_timeout={:?};build_timeout_multiplier={:?};\
@@ -2514,6 +2535,18 @@ fn context_in(of: &Context<'_>, build_target: Option<&str>, environment: &[(Vec<
         of.rollback_rounds,
         resource_concurrency
     );
+    if let Some(ceiling) = of.maximum_test_timeout {
+        let _ = write!(policy, ";timeout_ceiling={ceiling:?}");
+    }
+    if let Some(recheck) = of.recheck_timeouts {
+        let _ = write!(policy, ";recheck_timeouts={recheck:?}");
+    }
+    if let Some(max_confirmations) = of.max_confirmations {
+        let _ = write!(policy, ";max_confirmations={max_confirmations}");
+    }
+    if of.stop_on_timeout {
+        let _ = write!(policy, ";stop_on_timeout=true");
+    }
     policy_parts.push(policy.as_bytes());
 
     let identity_version = MUTANT_ID_VERSION.to_le_bytes();
@@ -3402,6 +3435,7 @@ mod tests {
             elapsed_ms: 0,
             suppression: None,
             site: None,
+            timeout_recheck: None,
         };
         let file = |path: &str, mutants| RecordedFile {
             path: path.into(),
@@ -3451,6 +3485,7 @@ mod tests {
             elapsed_ms: 7,
             suppression: None,
             site: None,
+            timeout_recheck: None,
         };
         let mut value = serde_json::to_value(&entry).expect("record entry");
         let round_trip: Entry = serde_json::from_value(value.clone()).expect("current record entry");
@@ -4078,6 +4113,7 @@ mod tests {
                         elapsed_ms: 0,
                         suppression: None,
                         site: None,
+                        timeout_recheck: None,
                     })
                     .collect(),
             }],
@@ -4648,6 +4684,57 @@ mod tests {
     }
 
     #[test]
+    fn timeout_recheck_round_trips_through_record_and_omits_when_untagged() {
+        let mut hang = mutant("hang", "src/lib.rs", Outcome::Timeout);
+        hang.timeout_recheck = Some(TimeoutRecheck::Hang);
+        let mut slow = mutant("slow", "src/lib.rs", Outcome::Timeout);
+        slow.timeout_recheck = Some(TimeoutRecheck::Slow);
+        let untagged = mutant("untagged", "src/lib.rs", Outcome::Timeout);
+        let inputs: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "complete": true,
+            "files": [{ "path": "src/lib.rs", "digest": "abc", "size": 10 }]
+        }))
+        .expect("the in-memory snapshot supplies a complete source file");
+
+        let record = RunRecord::from_snapshot_with_roots(
+            Utf8Path::new(""),
+            &[hang, slow, untagged],
+            &envelope(),
+            inputs,
+            &Killers::default(),
+            HashMap::default(),
+            false,
+        )
+        .expect("record from in-memory snapshot");
+
+        let serialized = serde_json::to_value(&record).expect("record JSON");
+        let entries = serialized["files"][0]["mutants"].as_array().expect("recorded entries");
+        let hang_json = entries.iter().find(|entry| entry["id"] == "hang").expect("hang entry");
+        let slow_json = entries.iter().find(|entry| entry["id"] == "slow").expect("slow entry");
+        let untagged_json = entries.iter().find(|entry| entry["id"] == "untagged").expect("untagged entry");
+        assert_eq!(hang_json["timeout_recheck"], "hang");
+        assert_eq!(slow_json["timeout_recheck"], "slow");
+        assert!(untagged_json.get("timeout_recheck").is_none());
+        assert!(untagged_json.get("timeoutRecheck").is_none());
+
+        let round_trip: RunRecord = serde_json::from_value(serialized).expect("round-tripped record");
+        let mut tags: Vec<(String, Option<TimeoutRecheck>)> = round_trip
+            .outcomes()
+            .into_iter()
+            .map(|entry| (entry.id.to_string(), entry.timeout_recheck))
+            .collect();
+        tags.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            tags,
+            vec![
+                ("hang".to_owned(), Some(TimeoutRecheck::Hang)),
+                ("slow".to_owned(), Some(TimeoutRecheck::Slow)),
+                ("untagged".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn version_ten_round_trips_the_complete_outcome_ledger() {
         let (_dir, root) = workspace("record-v10-ledger-", "fn add() {}");
         let mut unviable = mutant("unviable", "src/lib.rs", Outcome::CompileError);
@@ -5101,6 +5188,10 @@ mod tests {
             stall: _s,
             test_timeout_multiplier: _ttm,
             minimum_test_timeout: _mtt,
+            maximum_test_timeout: _xtt,
+            recheck_timeouts: _rt,
+            max_confirmations: _mc,
+            stop_on_timeout: _sot,
             memory: _m,
             memory_multiplier: _mm,
             memory_headroom: _mh,
@@ -5240,6 +5331,34 @@ mod tests {
                 "minimum test timeout",
                 Context {
                     minimum_test_timeout: Some(30.0),
+                    ..plain()
+                },
+            ),
+            (
+                "maximum test timeout",
+                Context {
+                    maximum_test_timeout: Some(5.0),
+                    ..plain()
+                },
+            ),
+            (
+                "recheck timeouts",
+                Context {
+                    recheck_timeouts: Some(30.0),
+                    ..plain()
+                },
+            ),
+            (
+                "max confirmations",
+                Context {
+                    max_confirmations: Some(0),
+                    ..plain()
+                },
+            ),
+            (
+                "stop on timeout",
+                Context {
+                    stop_on_timeout: true,
                     ..plain()
                 },
             ),

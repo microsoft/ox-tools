@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::report::{FRAMEWORK_NAME, OUT_OF_MEMORY_PREFIX, Report, SUPPORTED_SCHEMA_MAJOR, TIMEOUT_PREFIX, supported_schema_version};
 use crate::elements::is_not_built_status;
-use crate::model::{MUTANT_ID_VERSION, MutantId, Outcome};
+use crate::model::{MUTANT_ID_VERSION, MutantId, Outcome, TimeoutRecheck};
 use crate::{HashMap, HashSet};
 
 /// The slice of a report a cross-run reader needs.
@@ -76,6 +76,9 @@ pub struct MutantDigest<'text> {
     pub status: Cow<'text, str>,
     #[serde(borrow, default)]
     pub status_reason: Option<Cow<'text, str>>,
+    /// Outcome of rechecking a timed-out mutant under `--recheck-timeouts`, if run.
+    #[serde(default)]
+    pub timeout_recheck: Option<TimeoutRecheck>,
 }
 
 impl MutantDigest<'_> {
@@ -140,7 +143,9 @@ pub(crate) fn surviving_mutants(report: &Report) -> Result<HashSet<MutantId>, St
         .files
         .values()
         .flat_map(|file| file.mutants.iter())
-        .filter(|mutant| mutant.status == "Survived" && mutant.status_reason.is_none())
+        .filter(|mutant| {
+            mutant.status == "Survived" && (mutant.status_reason.is_none() || mutant.timeout_recheck == Some(TimeoutRecheck::Slow))
+        })
         .map(|mutant| MutantId::new(&mutant.id))
         .collect())
 }

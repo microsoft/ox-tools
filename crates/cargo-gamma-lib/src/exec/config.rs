@@ -42,6 +42,18 @@ pub struct Config {
     /// would otherwise yield a budget smaller than the startup it has to cover.
     pub timeout_floor: Duration,
 
+    /// Upper bound on the timeout for any test binary (`None` leaves the scaled budget uncapped).
+    pub timeout_ceiling: Option<Duration>,
+
+    /// Upper bound on confirmation launches per mutant (`None` keeps the per-probe default).
+    pub max_confirmations: Option<usize>,
+
+    /// Whether to stop probing a mutant on its first confirmed timeout.
+    pub stop_on_timeout: bool,
+
+    /// Optional per-binary budget for rechecking `Timeout` mutants after the main sweep.
+    pub recheck_timeouts: Option<Duration>,
+
     /// Whether to run the baseline. Skipping it is faster and strictly less trustworthy.
     pub baseline: bool,
 
@@ -138,6 +150,10 @@ impl Config {
             jobs: resolve_jobs_with(None, available, watchable()),
             test_timeout_multiplier: 1.5,
             timeout_floor: Duration::from_secs(20),
+            timeout_ceiling: None,
+            max_confirmations: None,
+            stop_on_timeout: false,
+            recheck_timeouts: None,
             baseline: true,
             stall: true,
             stall_factor: 10.0,

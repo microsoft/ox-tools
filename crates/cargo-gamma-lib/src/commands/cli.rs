@@ -441,6 +441,39 @@ pub struct MeasureArgs {
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
     pub minimum_test_timeout: Option<f64>,
 
+    /// Upper bound on a test binary's timeout, however slow the baseline was.
+    ///
+    /// Caps each test binary's first-attempt budget after `--minimum-test-timeout` is applied; a
+    /// timeout confirmation still gets 3× this.
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    pub maximum_test_timeout: Option<f64>,
+
+    /// Upper bound on confirmation launches per mutant.
+    ///
+    /// Unset keeps the per-probe default of up to two confirmations per attempt. With `0`, a
+    /// suspected timeout, stall, or memory limit is reported without confirmation. Can report mutants
+    /// as `timeout` (undetected) that a default run would kill; scores from runs using this flag
+    /// are not comparable with default runs unless `--recheck-timeouts` restores them.
+    #[arg(long, value_name = "N")]
+    pub max_confirmations: Option<usize>,
+
+    /// Stop probing a mutant on its first confirmed timeout or stall.
+    ///
+    /// By default, a timed-out or stalled probe does not short-circuit remaining probes for the
+    /// same mutant. Can report mutants as `timeout` (undetected) that a default run would kill;
+    /// scores from runs using this flag are not comparable with default runs unless
+    /// `--recheck-timeouts` restores them.
+    #[arg(long)]
+    pub stop_on_timeout: bool,
+
+    /// Recheck every `Timeout` mutant after the main sweep once per binary at this budget in
+    /// seconds.
+    ///
+    /// Runs with no confirmation retries, no stall detection, and no `--stop-on-timeout`, and
+    /// classifies each timed-out mutant as `Killed`, `Timeout` (`hang`), or `Survived` (`slow`).
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    pub recheck_timeouts: Option<f64>,
+
     /// How much memory control to place around each test binary. `enforce` by default.
     ///
     /// A mutation can turn bounded allocation into unbounded allocation, which the timeout only
@@ -961,7 +994,21 @@ impl SelectArgs {
 
         Ok(selection)
     }
+}
 
+impl MeasureArgs {
+    /// Rejects contradictory test-timeout bounds when both floor and ceiling are specified.
+    pub fn validate_timeouts(&self) -> crate::Result<()> {
+        if let (Some(floor), Some(ceiling)) = (self.minimum_test_timeout, self.maximum_test_timeout)
+            && floor > ceiling
+        {
+            return Err(error!("--minimum-test-timeout ({floor}s) exceeds --maximum-test-timeout ({ceiling}s)").usage());
+        }
+        Ok(())
+    }
+}
+
+impl SelectArgs {
     /// Validates the effective sharding settings and names the shard to run.
     ///
     /// This is the only place the count and the index are checked against each other, and it runs
@@ -1261,6 +1308,28 @@ mod tests {
         );
         Cli::try_parse_from(["cargo-gamma", "run", "--resource-concurrency", "cargo=0"])
             .expect_err("zero is not a valid resource capacity");
+    }
+
+    #[test]
+    fn validate_timeouts_rejects_floor_above_ceiling() {
+        let mut args = MeasureArgs {
+            minimum_test_timeout: Some(10.0),
+            maximum_test_timeout: Some(5.0),
+            ..MeasureArgs::default()
+        };
+        let error = args.validate_timeouts().expect_err("floor > ceiling must be rejected");
+        assert!(error.is_usage());
+        assert_eq!(
+            error.to_string(),
+            "--minimum-test-timeout (10s) exceeds --maximum-test-timeout (5s)"
+        );
+
+        args.maximum_test_timeout = Some(10.0);
+        args.validate_timeouts().expect("floor == ceiling is valid");
+
+        args.minimum_test_timeout = None;
+        args.maximum_test_timeout = Some(5.0);
+        args.validate_timeouts().expect("ceiling without explicit floor is valid");
     }
 
     /// The command line no longer requires the two together, because the file supplies one of them

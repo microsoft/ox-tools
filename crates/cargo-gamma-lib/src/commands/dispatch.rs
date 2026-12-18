@@ -445,6 +445,7 @@ fn check_run_shard(args: &super::cli::RunArgs) -> crate::Result<()> {
     if args.resume_testing {
         return Ok(());
     }
+    args.measure.validate_timeouts()?;
     check_shard(&args.select)
 }
 

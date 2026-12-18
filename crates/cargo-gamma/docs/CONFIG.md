@@ -274,6 +274,12 @@ test-timeout-multiplier = 1.5
 # A lower bound on the test binary timeout, however fast the baseline was.
 minimum-test-timeout = 20.0
 
+# An upper bound on each test binary's first-attempt budget after minimum-test-timeout.
+maximum-test-timeout = 60.0
+
+# Recheck every Timeout mutant after the main sweep with this per-binary budget, in seconds.
+recheck-timeouts = 120.0
+
 # Extra arguments for every test binary. These reach the harness, not cargo.
 cargo-test-args = ["--test-threads=1"]
 
@@ -333,6 +339,9 @@ A derived timeout budget adapts to the host and each test binary.
 `minimum-test-timeout` gives fast binaries room for scheduling delays.
 Without that floor, host load can exceed a budget derived from a millisecond
 baseline even without a mutant fault.
+`maximum-test-timeout` caps that first-attempt budget (a timeout confirmation still gets 3× this),
+and `recheck-timeouts` rechecks every `Timeout` mutant once per binary at the configured seconds
+with no retries, stall detection, or early timeout stop.
 
 `cargo-test-args` corresponds to trailing `-- …` arguments on the command line.
 TOML cannot express that command-line separator.
