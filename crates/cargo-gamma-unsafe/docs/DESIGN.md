@@ -37,9 +37,10 @@ crate's dependency graph and must remain dependency-free.
   fallback. Callers establish process ownership before using these operations.
   Discovery returns partial identities alongside a scan error. Child identities
   are returned only after the retained parent's identity is revalidated.
-  A closed cleanup-signal operation lets the caller script the same boundary
-  without adding a public test bypass. Scripted I/O and handles remain private
-  to unit tests; bounded private system proof checks actual descriptor lifetime.
+  The cleanup caller can script its process-operation seam; the native signal
+  API does not expose a test bypass. Maintained unit tests use private scripted
+  I/O and handles. The bounded private system probe used for this repair checks
+  actual descriptor lifetime and is not a permanent repository test target.
 - Linux cgroups and Windows job objects provide process-tree memory limits.
   macOS has no such boundary. This crate exposes only the readings a
   supervisor needs to sample one: the members of a process group and the

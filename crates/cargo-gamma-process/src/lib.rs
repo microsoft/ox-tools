@@ -52,8 +52,8 @@
 //! parentage to stop and end descendants in separate groups, including nextest tests. It confirms
 //! thread exit before returning capacity. This requires readable procfs and Linux 5.1+
 //! `pidfd_send_signal`; discovery, suspension, signalling and exit-confirmation failures are
-//! cleanup errors. It remains best effort, not sealed containment: already-orphaned descendants
-//! cannot be recovered, and the terminal-signal handler still only signals the original group.
+//! cleanup errors. It remains best effort, not sealed containment: ancestry lost before or during
+//! discovery can hide descendants, and the terminal-signal handler only signals the original group.
 //! While cleanup has suspended retained descendants, a separate interrupt owner defers terminal
 //! termination until their kill/resume effects finish. Cancellation stops new discovery and
 //! observation waits; an in-flight kernel operation can still delay termination.

@@ -33,12 +33,14 @@ therefore covers the complete descendant tree.
   escaped descendants through retained process identities before returning
   capacity. This best-effort path requires readable procfs and Linux 5.1+
   `pidfd_send_signal`; discovery, stop, signal, and exit-confirmation failures
-  remain cleanup errors. It cannot recover descendants already orphaned before
-  the sweep begins.
+  remain cleanup errors. Success covers discovered identities whose ancestry
+  remains visible; ancestry lost before or during discovery can hide an unseen
+  branch without being reported as a discovery error.
   A failed listing still passes its retained, ownership-validated discoveries to
   cleanup before returning the error.
-  Its ordinary tests control time and process effects in memory; bounded private
-  system proof checks real worker lifetimes and unrelated-group ownership.
+  Maintained ordinary tests control time and process effects in memory. Bounded
+  private system proof used for this repair checks real worker lifetimes and
+  unrelated-group ownership; it is not a permanent repository test target.
   A separate Linux cleanup owner protects the suspension interval from terminal
   termination. On interruption, discovery and new stops cease; known identities
   receive finite kill/resume attempts without further exit polling or sleeps,

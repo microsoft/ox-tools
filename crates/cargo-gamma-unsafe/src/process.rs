@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 /// One process-directed cleanup operation; none addresses the process's group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Signal {
-    /// Suspend every thread.
+    /// Request suspension of every thread.
     Stop,
-    /// Resume suspended threads.
+    /// Request resumption of suspended threads.
     Resume,
-    /// Terminate every thread.
+    /// Request termination of every thread.
     Kill,
 }
 
@@ -108,6 +108,11 @@ impl Process {
 
     /// Lists children while the caller keeps this process stopped.
     ///
+    /// Confirm suspension with [`Self::threads_stopped`] before scanning; sending [`Signal::Stop`]
+    /// is only a request, and the identity checks here do not establish suspension.
+    /// An already-absent parent yields no candidates and an empty successful result. If it
+    /// disappears during the scan, candidate parentage can no longer establish ownership.
+    ///
     /// Partial discoveries are returned only after the retained parent's identity is revalidated.
     ///
     /// # Errors
@@ -146,7 +151,11 @@ impl Process {
         }
     }
 
-    /// Sends one identity-bound cleanup signal to this process's threads.
+    /// Requests one identity-bound cleanup transition for this process's threads.
+    ///
+    /// Success means the kernel accepted the signal or the retained identity was already absent.
+    /// It does not confirm the requested state; use [`Self::threads_stopped`] or
+    /// [`Self::threads_exited`] when observation is required.
     ///
     /// # Errors
     ///
@@ -164,7 +173,7 @@ impl Process {
         }
     }
 
-    /// Whether every thread is stopped or terminal.
+    /// Whether every thread is job-control stopped (`T`) or terminal (`Z`, `X`, `x`).
     ///
     /// # Errors
     ///
@@ -174,7 +183,9 @@ impl Process {
         self.quiescent(false, cancelled)
     }
 
-    /// Whether every thread is terminal, even if a zombie leader still retains the PID.
+    /// Whether every thread is terminal (`Z`, `X`, `x`), even if a zombie leader retains the PID.
+    ///
+    /// A stopped but live thread does not satisfy this observation.
     ///
     /// # Errors
     ///

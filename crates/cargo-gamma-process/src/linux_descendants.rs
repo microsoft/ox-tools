@@ -10,8 +10,9 @@ use std::{io, thread};
 use cargo_gamma_unsafe::process::{Process, Signal};
 use cargo_gamma_unsafe::{group, interrupt};
 
-// These bound failed suspension/exit observations, not test execution. Ordinary SIGSTOP/SIGKILL
-// completes promptly; a task stuck in the kernel must fail cleanup rather than release capacity.
+// Each suspension/exit observation gets this budget; group discovery separately uses it as a
+// rescan cutoff. Neither bounds an in-flight operation or the whole sweep. Polling more often
+// trades additional procfs reads for earlier transition detection, not a test-execution deadline.
 const OBSERVATION_BUDGET: Duration = Duration::from_secs(2);
 const OBSERVATION_PAUSE: Duration = Duration::from_millis(1);
 
@@ -138,9 +139,13 @@ fn interrupted() -> io::Error {
 
 struct Node<H> {
     handle: H,
+    // This permits child discovery; failure to confirm a stop does not remove the need to resume.
     stopped: bool,
 }
 
+// Retain identities before requesting suspension: a failed request/observation can still leave
+// threads stopped. Explicit failure, cancellation and unwind paths attempt kill/resume for every
+// retained identity and the reserved group before the enclosing interrupt owner may be released.
 struct Sweep<'a, P: Processes, F: FnOnce() -> io::Result<()>> {
     processes: &'a mut P,
     group: i32,
@@ -221,7 +226,10 @@ impl<P: Processes, F: FnOnce() -> io::Result<()>> Sweep<'_, P, F> {
             if self.processes.now() >= deadline {
                 retain_error(
                     result,
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "the cleanup group did not stop growing")),
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "cleanup deadline elapsed before group membership was confirmed stable",
+                    )),
                 );
                 break;
             }
@@ -264,7 +272,8 @@ impl<P: Processes, F: FnOnce() -> io::Result<()>> Drop for Sweep<'_, P, F> {
 /// # Errors
 ///
 /// Returns discovery, suspension, signalling or exit-observation failures after still attempting
-/// every known cleanup and the caller's group kill. Failed cleanup resumes known stopped tasks.
+/// every known cleanup and the caller's group kill. Failed cleanup attempts to resume known
+/// stopped tasks and the owned group; any resumption failures are included in the returned error.
 /// Interruption stops discovery and observation waits, then drains known identities before the
 /// cleanup owner can re-raise the terminal signal. An in-flight kernel operation may still block.
 pub(crate) fn sweep(group: i32, kill_group: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -405,6 +414,7 @@ mod tests {
         cancel_on: Option<(&'static str, i32)>,
         panic_on: Option<(&'static str, i32)>,
         calls: RefCell<Vec<(&'static str, i32)>>,
+        listed_children: BTreeSet<i32>,
     }
 
     impl Default for Table {
@@ -426,6 +436,7 @@ mod tests {
                 cancel_on: None,
                 panic_on: None,
                 calls: RefCell::default(),
+                listed_children: BTreeSet::new(),
             }
         }
     }
@@ -482,6 +493,10 @@ mod tests {
         }
 
         fn children(&mut self, parent: &Handle) -> (Vec<Handle>, io::Result<()>) {
+            assert!(
+                self.listed_children.insert(parent.0),
+                "each retained parent is discovered only once"
+            );
             assert!(self.stopped.contains(&parent.0), "discover only below a confirmed stopped parent");
             (
                 self.children.get(&parent.0).cloned().unwrap_or_default(),
@@ -714,10 +729,11 @@ mod tests {
         .unwrap();
         assert!(observations.next().is_none());
 
+        let mut observations = [Ok(false), Ok(false)].into_iter();
         let error = wait_with(
             20,
             "exit",
-            || Ok(false),
+            || observations.next().expect("deadline expiry must precede an additional poll"),
             || clock.instant(),
             || control.advance(OBSERVATION_BUDGET),
             &|| false,
@@ -725,6 +741,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "process 20 did not exit during cleanup");
+        assert!(observations.next().is_none());
         let error = wait_with(
             20,
             "stop",

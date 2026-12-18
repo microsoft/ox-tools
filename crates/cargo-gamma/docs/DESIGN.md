@@ -780,9 +780,11 @@ capacity. This reaches nextest's separate test groups without signalling unrelat
 members of a group a descendant joined. Identity-bound signals require Linux 5.1+
 `pidfd_send_signal` and readable procfs; discovery, stop, signal or exit-confirmation
 failures report cleanup errors and still attempt known cleanup and resume.
-Sealed cgroups and relaunch policy are unchanged. Where no sealed process-tree
-boundary exists, cleanup is still best effort: ancestry lost before cleanup
-cannot be recovered, and the terminal-signal handler retains group-only cleanup.
+Sealed Linux launches clean up through their cgroup. Without a sealed boundary,
+cleanup is still best effort: ancestry lost before or during discovery can hide
+an unseen branch even after cleanup begins. Success covers the discovered,
+retained identities; it cannot establish that an unavailable branch was empty.
+The terminal-signal handler retains group-only cleanup.
 A separate cleanup owner defers terminal termination while retained workers may
 be suspended. Cancellation stops new discovery, suspension and exit polling;
 known kill/resume effects finish before fatal ownership is released. This
