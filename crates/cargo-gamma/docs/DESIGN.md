@@ -284,14 +284,11 @@ Either construct can bring additional Rust source into the crate. For this
 ownership check, Gamma does not resolve `include!` arguments, expand macros, or
 follow modules outside the inventory.
 
-Attribute macros and custom derive macros can add source inclusions that Gamma
-cannot expand. Gamma retains possible production source when these expansions
-remain unresolved. It preserves configuration gates when it records this
-uncertainty, including gates on local statements and their initializers.
-A macro that expands only in tests can still replace `include!` in test modules.
-Gamma does not exclude an inclusion argument unless it can identify the built-in
-macro.
-
+Gamma does not expand macros. Only a call spelled `include!` keeps an included
+file reachable from production code. Attribute macros, derive macros, and macros
+that wrap or rename `include!` do not prevent the exclusion of a test-only
+module. A spelled `include!` whose target Gamma cannot resolve, or whose name
+may be shadowed, prevents exclusion and keeps every candidate source eligible.
 ### Source policy
 
 Source suppressions and configured exclusions express reviewed policy.

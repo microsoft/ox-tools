@@ -194,8 +194,10 @@ inside inline modules. They inherit configuration and test gates from enclosing
 items, expressions, match arms, statements, and individual impl or trait members.
 These members include associated constants and types. A live inclusion
 with a computed, missing, custom, or shadowed path prevents exclusion because it
-may supply an alternative production reference. Unknown qualified macros and
-macros with imported names also retain unresolved inclusion evidence.
+may supply an alternative production reference. Only a call spelled `include!` is an inclusion. Gamma does not expand other
+macros, so a renamed `include` (`use std::include as load;`), a macro that
+wraps or generates `include!`, and attribute or derive expansions never keep a
+test-only module live. Version 0.9.2 had the same limitation.
 A live inclusion outside the parsed declaration inventory also prevents
 exclusion because its contents can include another production source.
 File-backed modules inside included sources depend on the inclusion's module directory.
@@ -203,45 +205,12 @@ The graph does not yet carry those directories, so file-backed module declaratio
 inside included sources retain unresolved targets. The included file itself retains
 its known ownership, but it cannot prove ownership of guessed module descendants.
 Missing module targets also remain unresolved rather than disappearing from the graph.
-Local macro definitions and unqualified invocations retain inclusion uncertainty
-when their nested tokens name `include`, `include_str`, `include_bytes`, `mod`, or `use`.
-Nested imported macro calls and qualified paths retain the same uncertainty.
-This includes qualified calls whose final path segment is a macro parameter.
-Imported identifiers passed as macro arguments retain uncertainty without a direct
-macro call because another macro can invoke them.
-Macro-generated module declarations can supply production references too.
-Ordinary local macros do not invalidate known test-module exclusions.
-Imported and path-qualified macros remain unresolved because their expansions
-are unavailable. A live unresolved inclusion prevents exclusion across the
-population rather than risking a missed production reference.
-Only a trusted built-in inclusion supplies a
-resolved edge. A custom or shadowed invocation never excludes its literal argument.
-Inclusion-name uncertainty follows module ancestry, including test-only module
-declarations. Known test modules remain excluded, but an inherited custom macro
-does not prove that its literal argument belongs to those modules.
-Nested macro definitions that can generate a replacement `include!` carry the
-same uncertainty into child modules, including definitions with parameterized names.
-An opaque test-only expansion cannot prove that a child's `include!` is built-in.
-Opaque expansion checks respect module and block boundaries, so unrelated scopes
-retain trusted built-in inclusions.
+An `include!` call in a scope where a local definition, an import, an opaque
+macro, or an attribute expansion can shadow `include` is unresolved. This
+uncertainty follows module ancestry and resolved inclusion edges, and respects
+module and block boundaries, so unrelated scopes retain trusted built-in inclusions.
 An ordinary `include` macro definition shadows calls only in its owning scope and
-descendants, not in unrelated sibling scopes.
-Modules and external-crate aliases that shadow standard names follow the same
-scope boundaries.
-Explicit macro exports retain crate-wide uncertainty.
-Nested glob imports retain uncertainty only in their owning scope and descendants.
-Named imports follow the same scope boundaries. Imported aliases remain available
-to descendants and are removed when the visitor leaves their owning scope.
-Resolved inclusions carry their owning scope's import uncertainty into the
-included file and its descendants. This evidence does not affect unrelated
-inclusions in the declaring file.
-Macro imports from modules and external crates carry the same uncertainty,
-including imports enabled through conditional attributes.
-Imports and inclusion-name shadowing cross resolved inclusion edges in both
-directions, transitively. After physical identity normalization, the
-graph carries this uncertainty through inclusion edges and down module and
-inclusion ancestry. Unclassified macro calls become unresolved only in those
-affected scopes. Ordinary macro calls elsewhere remain harmless to exclusion.
+descendants. Explicit macro exports retain crate-wide uncertainty.
 Standalone Rust paths in a diff use the same resolved source graph for
 ownership checks. Passive imports and ordinary macro calls do not prevent
 an ownership proof. Genuinely unresolved inclusions still prevent that proof.

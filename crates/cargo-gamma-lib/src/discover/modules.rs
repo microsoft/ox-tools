@@ -41,8 +41,6 @@ pub enum DeclarationKind {
     Inclusion,
     /// Imports or shadowing in this file, or inherited by a resolved inclusion target.
     MacroScope,
-    /// An otherwise unclassified macro that can use names supplied by included sources.
-    MacroInvocation,
 }
 
 /// A module or source-inclusion edge, or passive macro-scope evidence.
@@ -272,16 +270,6 @@ fn expanding_attribute(meta: &Meta, cfg: &CfgSet, shadowed: bool, aliases: &Hash
     }
 }
 impl<'ast, F: FnMut(&Utf8Path) -> bool> Visit<'ast> for Includes<'_, F> {
-    fn visit_attribute(&mut self, i: &'ast Attribute) {
-        if expanding_attribute(&i.meta, self.cfg, self.shadowed, &self.aliases) {
-            self.found.push(Declaration {
-                kind: DeclarationKind::Inclusion,
-                target: None,
-                excluded: self.excluded,
-            });
-        }
-    }
-
     fn visit_item_mod(&mut self, i: &'ast ItemMod) {
         if let Some((_brace, items)) = &i.content {
             let names = inclusion_names_in_items(items, self.cfg);
@@ -352,17 +340,6 @@ impl<'ast, F: FnMut(&Utf8Path) -> bool> Visit<'ast> for Includes<'_, F> {
         self.scoped(attrs, |this| visit::visit_trait_item(this, i));
     }
 
-    fn visit_item_extern_crate(&mut self, i: &'ast syn::ItemExternCrate) {
-        if imports_macros(&i.attrs) {
-            self.found.push(Declaration {
-                kind: DeclarationKind::Inclusion,
-                target: None,
-                excluded: self.excluded,
-            });
-        }
-        visit::visit_item_extern_crate(self, i);
-    }
-
     fn visit_expr(&mut self, i: &'ast syn::Expr) {
         self.scoped(expression_attributes(i), |this| visit::visit_expr(this, i));
     }
@@ -380,31 +357,9 @@ impl<'ast, F: FnMut(&Utf8Path) -> bool> Visit<'ast> for Includes<'_, F> {
     }
 
     fn visit_macro(&mut self, i: &'ast syn::Macro) {
-        if i.path
-            .segments
-            .last()
-            .is_some_and(|segment| self.aliases.contains(&segment.ident.to_string()))
-        {
-            self.found.push(Declaration {
-                kind: DeclarationKind::Inclusion,
-                target: None,
-                excluded: self.excluded,
-            });
-            return;
-        }
+        // Only a call spelled `include!` is an inclusion. Other macros, including a renamed or a
+        // wrapped `include!`, are not expanded.
         if i.path.segments.last().is_none_or(|segment| segment.ident != "include") {
-            let uncertain = self.shadowed && !i.path.is_ident("macro_rules")
-                || i.path.segments.len() > 1
-                || mentions_source_ownership(i.tokens.clone(), &self.aliases);
-            self.found.push(Declaration {
-                kind: if uncertain {
-                    DeclarationKind::Inclusion
-                } else {
-                    DeclarationKind::MacroInvocation
-                },
-                target: None,
-                excluded: self.excluded,
-            });
             return;
         }
         if !builtin_inclusion(&i.path) || self.shadowed {
@@ -843,15 +798,14 @@ pub(super) fn resolved_declarations_with(
     }
     for file in shadowed {
         for declaration in edges.get_mut(&file).into_iter().flatten() {
-            if matches!(declaration.kind, DeclarationKind::Inclusion | DeclarationKind::MacroInvocation) {
-                declaration.kind = DeclarationKind::Inclusion;
+            if declaration.kind == DeclarationKind::Inclusion {
                 declaration.target = None;
             }
         }
     }
     invalidate_included_module_contexts(&mut edges);
     for list in edges.values_mut() {
-        list.retain(|declaration| !matches!(declaration.kind, DeclarationKind::MacroScope | DeclarationKind::MacroInvocation));
+        list.retain(|declaration| declaration.kind != DeclarationKind::MacroScope);
     }
     edges
 }
@@ -1050,36 +1004,35 @@ mod tests {
     }
 
     #[test]
-    fn expanding_attributes_preserve_shared_production_sources_and_configuration_gates() {
+    fn only_a_spelled_include_keeps_a_test_module_live() {
         let root = Utf8PathBuf::from("workspace/src/lib.rs");
-        let shared = Utf8PathBuf::from("workspace/src/shared.rs");
-        for item in [
-            "#[production] struct Host;",
-            "#[gen::production] struct Host;",
-            "#[derive(gen::Production)] struct Host;",
-            "#[cfg_attr(all(), gen::production)] struct Host;",
-            "#[cfg_attr(all(), derive(gen::Production))] struct Host;",
-            "#[cfg_attr(unknown, gen::production)] struct Host;",
-            "use gen::Debug; #[derive(Debug)] struct Host;",
-            "use gen::*; #[derive(Debug)] struct Host;",
-            "#[gen::production] extern crate core as dependency;",
+        let tests = Utf8PathBuf::from("workspace/src/tests.rs");
+        let nested = Utf8PathBuf::from("workspace/src/tests/nested.rs");
+        let cfg = CfgSet::parse("").with_undecided(["unknown".to_owned()]);
+        for (live, excluded) in [
+            ("", true),
+            ("#[production] struct Host;", true),
+            ("#[derive(serde::Serialize)] struct Host;", true),
+            ("#[cfg_attr(unknown, gen::production)] struct Host;", true),
+            ("#[macro_use] extern crate dependency;", true),
+            ("use gen::*; fn run() { tracing::info!(\"run\"); }", true),
+            ("use std::include as load; fn run() { load!(\"tests.rs\"); }", true),
+            ("macro_rules! relay { () => { include!(\"tests.rs\"); } } relay!();", true),
+            ("fn run() { include!(\"tests.rs\"); }", false),
+            ("fn run() { foreign::include!(\"tests.rs\"); }", false),
         ] {
-            for gate in ["", "#[cfg(test)]", "#[cfg(any())]"] {
-                let ast = parse(&format!(
-                    "{gate} mod production {{ {item} }}
-                     #[cfg(test)] mod tests {{ include!(\"shared.rs\"); }}"
-                ));
-                let cfg = CfgSet::parse("").with_undecided(["unknown".to_owned()]);
-                let graph = [
-                    (root.clone(), declarations_with(&root, &ast, &cfg, |path| path == shared)),
-                    (shared.clone(), Vec::new()),
-                ];
-                assert_eq!(
-                    excluded_files_with(std::slice::from_ref(&root), &graph, Utf8Path::to_owned).contains(&shared),
-                    !gate.is_empty(),
-                    "gate={gate}, item={item}"
-                );
-            }
+            let ast = parse(&format!("{live} #[cfg(test)] mod tests;"));
+            let graph = [
+                (root.clone(), declarations_with(&root, &ast, &cfg, |path| path == tests)),
+                (
+                    tests.clone(),
+                    declarations_with(&tests, &parse("mod nested;"), &cfg, |path| path == nested),
+                ),
+                (nested.clone(), Vec::new()),
+            ];
+            let found = excluded_files_with(core::slice::from_ref(&root), &graph, Utf8Path::to_owned);
+            assert_eq!(found.contains(&tests), excluded, "{live}");
+            assert_eq!(found.contains(&nested), excluded, "{live}");
         }
     }
 
@@ -1123,33 +1076,6 @@ mod tests {
                 expanding,
                 "{meta}, shadowed={shadowed}, aliases={aliases:?}"
             );
-        }
-    }
-
-    #[test]
-    fn expansion_and_macro_import_edges_keep_their_item_exclusion() {
-        let source = Utf8Path::new("workspace/src/lib.rs");
-        for item in [
-            "#[custom] impl Host {}",
-            "#[custom] trait Alias = Copy;",
-            "#[custom] type Alias = u8;",
-            "#[custom] use dependency::Value;",
-            "#[custom] mod outside;",
-            "#[macro_use] extern crate dependency;",
-        ] {
-            for gate in ["", "#[cfg(test)]", "#[cfg(any())]"] {
-                let ast = parse(&format!("{gate} {item}"));
-                let found = declarations_with(source, &ast, &CfgSet::parse(""), |_| false);
-                assert_eq!(
-                    found
-                        .iter()
-                        .filter(|edge| edge.kind == DeclarationKind::Inclusion)
-                        .map(|edge| (edge.target.as_deref(), edge.excluded))
-                        .collect::<Vec<_>>(),
-                    [(None, !gate.is_empty())],
-                    "{gate} {item}"
-                );
-            }
         }
     }
 
@@ -1438,7 +1364,7 @@ mod tests {
                     (helper.clone(), Vec::new()),
                     (production.clone(), Vec::new()),
                 ];
-                let expected = if gate.is_empty() {
+                let expected = if gate.is_empty() && body.contains("include!") {
                     HashSet::default()
                 } else {
                     HashSet::from_iter([helper.clone()])
@@ -1484,36 +1410,6 @@ mod tests {
             let found = excluded_files_with(core::slice::from_ref(&root), &graph, Utf8Path::to_owned);
             assert_eq!(found.contains(&helper), excluded, "{extra}");
             assert_eq!(found.contains(&child), excluded, "{extra}");
-        }
-    }
-
-    #[test]
-    fn cross_file_inclusion_aliases_keep_live_sources_eligible() {
-        let root = Utf8PathBuf::from("workspace/src/lib.rs");
-        let production = Utf8PathBuf::from("workspace/src/prod.rs");
-        let shared = Utf8PathBuf::from("workspace/src/shared.rs");
-        let cfg = CfgSet::parse("");
-        let root_ast = parse("use std::include as load; mod prod; #[cfg(test)] mod tests { include!(\"shared.rs\"); }");
-        for (body, excluded) in [
-            ("super::load!(\"shared.rs\");", false),
-            ("use super::load; load!(\"shared.rs\");", false),
-            ("use super::*; load!(\"shared.rs\");", false),
-            ("#[cfg(test)] mod tests { super::super::load!(\"shared.rs\"); }", true),
-        ] {
-            let graph = [
-                (
-                    root.clone(),
-                    declarations_with(&root, &root_ast, &cfg, |path| path == production || path == shared),
-                ),
-                (
-                    production.clone(),
-                    declarations_with(&production, &parse(body), &cfg, |_| {
-                        panic!("unresolved macro paths need no file lookup")
-                    }),
-                ),
-            ];
-            let found = excluded_files_with(core::slice::from_ref(&root), &graph, Utf8Path::to_owned);
-            assert_eq!(found.contains(&shared), excluded, "{body}");
         }
     }
 
@@ -1607,60 +1503,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_named_imports_keep_local_and_descendant_calls_unresolved() {
-        let root = Utf8PathBuf::from("workspace/src/lib.rs");
-        let helpers = Utf8PathBuf::from("workspace/src/helpers.rs");
-        for scope in [
-            "mod production { use custom::emit as load; pub fn run() { load!(\"helpers.rs\"); } }",
-            "fn production() { use custom::emit as load; { load!(\"helpers.rs\"); } }",
-        ] {
-            let ast = parse(&format!("#[cfg(test)] include!(\"helpers.rs\"); {scope}"));
-            let graph = [(
-                root.clone(),
-                declarations_with(&root, &ast, &CfgSet::unconditional(), |path| path == helpers),
-            )];
-            assert!(
-                excluded_files_with(core::slice::from_ref(&root), &graph, Utf8Path::to_owned).is_empty(),
-                "{scope}"
-            );
-        }
-    }
-
-    #[test]
-    fn scoped_macro_imports_cross_resolved_inclusions_without_leaking_to_siblings() {
-        let root = Utf8PathBuf::from("workspace/src/lib.rs");
-        let bridge = Utf8PathBuf::from("workspace/src/bridge.rs");
-        let helpers = Utf8PathBuf::from("workspace/src/helpers.rs");
-        let cfg = CfgSet::unconditional();
-        for owner in ["mod production", "fn production()"] {
-            for gate in ["", "#[cfg(test)]"] {
-                for body in ["load!(\"helpers.rs\");", "pub fn helper() {}"] {
-                    let root_ast = parse(&format!(
-                        "{owner} {{ use std::include as load; {gate} include!(\"bridge.rs\"); }} \
-                         #[cfg(test)] include!(\"helpers.rs\");"
-                    ));
-                    let bridge_ast = parse(body);
-                    let helpers_ast = parse("pub fn helper() {}");
-                    let graph = [(&root, &root_ast), (&bridge, &bridge_ast), (&helpers, &helpers_ast)]
-                        .into_iter()
-                        .map(|(path, ast)| {
-                            (
-                                path.clone(),
-                                declarations_with(path, ast, &cfg, |target| target == bridge || target == helpers),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(
-                        excluded_files_with(core::slice::from_ref(&root), &graph, Utf8Path::to_owned).contains(&helpers),
-                        !gate.is_empty() || !body.starts_with("load!"),
-                        "{owner}, {gate}, {body}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn local_include_definitions_keep_own_invocations_unresolved() {
         let root = Utf8PathBuf::from("workspace/src/lib.rs");
         let production = Utf8PathBuf::from("workspace/src/production.rs");
@@ -1698,70 +1540,6 @@ mod tests {
                     "{owner}, {attribute}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn live_macro_wrappers_keep_included_sources_eligible() {
-        let root = Utf8PathBuf::from("workspace/src/lib.rs");
-        let shared = Utf8PathBuf::from("workspace/src/shared.rs");
-        let cfg = CfgSet::parse("");
-        for (wrapper, excluded) in [
-            ("macro provide() { std::include!(\"shared.rs\"); } provide!();", false),
-            (
-                "#[cfg(test)] mod wrappers { macro provide() { std::include!(\"shared.rs\"); } provide!(); }",
-                true,
-            ),
-            (
-                "macro_rules! production { () => { include!(\"shared.rs\"); } } production!();",
-                false,
-            ),
-            (
-                "#[cfg(test)] mod wrappers { macro_rules! production { () => { include!(\"shared.rs\"); } } production!(); }",
-                true,
-            ),
-            ("thread_local! { static TEXT: &'static str = include_str!(\"shared.rs\"); }", false),
-            ("fn value() { let _ = vec![include_bytes!(\"shared.rs\")]; }", false),
-            ("#[cfg(test)] fn value() { let _ = vec![include_bytes!(\"shared.rs\")]; }", true),
-            ("macro_rules! production { () => { mod shared; }; } production!();", false),
-            ("use snippets::load; macro_rules! relay { () => { load!(); } } relay!();", false),
-            (
-                "use std::include as load; macro_rules! relay { ($m:ident, $p:literal) => { $m!($p); }; } relay!(load, \"shared.rs\");",
-                false,
-            ),
-            ("macro_rules! relay { () => { snippets::load!(); } } relay!();", false),
-            (
-                "macro_rules! relay { ($m:ident) => { foreign::$m!(\"shared.rs\"); } } relay!(load);",
-                false,
-            ),
-            (
-                "macro_rules! imports { () => { use snippets::load; } } imports!(); load!(\"shared.rs\");",
-                false,
-            ),
-            (
-                "#[cfg(test)] mod wrappers { use snippets::load; macro_rules! relay { () => { load!(); } } relay!(); }",
-                true,
-            ),
-            (
-                "#[cfg(test)] mod wrappers { macro_rules! relay { ($m:ident) => { foreign::$m!(\"shared.rs\"); } } relay!(load); }",
-                true,
-            ),
-            (
-                "#[cfg(test)] mod wrappers { macro_rules! imports { () => { use snippets::load; } } imports!(); load!(\"shared.rs\"); }",
-                true,
-            ),
-            (
-                "#[cfg(test)] mod wrappers { use std::include as load; macro_rules! relay { ($m:ident, $p:literal) => { $m!($p); }; } relay!(load, \"shared.rs\"); }",
-                true,
-            ),
-        ] {
-            let ast = parse(&format!("#[cfg(test)] mod tests {{ include!(\"shared.rs\"); }} {wrapper}"));
-            let graph = [(root.clone(), declarations_with(&root, &ast, &cfg, |path| path == shared))];
-            assert_eq!(
-                excluded_files_with(core::slice::from_ref(&root), &graph, Utf8Path::to_owned).contains(&shared),
-                excluded,
-                "{wrapper}"
-            );
         }
     }
 
@@ -2345,19 +2123,10 @@ mod tests {
             ),
             (Utf8PathBuf::from("shared"), Vec::new()),
             (Utf8PathBuf::from("duplicate"), Vec::new()),
-            (
-                Utf8PathBuf::from("parent"),
-                vec![
-                    edge(DeclarationKind::Inclusion, Some("shared")),
-                    edge(DeclarationKind::MacroInvocation, None),
-                ],
-            ),
+            (Utf8PathBuf::from("parent"), vec![edge(DeclarationKind::Inclusion, Some("shared"))]),
             (
                 Utf8PathBuf::from("grandparent"),
-                vec![
-                    edge(DeclarationKind::Inclusion, Some("parent")),
-                    edge(DeclarationKind::MacroInvocation, None),
-                ],
+                vec![edge(DeclarationKind::Inclusion, Some("parent"))],
             ),
         ];
         let resolved = resolved_declarations_with(&declared, Utf8Path::to_owned);
@@ -2367,7 +2136,7 @@ mod tests {
                     .iter()
                     .map(|edge| (edge.kind, edge.target.as_deref()))
                     .collect::<Vec<_>>(),
-                [(DeclarationKind::Inclusion, None), (DeclarationKind::Inclusion, None)],
+                [(DeclarationKind::Inclusion, None)],
                 "{source}"
             );
         }
@@ -2421,10 +2190,7 @@ mod tests {
             (Utf8PathBuf::from("module"), Vec::new()),
             (
                 Utf8PathBuf::from("unrelated"),
-                vec![
-                    edge(DeclarationKind::Inclusion, Some("module")),
-                    edge(DeclarationKind::MacroInvocation, None),
-                ],
+                vec![edge(DeclarationKind::Inclusion, Some("module"))],
             ),
         ];
         let resolved = resolved_declarations_with(&declared, Utf8Path::to_owned);
