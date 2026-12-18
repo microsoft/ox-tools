@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+- ✨ Features
+
+  - cargo-unused-deps: recommend target-specific tables for platform-only dependencies
+  - cargo-unused-deps: release v0.4.0
+
+- 🧩 Miscellaneous
+
+  - cargo-unused-deps: attribute compiler evidence per Cargo unit and target
+
 ## [0.3.4] - 2026-12-10
 
 - 🐛 Bug Fixes
