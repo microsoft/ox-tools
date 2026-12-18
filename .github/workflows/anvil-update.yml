@@ -76,7 +76,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/anvil-update"
           git add -N .
-          git diff --binary > "$RUNNER_TEMP/anvil-update/update.patch"
+          git diff --binary HEAD -- > "$RUNNER_TEMP/anvil-update/update.patch"
           echo "has_changes=true" >> "$GITHUB_OUTPUT"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           echo "title=$title" >> "$GITHUB_OUTPUT"

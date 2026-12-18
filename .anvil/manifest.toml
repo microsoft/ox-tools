@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
 tool_version = "0.35.4"
-catalog_checksum = "sha256:1d059d5f8dd82536e23d61e820d3e5d9a308e33d4c026e9834d87833b16910f7"
+catalog_checksum = "sha256:b687977c1d17dcae4826b4c94a368de9c11e4931399a49b336f48c1c5780dd9c"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -89,7 +89,7 @@ checksum = "sha256:ae85e1c19d0d791dc06dbdc4f8a689997dfc5760c27b90e617101c33428a8
 
 [[file]]
 path = ".github/workflows/anvil-update.yml"
-checksum = "sha256:ce7ffa960e06c411806295c3b032baf73c1f33a7d166fe4b215a2fef6933fbd9"
+checksum = "sha256:f9a9998c48d780912eb4d37268327491b73406a43162f472e5dfbe2a46980a48"
 
 [[file]]
 path = "codecov.yml"

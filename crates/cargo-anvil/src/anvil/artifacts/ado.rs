@@ -331,7 +331,7 @@ mod tests {
         assert!(generate.contains("backend_args+=(--backend github)"));
         assert!(generate.contains("backend_args+=(--backend ado)"));
         assert!(generate.contains("backend_args+=(--no-backends)"));
-        assert!(generate.contains("git diff --binary"));
+        assert!(generate.contains("git diff --binary HEAD --"));
         assert!(!generate.contains("ANVIL_UPDATE_TOKEN"));
         let token = generate.find("SYSTEM_ACCESSTOKEN").unwrap();
         let install = generate.find("cargo install").unwrap();

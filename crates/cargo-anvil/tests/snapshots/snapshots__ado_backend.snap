@@ -991,7 +991,7 @@ stages:
 
               mkdir -p "$PIPELINE_WORKSPACE/anvil-update"
               git add -N .
-              git diff --binary > "$PIPELINE_WORKSPACE/anvil-update/update.patch"
+              git diff --binary HEAD -- > "$PIPELINE_WORKSPACE/anvil-update/update.patch"
               echo "##vso[task.setvariable variable=hasChanges;isOutput=true]true"
               echo "##vso[task.setvariable variable=branch;isOutput=true]$ANVIL_UPDATE_BRANCH"
               echo "##vso[task.setvariable variable=title;isOutput=true]$ANVIL_UPDATE_TITLE"

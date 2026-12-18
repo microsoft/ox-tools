@@ -234,7 +234,7 @@ mod tests {
         assert!(generate.contains("backend_args+=(--backend github)"));
         assert!(generate.contains("backend_args+=(--backend ado)"));
         assert!(generate.contains("backend_args+=(--no-backends)"));
-        assert!(generate.contains("git diff --binary"));
+        assert!(generate.contains("git diff --binary HEAD --"));
         assert!(!generate.contains("contents: write"));
         assert!(publish.contains("contents: write"));
         assert!(!publish.contains("issues: write"));
