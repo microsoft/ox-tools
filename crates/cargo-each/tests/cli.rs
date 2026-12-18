@@ -178,17 +178,23 @@ fn main() {
             println!("{}:stdin:{input}", args[2]);
         }
         "tree-parent" => {
-            let marker = &args[2];
             Command::new(env::current_exe().expect("current exe"))
                 .arg("tree-child")
-                .arg(marker)
+                .args(&args[2..5])
                 .spawn()
                 .expect("spawn tree child");
-            thread::sleep(Duration::from_secs(5));
+            thread::sleep(Duration::from_secs(10));
         }
         "tree-child" => {
-            thread::sleep(Duration::from_millis(500));
-            fs::write(&args[2], "survived").expect("write marker");
+            fs::write(&args[2], "started").expect("write started marker");
+            // The harness creates the release file only after cargo-each returns, so only a descendant that
+            // outlived its process group writes the survival marker; the deadline bounds an abandoned one.
+            let release = std::path::Path::new(&args[4]);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !release.exists() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::write(&args[3], "survived").expect("write survival marker");
         }
         "background-parent" => {
             Command::new(env::current_exe().expect("current exe"))
@@ -1587,31 +1593,49 @@ fn successful_leaders_preserve_ordinary_background_descendants() {
 fn timeout_kills_an_ordinary_descendant_in_the_process_group() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    let mut markers = Vec::new();
+    let release = tmp.path().join("release");
+    let mut survival_markers = Vec::new();
     // A single worker takes the sequential runner; two take the parallel scheduler.
-    for (case, selection) in [
-        ("sequential", &["-p", "alpha"][..]),
-        ("parallel", &["-p", "alpha", "-p", "beta", "--jobs", "2"][..]),
+    for (case, selection, packages) in [
+        ("sequential", &["-p", "alpha"][..], &["alpha"][..]),
+        (
+            "parallel",
+            &["-p", "alpha", "-p", "beta", "--jobs", "2"][..],
+            &["alpha", "beta"][..],
+        ),
     ] {
-        let marker = tmp.path().join(format!("{case}-grandchild-survived"));
         let output = each(&manifest)
             .args(selection)
-            .args(["--timeout", "50ms", "--"])
+            // Ample time for a loaded host to start the descendant; the started marker below enforces it.
+            .args(["--timeout", "2s", "--"])
             .arg(&probe)
             .arg("tree-parent")
-            .arg(&marker)
+            .arg(tmp.path().join(format!("{case}-{{name}}-started")))
+            .arg(tmp.path().join(format!("{case}-{{name}}-survived")))
+            .arg(&release)
             .output()
             .expect("run cargo-each tree timeout");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{case} stderr: {stderr}");
-        assert!(stderr.contains("timed out after 50ms"), "{case} stderr: {stderr}");
-        markers.push((case, marker));
+        assert!(stderr.contains("timed out after 2s"), "{case} stderr: {stderr}");
+        for package in packages {
+            assert!(
+                tmp.path().join(format!("{case}-{package}-started")).exists(),
+                "{case}: {package}'s descendant must start before the timeout, or the termination check proves nothing"
+            );
+            survival_markers.push((case, tmp.path().join(format!("{case}-{package}-survived"))));
+        }
     }
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    for (case, marker) in markers {
-        assert!(
-            !marker.exists(),
-            "{case}: a timed-out ordinary descendant must be terminated with its process group"
-        );
+    fs::write(&release, "").expect("release any surviving descendants");
+    // A survivor polls the release file every 10 ms, so one second is ample for it to write its marker.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        for (case, marker) in &survival_markers {
+            assert!(
+                !marker.exists(),
+                "{case}: a timed-out ordinary descendant must be terminated with its process group"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
