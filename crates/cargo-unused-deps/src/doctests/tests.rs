@@ -1,14 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Output};
+
+use serde_json::{Value, json};
 
 use super::{
-    CAPTURE_VAR, INNER_RUSTDOC_VAR, RUSTDOC_WRAPPER_VAR, doctest_command, rustdoc_in_sysroot, selected_cargo, selected_rustc,
-    selected_rustdoc_with, stable_diagnostic_args, tool_or_default,
+    CAPTURE_VAR, Compilation, DoctestSteps, INNER_RUSTDOC_VAR, RUSTDOC_WRAPPER_VAR, collect_with, complete_shim, doctest_command,
+    rustdoc_in_sysroot, rustdoc_with, selected_cargo, selected_rustc, selected_rustdoc_with, stable_diagnostic_args, tool_or_default,
 };
+use crate::edges::{Applicability, Declaration, Job, Kind, Observation, Phase, PlatformContext, Platforms, Target, Variant};
+use crate::plan::{Artifact, Packages};
 
 #[test]
 fn rustdoc_suites_reject_invalid_events_and_unfinished_compile_only_runs() {
@@ -486,4 +492,613 @@ fn compiler_shim_expands_response_files_and_completes_its_start_record() {
     assert_eq!(record.id, start);
     assert_eq!(record.args, ["--version"]);
     assert!(record.success && record.unused.is_empty());
+}
+
+#[cfg(unix)]
+fn exit_status(code: u8) -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::ExitStatus::from_raw(i32::from(code) << 8)
+}
+
+#[cfg(windows)]
+fn exit_status(code: u8) -> std::process::ExitStatus {
+    use std::os::windows::process::ExitStatusExt as _;
+    std::process::ExitStatus::from_raw(u32::from(code))
+}
+
+#[cfg(any(unix, windows))]
+fn output(code: u8, stdout: &str, stderr: &str) -> Output {
+    Output {
+        status: exit_status(code),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    }
+}
+
+/// A sink that accepts `accepted` writes and then fails.
+struct Closing {
+    accepted: usize,
+}
+
+impl Write for Closing {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.accepted == 0 {
+            return Err(std::io::Error::other("sink closed"));
+        }
+        self.accepted -= 1;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compilation(id: &str, success: bool) -> Compilation {
+    Compilation {
+        id: id.into(),
+        cwd: "work".into(),
+        args: vec!["--edition=2021".into()],
+        unused: BTreeSet::new(),
+        success,
+    }
+}
+
+fn read_record(path: &Path) -> Compilation {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compiler_shim_forwards_only_rendered_diagnostics_and_records_the_compile_result() {
+    let capture = tempfile::tempdir().unwrap();
+    let stderr = [
+        r#"{"$message_type":"diagnostic","code":null,"level":"warning","rendered":"warning: shown\n"}"#,
+        r#"{"$message_type":"future_incompat","rendered":"hidden\n"}"#,
+        r#"{"$message_type":"diagnostic","code":null,"level":"note"}"#,
+        "plain noise",
+        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["alias"]}"#,
+    ]
+    .join("\n");
+    let (mut stdout, mut diagnostics) = (Vec::new(), Vec::new());
+    let status = complete_shim(
+        compilation("start-ok", true),
+        &output(0, "compiled\n", &stderr),
+        &mut stdout,
+        &mut diagnostics,
+        capture.path(),
+    )
+    .unwrap();
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert_eq!(
+        (stdout.as_slice(), diagnostics.as_slice()),
+        (b"compiled\n".as_slice(), b"warning: shown\n".as_slice())
+    );
+    let record = read_record(&capture.path().join("done-start-ok"));
+    assert_eq!((record.id.as_str(), record.success), ("start-ok", true));
+    assert_eq!(record.unused, BTreeSet::from(["alias".to_owned()]));
+
+    let status = complete_shim(
+        compilation("start-failed", false),
+        &output(1, "", ""),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        capture.path(),
+    )
+    .unwrap();
+    assert_eq!(status, ExitCode::FAILURE);
+    assert!(!read_record(&capture.path().join("done-start-failed")).success);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compiler_shim_rejects_abnormal_compiles_and_unforwardable_output() {
+    let capture = tempfile::tempdir().unwrap();
+    let diagnostic = r#"{"$message_type":"diagnostic","code":null,"level":"warning","rendered":"warning\n"}"#;
+    let complete = |id: &str, output: &Output, mut stdout: &mut dyn Write, mut stderr: &mut dyn Write| {
+        complete_shim(compilation(id, false), output, &mut stdout, &mut stderr, capture.path())
+            .unwrap_err()
+            .to_string()
+    };
+    for (id, output, expected) in [
+        ("start-crashed", output(101, "", ""), "terminated without a normal compile result"),
+        (
+            "start-invalid",
+            output(0, "", r#"{"$message_type":"artifact"}"#),
+            "rustc artifact message did not identify its output",
+        ),
+    ] {
+        let error = complete(id, &output, &mut Vec::new(), &mut Vec::new());
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    let error = complete("start-stdout", &output(0, "out", ""), &mut Closing { accepted: 0 }, &mut Vec::new());
+    assert!(error.contains("cannot forward doctest compiler stdout"), "{error}");
+    let error = complete(
+        "start-stderr",
+        &output(0, "", diagnostic),
+        &mut Vec::new(),
+        &mut Closing { accepted: 0 },
+    );
+    assert!(error.contains("cannot forward doctest compiler diagnostics"), "{error}");
+    for id in ["start-crashed", "start-invalid", "start-stdout", "start-stderr"] {
+        assert!(!capture.path().join(format!("done-{id}")).exists(), "{id}");
+    }
+    std::fs::write(capture.path().join("done-start-twice"), "").unwrap();
+    let error = complete("start-twice", &output(0, "", ""), &mut Vec::new(), &mut Vec::new());
+    assert!(error.contains("cannot complete doctest compiler attestation"), "{error}");
+}
+
+/// What `rustdoc_with` asked to run: program, arguments and environment changes.
+type Launch = (OsString, Vec<OsString>, Vec<(OsString, Option<OsString>)>);
+
+fn wrap_rustdoc(
+    capture: Option<&Path>,
+    inner: Option<&str>,
+    result: std::io::Result<Output>,
+    stderr: &mut impl Write,
+) -> (super::Result<ExitCode>, Option<Launch>) {
+    let args = [OsString::from("--crate-name=app"), OsString::from("src/lib.rs")];
+    let mut launch = None;
+    let status = rustdoc_with(
+        &args,
+        capture.map(Path::to_path_buf),
+        Path::new("shim-exe"),
+        inner.map(OsString::from),
+        |command| {
+            launch = Some((
+                command.get_program().to_owned(),
+                command.get_args().map(OsStr::to_owned).collect(),
+                command
+                    .get_envs()
+                    .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
+                    .collect(),
+            ));
+            result
+        },
+        stderr,
+    );
+    (status, launch)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn rustdoc_wrapper_compiles_doctests_only_through_the_shim_and_records_their_results() {
+    let scope = tempfile::tempdir().unwrap();
+    let mut stderr = Vec::new();
+    let (status, launch) = wrap_rustdoc(
+        Some(scope.path()),
+        Some("custom-rustdoc"),
+        Ok(output(0, "suite results", "rustdoc warning\n")),
+        &mut stderr,
+    );
+    assert_eq!(status.unwrap(), ExitCode::SUCCESS);
+    let (program, args, envs) = launch.unwrap();
+    assert_eq!(program, "custom-rustdoc");
+    assert_eq!(
+        args,
+        [
+            "--crate-name=app",
+            "src/lib.rs",
+            "-Z",
+            "unstable-options",
+            "--no-run",
+            "--merge-doctests=no",
+            "--test-args=-Z unstable-options --format=json",
+            "--test-builder",
+            "shim-exe",
+        ]
+        .map(OsString::from)
+    );
+    assert_eq!(envs, [(OsString::from(RUSTDOC_WRAPPER_VAR), None)]);
+    assert_eq!(stderr, b"rustdoc warning\n");
+    assert!(scope.path().join("rustdoc-start").is_file());
+    assert_eq!(std::fs::read(scope.path().join("rustdoc-completed")).unwrap(), b"suite results");
+
+    let failed = tempfile::tempdir().unwrap();
+    let mut stderr = Vec::new();
+    let (status, launch) = wrap_rustdoc(Some(failed.path()), None, Ok(output(1, "details\n", "error\n")), &mut stderr);
+    assert_eq!(status.unwrap(), ExitCode::FAILURE);
+    assert_eq!(launch.unwrap().0, "rustdoc");
+    assert_eq!(stderr, b"error\ndetails\n");
+    assert!(failed.path().join("rustdoc-start").is_file());
+    assert!(!failed.path().join("rustdoc-completed").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn rustdoc_wrapper_reports_each_unrecordable_or_unforwardable_step() {
+    let (status, launch) = wrap_rustdoc(None, None, Ok(output(0, "", "")), &mut Vec::new());
+    assert!(status.unwrap_err().to_string().contains("missing rustdoc capture directory"));
+    assert!(launch.is_none());
+
+    let started = tempfile::tempdir().unwrap();
+    std::fs::write(started.path().join("rustdoc-start"), "").unwrap();
+    let (status, launch) = wrap_rustdoc(Some(started.path()), None, Ok(output(0, "", "")), &mut Vec::new());
+    assert!(status.unwrap_err().to_string().contains("cannot record rustdoc start"));
+    assert!(launch.is_none());
+
+    let scope = tempfile::tempdir().unwrap();
+    let completed = scope.path().join("completed");
+    std::fs::create_dir_all(completed.join("rustdoc-completed")).unwrap();
+    let mut accepted = Closing { accepted: 1 };
+    for (step, (result, sink, expected)) in [
+        (
+            Err(std::io::Error::other("no rustdoc")),
+            None,
+            "cannot run rustdoc for compile-only evidence",
+        ),
+        (Ok(output(0, "", "warning")), Some(0), "cannot forward rustdoc diagnostics"),
+        (Ok(output(1, "details", "error")), Some(1), "cannot forward rustdoc failure details"),
+        (Ok(output(0, "results", "")), None, "cannot record completed rustdoc results"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let capture = if expected.contains("completed") {
+            completed.clone()
+        } else {
+            let capture = scope.path().join(step.to_string());
+            std::fs::create_dir(&capture).unwrap();
+            capture
+        };
+        let status = match sink {
+            Some(accepted) => wrap_rustdoc(Some(&capture), None, result, &mut Closing { accepted }).0,
+            None => wrap_rustdoc(Some(&capture), None, result, &mut accepted).0,
+        };
+        assert!(status.unwrap_err().to_string().contains(expected), "{expected}");
+    }
+}
+
+#[test]
+fn doctest_compilation_is_named_when_cargo_cannot_run() {
+    let scope = tempfile::tempdir().unwrap();
+    let error = super::compile_doctests(Command::new(scope.path().join("missing-cargo")))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("could not run `cargo test --doc`"), "{error}");
+}
+
+const TUPLE: &str = "x86_64-unknown-linux-gnu";
+
+/// Doctest steps that plan a job per package and write `records` as the compiled doctests' captures.
+#[derive(Default)]
+struct Steps {
+    /// The step that fails, with the number of successful calls it allows first.
+    fail: Option<(&'static str, usize)>,
+    features: BTreeSet<String>,
+    /// Captured compilations: identifier, unused alias and success.
+    records: Vec<(&'static str, Option<&'static str>, bool)>,
+    calls: Vec<String>,
+    launches: Vec<(String, PathBuf, PathBuf)>,
+}
+
+impl Steps {
+    fn step(&mut self, name: &str) -> super::Result<()> {
+        let calls = self.calls.iter().filter(|call| call.starts_with(name)).count();
+        self.calls.push(name.to_owned());
+        if self.fail.is_some_and(|(failing, after)| failing == name && after == calls) {
+            ohno::bail!("injected {name} failure");
+        }
+        Ok(())
+    }
+}
+
+impl DoctestSteps for Steps {
+    fn command(&mut self, package_spec: &str, target_dir: &Path, capture: &Path) -> super::Result<Command> {
+        self.step("command")?;
+        self.launches
+            .push((package_spec.to_owned(), target_dir.to_owned(), capture.to_owned()));
+        Ok(Command::new("cargo"))
+    }
+
+    fn plan(&mut self, _: Command, _: &Path, packages: &Packages<'_>, package_id: &str) -> super::Result<(Job, Platforms)> {
+        self.step("plan")?;
+        let name = packages
+            .ids
+            .iter()
+            .find(|(_, id)| *id == package_id)
+            .map(|(name, _)| name.clone())
+            .unwrap();
+        let job = Job {
+            consumer: Variant {
+                target: Target {
+                    package: package_id.to_owned(),
+                    kind: vec!["lib".to_owned()],
+                    name,
+                    source: "src/lib.rs".to_owned(),
+                },
+                platform: None,
+                profile: "test".to_owned(),
+                plan_profile: "test".to_owned(),
+                mode: "doctest".to_owned(),
+                features: self.features.clone(),
+            },
+            edges: Vec::new(),
+        };
+        let platforms = Platforms::from([(
+            None,
+            PlatformContext {
+                tuple: TUPLE.to_owned(),
+                cfg: Vec::new(),
+            },
+        )]);
+        Ok((job, platforms))
+    }
+
+    fn compile(&mut self, _: Command) -> super::Result<Vec<Artifact>> {
+        self.step("compile")?;
+        let capture = &self.launches.last().unwrap().2;
+        let count = self.records.len();
+        let mut suite = vec![json!({"type": "suite", "event": "started", "test_count": count})];
+        for (id, unused, success) in &self.records {
+            suite.push(json!({"type": "test", "event": "started", "name": id}));
+            suite.push(json!({"type": "test", "event": "ok", "name": id}));
+            let mut record = compilation(id, *success);
+            record.unused.extend(unused.map(str::to_owned));
+            std::fs::write(capture.join(id), "").unwrap();
+            std::fs::write(capture.join(format!("done-{id}")), serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        suite.push(json!({
+            "type": "suite", "event": "ok", "passed": count, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0
+        }));
+        let suite: Vec<_> = suite.iter().map(Value::to_string).collect();
+        std::fs::write(capture.join("rustdoc-start"), "").unwrap();
+        std::fs::write(capture.join("rustdoc-completed"), suite.join("\n")).unwrap();
+        Ok(Vec::new())
+    }
+
+    fn bind(
+        &mut self,
+        job: &Job,
+        record: Compilation,
+        _: &[Artifact],
+        _: &Packages<'_>,
+        app: &Applicability<'_>,
+    ) -> super::Result<Observation> {
+        self.step("bind")?;
+        assert!(app.platforms.is_some_and(|platforms| platforms[&None].tuple == TUPLE));
+        Ok(Observation {
+            id: record.id,
+            phase: Phase::Doctests,
+            job: job.clone(),
+            test_harness: false,
+            test_compilation: true,
+            lint_unused: record.unused,
+            slots: Vec::new(),
+        })
+    }
+}
+
+fn package_json(root: &Path, name: &str, dir: &str, doctests: &[bool]) -> Value {
+    let base = root.join(dir);
+    let targets: Vec<_> = doctests
+        .iter()
+        .map(|doctest| {
+            json!({
+                "kind": ["lib"], "crate_types": ["lib"], "name": name, "src_path": base.join("src").join("lib.rs"),
+                "edition": "2021", "doc": true, "doctest": doctest, "test": true, "required-features": []
+            })
+        })
+        .collect();
+    json!({
+        "name": name, "version": "0.1.0", "id": name, "license": null, "license_file": null, "description": null,
+        "source": null, "dependencies": [], "features": {}, "targets": targets,
+        "manifest_path": base.join("Cargo.toml"), "metadata": {}, "publish": null, "authors": [], "categories": [],
+        "keywords": [], "readme": null, "repository": null, "homepage": null, "documentation": null,
+        "edition": "2021", "links": null, "default_run": null, "rust_version": null
+    })
+}
+
+/// Workspace members `zed` and `app` with doctests, `quiet` without, and `skipped` that is never selected.
+struct Members {
+    _dir: tempfile::TempDir,
+    metadata: cargo_metadata::Metadata,
+}
+
+impl Members {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let packages = [
+            package_json(&root, "zed", "zed", &[true]),
+            package_json(&root, "app", "", &[false, true]),
+            package_json(&root, "quiet", "quiet", &[false]),
+            package_json(&root, "skipped", "skipped", &[true]),
+        ];
+        let metadata = serde_json::from_value(json!({
+            "workspace_members": ["zed", "app", "quiet", "skipped"], "workspace_default_members": [], "packages": packages,
+            "resolve": null, "target_directory": root.join("target"), "workspace_root": root, "version": 1, "metadata": {}
+        }))
+        .expect("the synthetic metadata follows Cargo's JSON format");
+        Self { _dir: dir, metadata }
+    }
+
+    fn workspace(&self, names: &[&str]) -> crate::Workspace {
+        crate::Workspace {
+            packages: names
+                .iter()
+                .map(|name| crate::verdict::Package {
+                    name: (*name).to_owned(),
+                    version: "0.1.0".to_owned(),
+                    manifest_path: self
+                        .metadata
+                        .packages
+                        .iter()
+                        .find(|package| package.name.as_str() == *name)
+                        .unwrap()
+                        .manifest_path
+                        .clone()
+                        .into_std_path_buf(),
+                    declared: Vec::new(),
+                    allowed: BTreeSet::new(),
+                })
+                .collect(),
+            allowed: BTreeSet::new(),
+            evidence_target_dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn id(&self, name: &str) -> String {
+        Packages::new(&self.metadata).ids[name].clone()
+    }
+
+    fn collect(
+        &self,
+        workspace: &crate::Workspace,
+        selected: &[&str],
+        declarations: &[Declaration],
+        pending: &[usize],
+        steps: &mut Steps,
+    ) -> super::Result<(Vec<super::Coverage>, BTreeSet<usize>)> {
+        let app = Applicability {
+            declarations,
+            resolve: &[],
+            platforms: None,
+        };
+        collect_with(
+            workspace,
+            &Packages::new(&self.metadata),
+            &selected.iter().map(|name| self.id(name)).collect(),
+            &app,
+            &pending.iter().copied().collect(),
+            steps,
+        )
+    }
+}
+
+fn declaration(owner: &str, kind: Kind, target: Option<&str>, activators: Option<&[&str]>) -> Declaration {
+    Declaration {
+        owner: owner.to_owned(),
+        manifest: "Cargo.toml".to_owned(),
+        name: "dep".to_owned(),
+        kind,
+        target: target.map(str::to_owned),
+        package: "dep".to_owned(),
+        optional: activators.is_some(),
+        activators: activators.unwrap_or_default().iter().map(|name| (*name).to_owned()).collect(),
+        default_features: true,
+        features: BTreeSet::new(),
+        requirement: "^1".to_owned(),
+        exclusion: None,
+    }
+}
+
+#[test]
+fn doctest_collection_compiles_only_packages_whose_doctests_can_show_a_pending_declaration() {
+    let members = Members::new();
+    let app = members.id("app");
+    let declarations = [
+        declaration(&app, Kind::Normal, None, None),
+        declaration(&app, Kind::Dev, Some(TUPLE), None),
+        declaration(&app, Kind::Build, None, None),
+        declaration(&members.id("quiet"), Kind::Normal, None, None),
+        declaration(&app, Kind::Normal, Some("cfg(windows)"), None),
+        declaration(&app, Kind::Normal, None, Some(&["missing"])),
+        declaration(&app, Kind::Dev, None, Some(&["extra"])),
+    ];
+    let workspace = members.workspace(&["app", "quiet", "skipped"]);
+    for (pending, compiled) in [
+        (vec![], false),
+        (vec![2, 3, 4, 5], false),
+        (vec![0], true),
+        (vec![1], true),
+        (vec![6], true),
+    ] {
+        let mut steps = Steps {
+            features: BTreeSet::from(["extra".to_owned()]),
+            ..Steps::default()
+        };
+        let (coverage, active) = members
+            .collect(&workspace, &["app", "quiet"], &declarations, &pending, &mut steps)
+            .unwrap();
+        assert_eq!(active, BTreeSet::from([0, 1]), "{pending:?}");
+        assert_eq!(coverage.len(), usize::from(compiled), "{pending:?}");
+        let expected: &[&str] = if compiled {
+            &["command", "plan", "command", "compile"]
+        } else {
+            &["command", "plan"]
+        };
+        assert_eq!(steps.calls, expected, "{pending:?}");
+        let [(spec, target, capture)] = steps.launches.first_chunk::<1>().unwrap().clone();
+        assert_eq!(spec, "[a]pp");
+        assert_eq!(target, workspace.evidence_target_dir.path().join("doctests").join("_a_pp"));
+        assert_eq!(capture, target.join("captures"));
+        assert!(capture.is_dir());
+        assert!(steps.launches.iter().all(|launch| launch.0 == "[a]pp"));
+    }
+}
+
+#[test]
+fn doctest_collection_binds_successful_compilations_in_canonical_order() {
+    let members = Members::new();
+    let declarations = [
+        declaration(&members.id("app"), Kind::Normal, None, None),
+        declaration(&members.id("zed"), Kind::Normal, None, None),
+    ];
+    let workspace = members.workspace(&["zed", "app"]);
+    let mut steps = Steps {
+        records: vec![("start-b", None, true), ("start-a", Some("alias"), true), ("start-c", None, false)],
+        ..Steps::default()
+    };
+    let (coverage, _) = members
+        .collect(&workspace, &["zed", "app"], &declarations, &[0, 1], &mut steps)
+        .unwrap();
+    assert_eq!(
+        coverage
+            .iter()
+            .map(|coverage| coverage.job.consumer.target.name.as_str())
+            .collect::<Vec<_>>(),
+        ["app", "zed"]
+    );
+    for coverage in &coverage {
+        let observed: Vec<_> = coverage
+            .observed
+            .iter()
+            .map(|observation| (observation.id.as_str(), observation.lint_unused.len()))
+            .collect();
+        assert_eq!(observed, [("0", 0), ("1", 1)]);
+    }
+    assert_eq!(steps.calls.iter().filter(|call| *call == "bind").count(), 4);
+}
+
+#[test]
+fn doctest_collection_reports_each_failing_step_with_its_package() {
+    let members = Members::new();
+    let declarations = [declaration(&members.id("app"), Kind::Normal, None, None)];
+    let workspace = members.workspace(&["app"]);
+    for (fail, expected) in [
+        (Some(("command", 0)), "injected command failure"),
+        (Some(("plan", 0)), "injected plan failure"),
+        (Some(("command", 1)), "injected command failure"),
+        (Some(("compile", 0)), "failed while collecting doctest evidence for app"),
+        (Some(("bind", 0)), "injected bind failure"),
+    ] {
+        let mut steps = Steps {
+            fail,
+            records: vec![("start-a", None, true)],
+            ..Steps::default()
+        };
+        let error = members.collect(&workspace, &["app"], &declarations, &[0], &mut steps).unwrap_err();
+        assert!(error.to_string().contains(expected), "{expected}: {error}");
+    }
+
+    let mut steps = Steps::default();
+    let error = members.collect(&workspace, &["app"], &declarations, &[0], &mut steps).unwrap_err();
+    assert!(error.to_string().contains("doctest results for app"), "{error}");
+    let error = members
+        .collect(&members.workspace(&["zed"]), &["app"], &declarations, &[0], &mut Steps::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("missing doctest package selector"), "{error}");
+    let invalid = [declaration(&members.id("app"), Kind::Normal, Some("cfg("), None)];
+    let error = members
+        .collect(&workspace, &["app"], &invalid, &[0], &mut Steps::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("unsupported Cargo platform"), "{error}");
+
+    let blocked = members.workspace(&["app"]);
+    std::fs::write(blocked.evidence_target_dir.path().join("doctests"), "").unwrap();
+    let mut steps = Steps::default();
+    let error = members.collect(&blocked, &["app"], &declarations, &[0], &mut steps).unwrap_err();
+    assert!(error.to_string().contains("cannot create doctest capture directory"), "{error}");
+    assert_eq!(steps.calls, Vec::<String>::new());
 }

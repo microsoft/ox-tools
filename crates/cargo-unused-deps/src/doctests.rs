@@ -90,12 +90,11 @@ pub(super) struct Coverage {
 }
 
 fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
-    use std::io::Write as _;
-
     let start = tempfile::Builder::new()
         .prefix("start-")
         .tempfile_in(capture)
         .into_app_err("cannot start doctest compiler attestation")?;
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure to persist the temporary file just created in the same directory, which cannot be induced in-process.")]
     let (_, start) = start.keep().into_app_err("cannot persist doctest compiler start")?;
     let basename = start
         .file_name()
@@ -122,22 +121,41 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
         .args(&expanded)
         .args(["--force-warn", crate::attest::LINT, "--error-format=json"]);
     let args = expanded.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only launches the real compiler and forwards a launch failure; the result is judged by complete_shim, which is tested in-process with injected compiler output.")]
     let output = compiler
         .stdin(Stdio::inherit())
         .output()
         .into_app_err("cannot run doctest compiler")?;
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure to read this process's working directory, which cannot be induced in-process.")]
     let cwd = std::env::current_dir().into_app_err("cannot resolve doctest compiler directory")?;
-    let success = output.status.success();
-    let diagnostics = crate::attest::diagnostic_stream(&output.stderr)?;
-    std::io::stdout()
+    let completion = Compilation {
+        id: id.into(),
+        args,
+        unused: std::collections::BTreeSet::new(),
+        cwd,
+        success: output.status.success(),
+    };
+    complete_shim(completion, &output, &mut std::io::stdout(), &mut std::io::stderr().lock(), capture)
+}
+
+/// Judges the compiler's `output`, forwards it as rustdoc expects, and records `completion` in `capture`.
+fn complete_shim(
+    mut completion: Compilation,
+    output: &Output,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+    capture: &Path,
+) -> Result<ExitCode> {
+    completion.unused = crate::attest::diagnostic_stream(&output.stderr)?.unused;
+    stdout
         .write_all(&output.stdout)
         .into_app_err("cannot forward doctest compiler stdout")?;
-    let mut stderr = std::io::stderr().lock();
-    for line in std::str::from_utf8(&output.stderr)
-        .into_app_err("doctest compiler output is not UTF-8")?
-        .lines()
-    {
-        if let Some(diagnostic) = crate::attest::RecordStream::Compiler.record(line)?
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "diagnostic_stream above already rejected non-UTF-8 compiler output, so this conversion cannot fail", tag = "equivalent")]
+    let text = std::str::from_utf8(&output.stderr).into_app_err("doctest compiler output is not UTF-8")?;
+    for line in text.lines() {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "diagnostic_stream above already parsed every line with the same RecordStream::Compiler.record and returned its error, so this call cannot fail", tag = "equivalent")]
+        let diagnostic = crate::attest::RecordStream::Compiler.record(line)?;
+        if let Some(diagnostic) = diagnostic
             && diagnostic["$message_type"] == "diagnostic"
             && let Some(rendered) = diagnostic["rendered"].as_str()
         {
@@ -149,36 +167,41 @@ fn attest_shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
     if output.status.code().is_none_or(|code| !matches!(code, 0 | 1)) {
         ohno::bail!("doctest compiler terminated without a normal compile result");
     }
-    let completion = Compilation {
-        id: id.into(),
-        args,
-        unused: diagnostics.unused,
-        cwd,
-        success,
-    };
     let file = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(capture.join(format!("done-{id}")))
+        .open(capture.join(format!("done-{}", completion.id)))
         .into_app_err("cannot complete doctest compiler attestation")?;
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure to write the file just created, which cannot be induced in-process; serializing a Compilation cannot fail.")]
     serde_json::to_writer(file, &completion).into_app_err("cannot write doctest compiler record")?;
-    Ok(if success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if completion.success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only reads this process's environment and executable path and binds rustdoc_with to the real rustdoc launch and stderr; rustdoc_with is tested in-process with injected rustdoc output.")]
 fn attest_rustdoc(args: &[OsString]) -> Result<ExitCode> {
-    use std::io::Write as _;
-
-    let capture = std::env::var_os(CAPTURE_VAR)
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| ohno::app_err!("missing rustdoc capture directory"))?;
+    let capture = std::env::var_os(CAPTURE_VAR).map(std::path::PathBuf::from);
     let shim = std::env::current_exe().into_app_err("cannot resolve rustdoc test builder")?;
+    let inner = std::env::var_os(INNER_RUSTDOC_VAR);
+    rustdoc_with(args, capture, &shim, inner, |mut rustdoc| rustdoc.output(), &mut std::io::stderr())
+}
+
+/// Runs rustdoc compile-only through `run` with `shim` as its test builder and records its results in `capture`.
+fn rustdoc_with(
+    args: &[OsString],
+    capture: Option<std::path::PathBuf>,
+    shim: &Path,
+    inner: Option<OsString>,
+    run: impl FnOnce(Command) -> std::io::Result<Output>,
+    stderr: &mut impl std::io::Write,
+) -> Result<ExitCode> {
+    let capture = capture.ok_or_else(|| ohno::app_err!("missing rustdoc capture directory"))?;
     std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(capture.join("rustdoc-start"))
         .into_app_err("cannot record rustdoc start")?;
-    let mut rustdoc = Command::new(tool_or_default(std::env::var_os(INNER_RUSTDOC_VAR), "rustdoc"));
-    let output = rustdoc
+    let mut rustdoc = Command::new(tool_or_default(inner, "rustdoc"));
+    rustdoc
         .args(args)
         .args([
             "-Z",
@@ -189,14 +212,13 @@ fn attest_rustdoc(args: &[OsString]) -> Result<ExitCode> {
         ])
         .arg("--test-builder")
         .arg(shim)
-        .env_remove(RUSTDOC_WRAPPER_VAR)
-        .output()
-        .into_app_err("cannot run rustdoc for compile-only evidence")?;
-    std::io::stderr()
+        .env_remove(RUSTDOC_WRAPPER_VAR);
+    let output = run(rustdoc).into_app_err("cannot run rustdoc for compile-only evidence")?;
+    stderr
         .write_all(&output.stderr)
         .into_app_err("cannot forward rustdoc diagnostics")?;
     if !output.status.success() {
-        std::io::stderr()
+        stderr
             .write_all(&output.stdout)
             .into_app_err("cannot forward rustdoc failure details")?;
         return Ok(ExitCode::FAILURE);
@@ -226,7 +248,8 @@ fn suite_counts(results: &[u8]) -> Result<(usize, Suite)> {
             continue;
         };
         match (event["type"].as_str(), event["event"].as_str()) {
-            (Some("suite"), Some("started")) if listed.is_none() && suite.is_none() => {
+            // A suite result is accepted only after a start, so no result exists before the first start.
+            (Some("suite"), Some("started")) if listed.is_none() => {
                 listed = Some(
                     event["test_count"]
                         .as_u64()
@@ -272,7 +295,10 @@ fn rustdoc_results(capture: &Path) -> Result<impl Iterator<Item = Compilation>> 
     }
     let mut started = std::collections::BTreeSet::new();
     let mut completed = std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(capture).into_app_err("cannot enumerate doctest captures")? {
+    // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "The directory was just shown to contain rustdoc-start, so only an OS failure can stop its enumeration, which cannot be induced in-process.")]
+    let entries = std::fs::read_dir(capture).into_app_err("cannot enumerate doctest captures")?;
+    for entry in entries {
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only forwards an OS failure while enumerating an already opened directory, which cannot be induced in-process.")]
         let entry = entry.into_app_err("cannot read doctest capture entry")?;
         let name = entry
             .file_name()
@@ -301,6 +327,83 @@ fn compile_doctests(mut command: Command) -> Result<Vec<crate::plan::Artifact>> 
     crate::plan::artifacts(&messages)
 }
 
+/// The steps of doctest collection that build Cargo commands, run them, or bind their real output.
+trait DoctestSteps {
+    /// The `cargo test --doc` invocation for the package selected by `package_spec`.
+    fn command(&mut self, package_spec: &str, target_dir: &Path, capture: &Path) -> Result<Command>;
+
+    /// Plans the doctest job of `package_id` by running `command`.
+    fn plan(
+        &mut self,
+        command: Command,
+        capture: &Path,
+        packages: &crate::plan::Packages<'_>,
+        package_id: &str,
+    ) -> Result<(Job, crate::edges::Platforms)>;
+
+    /// Compiles the doctests by running `command`.
+    fn compile(&mut self, command: Command) -> Result<Vec<crate::plan::Artifact>>;
+
+    /// Binds one doctest compilation to its planned `job`.
+    fn bind(
+        &mut self,
+        job: &Job,
+        record: Compilation,
+        artifacts: &[crate::plan::Artifact],
+        packages: &crate::plan::Packages<'_>,
+        app: &Applicability<'_>,
+    ) -> Result<Observation>;
+}
+
+/// Doctest collection through the real Cargo, rustdoc and this executable as their wrapper.
+struct CargoDoctests<'a> {
+    manifest: &'a Path,
+    shim: std::path::PathBuf,
+    cargo: OsString,
+    rustdoc: OsString,
+}
+
+impl DoctestSteps for CargoDoctests<'_> {
+    fn command(&mut self, package_spec: &str, target_dir: &Path, capture: &Path) -> Result<Command> {
+        doctest_command(
+            self.manifest,
+            package_spec,
+            target_dir,
+            &self.shim,
+            self.cargo.clone(),
+            self.rustdoc.clone(),
+            capture,
+        )
+    }
+
+    fn plan(
+        &mut self,
+        mut command: Command,
+        capture: &Path,
+        packages: &crate::plan::Packages<'_>,
+        package_id: &str,
+    ) -> Result<(Job, crate::edges::Platforms)> {
+        crate::plan::ordinary_doctest_job(&mut command, capture, packages, package_id)
+    }
+
+    // #[gamma::skip(all, tag = "native-boundary", reason = "Only launches `cargo test --doc` through compile_doctests; collect_with's use of the compiled artifacts is tested in-process with injected steps.")]
+    fn compile(&mut self, command: Command) -> Result<Vec<crate::plan::Artifact>> {
+        compile_doctests(command)
+    }
+
+    fn bind(
+        &mut self,
+        job: &Job,
+        record: Compilation,
+        artifacts: &[crate::plan::Artifact],
+        packages: &crate::plan::Packages<'_>,
+        app: &Applicability<'_>,
+    ) -> Result<Observation> {
+        crate::plan::bind_doctest(job, record, artifacts, packages, app)
+    }
+}
+
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only resolves the native rustdoc, cargo and this executable from the process environment and binds collect_with to them; collect_with is tested in-process with injected steps.")]
 pub(super) fn collect(
     recipe: &crate::plan::Recipe<'_>,
     workspace: &crate::Workspace,
@@ -309,11 +412,27 @@ pub(super) fn collect(
     app: &Applicability<'_>,
     pending: &std::collections::BTreeSet<usize>,
 ) -> Result<(Vec<Coverage>, std::collections::BTreeSet<usize>)> {
+    let mut steps = CargoDoctests {
+        manifest: recipe.manifest,
+        rustdoc: selected_rustdoc()?,
+        shim: std::env::current_exe().into_app_err("cannot resolve rustdoc wrapper")?,
+        cargo: selected_cargo(|key| std::env::var_os(key)),
+    };
+    collect_with(workspace, packages, selected, app, pending, &mut steps)
+}
+
+/// Collects doctest evidence for the `selected` workspace packages whose doctests could
+/// show a `pending` declaration used, and reports which declarations doctests always see.
+fn collect_with(
+    workspace: &crate::Workspace,
+    packages: &crate::plan::Packages<'_>,
+    selected: &std::collections::BTreeSet<String>,
+    app: &Applicability<'_>,
+    pending: &std::collections::BTreeSet<usize>,
+    steps: &mut impl DoctestSteps,
+) -> Result<(Vec<Coverage>, std::collections::BTreeSet<usize>)> {
     let mut coverage = Vec::new();
     let mut active = std::collections::BTreeSet::new();
-    let rustdoc = selected_rustdoc()?;
-    let shim = std::env::current_exe().into_app_err("cannot resolve rustdoc wrapper")?;
-    let cargo = selected_cargo(|key| std::env::var_os(key));
     for package in packages.metadata.workspace_packages() {
         let package_id = &packages.ids[&package.id.repr];
         if !selected.contains(package_id) || !package.targets.iter().any(|target| target.doctest) {
@@ -324,25 +443,17 @@ pub(super) fn collect(
             .iter()
             .find(|owner| owner.manifest_path == package.manifest_path.as_std_path())
             .ok_or_else(|| ohno::app_err!("missing doctest package selector"))?;
+        let spec = owner.cargo_spec();
+        // #[gamma::skip(collection.reverse_array, reason = "str::replace with a char array replaces every char in the set, so the order of '[' and ']' cannot change the result", tag = "equivalent")]
         let target = workspace
             .evidence_target_dir
             .path()
             .join("doctests")
-            .join(owner.cargo_spec().replace(['[', ']'], "_"));
+            .join(spec.replace(['[', ']'], "_"));
         let capture = target.join("captures");
         std::fs::create_dir_all(&capture).into_app_err("cannot create doctest capture directory")?;
-        let command = || {
-            doctest_command(
-                recipe.manifest,
-                &owner.cargo_spec(),
-                &target,
-                &shim,
-                cargo.clone(),
-                rustdoc.clone(),
-                &capture,
-            )
-        };
-        let (job, platforms) = crate::plan::ordinary_doctest_job(&mut command()?, &capture, packages, package_id)?;
+        let command = steps.command(&spec, &target, &capture)?;
+        let (job, platforms) = steps.plan(command, &capture, packages, package_id)?;
         let app = Applicability {
             platforms: Some(&platforms),
             ..*app
@@ -363,15 +474,17 @@ pub(super) fn collect(
         if !eligible {
             continue;
         }
-        let artifacts =
-            compile_doctests(command()?).into_app_err(format!("failed while collecting doctest evidence for {}", package.name))?;
+        let command = steps.command(&spec, &target, &capture)?;
+        let artifacts = steps
+            .compile(command)
+            .into_app_err(format!("failed while collecting doctest evidence for {}", package.name))?;
         let completed = rustdoc_results(&capture).into_app_err(format!("doctest results for {}", package.name))?;
         let mut observed = Vec::new();
         // Because the enclosing rustdoc suite passed, a failed compiler process
         // here was expected by that test. The complete start/result join above
         // ensures a shim error cannot impersonate such a result.
         for record in completed.filter(|record| record.success) {
-            observed.push(crate::plan::bind_doctest(&job, record, &artifacts, packages, &app)?);
+            observed.push(steps.bind(&job, record, &artifacts, packages, &app)?);
         }
         crate::plan::canonicalize_observations(&mut observed);
         coverage.push(Coverage { job, observed });
