@@ -74,10 +74,15 @@ normal obligation in its own configuration; an ordinary build from the
 all-targets phase cannot substitute for it. Inactive declarations do not vote.
 Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
 
-Cargo warns about and ignores a dependency whose resolved packages have no
-library target, and passes no extern for it. Such a declaration needs no
-planned extern and is judged unused, never used. Any other applicable
-declaration without its planned extern still fails the run.
+Cargo passes an extern only for a Rust-linkable library (`lib`, `rlib`,
+`dylib` or `proc-macro`). It warns about and ignores a dependency on a package
+without a library target, which may then be missing from the metadata
+packages, and it builds a dependency that offers only a static or C dynamic
+library without passing it as an extern. A declaration whose resolved
+dependency edges reach no linkable library therefore needs no planned extern
+and is judged unused, never used. Because metadata is resolved for every
+feature and platform, any other applicable declaration without its planned
+extern still fails the run.
 
 Both Cargo checks still run for packages with only integration tests or
 examples. Plain coverage follows the selected production roots in the

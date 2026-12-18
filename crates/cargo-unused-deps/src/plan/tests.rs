@@ -1172,6 +1172,27 @@ fn plans_skip_unselected_units_build_script_runs_and_non_doctests() {
 
 #[test]
 #[cfg_attr(miri, ignore = "isolated Miri cannot canonicalize synthetic workspace files")]
+fn plans_expect_externs_only_for_linkable_producers() {
+    // Cargo builds static and C dynamic libraries and binaries before their dependents but passes them no extern.
+    let ws = Workspace::new("", &[LIB_SPEC], &[], false);
+    let packages = ws.packages();
+    let selected = BTreeSet::from([ws.id("app")]);
+    let mut mixed = ws.unit("dep", ("cdylib", "dep", "src/lib.rs"), "build", false, &[]);
+    mixed["target"]["kind"] = json!(["cdylib", "rlib"]);
+    let units = [
+        ws.unit("app", LIB, "check", false, &[(1, "st"), (2, "cd"), (3, "tool"), (4, "mixed")]),
+        ws.unit("dep", ("staticlib", "dep", "src/lib.rs"), "build", false, &[]),
+        ws.unit("dep", ("cdylib", "dep", "src/lib.rs"), "build", false, &[]),
+        ws.unit("dep", ("bin", "dep", "src/lib.rs"), "build", false, &[]),
+        mixed,
+    ];
+    let plan = Plan::parse(graph(&units, &[0]), &packages, &selected, Phase::Plain).unwrap();
+    let edges: Vec<_> = plan.jobs[0].edges.iter().map(|edge| edge.alias.as_str()).collect();
+    assert_eq!(edges, ["mixed"]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolated Miri cannot canonicalize synthetic workspace files")]
 fn plan_parsing_rejects_unsupported_graphs_modes_and_units() {
     let ws = Workspace::new("", &[LIB_SPEC], &[], false);
     let packages = ws.packages();

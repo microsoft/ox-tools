@@ -106,7 +106,7 @@ fn inventory(workspace: &Workspace, packages: &Packages<'_>, selected: &BTreeSet
                 features: dependency.features.iter().cloned().collect(),
                 requirement: dependency.req.to_string(),
                 exclusion,
-                missing_lib: lacks_library(packages.metadata, &dependency.name),
+                missing_lib: false,
             });
         }
     }
@@ -123,32 +123,19 @@ fn from_cargo(kind: DependencyKind) -> Option<Kind> {
     }
 }
 
-fn is_library(target: &cargo_metadata::Target) -> bool {
-    // #[gamma::skip(iter.any_to_all, reason = "Cargo emits at least one kind per target, and a target's kinds are either all library crate types (a lib target with several crate-type entries) or exactly one non-library kind such as bin, test, example, bench or custom-build; any and all therefore agree for every target Cargo reports", tag = "equivalent")]
-    target.kind.iter().any(|kind| {
-        matches!(
-            kind.to_string().as_str(),
-            "lib" | "rlib" | "dylib" | "proc-macro" | "staticlib" | "cdylib"
-        )
-    })
+fn is_linkable(target: &cargo_metadata::Target) -> bool {
+    target.kind.iter().any(|kind| crate::edges::linkable(&kind.to_string()))
 }
 
-/// Whether Cargo resolved packages named `name`, none with a library target.
-///
-/// Cargo warns about and ignores a dependency on such a package, and omits it from the resolved dependency edges.
-fn lacks_library(metadata: &Metadata, name: &str) -> bool {
-    let mut producers = metadata.packages.iter().filter(|package| package.name.as_str() == name).peekable();
-    producers.peek().is_some() && producers.all(|package| !package.targets.iter().any(is_library))
-}
-
-fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<Vec<Resolution>> {
+/// Resolve each declaration to its producer externs and mark the declarations Cargo passes no extern for.
+fn resolutions(packages: &Packages<'_>, declarations: &mut [Declaration]) -> Result<Vec<Resolution>> {
     let resolve = packages
         .metadata
         .resolve
         .as_ref()
         .ok_or_else(|| ohno::app_err!("Cargo omitted the dependency resolution"))?;
     let mut rows = BTreeSet::new();
-    for (index, declaration) in declarations.iter().enumerate() {
+    for (index, declaration) in declarations.iter_mut().enumerate() {
         let owner = resolve
             .nodes
             .iter()
@@ -172,6 +159,9 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
                         && dependency.target == predicate
                 })
             });
+        // Metadata resolves every feature and platform, so Cargo omits or ignores an edge only when the producer has no
+        // linkable library. A linkable candidate under another extern name still leaves the declaration expecting one.
+        let mut linkable = false;
         for dependency in &owner.deps {
             let source = packages
                 .metadata
@@ -187,17 +177,18 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
             {
                 continue;
             }
-            if renamed && dependency.name != declaration.name.replace('-', "_") {
-                continue;
-            }
             let Some(alias) = source
                 .targets
                 .iter()
-                .find(|target| is_library(target))
+                .find(|target| is_linkable(target))
                 .map(|target| target.name.replace('-', "_"))
             else {
                 continue;
             };
+            linkable = true;
+            if renamed && dependency.name != declaration.name.replace('-', "_") {
+                continue;
+            }
             if !renamed && dependency.name != alias {
                 continue;
             }
@@ -207,6 +198,7 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
                 alias: dependency.name.clone(),
             });
         }
+        declaration.missing_lib = !linkable;
     }
     Ok(rows.into_iter().collect())
 }
@@ -326,8 +318,8 @@ fn audit_with(
     if selected.is_empty() || selected.len() != selected_paths.len() {
         ohno::bail!("compiler evidence needs a nonempty, unchanged package selection");
     }
-    let declarations = inventory(workspace, &packages, selected_paths)?;
-    let resolve = resolutions(&packages, &declarations)?;
+    let mut declarations = inventory(workspace, &packages, selected_paths)?;
+    let resolve = resolutions(&packages, &mut declarations)?;
     let app = Applicability {
         declarations: &declarations,
         resolve: &resolve,
@@ -511,7 +503,7 @@ mod tests {
             inventory(&self.workspace(declared), &Packages::new(&self.metadata), &self.selected(selected))
         }
 
-        fn resolutions(&self, declarations: &[Declaration]) -> Result<Vec<Resolution>> {
+        fn resolutions(&self, declarations: &mut [Declaration]) -> Result<Vec<Resolution>> {
             resolutions(&Packages::new(&self.metadata), declarations)
         }
     }
@@ -575,16 +567,13 @@ mod tests {
         opt.exclusion = Some(Exclusion::PackageAllowed);
         let mut alias = row("alias", Kind::Normal, None, "real-name");
         alias.exclusion = Some(Exclusion::WorkspaceAllowed);
-        // Its only producer is a binary package, which Cargo ignores as a dependency.
-        let mut nolib = row("nolib", Kind::Build, None, "nolib");
-        nolib.missing_lib = true;
         let mut expected = vec![
             normal,
             row("serde", Kind::Dev, None, "serde"),
             row("log", Kind::Dev, Some("cfg(unix)"), "log"),
             opt,
             cc,
-            nolib,
+            row("nolib", Kind::Build, None, "nolib"),
             alias,
         ];
         expected.sort();
@@ -593,27 +582,46 @@ mod tests {
     }
 
     #[test]
-    fn only_library_less_producers_mark_a_declaration_ignored_by_cargo() {
-        // A library under the same name, or no resolved package at all, is not something Cargo ignores.
-        let fixture = Fixture::with(&Value::Null, |root, dependencies, producers| {
-            dependencies.push(dependency("absent", None, None));
-            // A package with a library and a binary, like most tool crates.
-            let mut library = package_json(root, "nolib", "vendor/nolib2", ("lib", "nolib"), &[], &json!({}));
-            library["id"] = json!("nolib2");
-            let mut binary = library["targets"][0].clone();
-            binary["kind"] = json!(["bin"]);
-            binary["crate_types"] = json!(["bin"]);
-            library["targets"].as_array_mut().unwrap().push(binary);
-            producers.push(library);
+    fn declarations_resolved_to_no_linkable_library_expect_no_extern() {
+        // Cargo leaves bin-only producers out of the resolve, and may leave them out of the metadata packages too;
+        // it resolves static-only producers but passes them no extern.
+        let normal = json!([{"kind": null, "target": null}]);
+        let resolve = app_node(&[
+            node_dep("nolib", "nolib", &json!([{"kind": "build", "target": null}])),
+            node_dep("st", "st", &normal),
+            node_dep("mixed", "mixed", &normal),
+            node_dep("wrong", "real-name", &normal),
+            node_dep("serde", "serde", &normal),
+        ]);
+        let fixture = Fixture::with(&resolve, |root, dependencies, producers| {
+            for name in ["absent", "st", "mixed"] {
+                dependencies.push(dependency(name, None, None));
+            }
+            producers.push(package_json(root, "st", "vendor/st", ("staticlib", "st"), &[], &json!({})));
+            let mut mixed = package_json(root, "mixed", "vendor/mixed", ("staticlib", "mixed"), &[], &json!({}));
+            mixed["targets"][0]["kind"] = json!(["staticlib", "rlib"]);
+            producers.push(mixed);
         });
-        let declared = vec![
-            declared("nolib", Section::Build, None),
-            declared("absent", Section::Normal, None),
-            declared("serde", Section::Normal, None),
-        ];
-        let rows = fixture.inventory(declared, &[""]).unwrap();
-        let missing: Vec<_> = rows.iter().map(|row| (row.name.as_str(), row.missing_lib)).collect();
-        assert_eq!(missing, [("absent", false), ("nolib", false), ("serde", false)]);
+        let declared = ["nolib", "absent", "st", "mixed", "alias", "serde"]
+            .map(|name| declared(name, if name == "nolib" { Section::Build } else { Section::Normal }, None));
+        let mut declarations = fixture.inventory(declared.to_vec(), &[""]).unwrap();
+        let resolve = fixture.resolutions(&mut declarations).unwrap();
+
+        let missing: Vec<_> = declarations.iter().map(|row| (row.name.as_str(), row.missing_lib)).collect();
+        // `alias` reaches its linkable producer only under another extern name, so it still expects an extern.
+        assert_eq!(
+            missing,
+            [
+                ("absent", true),
+                ("alias", false),
+                ("mixed", false),
+                ("nolib", true),
+                ("serde", false),
+                ("st", true)
+            ]
+        );
+        let producers: Vec<_> = resolve.iter().map(|row| (row.declaration, row.alias.as_str())).collect();
+        assert_eq!(producers, [(2, "mixed"), (4, "serde")]);
     }
 
     #[test]
@@ -643,7 +651,7 @@ mod tests {
     #[test]
     fn resolutions_follow_the_declared_kind_platform_and_extern_name() {
         let fixture = Fixture::new(&resolved_app());
-        let declarations = fixture.inventory(app_declared(), &[""]).unwrap();
+        let mut declarations = fixture.inventory(app_declared(), &[""]).unwrap();
         let names: Vec<_> = declarations.iter().map(|row| (row.name.as_str(), row.kind)).collect();
         assert_eq!(
             names,
@@ -664,7 +672,7 @@ mod tests {
         };
 
         assert_eq!(
-            fixture.resolutions(&declarations).unwrap(),
+            fixture.resolutions(&mut declarations).unwrap(),
             [
                 resolution(0, "real-name", "alias"),
                 resolution(2, "log", "log"),
@@ -672,13 +680,20 @@ mod tests {
                 resolution(6, "serde", "serde"),
             ]
         );
+        // `cc` and `opt` resolve only under another platform or kind, and `nolib` is a binary.
+        let missing: Vec<_> = declarations.iter().map(|row| row.missing_lib).collect();
+        assert_eq!(missing, [false, true, false, true, true, false, false]);
     }
 
     #[test]
     fn resolutions_require_cargo_to_resolve_every_owner_and_producer() {
         let serde = [row("serde", Kind::Normal, None, "serde")];
-        let error =
-            |resolve: &Value, declarations: &[Declaration]| Fixture::new(resolve).resolutions(declarations).unwrap_err().to_string();
+        let error = |resolve: &Value, declarations: &[Declaration]| {
+            Fixture::new(resolve)
+                .resolutions(&mut declarations.to_vec())
+                .unwrap_err()
+                .to_string()
+        };
 
         assert!(error(&Value::Null, &serde).contains("Cargo omitted the dependency resolution"));
         assert!(error(&json!({"root": null, "nodes": []}), &serde).contains(&format!("Cargo resolution omitted owner {APP}")));
@@ -713,7 +728,7 @@ mod tests {
             library["id"] = json!("nolib2");
             producers.push(library);
         });
-        let declarations = fixture.inventory(app_declared(), &[""]).unwrap();
+        let mut declarations = fixture.inventory(app_declared(), &[""]).unwrap();
         let resolution = |declaration, producer: String, alias: &str| Resolution {
             declaration,
             producer,
@@ -721,7 +736,7 @@ mod tests {
         };
 
         assert_eq!(
-            fixture.resolutions(&declarations).unwrap(),
+            fixture.resolutions(&mut declarations).unwrap(),
             [
                 resolution(0, producer("real-name", "real-name"), "alias"),
                 resolution(2, producer("log", "log"), "log"),
@@ -730,12 +745,18 @@ mod tests {
                 resolution(6, producer("serde", "serde"), "serde"),
             ]
         );
+        // A binary-only candidate does not hide the library-bearing package Cargo also resolved.
+        assert!(!declarations[3].missing_lib);
     }
 
     #[test]
     fn unrenamed_declarations_resolve_under_the_producer_library_name() {
         let normal = json!([{"kind": null, "target": null}]);
-        let resolve = app_node(&[node_dep("my_dep", "my-dep", &normal), node_dep("plain_lib", "plain", &normal)]);
+        let resolve = app_node(&[
+            node_dep("my_dep", "my-dep", &normal),
+            node_dep("plain_lib", "plain", &normal),
+            node_dep("my_alias", "real-name", &normal),
+        ]);
         let fixture = Fixture::with(&resolve, |root, dependencies, producers| {
             dependencies.push(dependency("my-dep", None, None));
             dependencies.push(dependency("plain", None, None));
@@ -745,22 +766,35 @@ mod tests {
                 renamed["rename"] = json!("plain");
                 dependencies.push(renamed);
             }
+            // A hyphenated rename reaches the compiler under its underscored extern name.
+            let mut hyphenated = dependency("real-name", None, None);
+            hyphenated["rename"] = json!("my-alias");
+            dependencies.push(hyphenated);
             producers.push(package_json(root, "my-dep", "vendor/my-dep", ("lib", "my-dep"), &[], &json!({})));
             producers.push(package_json(root, "plain", "vendor/plain", ("lib", "plain_lib"), &[], &json!({})));
         });
-        let declared = vec![declared("my-dep", Section::Normal, None), declared("plain", Section::Normal, None)];
-        let declarations = fixture.inventory(declared, &[""]).unwrap();
+        let declared = vec![
+            declared("my-dep", Section::Normal, None),
+            declared("plain", Section::Normal, None),
+            declared("my-alias", Section::Normal, None),
+        ];
+        let mut declarations = fixture.inventory(declared, &[""]).unwrap();
 
         assert_eq!(
-            fixture.resolutions(&declarations).unwrap(),
+            fixture.resolutions(&mut declarations).unwrap(),
             [
                 Resolution {
                     declaration: 0,
+                    producer: producer("real-name", "real-name"),
+                    alias: "my_alias".into(),
+                },
+                Resolution {
+                    declaration: 1,
                     producer: producer("my-dep", "my-dep"),
                     alias: "my_dep".into(),
                 },
                 Resolution {
-                    declaration: 1,
+                    declaration: 2,
                     producer: producer("plain", "plain"),
                     alias: "plain_lib".into(),
                 },

@@ -89,8 +89,13 @@ pub(super) struct Declaration {
     pub features: BTreeSet<String>,
     pub requirement: String,
     pub exclusion: Option<Exclusion>,
-    /// Cargo resolved it only to packages without a library target, so it ignores the declaration and passes no extern.
+    /// Cargo resolved it to no linkable library (only binaries, or only static or C dynamic libraries), so it passes no extern.
     pub missing_lib: bool,
+}
+
+/// Whether Cargo passes a target with this kind to dependents as an `--extern`.
+pub(super) fn linkable(kind: &str) -> bool {
+    matches!(kind, "lib" | "rlib" | "dylib" | "proc-macro")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

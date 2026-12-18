@@ -278,7 +278,9 @@ impl Plan {
                 let producer = variants
                     .get(dep.index)
                     .ok_or_else(|| ohno::app_err!("unknown Cargo producer unit"))?;
-                if producer.mode == "run-custom-build" {
+                // Cargo runs build scripts and builds binaries and static or C dynamic libraries first, but passes
+                // only linkable libraries as externs.
+                if !producer.target.kind.iter().any(|kind| crate::edges::linkable(kind)) {
                     continue;
                 }
                 edges.push(Edge {
