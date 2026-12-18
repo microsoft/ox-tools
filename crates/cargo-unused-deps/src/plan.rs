@@ -725,28 +725,28 @@ fn verify_compiler_input(capture: &Invocation, artifact: &Artifact) -> Result<()
 
 type CompilerRecord<'a> = (OsString, Invocation, &'a Artifact);
 
-fn compiler_records<'a>(
-    artifacts: &'a [Artifact],
-    captures: &Path,
-    packages: &Packages<'_>,
-) -> Result<(Vec<CompilerRecord<'a>>, CompilerArtifacts<'a>)> {
+fn compiler_records<'a>(artifacts: &'a [Artifact], captures: &Path) -> Result<(Vec<CompilerRecord<'a>>, CompilerArtifacts<'a>)> {
     let mut index = CompilerArtifacts {
         by_output: index_artifacts(artifacts)?,
         modes: BTreeMap::new(),
     };
+    let output_dirs = index.by_output.keys().filter_map(|output| output.parent()).collect::<BTreeSet<_>>();
     let mut records = Vec::new();
     for entry in fs::read_dir(captures).into_app_err("cannot read compiler captures")? {
         // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "ReadDir yields an entry error only when the OS fails mid-enumeration of a directory it already opened; no in-process input can provoke that, and the decoding, binding and replay checks on each entry are covered by the compiler_records tests in plan/tests.rs", tag = "native-boundary")]
         let entry = entry.into_app_err("cannot enumerate compiler captures")?;
         let capture: Invocation = serde_json::from_slice(&fs::read(entry.path()).into_app_err("cannot read compiler capture")?)
             .into_app_err("cannot decode compiler capture")?;
-        // A build script may run a nested Cargo that inherits the wrapper environment. Units of a
-        // package absent from this workspace's resolved metadata cannot belong to the outer plan.
-        if !packages.metadata.packages.iter().any(|package| {
-            package
-                .manifest_path
+        // A build script may run a nested Cargo, with its own target directory, that inherits the
+        // wrapper environment. Binding needs an output in a directory Cargo reported an artifact in,
+        // so a capture writing nowhere near the outer artifacts belongs to no outer unit.
+        if !capture.outputs.iter().any(|output| {
+            capture
+                .cwd
+                .join(output)
                 .parent()
-                .is_some_and(|parent| dunce::simplified(parent.as_std_path()) == dunce::simplified(&capture.manifest_dir))
+                .and_then(|dir| normalized(dir).ok())
+                .is_some_and(|dir| output_dirs.contains(dir.as_path()))
         }) {
             continue;
         }
@@ -1059,7 +1059,7 @@ fn check_with(
     let plan = Plan::parse(graph, packages, selected, phase)?;
     let messages = messages()?;
     let artifacts = artifacts(&messages)?;
-    let (records, index) = compiler_records(&artifacts, captures, packages)?;
+    let (records, index) = compiler_records(&artifacts, captures)?;
     // Every compiler record binds to an artifact, so records imply artifacts.
     if plan.empty_plain && !artifacts.is_empty() {
         ohno::bail!("unexpected compiler records for empty Cargo plain plan");
