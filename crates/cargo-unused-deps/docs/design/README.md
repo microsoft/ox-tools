@@ -509,10 +509,11 @@ unstable-options`), and a replacement is free to keep what rustdoc throws away:
 The tool installs itself as a chaining `RUSTDOC` executable. After Cargo resolves
 configured and environment rustdoc flags, the wrapper appends `-Z unstable-options
 --no-run --test-builder <shim>`. The shim runs the real rustc with `--force-warn
-unused_crate_dependencies`, replaces only diagnostic-format/color arguments with
-`--error-format=human --color=never`, preserves those diagnostics for rustdoc, and
-writes the unused-crate names it parses to one unique record per compiler invocation.
-Measured, on a crate whose
+unused_crate_dependencies`, drops any diagnostic-format, color and `--json` arguments,
+and forces `--error-format=json`. It parses the unused-crate names from those JSON
+records, forwards each diagnostic's `rendered` text to rustdoc so failures stay
+readable, and writes one unique record per compiler invocation.
+Measured (with human-format diagnostics, before the shim switched to JSON), on a crate whose
 `doconly` dev-dependency is used only from a doctest and whose `deaddev` is used
 nowhere:
 
@@ -593,17 +594,14 @@ member's declared dependencies by section; the root manifest for the catalog and
 the allow-lists. This phase alone answers question 1, and it always reads *every*
 member regardless of package selection — see below.
 
-**2. Gather compile evidence.** Twice — once over default targets, once over
-`--all-targets` — into separate target directories. Cargo emits fresh
-`compiler-artifact` messages for cached units without replaying their lint diagnostics;
-sharing artifacts would therefore make the unit count exceed the report count and turn
-an unused dependency into false evidence of use. The two runs answer different
-questions; see phase 4.
+**2. Gather compile evidence.** Twice — once over default targets (`plain`), once
+over `--all-targets` — into separate target directories under a run directory that
+is new for every invocation, so no cached unit or stale record crosses phases or
+invocations. The two passes answer different questions; see phase 4.
 
-The tool runs `cargo +nightly check <selection> --all-targets --all-features
---target-dir target/unused-deps/run-<unique>/all-targets --message-format=json`
-with its chaining rustc wrapper; the default-target pass uses the sibling `plain`
-directory. The whole run directory is new for every invocation.
+For each pass the tool first plans the jobs with `cargo +nightly check <selection>
+[--all-targets] --all-features -Z unstable-options --unit-graph`, then runs the
+same check with `--message-format=json` and itself as a chaining rustc wrapper.
 Explicit package selectors are first resolved and deduplicated against the
 workspace metadata. A selector that matches no workspace member fails before
 `cargo check` or `cargo test --doc` starts. Only distinct workspace members are
@@ -627,9 +625,11 @@ source-qualified ID would otherwise be repeated for every `--package` argument
 and could exceed the Windows process command-line limit. `--workspace` and
 `--exclude` retain their Cargo forms.
 The wrapper preserves Cargo's resolved flags and appends the non-overridable lint for
-this run only, never in the workspace lint catalog. Every diagnostic carries the target
-it came from, so the output is a stream of `(target, target kind, extern name, unused)`
-facts.
+this run only, never in the workspace lint catalog. It records each successful rustc
+invocation with its `--extern` slots and the unused-crate diagnostics, and the tool
+binds those records to the planned jobs and their compiler artifacts as described in
+[Compiler-edge evidence](#compiler-edge-evidence). The output is one fact per
+planned extern slot: which declarations it serves and whether the consumer used it.
 
 **3. Gather doctest evidence.**
 
@@ -640,15 +640,29 @@ appends the unstable test-builder options
 without replacing Cargo's active rustdoc flags, and chains to `RUSTDOC` when set or
 otherwise to the rustdoc in the active rustc's sysroot, so no rustup is required.
 `<self>` then acts as the test-builder:
-it invokes the real rustc with `--force-warn unused_crate_dependencies`, writes one
-unique capture record, and forwards rustc's diagnostics and exit status. Per-process
+it invokes the real rustc with `--force-warn unused_crate_dependencies` and JSON
+diagnostics, writes one unique capture record, and forwards rustc's rendered
+diagnostics and exit status. Per-process
 records avoid concurrent append interleaving.
 If `cargo test --doc` exits unsuccessfully, the error names the package rather
 than its Cargo pattern and includes Cargo's stderr.
 
-**4. Aggregate and judge.** The diagnostics are per *unit*, and cargo compiles a
-library or binary twice under `--all-targets` — plainly and with `cfg(test)` — while
-saying nothing in the message about which of the two spoke. Attribution is therefore by
+**4. Aggregate and judge.** Every extern slot fact belongs to one planned job, so the
+tool knows exactly which unit spoke — the plain unit and the `cfg(test)` unit of a
+target are distinct jobs. Each used slot is classified by its pass and its consumer's
+role: an ordinary consumer in the plain pass is **production** use; an ordinary
+consumer seen only in the all-targets pass is ordinary use under the development
+configuration, which is noted but never counts as production evidence; a test, bench,
+example or doctest consumer is **development** use; a build script is **build** use.
+A declaration's evidence is the union over every slot that serves it, never a pool,
+and an active declaration that no applicable compiled consumer received is unused.
+
+*Historical: target-level counting.* Earlier versions saw only per-unit diagnostics
+and artifact counts, without job identities, and attributed use by counting. The
+rest of this phase records that model; the reason it needed a separate plain pass
+still holds for the current one. Under `--all-targets` cargo compiles a
+library or binary twice — plainly and with `cfg(test)` — while
+saying nothing in the message about which of the two spoke. Attribution was therefore by
 counting, **per target**:
 
 - Identify a target by its package manifest, exact Cargo target kind, name,
@@ -727,15 +741,21 @@ skipped: asking cargo for their doctests is an error, not an empty answer.
 Allow-listed names are dropped before judging, as is the crate under test, which
 rustdoc passes to every doctest as an `--extern`.
 
-Reading the counters gives every verdict directly:
+The classified evidence gives every verdict, per declaration and resolved producer:
 
-| Declared in | Used by lib/bin | Used by test/bench/example/doctest | Verdict |
-|-------------|-----------------|-----------------------------------|---------|
+| Declared in | Production use | Development use | Verdict |
+|-------------|----------------|-----------------|---------|
 | `[dependencies]` | yes | — | fine |
-| `[dependencies]` | no | yes | **misplaced** — move to `[dev-dependencies]` |
+| `[dependencies]` | no (only ordinary use under the development configuration) | — | fine, with a note that no plain production witness exists |
+| `[dependencies]` | no | yes | **misplaced** — only development units load it; review the normal scope |
 | `[dependencies]` | no | no | **unused** |
 | `[dev-dependencies]` | — | yes | fine |
 | `[dev-dependencies]` | — | no | **unused dev-dependency** |
+| `[build-dependencies]` | build script use | — | fine, otherwise **unused** |
+
+A misplaced finding does not prescribe a move: a dependency loaded only by
+development units may belong in `[dev-dependencies]`, behind a feature, or under a
+target table, and the author is better placed to choose.
 
 Catalog entries are judged in phase 1 using manifest evidence and Cargo's
 workspace membership, without compiling packages.
@@ -835,6 +855,12 @@ Catalog findings are written to stderr in manifest order. Package findings name 
 package, exact dependency table (including any target predicate), dependency, verdict,
 remediation, and manifest path. Compiler or doctest collection failures are errors, not
 ordinary findings. Success summaries go to stdout.
+
+Before edition 2024 Cargo also accepts the legacy `[dev_dependencies]` and
+`[build_dependencies]` spellings, including under `target.*`, and ignores them where
+the hyphenated table of the same scope is present. The tool reads them the same way,
+so their declarations are judged and their `workspace = true` entries count as
+inheritance. Findings name such a table by its canonical hyphenated spelling.
 
 ### Exit codes
 

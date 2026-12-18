@@ -19,6 +19,14 @@ pub(super) const CAPTURE_VAR: &str = "CARGO_UNUSED_DEPS_RUSTC_RECORDS";
 pub(super) const PLATFORM_PROBE_VAR: &str = "CARGO_UNUSED_DEPS_PLATFORM_PROBES";
 pub(super) const LINT: &str = "unused_crate_dependencies";
 
+/// The placeholder crate name Cargo passes to rustc in its target-info probe.
+///
+/// Cargo echoes it back in every probed filename and as the `crate-name` print that delimits the cfg lines.
+const PROBE_CRATE_NAME: &str = "___";
+
+/// The `--print` requests of Cargo's target-info probe, in the order Cargo sends them and the response follows.
+const PROBE_PRINTS: [&str; 5] = ["file-names", "sysroot", "split-debuginfo", "crate-name", "cfg"];
+
 #[derive(Deserialize, Serialize)]
 pub(super) enum PlatformProbe {
     Host(String),
@@ -37,11 +45,9 @@ fn record_probe(args: &[String], stdout: &[u8], stderr: &[u8], path: &Path) -> R
             ohno::bail!("Cargo compiler identity probe reported an invalid host tuple");
         }
         PlatformProbe::Host((*host).to_owned())
-    } else if values(args, "--crate-name")? == ["___"] && values(args, "--print")?.contains(&"cfg") {
+    } else if values(args, "--crate-name")? == [PROBE_CRATE_NAME] && values(args, "--print")?.contains(&"cfg") {
         // #[gamma::skip(try.propagate_to_unwrap, reason = "the enclosing condition already read --print from these same arguments with values(...)? and only reaches this branch when it succeeded; values is a pure function of its inputs, so this second read cannot fail", tag = "equivalent")]
-        if args.first().is_none_or(|first| first != "-")
-            || values(args, "--print")? != ["file-names", "sysroot", "split-debuginfo", "crate-name", "cfg"]
-        {
+        if args.first().is_none_or(|first| first != "-") || values(args, "--print")? != PROBE_PRINTS {
             ohno::bail!("unsupported Cargo target-info probe arguments");
         }
         let targets = values(args, "--target")?;
@@ -76,17 +82,18 @@ fn target_probe_cfg(crate_types: &[&str], stdout: &str, stderr: &[u8]) -> Result
         let unsupported = stderr
             .lines()
             .any(|line| (line.contains("unsupported crate type") || line.contains("unknown crate type")) && line.contains(&diagnostic));
-        if !unsupported && !lines.next().is_some_and(|line| line.contains("___")) {
+        if !unsupported && !lines.next().is_some_and(|line| line.contains(PROBE_CRATE_NAME)) {
             ohno::bail!("Cargo target-info probe response is missing a filename for crate type {crate_type}");
         }
     }
     if lines.next().is_none_or(str::is_empty) {
         ohno::bail!("Cargo target-info probe response is missing its sysroot");
     }
-    if !lines.by_ref().any(|line| line == "___") {
+    if !lines.by_ref().any(|line| line == PROBE_CRATE_NAME) {
         ohno::bail!("Cargo target-info probe response is missing its crate-name delimiter");
     }
-    // Cargo 0.97 excludes the probe's own proc-macro crate type from platform cfg.
+    // Cargo's probe also requests the proc-macro crate type, which makes rustc print a `proc_macro` cfg. It describes
+    // the probe crate rather than the platform, and Cargo 0.97 excludes it from platform cfg too.
     let cfg: Vec<_> = lines.filter(|line| *line != "proc_macro").map(str::to_owned).collect();
     crate::audit::parse_probe_cfg(&cfg)?;
     Ok(cfg)
@@ -221,6 +228,9 @@ pub(super) fn externs(args: &[String]) -> Result<BTreeMap<String, Extern>> {
         }
         let mut modifiers = BTreeSet::new();
         for option in options.into_iter().flat_map(|options| options.split(',')) {
+            // rustc's `--extern` modifiers: `priv` marks a private dependency, `noprelude` keeps the crate out of the
+            // extern prelude, `nounused` silences the unused lint for it and `force` loads it even when no code refers to it.
+            // Any other option is unknown to this audit, so it fails rather than guessing its effect.
             if !matches!(option, "priv" | "noprelude" | "nounused" | "force") || !modifiers.insert(option.to_owned()) {
                 ohno::bail!("unsupported extern modifier {option:?} on {alias}");
             }

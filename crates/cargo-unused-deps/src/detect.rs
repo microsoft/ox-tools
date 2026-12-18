@@ -12,12 +12,23 @@ use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 type Result<T> = std::result::Result<T, AppError>;
 
-/// Dependency tables a member manifest can inherit workspace dependencies from.
-const DEP_TABLES: [(&str, Section); 3] = [
-    ("dependencies", Section::Normal),
-    ("dev-dependencies", Section::Development),
-    ("build-dependencies", Section::Build),
+/// Dependency tables a member manifest can declare dependencies in.
+///
+/// Before edition 2024, Cargo also accepts the underscore spelling of the dev and build tables, and ignores it when the
+/// hyphenated table is present too.
+const DEP_TABLES: [(&str, Option<&str>, Section); 3] = [
+    ("dependencies", None, Section::Normal),
+    ("dev-dependencies", Some("dev_dependencies"), Section::Development),
+    ("build-dependencies", Some("build_dependencies"), Section::Build),
 ];
+
+/// The dependency tables Cargo reads from one manifest or `[target.'cfg(…)']` scope.
+fn dependency_tables(scope: &dyn TableLike) -> impl Iterator<Item = (&dyn TableLike, Section)> {
+    DEP_TABLES.into_iter().filter_map(move |(name, legacy, section)| {
+        let table = scope.get(name).or_else(|| legacy.and_then(|legacy| scope.get(legacy)))?;
+        Some((table.as_table_like()?, section))
+    })
+}
 
 /// Key under `[workspace.metadata]` holding this tool's configuration.
 const METADATA_KEY: &str = "unused-deps";
@@ -105,19 +116,14 @@ pub fn declared_dependencies(doc: &DocumentMut) -> Vec<Declared> {
     let mut declared = Vec::new();
     let feature_references = feature_references(doc);
 
-    for (table, section) in DEP_TABLES {
-        if let Some(item) = doc.get(table).and_then(Item::as_table_like) {
-            collect_declared(item, section, None, &feature_references, &mut declared);
-        }
+    for (item, section) in dependency_tables(doc.as_table()) {
+        collect_declared(item, section, None, &feature_references, &mut declared);
     }
 
     if let Some(targets) = doc.get("target").and_then(Item::as_table_like) {
         for (target_name, target) in targets.iter().filter_map(|(name, target)| Some((name, target.as_table_like()?))) {
-            for (table, section) in DEP_TABLES {
-                if let Some(item) = target.get(table).and_then(Item::as_table_like) {
-                    let target = Some(target_name);
-                    collect_declared(item, section, target, &feature_references, &mut declared);
-                }
+            for (item, section) in dependency_tables(target) {
+                collect_declared(item, section, Some(target_name), &feature_references, &mut declared);
             }
         }
     }
@@ -325,10 +331,8 @@ pub fn inherited(members: &[PathBuf]) -> Result<Inheritance> {
 
 /// Record every catalog key a single manifest inherits.
 fn collect_inherited(doc: &DocumentMut, inherited: &mut BTreeSet<String>) {
-    for (name, _) in DEP_TABLES {
-        if let Some(table) = doc.get(name).and_then(Item::as_table_like) {
-            collect_from_dep_table(table, inherited);
-        }
+    for (table, _) in dependency_tables(doc.as_table()) {
+        collect_from_dep_table(table, inherited);
     }
 
     // `[target.'cfg(...)'.dependencies]` and its dev/build siblings.
@@ -337,10 +341,8 @@ fn collect_inherited(doc: &DocumentMut, inherited: &mut BTreeSet<String>) {
     };
 
     for target in targets.iter().filter_map(|(_, target)| target.as_table_like()) {
-        for (name, _) in DEP_TABLES {
-            if let Some(table) = target.get(name).and_then(Item::as_table_like) {
-                collect_from_dep_table(table, inherited);
-            }
+        for (table, _) in dependency_tables(target) {
+            collect_from_dep_table(table, inherited);
         }
     }
 }

@@ -257,6 +257,10 @@ pub(super) fn parse_probe_cfg(lines: &[String]) -> Result<Vec<Cfg>> {
         .collect()
 }
 
+/// Audit the selected `workspace` packages through the real Cargo after rejecting unsupported Cargo configuration.
+///
+/// Returns `Ok(true)` when at least one dependency problem was found and reported on stderr (the run must fail), and
+/// `Ok(false)` when the audit is clean and its clean summary was printed. Audit failures are returned as errors.
 pub(super) fn run_native(
     manifest: &Path,
     flags: &[OsString],
@@ -299,7 +303,8 @@ fn audit_native(
 
 /// Audit the selected packages of `cargo` with injected compiler checks, doctest collection and output.
 ///
-/// Returns whether anything was found.
+/// Returns `Ok(true)` when at least one dependency problem was found and reported on stderr (the run must fail), and
+/// `Ok(false)` when nothing was found, after writing the clean summary to `out`.
 fn audit_with(
     cargo: &Metadata,
     workspace: &Workspace,

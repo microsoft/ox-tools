@@ -157,6 +157,50 @@ build = "1"
 }
 
 #[test]
+fn legacy_underscore_tables_declare_and_inherit_unless_shadowed() {
+    // Before edition 2024 Cargo reads `dev_dependencies` and `build_dependencies`, but ignores them when the
+    // hyphenated table of the same scope is present.
+    let manifest: DocumentMut = r"
+[dev_dependencies]
+development = { workspace = true }
+
+[build_dependencies]
+ignored = { workspace = true }
+
+[build-dependencies]
+build = { workspace = true }
+
+[target.'cfg(unix)'.build_dependencies]
+targeted = { workspace = true }
+"
+    .parse()
+    .expect("fixture manifest is valid");
+
+    let declared: Vec<_> = declared_dependencies(&manifest)
+        .into_iter()
+        .map(|row| (row.name, row.section, row.target))
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            ("development".to_owned(), Section::Development, None),
+            ("build".to_owned(), Section::Build, None),
+            ("targeted".to_owned(), Section::Build, Some("cfg(unix)".to_owned())),
+        ]
+    );
+    let mut inherited = BTreeSet::new();
+    collect_inherited(&manifest, &mut inherited);
+    assert_eq!(inherited, BTreeSet::from(["build", "development", "targeted"].map(str::to_owned)));
+}
+
+#[test]
+fn a_dependency_key_that_is_not_a_table_declares_nothing() {
+    let manifest: DocumentMut = "dev_dependencies = 1\n".parse().expect("fixture manifest is valid");
+
+    assert!(declared_dependencies(&manifest).is_empty());
+}
+
+#[test]
 fn dependencies_required_by_features_are_identified() {
     let manifest = r#"
 [dependencies]

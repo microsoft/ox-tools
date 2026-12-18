@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     CAPTURE_VAR, Compilation, DoctestSteps, INNER_RUSTDOC_VAR, RUSTDOC_WRAPPER_VAR, collect_with, complete_shim, doctest_command,
-    rustdoc_in_sysroot, rustdoc_with, selected_cargo, selected_rustc, selected_rustdoc_with, stable_diagnostic_args, tool_or_default,
+    rustdoc_in_sysroot, rustdoc_with, selected_cargo, selected_rustc, selected_rustdoc_with, stable_diagnostic_args,
 };
 use crate::edges::{Applicability, Declaration, Job, Kind, Observation, Phase, PlatformContext, Platforms, Target, Variant};
 use crate::plan::{Artifact, Packages};
@@ -417,12 +417,6 @@ fn diagnostic_flags_are_normalized_without_dropping_compiler_inputs() {
         stable_diagnostic_args(&args),
         [OsString::from("input.rs"), OsString::from("--cfg"), OsString::from("feature=\"x\"")]
     );
-}
-
-#[test]
-fn tool_selection_honors_an_override_and_has_a_default() {
-    assert_eq!(tool_or_default(Some("custom".into()), "rustc"), "custom");
-    assert_eq!(tool_or_default(None, "rustc"), "rustc");
 }
 
 #[test]
