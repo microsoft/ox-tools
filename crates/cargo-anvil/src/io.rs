@@ -99,9 +99,52 @@ fn directory_entry_names(dir: &Path) -> Result<Option<Vec<String>>, AppError> {
 #[derive(Debug)]
 pub(crate) struct RepositoryIo<'a> {
     pub root: &'a Path,
+    git_output: fn(&mut std::process::Command) -> std::io::Result<std::process::Output>,
+}
+
+impl<'a> RepositoryIo<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            git_output: std::process::Command::output,
+        }
+    }
 }
 
 impl crate::UpdateIo for RepositoryIo<'_> {
+    fn cargo_manifests(&self) -> Result<Vec<PathBuf>, AppError> {
+        let output = (self.git_output)(
+            std::process::Command::new("git")
+                .args([
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    "Cargo.toml",
+                    ":(glob)**/Cargo.toml",
+                ])
+                .current_dir(self.root),
+        )
+        .into_app_err("failed to inventory Cargo manifests with Git")?;
+        if !output.status.success() {
+            return Err(app_err!(
+                "failed to inventory Cargo manifests with Git: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let paths = String::from_utf8(output.stdout).into_app_err("Cargo manifest paths are not UTF-8")?;
+        paths
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                crate::plan::contained_path(self.root, path)?;
+                Ok(PathBuf::from(path))
+            })
+            .collect()
+    }
+
     fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
         read_file_if_present(&self.root.join(path))
     }
@@ -183,7 +226,7 @@ fn write_repository_file_with(
     write: impl FnOnce(&Path, &str) -> Result<(), AppError>,
     save_manifest: impl FnOnce(&Path, &str) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    let relative = path.to_string_lossy().replace('\\', "/");
+    let relative = repository_path_string(path)?;
     if path == Path::new(crate::manifest::MANIFEST_FILE_NAME) {
         contained(root, &relative)?;
         return save_manifest(root, content);
@@ -198,9 +241,16 @@ fn remove_repository_file_with(
     contained: impl FnOnce(&Path, &str) -> Result<PathBuf, AppError>,
     remove: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let relative = path.to_string_lossy().replace('\\', "/");
+    let relative = repository_path_string(path).map_err(std::io::Error::other)?;
     let destination = contained(root, &relative).map_err(std::io::Error::other)?;
     remove(&destination)
+}
+
+pub(crate) fn repository_path_string(path: &Path) -> Result<String, AppError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| app_err!("repository path is not UTF-8: {}", path.display()))?;
+    Ok(text.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 pub(crate) fn resolve_with_io(io: &dyn crate::UpdateIo, root: &Path, path: &str) -> Result<String, AppError> {
@@ -270,10 +320,136 @@ fn select_entry_case_insensitive(entries: impl IntoIterator<Item = String>, name
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::cell::Cell;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::UpdateIo as _;
+
+    #[test]
+    fn invalid_native_repository_paths_never_reach_mutation() {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt as _;
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt as _;
+
+        #[cfg(unix)]
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"invalid-\xff"));
+        #[cfg(windows)]
+        let native = std::ffi::OsString::from_wide(&[0xD800]);
+        #[cfg(windows)]
+        let path = Path::new(&native);
+        let error = write_repository_file_with(
+            Path::new("memory"),
+            path,
+            "",
+            |_, _| panic!("lossy paths must not reach containment checks"),
+            |_, _| panic!("lossy paths must not be written"),
+            |_, _| panic!("lossy paths must not publish ownership"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("repository path is not UTF-8"));
+        let error = remove_repository_file_with(
+            Path::new("memory"),
+            path,
+            |_, _| panic!("lossy paths must not reach containment checks"),
+            |_| panic!("lossy paths must not be removed"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "repository containment canonicalizes real filesystem paths")]
+    fn git_manifest_inventory_uses_tracked_and_nonignored_nul_delimited_paths() {
+        let io = RepositoryIo {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            git_output: |command| {
+                assert_eq!(command.get_program(), "git");
+                assert_eq!(command.get_current_dir(), Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [
+                        "ls-files",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        "Cargo.toml",
+                        ":(glob)**/Cargo.toml",
+                    ]
+                );
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"Cargo.toml\0\0".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        };
+        assert_eq!(io.cargo_manifests().unwrap(), [PathBuf::from("Cargo.toml")]);
+    }
+
+    #[test]
+    fn git_manifest_inventory_preserves_process_and_encoding_failures() {
+        let io = RepositoryIo {
+            root: Path::new("repository"),
+            git_output: |_| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "scripted Git absence")),
+        };
+        let error = io.cargo_manifests().unwrap_err();
+        assert_eq!(error.message(), "scripted Git absence");
+        assert!(format!("{error:?}").contains("failed to inventory Cargo manifests with Git"));
+        assert_eq!(error.find_source::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+        let io = RepositoryIo {
+            root: Path::new("repository"),
+            git_output: |_| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: vec![0xff],
+                    stderr: Vec::new(),
+                })
+            },
+        };
+        let error = io.cargo_manifests().unwrap_err();
+        assert!(format!("{error:?}").contains("Cargo manifest paths are not UTF-8"));
+        let source = error.find_source::<std::string::FromUtf8Error>().unwrap().utf8_error();
+        assert_eq!(source.valid_up_to(), 0);
+        assert_eq!(source.error_len(), Some(1));
+        let io = RepositoryIo {
+            root: Path::new("repository"),
+            git_output: |_| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1),
+                    stdout: Vec::new(),
+                    stderr: b"scripted refusal".to_vec(),
+                })
+            },
+        };
+        assert_eq!(
+            io.cargo_manifests().unwrap_err().message(),
+            "failed to inventory Cargo manifests with Git: scripted refusal"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "repository containment canonicalizes real filesystem paths")]
+    fn git_manifest_inventory_returns_containment_errors() {
+        let io = RepositoryIo {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            git_output: |_| {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"../Cargo.toml\0".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        };
+        assert!(io.cargo_manifests().unwrap_err().to_string().contains(".."));
+    }
 
     #[test]
     fn repository_directory_absence_and_empty_listing_are_distinct() {
@@ -367,6 +543,7 @@ mod tests {
         let root = Path::new("repository");
         let destination = root.join("resolved.txt");
         for path in ["folder/nested/file.txt", r"folder\nested\file.txt", r"folder\nested/file.txt"] {
+            let expected = if cfg!(windows) { "folder/nested/file.txt" } else { path };
             let phase = Cell::new(0);
             write_repository_file_with(
                 root,
@@ -374,7 +551,7 @@ mod tests {
                 "replacement",
                 |requested_root, relative| {
                     assert_eq!(requested_root, root);
-                    assert_eq!(relative, "folder/nested/file.txt");
+                    assert_eq!(relative, expected);
                     phase.set(1);
                     Ok(destination.clone())
                 },
@@ -475,13 +652,14 @@ mod tests {
         let root = Path::new("repository");
         let destination = root.join("resolved.txt");
         for path in ["folder/nested/file.txt", r"folder\nested\file.txt", r"folder\nested/file.txt"] {
+            let expected = if cfg!(windows) { "folder/nested/file.txt" } else { path };
             let phase = Cell::new(0);
             remove_repository_file_with(
                 root,
                 Path::new(path),
                 |requested_root, relative| {
                     assert_eq!(requested_root, root);
-                    assert_eq!(relative, "folder/nested/file.txt");
+                    assert_eq!(relative, expected);
                     phase.set(1);
                     Ok(destination.clone())
                 },

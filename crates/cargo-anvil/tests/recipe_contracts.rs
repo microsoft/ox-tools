@@ -293,7 +293,7 @@ fn lightweight_workspace_checks_do_not_require_impact() {
         ),
         (
             include_str!("../templates/justfiles/anvil/checks/license-headers.just"),
-            "cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather",
+            r#"cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / ".cargo-heather.toml") == "true" { "--project-dir " + quote(justfile_directory()) } else { "" } }}"#,
         ),
     ] {
         assert!(recipe.lines().any(|line| line.trim() == command));
@@ -321,7 +321,7 @@ fn coverage_is_one_domain_tool_invocation() {
     assert!(recipes.contains("cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once --"));
     assert!(recipes.contains("{{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run"));
     assert!(recipes.contains("--configuration all-features --configuration no-default-features"));
-    assert!(recipes.contains("--coverage-dir target/coverage"));
+    assert!(recipes.contains(r#"--coverage-dir {{ quote(anvil_target_directory / "coverage") }}"#));
     assert!(recipes.contains("--no-coverage-target aarch64-pc-windows-msvc"));
     assert!(!recipes.contains("Invoke-AnvilLcovReport"));
     assert!(!recipes.contains("llvm-cov.rsp"));
@@ -332,7 +332,9 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     let spellcheck = include_str!("../templates/justfiles/anvil/checks/spellcheck.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/spellcheck.just");
     let tools = include_str!("../templates/justfiles/anvil/setup/tools.just");
-    assert!(spellcheck.contains("anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check .\n"));
+    assert!(spellcheck.contains(
+        "anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}\n"
+    ));
     assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
     assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(
@@ -450,7 +452,7 @@ fn impact_delegates_snapshot_management_to_delta_without_a_shell_script() {
     assert!(check.contains(r#"[env("GIT_LFS_SKIP_SMUDGE", "1")]"#));
     assert!(helper.contains(r#"shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot")"#));
     assert!(helper.contains("cloud impact computation requires a clean working tree"));
-    assert!(helper.contains(r#""target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID"#));
+    assert!(helper.contains(r#"anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID"#));
     assert!(helper.contains(r#"if read(file) == """#));
     assert!(helper.contains("download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR"));
     for recipes in [check, helper] {
