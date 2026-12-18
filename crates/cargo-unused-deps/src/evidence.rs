@@ -123,10 +123,14 @@ fn has_workspace_wrapper_config(config: &str) -> Result<bool> {
 /// outer `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` remains outside this
 /// workspace wrapper, while an existing workspace wrapper is chained inside it.
 pub fn wrapper(args: &[OsString]) -> Result<ExitCode> {
-    wrapper_with(args, |key| env::var_os(key))
+    wrapper_with(args, |key| env::var_os(key), env::current_exe)
 }
 
-fn wrapper_with(args: &[OsString], environment: impl Fn(&str) -> Option<OsString>) -> Result<ExitCode> {
+fn wrapper_with(
+    args: &[OsString],
+    environment: impl Fn(&str) -> Option<OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<ExitCode> {
     let capture =
         environment(crate::attest::CAPTURE_VAR).into_app_err("compile-evidence wrapper was invoked without a capture directory")?;
     if let Some(rustc) = environment(INNER_COMPILER_VAR) {
@@ -163,9 +167,11 @@ fn wrapper_with(args: &[OsString], environment: impl Fn(&str) -> Option<OsString
             .collect()
     };
     if let Some(inner) = environment(INNER_WRAPPER_VAR) {
-        let executable = env::current_exe().into_app_err("cannot resolve compiler attestation executable")?;
+        let executable = current_exe().into_app_err("cannot resolve compiler attestation executable")?;
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "serializing a Vec<OsString> to JSON cannot fail: serde encodes each OsString as a Unix byte or Windows UTF-16 variant and serde_json only fails on non-string map keys or I/O, so the error arm and its message are unreachable", tag = "equivalent")]
         let expected = serde_json::to_string(&effective).into_app_err("cannot attest workspace wrapper arguments")?;
         let handshake = tempfile::tempdir_in(&capture).into_app_err("cannot create workspace wrapper receipt directory")?;
+        // #[gamma::skip(literal.str_to_xyzzy, reason = "the receipt name is only a fresh path inside the private handshake directory; this process hands the same joined path to the inner wrapper and checks that same path, so any non-empty name behaves identically", tag = "equivalent")]
         let receipt = handshake.path().join("forwarded");
         let status = Command::new(&inner)
             .arg(executable)
@@ -176,7 +182,9 @@ fn wrapper_with(args: &[OsString], environment: impl Fn(&str) -> Option<OsString
             .env(INNER_RECEIPT_VAR, &receipt)
             .status()
             .into_app_err("cannot run chained workspace wrapper")?;
-        if !receipt.try_exists().into_app_err("cannot check workspace wrapper forwarding")? {
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "receipt names an entry directly inside the handshake directory this process just created and still owns, so its existence query cannot fail; only Ok(true) or Ok(false) reach the check, which the replacement passes through unchanged, and the error message is never produced", tag = "equivalent")]
+        let forwarded = receipt.try_exists().into_app_err("cannot check workspace wrapper forwarding")?;
+        if !forwarded {
             ohno::bail!(
                 "workspace rustc wrapper {} did not invoke the supplied compiler; \
                  cargo-unused-deps requires it to forward the compiler and arguments unchanged. \

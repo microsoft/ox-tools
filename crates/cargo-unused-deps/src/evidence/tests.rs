@@ -19,7 +19,7 @@ fn wrapper_error(capture: &Path, args: &[&str], variables: &[(&str, OsString)]) 
         }
         variables.iter().find(|(name, _)| *name == key).map(|(_, value)| value.clone())
     };
-    wrapper_with(&args, environment)
+    wrapper_with(&args, environment, std::env::current_exe)
         .expect_err("the wrapper invocation is incomplete")
         .to_string()
 }
@@ -56,8 +56,19 @@ fn outer_compiler_invocations_need_a_compiler_and_a_runnable_inner_wrapper() {
     let inner = (INNER_WRAPPER_VAR, capture.path().join("missing-wrapper").into_os_string());
     let error = wrapper_error(capture.path(), &["rustc", "-vV"], std::slice::from_ref(&inner));
     assert!(error.contains("cannot run chained workspace wrapper"), "{error}");
-    let error = wrapper_error(&capture.path().join("missing"), &["rustc", "-vV"], &[inner]);
+    let error = wrapper_error(&capture.path().join("missing"), &["rustc", "-vV"], std::slice::from_ref(&inner));
     assert!(error.contains("cannot create workspace wrapper receipt directory"), "{error}");
+
+    let environment = |key: &str| match key {
+        crate::attest::CAPTURE_VAR => Some(capture.path().as_os_str().to_owned()),
+        INNER_WRAPPER_VAR => Some(inner.1.clone()),
+        _ => None,
+    };
+    let unresolved = || Err(std::io::Error::other("no executable path"));
+    let error = wrapper_with(&[OsString::from("rustc")], environment, unresolved)
+        .expect_err("the attestation must name this executable")
+        .to_string();
+    assert!(error.contains("cannot resolve compiler attestation executable"), "{error}");
 }
 
 #[test]
