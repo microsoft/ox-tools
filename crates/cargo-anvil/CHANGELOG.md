@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.35.4] - 2026-12-18
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-gamma 0.9.3
+
 ## [0.35.3] - 2026-12-16
 
 - 🐛 Bug Fixes
