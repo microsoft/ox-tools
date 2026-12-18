@@ -262,11 +262,22 @@ fn parse_target_kinds(kinds: &[String]) -> Result<BTreeSet<TargetKind>, AppError
 }
 
 fn execute(plan: &Plan, keep_going: bool, jobs: NonZeroUsize, timeout: Option<Duration>) -> Result<ExitCode, AppError> {
+    execute_with(plan, keep_going, jobs, timeout, execute_sequential, execute_parallel)
+}
+
+fn execute_with(
+    plan: &Plan,
+    keep_going: bool,
+    jobs: NonZeroUsize,
+    timeout: Option<Duration>,
+    sequential: impl FnOnce(&Plan, bool, Option<Duration>) -> ExitCode,
+    parallel: impl FnOnce(&Plan, bool, NonZeroUsize, Option<Duration>) -> Result<ExitCode, AppError>,
+) -> Result<ExitCode, AppError> {
     let worker_count = effective_worker_count(jobs, plan.invocations.len());
     if worker_count.get() == 1 {
-        Ok(execute_sequential(plan, keep_going, timeout))
+        Ok(sequential(plan, keep_going, timeout))
     } else {
-        execute_parallel(plan, keep_going, worker_count, timeout)
+        parallel(plan, keep_going, worker_count, timeout)
     }
 }
 
@@ -1069,7 +1080,7 @@ mod package_identity_tests;
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeSet, HashSet, VecDeque};
-    use std::io::{Read as _, Seek as _};
+    use std::io::{Read as _, Seek as _, Write as _};
     use std::num::NonZeroUsize;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
@@ -1094,9 +1105,9 @@ mod tests {
         WORKER_PANIC_TEST_PROGRAM, WORKER_READY_POLL_INTERVAL, WORKER_SPAWN_ERROR_TEST_PROGRAM, WORKSPACE_RUST_VERSION_CONTEXT,
         add_infrastructure_failure, combine_captured_output, command_for_with_path, create_output_capture_with, display_arg,
         display_duration, display_invocation, effective_worker_count, emit_buffered_to, emit_label_to, execute_parallel,
-        execute_parallel_with, exit_byte, failure_stops_launching, finish_capture, panic_description, parallel_failure_exit_code,
-        parse_package_predicates, parse_target_kinds, parse_target_predicates, record_emitted_failure, run, run_captured,
-        run_captured_with, run_cargo_with, run_streamed, run_streamed_group_control_with, run_streamed_with_timeout,
+        execute_parallel_with, execute_with, exit_byte, failure_stops_launching, finish_capture, panic_description,
+        parallel_failure_exit_code, parse_package_predicates, parse_target_kinds, parse_target_predicates, record_emitted_failure, run,
+        run_captured, run_captured_with, run_cargo_with, run_streamed, run_streamed_group_control_with, run_streamed_with_timeout,
         run_streamed_with_timeout_with, shell_join, spawn_group, spawn_worker, spawn_worker_with, terminate_child, terminate_group,
         validate_json_mode, wait_for_process, wait_for_process_with, wait_for_worker, wait_for_worker_with, with_cleanup_failure,
     };
@@ -1569,6 +1580,17 @@ mod tests {
         RunningWorker { index, receiver, thread }
     }
 
+    /// A worker whose outcome is queued before the scheduler first polls it.
+    fn completed_worker(index: usize, outcome: BufferedOutcome) -> RunningWorker {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(outcome).expect("the receiver is alive while the worker is built");
+        RunningWorker {
+            index,
+            receiver,
+            thread: thread::spawn(|| {}),
+        }
+    }
+
     fn buffered(result: InvocationResult) -> BufferedOutcome {
         BufferedOutcome {
             stdout: CapturedOutput::empty(),
@@ -2001,6 +2023,183 @@ mod tests {
         let code = execute_parallel(&keep_going, true, NonZeroUsize::new(2).expect("literal two is nonzero"), None)
             .expect("keep-going retains worker launch failures");
         assert_eq!(code, ExitCode::from(1));
+    }
+
+    #[test]
+    fn parallel_scheduler_emits_out_of_order_completions_in_plan_order() {
+        let plan = Plan {
+            invocations: ["alpha", "beta"]
+                .into_iter()
+                .map(|name| Invocation {
+                    label: Some(format!("{name} label")),
+                    argv: vec![name.to_owned()],
+                    work_dir: None,
+                })
+                .collect(),
+        };
+        let outcome = |name: &str, status| BufferedOutcome {
+            stdout: captured(format!("{name}:stdout\n").as_bytes(), None).output,
+            stderr: captured(format!("{name}:stderr\n").as_bytes(), None).output,
+            result: InvocationResult::Exited(status),
+        };
+        for (alpha, beta, expected) in [
+            (successful_status(), successful_status(), ExitCode::SUCCESS),
+            (failed_status(7), failed_status(9), ExitCode::from(7)),
+        ] {
+            let mut pending = [Some(outcome("alpha", alpha)), Some(outcome("beta", beta))];
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = execute_parallel_with(
+                &plan,
+                false,
+                NonZeroUsize::new(2).expect("literal two is nonzero"),
+                None,
+                |launch, _, _| {
+                    // Swapping launch slots makes the later plan entry the scheduler's first observed completion.
+                    let index = 1 - launch;
+                    let outcome = pending[index].take().expect("each plan entry launches once");
+                    Ok(completed_worker(index, outcome))
+                },
+                |invocation, outcome| emit_buffered_to(invocation, outcome, &mut stdout, &mut stderr),
+            )
+            .expect("in-memory emission succeeds");
+
+            assert_eq!(code, expected, "fail-fast reports the first failure in plan order");
+            assert_eq!(String::from_utf8(stdout).expect("UTF-8 output"), "alpha:stdout\nbeta:stdout\n");
+            assert_eq!(
+                String::from_utf8(stderr).expect("UTF-8 output"),
+                "cargo each: alpha label\nalpha:stderr\ncargo each: beta label\nbeta:stderr\n"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_keep_going_runs_members_after_a_timeout() {
+        let plan = Plan {
+            invocations: vec![invocation(&["first"]), invocation(&["second"])],
+        };
+        let mut results = VecDeque::from([
+            InvocationResult::TimedOut(Duration::from_secs(1)),
+            InvocationResult::Exited(successful_status()),
+        ]);
+        let mut launched = Vec::new();
+        let code = super::execute_sequential_with(&plan, true, Some(Duration::from_secs(1)), |invocation, timeout| {
+            assert_eq!(timeout, Some(Duration::from_secs(1)));
+            launched.push(invocation.argv[0].clone());
+            results.pop_front().expect("one result per launched invocation")
+        });
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(launched, ["first", "second"]);
+    }
+
+    #[test]
+    fn execution_routes_single_worker_plans_to_the_sequential_runner() {
+        let one = Plan {
+            invocations: vec![invocation(&["only"])],
+        };
+        let two = Plan {
+            invocations: vec![invocation(&["first"]), invocation(&["second"])],
+        };
+        let timeout = Some(Duration::from_secs(3));
+        for (plan, jobs, expected_route, expected_code) in [
+            (&two, NonZeroUsize::MIN, "sequential", ExitCode::from(3)),
+            (
+                &one,
+                NonZeroUsize::new(2).expect("literal two is nonzero"),
+                "sequential",
+                ExitCode::from(3),
+            ),
+            (
+                &two,
+                NonZeroUsize::new(4).expect("literal four is nonzero"),
+                "parallel:2",
+                ExitCode::from(4),
+            ),
+        ] {
+            let routes = RefCell::new(Vec::new());
+            let code = execute_with(
+                plan,
+                true,
+                jobs,
+                timeout,
+                |seen, keep_going, forwarded| {
+                    assert_eq!(seen.invocations.len(), plan.invocations.len());
+                    assert!(keep_going);
+                    assert_eq!(forwarded, timeout);
+                    routes.borrow_mut().push("sequential".to_owned());
+                    ExitCode::from(3)
+                },
+                |seen, keep_going, workers, forwarded| {
+                    assert_eq!(seen.invocations.len(), plan.invocations.len());
+                    assert!(keep_going);
+                    assert_eq!(forwarded, timeout);
+                    routes.borrow_mut().push(format!("parallel:{workers}"));
+                    Ok(ExitCode::from(4))
+                },
+            )
+            .expect("routing returns the selected runner's result");
+            assert_eq!(code, expected_code);
+            assert_eq!(routes.into_inner(), [expected_route]);
+        }
+    }
+
+    #[test]
+    fn json_plan_validation_precedes_every_invocation() {
+        let CargoCli::Each(args) = CargoCli::try_parse_from([
+            "cargo",
+            "each",
+            "--json-lines",
+            "{\"value\":\"alpha\"}\n{\"value\":\"\\u0000\"}",
+            "--",
+            "probe",
+            "{json:value}",
+        ])
+        .expect("JSON execution arguments are valid");
+        let error = super::run_json_with(&args, |_, _, _, _| {
+            panic!("an invalid later record must stop execution before the earlier record runs")
+        })
+        .expect_err("a NUL byte in a later record is a plan error");
+        let rendered = error.to_string();
+        assert!(rendered.contains("field contains a NUL byte"), "{rendered}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "uses filesystem-backed temporary files; Miri isolation forbids them")]
+    fn file_capture_snapshot_ignores_descendant_handles_and_their_offsets() {
+        let descendant = RefCell::new(None);
+        let mut reopened = 0;
+        let (source, child_stdio) = create_output_capture_with(NamedTempFile::new, |temporary| {
+            reopened += 1;
+            let file = temporary.reopen()?;
+            if reopened == 2 {
+                // The second handle becomes the child's stdout, which a background descendant inherits.
+                *descendant.borrow_mut() = Some(file.try_clone()?);
+            }
+            Ok(file)
+        })
+        .expect("create file-backed capture");
+        drop(child_stdio);
+        let mut descendant = descendant.into_inner().expect("the child handle was reopened");
+
+        let payload = vec![b'A'; 1_100_000];
+        descendant.write_all(&payload).expect("descendant writes before the leader exits");
+        let mut captured = finish_capture(source, STDOUT_STREAM);
+        assert!(
+            captured.failure.is_none(),
+            "finalization must not wait for the open descendant handle"
+        );
+
+        let late = b"late descendant output";
+        descendant.write_all(late).expect("descendant keeps writing after finalization");
+        assert!(
+            output_bytes(&mut captured.output) == payload,
+            "the snapshot is exactly the pre-finalization output"
+        );
+        assert_eq!(
+            descendant.stream_position().expect("descendant write offset"),
+            u64::try_from(payload.len() + late.len()).expect("test length fits in u64"),
+            "snapshot seeks and reads must not move the descendant's write offset"
+        );
     }
 
     #[test]
