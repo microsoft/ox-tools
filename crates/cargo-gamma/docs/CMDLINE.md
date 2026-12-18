@@ -93,6 +93,12 @@ To establish the complete current population, use an unfiltered run or
 `list mutants --json-report`.
 That complete population lets merge withdraw retired mutants.
 
+`run --mutant <ID>` selects an exact current mutant; repeat the option for more IDs.
+Suppressed mutants cannot be requested, even though `list mutants --json` includes
+them with `"outcome": "Ignored"`. Invalid selections report suppressed IDs
+separately from IDs absent under the current source and filters. Re-listing
+advice applies only to absent IDs, not to suppressed ones.
+
 ## Exact-first adaptive scheduling
 
 Every campaign uses exact-first adaptive scheduling:

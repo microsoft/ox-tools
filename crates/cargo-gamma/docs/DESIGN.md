@@ -132,6 +132,12 @@ Package, file, mutator, name, diff, and shard selection define which mutations
 the campaign is answering for. Selection must be explicit in reports so that a
 partial population cannot masquerade as a complete one.
 
+Explicit `run --mutant` selections reject suppressed IDs separately from IDs
+absent under the current source and filters, before execution. Both groups are
+reported in sorted order when a request contains both. Suppressed mutants remain
+visible in listings but cannot be requested; only absent IDs receive re-listing
+advice.
+
 Discovery follows the configured target, features, profile, and compiler flags.
 Without an explicit profile, Gamma uses invocation-local `gamma-default` configuration.
 It inherits `dev` with `opt-level = 2`, debug assertions, and overflow checks.
