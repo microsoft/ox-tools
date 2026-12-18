@@ -160,7 +160,8 @@ fn resolutions(packages: &Packages<'_>, declarations: &mut [Declaration]) -> Res
                 })
             });
         // Metadata resolves every feature and platform, so Cargo omits or ignores an edge only when the producer has no
-        // linkable library. A linkable candidate under another extern name still leaves the declaration expecting one.
+        // linkable library. Only an edge under the declaration's own extern name is its evidence: a linkable producer
+        // reached under another alias belongs to a different declaration.
         let mut linkable = false;
         for dependency in &owner.deps {
             let source = packages
@@ -185,13 +186,13 @@ fn resolutions(packages: &Packages<'_>, declarations: &mut [Declaration]) -> Res
             else {
                 continue;
             };
-            linkable = true;
             if renamed && dependency.name != declaration.name.replace('-', "_") {
                 continue;
             }
             if !renamed && dependency.name != alias {
                 continue;
             }
+            linkable = true;
             rows.insert(Resolution {
                 declaration: index,
                 producer: packages.ids[&dependency.pkg.repr].clone(),
@@ -608,12 +609,12 @@ mod tests {
         let resolve = fixture.resolutions(&mut declarations).unwrap();
 
         let missing: Vec<_> = declarations.iter().map(|row| (row.name.as_str(), row.missing_lib)).collect();
-        // `alias` reaches its linkable producer only under another extern name, so it still expects an extern.
+        // `alias` reaches a linkable producer only under another declaration's extern name, so none is its own.
         assert_eq!(
             missing,
             [
                 ("absent", true),
-                ("alias", false),
+                ("alias", true),
                 ("mixed", false),
                 ("nolib", true),
                 ("serde", false),
@@ -622,6 +623,38 @@ mod tests {
         );
         let producers: Vec<_> = resolve.iter().map(|row| (row.declaration, row.alias.as_str())).collect();
         assert_eq!(producers, [(2, "mixed"), (4, "serde")]);
+    }
+
+    #[test]
+    fn linkability_is_judged_from_the_declarations_own_alias() {
+        // `tool` renames a binary-only `helper`, which Cargo leaves out of the resolve; `library` renames a
+        // library-bearing `helper`. The library edge must not make `tool` expect an extern.
+        let resolve = app_node(&[node_dep("library", "helper2", &json!([{"kind": null, "target": null}]))]);
+        let fixture = Fixture::with(&resolve, |root, dependencies, producers| {
+            for rename in ["tool", "library"] {
+                let mut renamed = dependency("helper", None, None);
+                renamed["rename"] = json!(rename);
+                dependencies.push(renamed);
+            }
+            for (id, kind) in [("helper1", "bin"), ("helper2", "lib")] {
+                let mut helper = package_json(root, "helper", &format!("vendor/{id}"), (kind, "helper"), &[], &json!({}));
+                helper["id"] = json!(id);
+                producers.push(helper);
+            }
+        });
+        let declared = ["tool", "library"].map(|name| declared(name, Section::Normal, None));
+        let mut declarations = fixture.inventory(declared.to_vec(), &[""]).unwrap();
+
+        assert_eq!(
+            fixture.resolutions(&mut declarations).unwrap(),
+            [Resolution {
+                declaration: 0,
+                producer: producer("helper2", "helper"),
+                alias: "library".into(),
+            }]
+        );
+        let missing: Vec<_> = declarations.iter().map(|row| (row.name.as_str(), row.missing_lib)).collect();
+        assert_eq!(missing, [("library", false), ("tool", true)]);
     }
 
     #[test]

@@ -229,6 +229,32 @@ fn ordinary_judgment_activates_declarations_only_where_an_applicable_consumer_wa
     assert!(!judged(declaration("dep", Kind::Dev, None), Vec::new(), vec![doc], &[]));
 }
 
+#[test]
+fn optional_declarations_without_an_extern_activate_where_a_consumer_enables_them() {
+    let mut ignored = declaration("dep", Kind::Normal, None);
+    ignored.optional = true;
+    ignored.missing_lib = true;
+    ignored.activators = BTreeSet::from(["dep".to_owned()]);
+    let lib = |platform, features: &[&str]| {
+        let mut row = observation(OWNER, Phase::Plain, "lib", platform, Vec::new());
+        row.job.consumer.features = features.iter().map(|feature| (*feature).to_owned()).collect();
+        row
+    };
+
+    // Cargo passes no extern, so an enabled declaration is unused rather than silently inactive.
+    assert!(judged(ignored.clone(), vec![lib(None, &["other", "dep"])], Vec::new(), &[]));
+    // A consumer without any activator, or on another platform, leaves it inactive.
+    assert!(!judged(ignored.clone(), vec![lib(None, &["other"])], Vec::new(), &[]));
+    let mut windows_only = ignored.clone();
+    windows_only.target = Some("cfg(windows)".into());
+    assert!(!judged(windows_only, vec![lib(None, &["dep"])], Vec::new(), &[]));
+    // Without an enabling consumer, the unconditional fallback never activates an optional declaration.
+    assert!(!judged(ignored.clone(), Vec::new(), Vec::new(), &[]));
+    // An optional declaration Cargo does pass an extern for still activates only through its slots.
+    ignored.missing_lib = false;
+    assert!(!judged(ignored, vec![lib(None, &["dep"])], Vec::new(), &[]));
+}
+
 const NONE: [String; 0] = [];
 
 fn findings_for(declaration: &Declaration, checks: &[Check], active: bool, consumers: Vec<(&str, Vec<Use>)>) -> Vec<String> {

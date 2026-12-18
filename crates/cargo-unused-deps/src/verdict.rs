@@ -59,7 +59,9 @@ pub(super) fn judge_ordinary(
     use crate::edges::{Applicability, Kind, Role};
 
     for (index, declaration) in app.declarations.iter().enumerate() {
-        if declaration.optional || active.contains(&index) {
+        // Optional declarations activate through their extern slots, except those Cargo passes no extern for: these
+        // activate where an admitting consumer enables one of their features.
+        if declaration.optional && !declaration.missing_lib || active.contains(&index) {
             continue;
         }
         let mut has_consumer = false;
@@ -82,13 +84,14 @@ pub(super) fn judge_ordinary(
                 let platform = observation.job.consumer.platform.as_deref();
                 if role.admits(declaration.kind) {
                     has_consumer = true;
-                    eligible |= app.active_for(declaration, platform)?;
+                    let enabled = !declaration.optional || !declaration.activators.is_disjoint(&observation.job.consumer.features);
+                    eligible |= enabled && app.active_for(declaration, platform)?;
                 } else if declaration.kind != Kind::Build && role != Role::Build {
                     fallback |= app.active_for(declaration, platform)?;
                 }
             }
         }
-        if eligible || !has_consumer && fallback {
+        if eligible || !declaration.optional && !has_consumer && fallback {
             active.insert(index);
         }
     }
