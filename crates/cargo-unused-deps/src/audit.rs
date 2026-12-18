@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,10 +14,12 @@ use cargo_platform::Cfg;
 use ohno::IntoAppError;
 
 use crate::detect::Section;
-use crate::edges::{Applicability, Declaration, Exclusion, Kind, Phase, Resolution};
-use crate::plan::{self, Packages};
+use crate::doctests::Coverage;
+use crate::edges::{Applicability, Declaration, Exclusion, Kind, Phase, Platforms, Resolution};
+use crate::plan::{self, CheckEvidence, Packages};
 use crate::{Check, Result, Workspace};
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches `cargo metadata` and decodes its output. The audit logic consuming the metadata is tested in-process by audit_with_* tests on synthetic metadata.")]
 fn metadata(manifest: &Path) -> Result<Metadata> {
     MetadataCommand::new()
         .manifest_path(dunce::simplified(manifest))
@@ -168,6 +171,7 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
             if renamed && dependency.name != declaration.name.replace('-', "_") {
                 continue;
             }
+            // #[gamma::skip(iter.any_to_all, reason = "Cargo emits at least one kind per target, and a target's kinds are either all library crate types (a lib target with several crate-type entries) or exactly one non-library kind such as bin, test, example, bench or custom-build; any and all therefore agree for every target Cargo reports", tag = "equivalent")]
             let Some(alias) = source
                 .targets
                 .iter()
@@ -196,10 +200,12 @@ fn resolutions(packages: &Packages<'_>, declarations: &[Declaration]) -> Result<
     Ok(rows.into_iter().collect())
 }
 
+// #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "native-boundary", reason = "Only names the native Cargo executable to launch when CARGO is unset; cargo test always sets CARGO, so this fallback is reachable only by launching the tool outside Cargo. Commands built from it are only run by cargo_config, a native boundary.")]
 fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only launches `cargo config get` and decodes its JSON output. The decisions about that config are tested in-process by ordinary_checks_reject_cargo_config_that_bypasses_or_widens_compiler_interposition.")]
 fn cargo_config() -> Result<serde_json::Value> {
     let output = plan::run(
         cargo().args(["-Z", "unstable-options", "config", "get", "--format=json"]),
@@ -210,10 +216,12 @@ fn cargo_config() -> Result<serde_json::Value> {
 
 fn validate_ordinary_config() -> Result<()> {
     crate::evidence::ensure_no_configured_workspace_wrapper()?;
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Only forwards the native `cargo config get` result. check_ordinary_config is tested in-process by ordinary_checks_reject_cargo_config_that_bypasses_or_widens_compiler_interposition.")]
     check_ordinary_config(&cargo_config()?)
 }
 
 fn check_ordinary_config(config: &serde_json::Value) -> Result<()> {
+    // #[gamma::skip(collection.reverse_array, reason = "the keys are only tested with any(), which is independent of order", tag = "equivalent")]
     if config["build"].get("rustc-workspace-wrapper").is_some()
         || ["RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"]
             .iter()
@@ -244,6 +252,7 @@ pub(super) fn parse_probe_cfg(lines: &[String]) -> Result<Vec<Cfg>> {
         .collect()
 }
 
+// #[gamma::skip(all, tag = "native-boundary", reason = "Only reads the native Cargo config and metadata and binds audit_with to the real cargo check, doctest and stdout operations. The audit itself is tested in-process by the audit_with_* tests with injected operations.")]
 pub(super) fn run_native(
     manifest: &Path,
     flags: &[OsString],
@@ -253,7 +262,34 @@ pub(super) fn run_native(
 ) -> Result<bool> {
     validate_ordinary_config()?;
     let cargo = metadata(manifest)?;
-    let packages = Packages::new(&cargo);
+    let recipe = plan::Recipe {
+        manifest,
+        selectors: flags,
+    };
+    audit_with(
+        &cargo,
+        workspace,
+        selected_paths,
+        checks,
+        |target, packages, selected, app, phase| plan::check(&recipe, target, packages, selected, app, phase),
+        |packages, candidates, app, pending| crate::doctests::collect(&recipe, workspace, packages, candidates, app, pending),
+        &mut std::io::stdout(),
+    )
+}
+
+/// Audit the selected packages of `cargo` with injected compiler checks, doctest collection and output.
+///
+/// Returns whether anything was found.
+fn audit_with(
+    cargo: &Metadata,
+    workspace: &Workspace,
+    selected_paths: &BTreeSet<PathBuf>,
+    checks: &[Check],
+    mut check: impl FnMut(&Path, &Packages<'_>, &BTreeSet<String>, &Applicability<'_>, Phase) -> Result<(CheckEvidence, Platforms)>,
+    collect: impl FnOnce(&Packages<'_>, &BTreeSet<String>, &Applicability<'_>, &BTreeSet<usize>) -> Result<(Vec<Coverage>, BTreeSet<usize>)>,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let packages = Packages::new(cargo);
     let selected = cargo
         .workspace_packages()
         .into_iter()
@@ -271,23 +307,21 @@ pub(super) fn run_native(
         platforms: None,
     };
     let mut phases = Vec::new();
-    let recipe = plan::Recipe {
-        manifest,
-        selectors: flags,
-    };
     for (phase, directory) in [(Phase::Plain, "plain"), (Phase::AllTargets, "all-targets")] {
         let target = workspace.evidence_target_dir.path().join(directory);
-        phases.push(plan::check(&recipe, &target, &packages, &selected, &app, phase)?);
+        phases.push(check(&target, &packages, &selected, &app, phase)?);
     }
     let pending = crate::verdict::native_doctest_candidates(&app, &phases, checks);
     let doc_candidates = pending.iter().map(|index| declarations[*index].owner.clone()).collect();
-    let (docs, active) = crate::doctests::collect(&recipe, workspace, &packages, &doc_candidates, &app, &pending)?;
+    let (docs, active) = collect(&packages, &doc_candidates, &app, &pending)?;
     let failed = crate::verdict::judge_ordinary(&app, &phases, &docs, active, checks)?;
     if !failed {
-        println!(
+        writeln!(
+            out,
             "No selected dependency problems found in {} package(s) for Cargo's configured scope.",
             selected.len()
-        );
+        )
+        .into_app_err("cannot report the audit result")?;
     }
     Ok(failed)
 }
@@ -428,8 +462,8 @@ mod tests {
             Self { _dir: dir, root, metadata }
         }
 
-        fn inventory(&self, declared: Vec<Declared>, selected: &[&str]) -> Result<Vec<Declaration>> {
-            let workspace = Workspace {
+        fn workspace(&self, declared: Vec<Declared>) -> Workspace {
+            Workspace {
                 packages: vec![verdict::Package {
                     name: "app".into(),
                     version: "0.1.0".into(),
@@ -439,9 +473,15 @@ mod tests {
                 }],
                 allowed: BTreeSet::from(["opt".into(), "alias".into()]),
                 evidence_target_dir: tempfile::tempdir().unwrap(),
-            };
-            let selected = selected.iter().map(|dir| self.root.join(dir).join("Cargo.toml")).collect();
-            inventory(&workspace, &Packages::new(&self.metadata), &selected)
+            }
+        }
+
+        fn selected(&self, dirs: &[&str]) -> BTreeSet<PathBuf> {
+            dirs.iter().map(|dir| self.root.join(dir).join("Cargo.toml")).collect()
+        }
+
+        fn inventory(&self, declared: Vec<Declared>, selected: &[&str]) -> Result<Vec<Declaration>> {
+            inventory(&self.workspace(declared), &Packages::new(&self.metadata), &self.selected(selected))
         }
 
         fn resolutions(&self, declarations: &[Declaration]) -> Result<Vec<Resolution>> {
@@ -532,6 +572,12 @@ mod tests {
         optional.optional = true;
         assert!(error(vec![optional], &[""]).contains("Cargo optionality differs for serde in"));
         assert!(error(vec![declared("broken", Section::Normal, Some("cfg("))], &[""]).contains("unsupported Cargo platform for broken"));
+
+        // `package.workspace` lets a member live outside the workspace root; its manifest has no portable path.
+        let mut outside = Fixture::new(&Value::Null);
+        outside.metadata.workspace_root = outside.metadata.workspace_root.join("root");
+        let error = outside.inventory(app_declared(), &[""]).unwrap_err().to_string();
+        assert!(error.contains("Cargo path escapes its declared source root"), "{error}");
     }
 
     #[test]
@@ -678,5 +724,172 @@ mod tests {
         assert!(error(json!({"build": {"rustc": "r"}})).contains("Cargo build.rustc;"));
         assert!(error(json!({"build": {"rustdoc": "d"}})).contains("Cargo build.rustdoc;"));
         assert!(error(json!({"build": {"rustc": "r", "rustdoc": "d"}})).contains("Cargo build.rustc;"));
+    }
+
+    type CheckCall = (Phase, PathBuf, BTreeSet<String>);
+    type Collected = (BTreeSet<String>, BTreeSet<usize>);
+
+    fn host() -> Platforms {
+        Platforms::from([(
+            None,
+            crate::edges::PlatformContext {
+                tuple: "x86_64-unknown-linux-gnu".into(),
+                cfg: Vec::new(),
+            },
+        )])
+    }
+
+    fn no_evidence(phase: Phase, platforms: Platforms) -> (CheckEvidence, Platforms) {
+        let evidence = CheckEvidence {
+            phase,
+            expected: Vec::new(),
+            harnesses: Vec::new(),
+            observed: Vec::new(),
+        };
+        (evidence, platforms)
+    }
+
+    /// Audits `selected` of `fixture` with compiler checks and doctests that observe nothing.
+    fn audit(
+        fixture: &Fixture,
+        workspace: &Workspace,
+        selected: &[&str],
+        checks: &[Check],
+        out: &mut impl Write,
+    ) -> (Result<bool>, Vec<CheckCall>, Vec<Collected>) {
+        let mut calls = Vec::new();
+        let mut collected = Vec::new();
+        let result = audit_with(
+            &fixture.metadata,
+            workspace,
+            &fixture.selected(selected),
+            checks,
+            |target, _, selected, _, phase| {
+                calls.push((phase, target.to_path_buf(), selected.clone()));
+                Ok(no_evidence(phase, host()))
+            },
+            |_, candidates, _, pending| {
+                collected.push((candidates.clone(), pending.clone()));
+                Ok((Vec::new(), BTreeSet::new()))
+            },
+            out,
+        );
+        (result, calls, collected)
+    }
+
+    #[test]
+    fn audit_with_checks_each_phase_in_its_own_directory_and_reports_a_clean_result() {
+        let fixture = Fixture::new(&resolved_app());
+        let workspace = fixture.workspace(vec![declared("serde", Section::Normal, None)]);
+        let mut out = Vec::new();
+
+        let (result, calls, collected) = audit(&fixture, &workspace, &[""], &[Check::Misplaced], &mut out);
+
+        assert!(!result.unwrap());
+        let evidence = workspace.evidence_target_dir.path();
+        let app = BTreeSet::from([APP.to_owned()]);
+        assert_eq!(
+            calls,
+            [
+                (Phase::Plain, evidence.join("plain"), app.clone()),
+                (Phase::AllTargets, evidence.join("all-targets"), app.clone()),
+            ]
+        );
+        // The resolved but unobserved `serde` row is the only doctest candidate.
+        assert_eq!(collected, [(app, BTreeSet::from([0]))]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "No selected dependency problems found in 1 package(s) for Cargo's configured scope.\n"
+        );
+    }
+
+    #[test]
+    fn audit_with_reports_findings_without_the_clean_summary() {
+        let fixture = Fixture::new(&resolved_app());
+        let workspace = fixture.workspace(vec![declared("serde", Section::Normal, None)]);
+        let mut out = Vec::new();
+
+        let (result, _, _) = audit(&fixture, &workspace, &[""], &[Check::Unused], &mut out);
+
+        assert!(result.unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "");
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn audit_with_rejects_changed_selections_and_propagates_every_failure() {
+        let fixture = Fixture::new(&resolved_app());
+        let serde = || fixture.workspace(vec![declared("serde", Section::Normal, None)]);
+        let error = |workspace: &Workspace, selected: &[&str]| {
+            let (result, calls, _) = audit(&fixture, workspace, selected, &[Check::Unused], &mut Vec::new());
+            assert_eq!(calls.len(), 0);
+            result.unwrap_err().to_string()
+        };
+        let selection = "nonempty, unchanged package selection";
+
+        assert!(error(&serde(), &[]).contains(selection));
+        assert!(error(&serde(), &["", "vendor/serde"]).contains(selection));
+        assert!(
+            error(&fixture.workspace(vec![declared("missing", Section::Normal, None)]), &[""]).contains("cannot bind declaration missing")
+        );
+        let unresolved = Fixture::new(&Value::Null);
+        let (result, ..) = audit(
+            &unresolved,
+            &unresolved.workspace(Vec::new()),
+            &[""],
+            &[Check::Unused],
+            &mut Vec::new(),
+        );
+        assert!(result.unwrap_err().to_string().contains("Cargo omitted the dependency resolution"));
+
+        let workspace = serde();
+        let failing = |check: bool| {
+            audit_with(
+                &fixture.metadata,
+                &workspace,
+                &fixture.selected(&[""]),
+                &[Check::Unused],
+                |_, _, _, _, phase| {
+                    if check {
+                        Err(ohno::app_err!("check failed"))
+                    } else {
+                        Ok(no_evidence(phase, host()))
+                    }
+                },
+                |_, _, _, _| Err(ohno::app_err!("doctests failed")),
+                &mut Vec::new(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(failing(true).contains("check failed"));
+        assert!(failing(false).contains("doctests failed"));
+
+        // A build dependency is judged against the probed host platform, which these checks omit.
+        let build = fixture.workspace(vec![declared("nolib", Section::Build, None)]);
+        let unprobed = audit_with(
+            &fixture.metadata,
+            &build,
+            &fixture.selected(&[""]),
+            &[Check::Unused],
+            |_, _, _, _, phase| Ok(no_evidence(phase, Platforms::new())),
+            |_, _, _, _| Ok((Vec::new(), BTreeSet::new())),
+            &mut Vec::new(),
+        );
+        assert!(unprobed.unwrap_err().to_string().contains("missing Cargo compiler cfg probe"));
+
+        let (result, ..) = audit(&fixture, &serde(), &[""], &[Check::Misplaced], &mut Closed);
+        assert!(result.unwrap_err().to_string().contains("cannot report the audit result"));
     }
 }
