@@ -169,6 +169,14 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+/// Returns once the harness creates `path`; the 10 s deadline only bounds an abandoned descendant.
+fn wait_for_release(path: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::path::Path::new(path).exists() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args[1].as_str() {
@@ -188,12 +196,8 @@ fn main() {
         "tree-child" => {
             fs::write(&args[2], "started").expect("write started marker");
             // The harness creates the release file only after cargo-each returns, so only a descendant that
-            // outlived its process group writes the survival marker; the deadline bounds an abandoned one.
-            let release = std::path::Path::new(&args[4]);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !release.exists() && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            // outlived its process group writes the survival marker.
+            wait_for_release(&args[4]);
             fs::write(&args[3], "survived").expect("write survival marker");
         }
         "background-parent" => {
@@ -205,13 +209,8 @@ fn main() {
                 .expect("spawn background child");
         }
         "background-child" => {
-            // The harness creates the release file only after cargo-each returns; the deadline merely
-            // bounds an abandoned descendant.
-            let release = std::path::Path::new(&args[3]);
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !release.exists() && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            // The harness creates the release file only after cargo-each returns.
+            wait_for_release(&args[3]);
             fs::write(&args[2], "completed").expect("write background marker");
         }
         other => panic!("unknown probe mode: {other}"),
@@ -1629,12 +1628,16 @@ fn timeout_kills_an_ordinary_descendant_in_the_process_group() {
     fs::write(&release, "").expect("release any surviving descendants");
     // A survivor polls the release file every 10 ms, so one second is ample for it to write its marker.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while std::time::Instant::now() < deadline {
+    loop {
         for (case, marker) in &survival_markers {
             assert!(
                 !marker.exists(),
                 "{case}: a timed-out ordinary descendant must be terminated with its process group"
             );
+        }
+        // Checking before the deadline test keeps a marker written during the last sleep from going unobserved.
+        if std::time::Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
