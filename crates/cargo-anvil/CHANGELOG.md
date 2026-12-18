@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.35.4] - 2026-12-18
+## [0.35.5] - 2026-12-18
 
 - ✨ Features
 
@@ -11,6 +11,8 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve derived backend artifacts
+  - cargo-anvil: include retired files in update patches
   - cargo-anvil: preserve updater failure semantics
   - cargo-anvil: harden update publication
   - cargo-anvil: delegate updates through agent tasks
@@ -24,6 +26,12 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: simplify update automation
+
+## [0.35.4] - 2026-12-18
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-gamma 0.9.3
 
 ## [0.35.3] - 2026-12-16
 

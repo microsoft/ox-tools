@@ -145,11 +145,12 @@ jobs:
           git checkout -b "$BRANCH"
           git commit -m "$TITLE"
           git push origin "$BRANCH"
-          printf -v body 'Automated update of `%s` from `%s` to `%s`.\n\nGenerator: `cargo %s %s`\nValidation:\n- Pending human validation\n\nRemaining blockers: none identified yet\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.' \
+          printf -v body '🤖\n\nAutomated update of `%s` from `%s` to `%s`.\n\nGenerator: `cargo %s %s`\nValidation:\n- Pending human validation\n\nRemaining blockers: none identified yet\n\nFollow `.github/skills/cargo-anvil-update/SKILL.md` for compatibility fixes and validation.' \
             "$PACKAGE" "$CURRENT_VERSION" "$TARGET_VERSION" "$TOOL" "$GENERATOR_ARGS"
           gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$TITLE" \
             --body "$body"
-          pr="$(gh pr view "$BRANCH" --json number,url,baseRefName,isDraft)"
+          pr="$(gh pr view "$BRANCH" --json id,number,url,baseRefName,isDraft)"
+          pr_id="$(jq -er .id <<<"$pr")"
           pr_number="$(jq -er .number <<<"$pr")"
           pr_url="$(jq -er .url <<<"$pr")"
           base_ref="$(jq -er .baseRefName <<<"$pr")"
@@ -157,6 +158,7 @@ jobs:
             { echo "Refusing PR $pr_url targeting $base_ref instead of $DEFAULT_BRANCH." >&2; exit 1; }
           [[ "$(jq -r .isDraft <<<"$pr")" == false ]] ||
             { echo "Refusing unexpected draft PR: $pr_url" >&2; exit 1; }
+          echo "id=$pr_id" >> "$GITHUB_OUTPUT"
           echo "number=$pr_number" >> "$GITHUB_OUTPUT"
           echo "url=$pr_url" >> "$GITHUB_OUTPUT"
 
@@ -165,21 +167,53 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.ANVIL_AGENT_TOKEN }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_ID: ${{ steps.pr.outputs.id }}
           PR_URL: ${{ steps.pr.outputs.url }}
         run: |
           set -euo pipefail
           [[ -n "$GH_TOKEN" ]] || { echo "ANVIL_AGENT_TOKEN is required." >&2; exit 1; }
-          gh api --method PUT \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2026-03-10" \
-            "/agents/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/agent-merge" \
-            --input - <<'EOF'
-          {
-            "allowed_actions": [
-              "fix_ci",
-              "resolve_merge_conflicts"
-            ]
-          }
-          EOF
+          query='mutation($input: EnablePullRequestAgentMergeInput!) {
+            enablePullRequestAgentMerge(input: $input) {
+              pullRequest {
+                url
+                agentMerge {
+                  enrollment { enabled allowedActions }
+                  status { activeSession { state url } }
+                }
+              }
+            }
+          }'
+          response="$(
+            jq -n \
+              --arg query "$query" \
+              --arg pull_request_id "$PR_ID" \
+              '{
+                query: $query,
+                variables: {
+                  input: {
+                    pullRequestId: $pull_request_id,
+                    allowedActions: [
+                      "FIX_CI",
+                      "RESOLVE_MERGE_CONFLICTS",
+                      "RESPOND_TO_REVIEWERS",
+                      "RESPOND_TO_COPILOT_CODE_REVIEWS"
+                    ]
+                  }
+                }
+              }' |
+              gh api graphql --input -
+          )"
+          jq -e --arg url "$PR_URL" '
+            .data.enablePullRequestAgentMerge.pullRequest as $pr |
+            $pr.url == $url and
+            $pr.agentMerge.enrollment.enabled == true and
+            ($pr.agentMerge.enrollment.allowedActions | sort) ==
+              ([
+                "FIX_CI",
+                "RESOLVE_MERGE_CONFLICTS",
+                "RESPOND_TO_REVIEWERS",
+                "RESPOND_TO_COPILOT_CODE_REVIEWS"
+              ] | sort)
+          ' <<<"$response" >/dev/null ||
+            { echo "Agent Merge enrollment did not save the requested actions for $PR_URL." >&2; exit 1; }
           echo "Enrolled update PR in Agent Merge: $PR_URL"

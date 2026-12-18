@@ -65,14 +65,14 @@ another anvil-family tool; it does **not** override content conflicts.
 
 The GitHub workflow and ADO stage template are opt-in. Each installs the current
 tool, queries `cargo search` for `cargo-<tool>`, rejects downgrades and duplicate
-pull requests, installs the exact new version, regenerates, and opens a draft
-pull request when files changed. A read-only generation job uploads a Git patch;
-a separate publication job receives the writer credential and applies the patch
-without running repository code. GitHub can optionally enroll the published PR
-in Agent Merge. ADO can run repository-provided `agentSteps` after PR creation.
-Repositories own their schedule, Cargo authentication, and writer credential.
-The optional agents handle ongoing review feedback, CI repair, and
-merge-conflict resolution.
+pull requests, installs the exact new version, regenerates, and opens a
+published pull request when files changed. A read-only generation job uploads
+a Git patch; a separate publication job receives the writer credential and
+applies the patch without running repository code. GitHub can attach per-PR
+Agent Merge through an eligible user token. ADO can run repository-provided
+`agentSteps` after PR creation. Repositories own their schedule, Cargo
+authentication, writer credential, and optional agent credential. The optional
+agents handle ongoing review feedback, CI repair, and merge-conflict resolution.
 
 ## Running checks
 

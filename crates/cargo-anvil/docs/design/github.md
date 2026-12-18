@@ -91,13 +91,14 @@ writer token that can push generated workflow changes and open pull requests.
 The token is available only in `publish`; generator commands never receive it.
 
 Set repository variable `ANVIL_UPDATE_AGENT` to `agent-merge` and configure
-secret `ANVIL_AGENT_TOKEN` to attach Agent Merge after publication. The token
-must identify an eligible Copilot user with repository write access. Agent
-Merge keeps handling review feedback and is allowed to fix failing CI and
-resolve merge conflicts. It is not authorized to merge the PR. A wrong target
-branch, publication failure, or Agent Merge enrollment failure fails the
-workflow visibly while leaving any already-created PR open. Existing update PRs
-are not dispatched again.
+secret `ANVIL_AGENT_TOKEN` to attach Agent Merge to the published PR. The token
+must identify a paid Copilot user with repository write access and Agent tasks
+write permission. The workflow uses GitHub's per-PR GraphQL mutation to enable
+review feedback, Copilot review feedback, CI fixes, and conflict resolution.
+It does not enable automatic merging. A wrong target branch, publication
+failure, or Agent Merge enrollment failure fails the workflow visibly while
+leaving any already-created PR open. Existing update PRs are not dispatched
+again.
 
 ## Impact scoping
 

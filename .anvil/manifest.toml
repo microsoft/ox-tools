@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.35.4"
-catalog_checksum = "sha256:5dacd31371b567148400189dd5224855aa969f144bae47488f85740591ba0164"
+tool_version = "0.35.5"
+catalog_checksum = "sha256:7e4af1a26ffcdf920e837272378625a1c639729a740d19875a9d94e3328a5b01"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -49,7 +49,7 @@ checksum = "sha256:03a4f7a6cf47dc0476b3a89e44cdb1769f0446864b762f02685044f4ea07d
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:9e834ac042a5113e2d2dcf5ef3b682afaf4ee17921ea7f86593e74a865d7dc04"
+checksum = "sha256:c67880cc41c40c97eb7eaf596b69e3fbf260a59fcc50e90657bc76639162c0aa"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
@@ -89,7 +89,7 @@ checksum = "sha256:ae85e1c19d0d791dc06dbdc4f8a689997dfc5760c27b90e617101c33428a8
 
 [[file]]
 path = ".github/workflows/anvil-update.yml"
-checksum = "sha256:629c2ca236d162a5ca236e6420a1ebee52037858cd144254e293f2da51ccec66"
+checksum = "sha256:95cc3fdb7335003a35bc18a3c44d11f59f501fb80abb5aa2ffb9203a15f48624"
 
 [[file]]
 path = "codecov.yml"
