@@ -286,24 +286,34 @@ fn effective_worker_count(requested: NonZeroUsize, plan_size: usize) -> NonZeroU
 }
 
 fn execute_sequential(plan: &Plan, keep_going: bool, timeout: Option<Duration>) -> ExitCode {
-    execute_sequential_with(plan, keep_going, timeout, |invocation, timeout| {
-        if let Some(timeout) = timeout {
-            run_streamed_with_timeout(invocation, timeout)
-        } else {
-            run_streamed(invocation)
-        }
+    // Unlocked stderr: the streamed child inherits it while each invocation runs.
+    execute_sequential_with(plan, keep_going, timeout, &mut io::stderr(), |invocation, timeout| {
+        run_sequential_invocation_with(invocation, timeout, run_streamed, run_streamed_with_timeout)
     })
+}
+
+fn run_sequential_invocation_with(
+    invocation: &Invocation,
+    timeout: Option<Duration>,
+    untimed: impl FnOnce(&Invocation) -> InvocationResult,
+    timed: impl FnOnce(&Invocation, Duration) -> InvocationResult,
+) -> InvocationResult {
+    match timeout {
+        Some(timeout) => timed(invocation, timeout),
+        None => untimed(invocation),
+    }
 }
 
 fn execute_sequential_with(
     plan: &Plan,
     keep_going: bool,
     timeout: Option<Duration>,
+    stderr: &mut dyn io::Write,
     mut run_invocation: impl FnMut(&Invocation, Option<Duration>) -> InvocationResult,
 ) -> ExitCode {
     let mut any_failed = false;
     for invocation in &plan.invocations {
-        emit_label(invocation);
+        let _ = emit_label_to(invocation, stderr);
         let result = run_invocation(invocation, timeout);
         match result {
             InvocationResult::Exited(status) if status.success() => {}
@@ -314,14 +324,14 @@ fn execute_sequential_with(
                 any_failed = true;
             }
             InvocationResult::TimedOut(duration) => {
-                eprintln!("cargo each: invocation timed out after {}", display_duration(duration));
+                let _ = writeln!(stderr, "cargo each: invocation timed out after {}", display_duration(duration));
                 if !keep_going {
                     return ExitCode::from(1);
                 }
                 any_failed = true;
             }
             InvocationResult::Infrastructure(message) => {
-                eprintln!("cargo each: {message}");
+                let _ = writeln!(stderr, "cargo each: {message}");
                 if !keep_going {
                     return ExitCode::from(2);
                 }
@@ -808,11 +818,6 @@ fn with_cleanup_failure<T>(message: String, cleanup: &io::Result<T>) -> String {
     }
 }
 
-fn emit_label(invocation: &Invocation) {
-    let mut stderr = io::stderr().lock();
-    let _ = emit_label_to(invocation, &mut stderr);
-}
-
 fn emit_label_to(invocation: &Invocation, stderr: &mut dyn io::Write) -> io::Result<()> {
     if let Some(label) = &invocation.label {
         writeln!(stderr, "cargo each: {label}")?;
@@ -1107,9 +1112,10 @@ mod tests {
         display_duration, display_invocation, effective_worker_count, emit_buffered_to, emit_label_to, execute_parallel,
         execute_parallel_with, execute_with, exit_byte, failure_stops_launching, finish_capture, panic_description,
         parallel_failure_exit_code, parse_package_predicates, parse_target_kinds, parse_target_predicates, record_emitted_failure, run,
-        run_captured, run_captured_with, run_cargo_with, run_streamed, run_streamed_group_control_with, run_streamed_with_timeout,
-        run_streamed_with_timeout_with, shell_join, spawn_group, spawn_worker, spawn_worker_with, terminate_child, terminate_group,
-        validate_json_mode, wait_for_process, wait_for_process_with, wait_for_worker, wait_for_worker_with, with_cleanup_failure,
+        run_captured, run_captured_with, run_cargo_with, run_sequential_invocation_with, run_streamed, run_streamed_group_control_with,
+        run_streamed_with_timeout, run_streamed_with_timeout_with, shell_join, spawn_group, spawn_worker, spawn_worker_with,
+        terminate_child, terminate_group, validate_json_mode, wait_for_process, wait_for_process_with, wait_for_worker,
+        wait_for_worker_with, with_cleanup_failure,
     };
     use crate::cli::CargoCli;
     use crate::workspace::{Member, MemberTarget, Workspace};
@@ -1986,13 +1992,18 @@ mod tests {
             InvocationResult::Exited(successful_status()),
         ]);
         let mut calls = 0;
-        let fail_fast = super::execute_sequential_with(&plan, false, Some(Duration::from_millis(50)), |_, timeout| {
+        let mut diagnostics = Vec::new();
+        let fail_fast = super::execute_sequential_with(&plan, false, Some(Duration::from_millis(50)), &mut diagnostics, |_, timeout| {
             assert_eq!(timeout, Some(Duration::from_millis(50)));
             calls += 1;
             results.pop_front().expect("one result per launched invocation")
         });
         assert_eq!(fail_fast, ExitCode::from(1));
         assert_eq!(calls, 1);
+        assert_eq!(
+            String::from_utf8(diagnostics).expect("UTF-8 diagnostics"),
+            "cargo each: invocation timed out after 50ms\n"
+        );
         assert_eq!(
             parallel_failure_exit_code(&InvocationResult::Exited(failed_status(7))),
             ExitCode::from(7)
@@ -2047,7 +2058,7 @@ mod tests {
             (failed_status(7), failed_status(9), ExitCode::from(7)),
         ] {
             let mut pending = [Some(outcome("alpha", alpha)), Some(outcome("beta", beta))];
-            let mut first_launch = None;
+            let mut release_first = None;
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = execute_parallel_with(
@@ -2061,18 +2072,20 @@ mod tests {
                     let index = 1 - launch;
                     let outcome = pending[index].take().expect("each plan entry launches once");
                     if launch == 0 {
-                        // The first worker cannot complete until the second launches, so a scheduler that
-                        // waited between launches would never observe it.
+                        // The first worker reports only after the second launches. A scheduler that waited
+                        // between launches gets no report before the safety deadline, so it fails instead of hanging.
+                        let (release, released) = mpsc::channel::<()>();
                         let (sender, receiver) = mpsc::channel();
-                        first_launch = Some((sender, outcome));
-                        return Ok(RunningWorker {
-                            index,
-                            receiver,
-                            thread: thread::spawn(|| {}),
+                        release_first = Some(release);
+                        let thread = thread::spawn(move || {
+                            if released.recv_timeout(Duration::from_secs(10)).is_ok() {
+                                let _receiver_gone = sender.send(outcome);
+                            }
                         });
+                        return Ok(RunningWorker { index, receiver, thread });
                     }
-                    let (sender, first) = first_launch.take().expect("the first worker launched before the second");
-                    sender.send(first).expect("the scheduler keeps the first receiver alive");
+                    let release = release_first.take().expect("the first worker launched before the second");
+                    let _first_gave_up = release.send(());
                     Ok(completed_worker(index, outcome))
                 },
                 |invocation, outcome| emit_buffered_to(invocation, outcome, &mut stdout, &mut stderr),
@@ -2098,13 +2111,45 @@ mod tests {
             InvocationResult::Exited(successful_status()),
         ]);
         let mut launched = Vec::new();
-        let code = super::execute_sequential_with(&plan, true, Some(Duration::from_secs(1)), |invocation, timeout| {
-            assert_eq!(timeout, Some(Duration::from_secs(1)));
-            launched.push(invocation.argv[0].clone());
-            results.pop_front().expect("one result per launched invocation")
-        });
+        let mut diagnostics = Vec::new();
+        let code = super::execute_sequential_with(
+            &plan,
+            true,
+            Some(Duration::from_secs(1)),
+            &mut diagnostics,
+            |invocation, timeout| {
+                assert_eq!(timeout, Some(Duration::from_secs(1)));
+                launched.push(invocation.argv[0].clone());
+                results.pop_front().expect("one result per launched invocation")
+            },
+        );
         assert_eq!(code, ExitCode::from(1));
         assert_eq!(launched, ["first", "second"]);
+        assert_eq!(
+            String::from_utf8(diagnostics).expect("UTF-8 diagnostics"),
+            "cargo each: invocation timed out after 1s\n"
+        );
+    }
+
+    #[test]
+    fn sequential_invocations_use_the_timed_runner_only_with_a_timeout() {
+        let only = invocation(&["only"]);
+        let untimed = |seen: &Invocation| {
+            assert_eq!(seen.argv, only.argv);
+            InvocationResult::Exited(successful_status())
+        };
+        let timed = |seen: &Invocation, timeout| {
+            assert_eq!(seen.argv, only.argv);
+            InvocationResult::TimedOut(timeout)
+        };
+        assert!(matches!(
+            run_sequential_invocation_with(&only, None, untimed, timed),
+            InvocationResult::Exited(status) if status.success()
+        ));
+        assert!(matches!(
+            run_sequential_invocation_with(&only, Some(Duration::from_secs(2)), untimed, timed),
+            InvocationResult::TimedOut(timeout) if timeout == Duration::from_secs(2)
+        ));
     }
 
     #[test]
@@ -2131,30 +2176,32 @@ mod tests {
                 ExitCode::from(4),
             ),
         ] {
-            let routes = RefCell::new(Vec::new());
-            let code = execute_with(
-                plan,
-                true,
-                jobs,
-                timeout,
-                |seen, keep_going, forwarded| {
-                    assert_eq!(seen.invocations.len(), plan.invocations.len());
-                    assert!(keep_going);
-                    assert_eq!(forwarded, timeout);
-                    routes.borrow_mut().push("sequential".to_owned());
-                    ExitCode::from(3)
-                },
-                |seen, keep_going, workers, forwarded| {
-                    assert_eq!(seen.invocations.len(), plan.invocations.len());
-                    assert!(keep_going);
-                    assert_eq!(forwarded, timeout);
-                    routes.borrow_mut().push(format!("parallel:{workers}"));
-                    Ok(ExitCode::from(4))
-                },
-            )
-            .expect("routing returns the selected runner's result");
-            assert_eq!(code, expected_code);
-            assert_eq!(routes.into_inner(), [expected_route]);
+            for keep_going in [false, true] {
+                let routes = RefCell::new(Vec::new());
+                let code = execute_with(
+                    plan,
+                    keep_going,
+                    jobs,
+                    timeout,
+                    |seen, forwarded_keep_going, forwarded| {
+                        assert_eq!(seen.invocations.len(), plan.invocations.len());
+                        assert_eq!(forwarded_keep_going, keep_going);
+                        assert_eq!(forwarded, timeout);
+                        routes.borrow_mut().push("sequential".to_owned());
+                        ExitCode::from(3)
+                    },
+                    |seen, forwarded_keep_going, workers, forwarded| {
+                        assert_eq!(seen.invocations.len(), plan.invocations.len());
+                        assert_eq!(forwarded_keep_going, keep_going);
+                        assert_eq!(forwarded, timeout);
+                        routes.borrow_mut().push(format!("parallel:{workers}"));
+                        Ok(ExitCode::from(4))
+                    },
+                )
+                .expect("routing returns the selected runner's result");
+                assert_eq!(code, expected_code);
+                assert_eq!(routes.into_inner(), [expected_route]);
+            }
         }
     }
 
@@ -2411,6 +2458,22 @@ mod tests {
             String::from_utf8(output_bytes(&mut untimed.stdout))
                 .expect("rustc output is UTF-8")
                 .contains("rustc")
+        );
+        assert!(
+            output_bytes(&mut untimed.stderr).is_empty(),
+            "stdout must not reach the stderr capture"
+        );
+
+        let unknown_option = "cargo-each-unknown-flag";
+        let mut rejected = run_captured(&invocation(&["rustc", format!("--{unknown_option}").as_str()]), None);
+        assert!(matches!(rejected.result, InvocationResult::Exited(status) if !status.success()));
+        assert!(
+            output_bytes(&mut rejected.stdout).is_empty(),
+            "stderr must not reach the stdout capture"
+        );
+        assert!(
+            String::from_utf8_lossy(&output_bytes(&mut rejected.stderr)).contains(unknown_option),
+            "the child's stderr reaches its own capture"
         );
 
         let timed = run_captured(&invocation(&["rustc", "--version"]), Some(Duration::from_secs(5)));

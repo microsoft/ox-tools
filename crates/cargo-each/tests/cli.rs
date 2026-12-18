@@ -199,7 +199,13 @@ fn main() {
                 .expect("spawn background child");
         }
         "background-child" => {
-            thread::sleep(Duration::from_millis(args[3].parse().expect("delay in milliseconds")));
+            // The harness creates the release file only after cargo-each returns; the deadline merely
+            // bounds an abandoned descendant.
+            let release = std::path::Path::new(&args[3]);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !release.exists() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
             fs::write(&args[2], "completed").expect("write background marker");
         }
         other => panic!("unknown probe mode: {other}"),
@@ -1520,16 +1526,21 @@ fn only_genuinely_parallel_children_receive_null_stdin() {
 fn successful_leaders_preserve_ordinary_background_descendants() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    // Streamed plain child, genuinely parallel process group, and timed process group. The descendant
-    // outlives the timed deadline, so waiting on the whole group instead of the leader either reports a
-    // timeout or returns only after the marker exists.
+    // Streamed plain child, genuinely parallel process group, and timed process group. Each descendant
+    // writes its marker only after the harness releases it, so waiting on the whole group instead of the
+    // leader either reports a timeout or returns only after the descendant's bounded deadline.
     let mut markers = Vec::new();
-    for (case, selection) in [
-        ("streamed", &["-p", "alpha", "--jobs", "2"][..]),
-        ("parallel", &["-p", "alpha", "-p", "beta", "--jobs", "2"][..]),
-        ("timed", &["-p", "alpha", "--timeout", "500ms"][..]),
+    for (case, selection, packages) in [
+        ("streamed", &["-p", "alpha", "--jobs", "2"][..], &["alpha"][..]),
+        (
+            "parallel",
+            &["-p", "alpha", "-p", "beta", "--jobs", "2"][..],
+            &["alpha", "beta"][..],
+        ),
+        ("timed", &["-p", "alpha", "--timeout", "500ms"][..], &["alpha"][..]),
     ] {
         let marker = tmp.path().join(format!("{case}-{{name}}-completed"));
+        let release = tmp.path().join(format!("{case}-release"));
         // Null stdio keeps the descendant from holding a harness pipe open, which would make the harness
         // itself wait for the descendant.
         let status = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cargo-each"))
@@ -1541,19 +1552,22 @@ fn successful_leaders_preserve_ordinary_background_descendants() {
             .arg(&probe)
             .arg("background-parent")
             .arg(&marker)
-            .arg("1500")
+            .arg(&release)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .expect("run cargo-each with an ordinary background descendant");
         assert!(status.success(), "{case} execution failed: {status}");
-        let marker = tmp.path().join(format!("{case}-alpha-completed"));
-        assert!(
-            !marker.exists(),
-            "{case} execution waited for an ordinary background descendant instead of its leader"
-        );
-        markers.push((case, marker));
+        for package in packages {
+            let marker = tmp.path().join(format!("{case}-{package}-completed"));
+            assert!(
+                !marker.exists(),
+                "{case} execution waited for {package}'s ordinary background descendant instead of its leader"
+            );
+            markers.push((case, marker));
+        }
+        fs::write(&release, "").expect("release the background descendants");
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while markers.iter().any(|(_, marker)| !marker.exists()) && std::time::Instant::now() < deadline {
