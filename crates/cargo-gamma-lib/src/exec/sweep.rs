@@ -1790,6 +1790,7 @@ pub(super) fn recheck_timeouts_with_clock(
     let mut recheck_binaries = binaries.to_vec();
     for binary in &mut recheck_binaries {
         binary.budget = Some(recheck_budget);
+        binary.uncapped_budget = Some(recheck_budget);
     }
     let reach = Reachability::build(plan, &recheck_binaries, scope).with_functions(functions, deterministic_reach);
     let recheck_sweep = Sweep {

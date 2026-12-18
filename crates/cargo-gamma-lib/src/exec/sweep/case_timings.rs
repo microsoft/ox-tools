@@ -38,7 +38,7 @@ impl CaseTimings {
         floor: Duration,
         ceiling: Option<Duration>,
     ) -> Option<Duration> {
-        let whole = binary.budget_for(multiplier, floor, None)?;
+        let whole = binary.uncapped_budget_for(multiplier, floor)?;
         let cap = |budget: Duration| ceiling.map_or(budget, |ceiling| budget.min(ceiling));
         let Some(minimum) = self.minimum(case) else {
             return Some(cap(whole));
@@ -155,6 +155,22 @@ mod tests {
 
         assert_eq!(
             timings.budget(&binary, &case, Some(1.5), Duration::from_millis(100), Some(Duration::from_secs(5))),
+            Some(Duration::from_millis(1500))
+        );
+    }
+
+    #[test]
+    fn ceiling_applies_after_named_test_fraction_of_stored_uncapped_budget_without_override() {
+        let timings = CaseTimings::default();
+        let mut binary = ranked_binaries()[0].clone();
+        binary.baseline = Duration::from_secs(100);
+        binary.budget = Some(Duration::from_secs(5));
+        binary.uncapped_budget = Some(Duration::from_secs(150));
+        let case = killer_for(&binary, "selected");
+        timings.observe(case.clone(), &Verdict::Passed, Duration::from_secs(1));
+
+        assert_eq!(
+            timings.budget(&binary, &case, None, Duration::from_millis(100), Some(Duration::from_secs(5))),
             Some(Duration::from_millis(1500))
         );
     }

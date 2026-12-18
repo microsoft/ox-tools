@@ -87,6 +87,10 @@ pub struct TestBinary {
     /// [`peak`]: Self::peak
     pub budget: Option<Duration>,
 
+    /// This binary's share of a mutant's budget before applying any timeout ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_budget: Option<Duration>,
+
     /// The peak memory the whole subtree reached with no mutant active, when it was measured.
     ///
     /// `None` means nobody measured it — the run did not ask, or the host could not — which is a
@@ -148,6 +152,18 @@ impl TestBinary {
 
         Some(override_multiplier.map_or(budget, |multiplier| bounded_budget(self.baseline, multiplier, floor, ceiling)))
     }
+
+    /// Computes the uncapped timeout budget for this binary given an optional per-mutant
+    /// multiplier override and a floor.
+    #[must_use]
+    pub fn uncapped_budget_for(&self, override_multiplier: Option<f64>, floor: Duration) -> Option<Duration> {
+        let budget = self.budget?;
+
+        Some(override_multiplier.map_or_else(
+            || self.uncapped_budget.unwrap_or(budget),
+            |multiplier| bounded_budget(self.baseline, multiplier, floor, None),
+        ))
+    }
 }
 
 fn bounded_budget(baseline: Duration, multiplier: f64, floor: Duration, ceiling: Option<Duration>) -> Duration {
@@ -174,6 +190,7 @@ fn bounded_budget(baseline: Duration, multiplier: f64, floor: Duration, ceiling:
 pub(super) fn apportion(binaries: &mut [TestBinary], multiplier: f64, floor: Duration, ceiling: Option<Duration>, calibrated: bool) {
     for binary in binaries.iter_mut() {
         binary.budget = calibrated.then(|| bounded_budget(binary.baseline, multiplier, floor, ceiling));
+        binary.uncapped_budget = calibrated.then(|| bounded_budget(binary.baseline, multiplier, floor, None));
     }
 }
 
@@ -314,6 +331,7 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
                     .and_then(|(captures, source)| libtest_harness(path, source, captures, root)),
                 baseline: Duration::ZERO,
                 budget: Option::default(),
+                uncapped_budget: Option::default(),
                 tests: Option::default(),
                 peak: Option::default(),
                 memory: Option::default(),
@@ -2514,6 +2532,28 @@ mod tests {
         assert_eq!(b.budget_for(None, Duration::from_secs(1), None), Some(Duration::from_secs(12)));
         assert_eq!(b.budget_for(Some(3.0), Duration::from_secs(1), None), Some(Duration::from_secs(30)));
         assert_eq!(b.budget_for(Some(0.01), Duration::from_secs(5), None), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn apportion_with_ceiling_preserves_uncapped_budget() {
+        let mut binaries = vec![binary("slow"), binary("fast")];
+        binaries[0].baseline = Duration::from_secs(100);
+        binaries[1].baseline = Duration::from_millis(10);
+
+        apportion(&mut binaries, 1.5, Duration::from_millis(100), Some(Duration::from_secs(5)), true);
+
+        assert_eq!(binaries[0].budget, Some(Duration::from_secs(5)));
+        assert_eq!(binaries[0].uncapped_budget, Some(Duration::from_secs(150)));
+        assert_eq!(
+            binaries[0].uncapped_budget_for(None, Duration::from_millis(100)),
+            Some(Duration::from_secs(150))
+        );
+        assert_eq!(
+            binaries[0].uncapped_budget_for(Some(2.0), Duration::from_millis(100)),
+            Some(Duration::from_secs(200))
+        );
+        assert_eq!(binaries[1].budget, Some(Duration::from_millis(100)));
+        assert_eq!(binaries[1].uncapped_budget, Some(Duration::from_millis(100)));
     }
 
     #[test]
