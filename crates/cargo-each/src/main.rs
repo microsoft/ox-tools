@@ -325,18 +325,25 @@ mod select;
 mod substitute;
 mod workspace;
 
+use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
+use ohno::AppError;
 
 use crate::cli::CargoCli;
 
 fn main() -> ExitCode {
     let CargoCli::Each(args) = CargoCli::parse();
-    match run::run(&args) {
+    finish(run::run(&args), &mut io::stderr())
+}
+
+/// Map the command outcome to the process exit code, reporting errors on `stderr`.
+fn finish(result: Result<ExitCode, AppError>, stderr: &mut dyn io::Write) -> ExitCode {
+    match result {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            writeln!(stderr, "error: {err}").expect("failed printing to stderr, as eprintln! would");
             // These are cargo-each's own usage / configuration errors (as
             // opposed to a command that ran but failed, which returns its own
             // code via `Ok`); map them all to exit 2.
