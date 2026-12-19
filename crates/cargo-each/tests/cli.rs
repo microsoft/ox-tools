@@ -11,7 +11,7 @@
 //!   termination on timeout, surviving background descendants, or exact exit
 //!   status propagation through `main`;
 //! - real `cargo metadata` output, which the in-process fixtures mirror and
-//!   these smoke tests keep honest.
+//!   these smoke tests keep honest, and its failure as reported by `main`.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg_attr(coverage_nightly, coverage(off))]
@@ -357,6 +357,20 @@ fn real_metadata_matches_the_in_process_fixture() {
         .assert()
         .success()
         .stdout("echo alpha::loom-test\n");
+}
+
+/// A real `cargo metadata` failure reaches `main`'s error path: rendered on stderr with the run context, exit 2.
+#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
+#[test]
+fn metadata_load_error_has_exact_run_context() {
+    let missing = PathBuf::from("cargo-each-fixture-that-does-not-exist").join("Cargo.toml");
+    each(&missing)
+        .args(["--workspace", "--dry-run", "--", "echo", "{name}"])
+        .assert()
+        .failure()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::starts_with("error: ").and(predicate::str::contains("> failed to load workspace")));
 }
 
 /// Guards the in-process default-members and `rust-version` fixtures against drift from real `cargo metadata`.

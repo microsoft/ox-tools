@@ -822,12 +822,20 @@ fn fail_fast_propagates_exact_child_status() {
 
 #[test]
 fn chdir_executes_from_crate_root() {
+    // Inspect the command the production launcher hands to the OS, then fail the spawn instead of running it.
+    let alpha = fixture_root().join("alpha");
     let outcome = execute_scripted(fixture(), &["-p", "alpha", "--chdir", "--", "tool"], |invocation, _| {
-        let (_, command) = command_for(invocation).expect("the planned invocation names a program");
-        assert_eq!(command.get_current_dir(), Some(fixture_root().join("alpha").as_path()));
-        exited(0)
+        run_streamed_with(invocation, |command| {
+            assert_eq!(command.get_current_dir(), Some(alpha.as_path()));
+            Err("captured before spawn".to_owned())
+        })
     });
-    assert_eq!(outcome.code, ExitCode::SUCCESS);
+    assert_eq!(outcome.code, ExitCode::from(2));
+    assert_eq!(outcome.stdout, "");
+    assert_eq!(
+        outcome.stderr,
+        "cargo each: alpha\ncargo each: failed to spawn `tool`: captured before spawn\n"
+    );
 }
 
 #[test]
@@ -1132,8 +1140,18 @@ fn jobs_help_documents_auto_and_default() {
 
 #[test]
 fn auto_jobs_is_accepted() {
-    dry_run(fixture(), &["--workspace", "--jobs", "auto", "--dry-run", "--", "echo", "{name}"])
-        .assert_success("echo alpha\necho beta\necho delta\necho epsilon\necho gamma\n");
+    let options = ["--workspace", "--jobs", "auto", "--dry-run", "--", "echo", "{name}"];
+    // `auto` asks the host; a host that cannot answer must reject the flag rather than guess.
+    if let Ok(detected) = std::thread::available_parallelism() {
+        assert_eq!(
+            parse(&options).expect("`--jobs auto` parses when parallelism is detectable").jobs,
+            detected
+        );
+        dry_run(fixture(), &options).assert_success("echo alpha\necho beta\necho delta\necho epsilon\necho gamma\n");
+    } else {
+        let error = parse(&options).expect_err("`--jobs auto` cannot resolve without detectable parallelism");
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
 }
 
 #[test]
