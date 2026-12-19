@@ -46,7 +46,7 @@ impl Throttler {
     }
 
     #[cfg(test)]
-    fn with_clock(max_concurrent: usize, clock: Clock) -> Arc<Self> {
+    pub(crate) fn with_clock(max_concurrent: usize, clock: Clock) -> Arc<Self> {
         let throttler = Self::new(max_concurrent);
         throttler
             .clock
@@ -124,7 +124,7 @@ impl Throttler {
     /// Installs a pause synchronously on `Some`; the caller must drive the returned future
     /// to resume dispatch and notify waiters.
     #[expect(clippy::significant_drop_tightening, reason = "paused must be set inside the lock for correctness")]
-    fn prepare_pause(self: &Arc<Self>, duration: Duration) -> Option<impl Future<Output = ()> + use<>> {
+    pub(crate) fn prepare_pause(self: &Arc<Self>, duration: Duration) -> Option<impl Future<Output = ()> + use<>> {
         let clock = self.clock.get_or_init(Clock::new_tokio);
         let new_resume_at = clock.instant() + duration;
 
