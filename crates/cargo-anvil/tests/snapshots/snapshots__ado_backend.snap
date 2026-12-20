@@ -2888,7 +2888,7 @@ set lazy
 # Cargo's inventory is captured once, and only when a setup or validation
 # recipe actually references it.
 installed_cargo_tools := `cargo install --list`
-cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^:\r\n]+):\r?$.*\z', '$1')
+cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z', '$1')
 cargo_binstall_path := env("ANVIL_CARGO_BINSTALL", "")
 cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& '" + replace(cargo_binstall_path, "'", "''") + "'" } else { quote(cargo_binstall_path) }
 cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
@@ -2899,6 +2899,217 @@ cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
     "true"
 } else {
     "false"
+}
+# cargo-binstall does not read Cargo's [source.crates-io] replace-with setting.
+# Translate the replacement selected by Cargo into the equivalent cargo-binstall
+# argument without making these files or the user's home mandatory.
+anvil_cargo_home := if env("CARGO_HOME", "") != "" { env("CARGO_HOME", "") } else { home_directory() / ".cargo" }
+anvil_repo_cargo_config := if path_exists(justfile_directory() / ".cargo/config") == "true" {
+    justfile_directory() / ".cargo/config"
+} else if path_exists(justfile_directory() / ".cargo/config.toml") == "true" {
+    justfile_directory() / ".cargo/config.toml"
+} else {
+    ""
+}
+anvil_home_cargo_config := if path_exists(anvil_cargo_home / "config") == "true" {
+    anvil_cargo_home / "config"
+} else if path_exists(anvil_cargo_home / "config.toml") == "true" {
+    anvil_cargo_home / "config.toml"
+} else {
+    ""
+}
+anvil_cargo_home_toml := if path_exists(anvil_cargo_home / "config.toml") == "true" {
+    anvil_cargo_home / "config.toml"
+} else {
+    ""
+}
+anvil_repo_cargo_config_text := if anvil_repo_cargo_config == "" { "" } else { read(anvil_repo_cargo_config) }
+anvil_home_cargo_config_text := if anvil_home_cargo_config == "" { "" } else { read(anvil_home_cargo_config) }
+anvil_cargo_home_toml_text := if anvil_cargo_home_toml == "" { "" } else { read(anvil_cargo_home_toml) }
+anvil_repo_crates_io_replace_with := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_repo_crates_io_dotted_replace_with := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\.[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_home_crates_io_replace_with := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_home_crates_io_dotted_replace_with := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\.[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_repo_replace_with := if anvil_repo_crates_io_replace_with != anvil_repo_cargo_config_text {
+    anvil_repo_crates_io_replace_with
+} else if anvil_repo_crates_io_dotted_replace_with != anvil_repo_cargo_config_text {
+    anvil_repo_crates_io_dotted_replace_with
+} else {
+    ""
+}
+anvil_home_replace_with := if anvil_home_crates_io_replace_with != anvil_home_cargo_config_text {
+    anvil_home_crates_io_replace_with
+} else if anvil_home_crates_io_dotted_replace_with != anvil_home_cargo_config_text {
+    anvil_home_crates_io_dotted_replace_with
+} else {
+    ""
+}
+anvil_binstall_registry_name := if env("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "") != "" {
+    env("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "")
+} else if anvil_repo_replace_with != "" {
+    anvil_repo_replace_with
+} else {
+    anvil_home_replace_with
+}
+anvil_binstall_registry_name_valid := if anvil_binstall_registry_name == "" {
+    "false"
+} else if anvil_binstall_registry_name == "crates-io" {
+    "false"
+} else if anvil_binstall_registry_name =~ "^[A-Za-z0-9_.-]+$" {
+    "true"
+} else {
+    "false"
+}
+anvil_binstall_registry_env_key := uppercase(replace(anvil_binstall_registry_name, "-", "_"))
+anvil_binstall_registry_escaped := replace(anvil_binstall_registry_name, ".", "\\.")
+anvil_binstall_repo_source_registry_table := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?registry[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_repo_source_registry_dotted := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?registry[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_repo_source_non_remote_table := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?(?:directory|local-registry)[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_repo_source_non_remote_dotted := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?(?:directory|local-registry)[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_repo_registries_index_table := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?index[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_repo_registries_index_dotted := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?index[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_source_registry_table := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?registry[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_source_registry_dotted := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?registry[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_source_non_remote_table := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?(?:directory|local-registry)[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_source_non_remote_dotted := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?(?:directory|local-registry)[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_registries_index_table := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?index[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_registries_index_dotted := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?index[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_toml_registries_index_table := replace_regex(anvil_cargo_home_toml_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?index[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_toml_registries_index_dotted := replace_regex(anvil_cargo_home_toml_text, "(?ms)\\A.*?^[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?index[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_toml_registries_replace_with_table := replace_regex(anvil_cargo_home_toml_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_home_toml_registries_replace_with_dotted := replace_regex(anvil_cargo_home_toml_text, "(?ms)\\A.*?^[ \\t]*[\"']?registries[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
+anvil_binstall_repo_source_registry := if anvil_binstall_repo_source_registry_table != anvil_repo_cargo_config_text {
+    anvil_binstall_repo_source_registry_table
+} else if anvil_binstall_repo_source_registry_dotted != anvil_repo_cargo_config_text {
+    anvil_binstall_repo_source_registry_dotted
+} else {
+    ""
+}
+anvil_binstall_repo_registries_index := if anvil_binstall_repo_registries_index_table != anvil_repo_cargo_config_text {
+    anvil_binstall_repo_registries_index_table
+} else if anvil_binstall_repo_registries_index_dotted != anvil_repo_cargo_config_text {
+    anvil_binstall_repo_registries_index_dotted
+} else {
+    ""
+}
+anvil_binstall_source_non_remote := if anvil_binstall_repo_source_non_remote_table != anvil_repo_cargo_config_text {
+    "true"
+} else if anvil_binstall_repo_source_non_remote_dotted != anvil_repo_cargo_config_text {
+    "true"
+} else if anvil_binstall_home_source_non_remote_table != anvil_home_cargo_config_text {
+    "true"
+} else if anvil_binstall_home_source_non_remote_dotted != anvil_home_cargo_config_text {
+    "true"
+} else {
+    "false"
+}
+anvil_binstall_home_source_registry := if anvil_binstall_home_source_registry_table != anvil_home_cargo_config_text {
+    anvil_binstall_home_source_registry_table
+} else if anvil_binstall_home_source_registry_dotted != anvil_home_cargo_config_text {
+    anvil_binstall_home_source_registry_dotted
+} else {
+    ""
+}
+anvil_binstall_home_registries_index := if anvil_binstall_home_registries_index_table != anvil_home_cargo_config_text {
+    anvil_binstall_home_registries_index_table
+} else if anvil_binstall_home_registries_index_dotted != anvil_home_cargo_config_text {
+    anvil_binstall_home_registries_index_dotted
+} else {
+    ""
+}
+anvil_binstall_home_toml_registries_index := if anvil_binstall_home_toml_registries_index_table != anvil_cargo_home_toml_text {
+    anvil_binstall_home_toml_registries_index_table
+} else if anvil_binstall_home_toml_registries_index_dotted != anvil_cargo_home_toml_text {
+    anvil_binstall_home_toml_registries_index_dotted
+} else {
+    ""
+}
+anvil_binstall_home_toml_registries_replace_with := if anvil_binstall_home_toml_registries_replace_with_table != anvil_cargo_home_toml_text {
+    anvil_binstall_home_toml_registries_replace_with_table
+} else if anvil_binstall_home_toml_registries_replace_with_dotted != anvil_cargo_home_toml_text {
+    anvil_binstall_home_toml_registries_replace_with_dotted
+} else {
+    ""
+}
+anvil_binstall_source_registry_env := env("CARGO_SOURCE_" + anvil_binstall_registry_env_key + "_REGISTRY", "")
+anvil_binstall_registry_index_env := env("CARGO_REGISTRIES_" + anvil_binstall_registry_env_key + "_INDEX", "")
+anvil_binstall_repo_source_url := if anvil_binstall_repo_source_registry != "" {
+    anvil_binstall_repo_source_registry
+} else {
+    anvil_binstall_repo_registries_index
+}
+anvil_binstall_home_source_url := if anvil_binstall_home_source_registry != "" {
+    anvil_binstall_home_source_registry
+} else {
+    anvil_binstall_home_registries_index
+}
+anvil_binstall_resolved_registry_url := if anvil_binstall_registry_index_env != "" {
+    anvil_binstall_registry_index_env
+} else if anvil_home_cargo_config == anvil_cargo_home_toml {
+    anvil_binstall_home_toml_registries_index
+} else {
+    ""
+}
+anvil_binstall_source_url := if anvil_binstall_source_non_remote == "true" {
+    ""
+} else if anvil_binstall_source_registry_env != "" {
+    anvil_binstall_source_registry_env
+} else if anvil_binstall_repo_source_url != "" {
+    anvil_binstall_repo_source_url
+} else if anvil_binstall_home_source_url != "" {
+    anvil_binstall_home_source_url
+} else {
+    anvil_binstall_resolved_registry_url
+}
+# Prefer a named registry only when cargo-binstall resolves it to the effective
+# URL. A replace-with registry in $CARGO_HOME/config.toml is safe when no
+# environment, repository, or legacy-home URL can conflict with that mapping.
+anvil_binstall_registry_available := if anvil_binstall_registry_index_env != "" {
+    "true"
+} else if anvil_home_cargo_config != anvil_cargo_home_toml {
+    "false"
+} else if anvil_binstall_home_toml_registries_index != "" {
+    "true"
+} else if anvil_binstall_home_toml_registries_replace_with != "" {
+    "true"
+} else {
+    "false"
+}
+anvil_binstall_registry_replace_safe := if anvil_binstall_home_toml_registries_replace_with == "" {
+    "false"
+} else if anvil_binstall_source_registry_env != "" {
+    "false"
+} else if anvil_binstall_repo_source_url != "" {
+    "false"
+} else if anvil_home_cargo_config == anvil_cargo_home_toml {
+    "true"
+} else {
+    "false"
+}
+anvil_binstall_registry_args := if env("CARGO_REGISTRY_DEFAULT", "") != "" {
+    ""
+} else if anvil_binstall_registry_name_valid != "true" {
+    ""
+} else if anvil_binstall_source_non_remote == "true" {
+    ""
+} else if anvil_binstall_registry_available == "true" {
+    if anvil_binstall_source_url != "" {
+        if anvil_binstall_source_url == anvil_binstall_resolved_registry_url {
+            " --registry " + (if os() == "windows" { "'" + replace(anvil_binstall_registry_name, "'", "''") + "'" } else { quote(anvil_binstall_registry_name) })
+        } else if anvil_binstall_registry_replace_safe == "true" {
+            " --registry " + (if os() == "windows" { "'" + replace(anvil_binstall_registry_name, "'", "''") + "'" } else { quote(anvil_binstall_registry_name) })
+        } else {
+            " --index " + (if os() == "windows" { "'" + replace(anvil_binstall_source_url, "'", "''") + "'" } else { quote(anvil_binstall_source_url) })
+        }
+    } else if anvil_binstall_registry_replace_safe == "true" {
+        " --registry " + (if os() == "windows" { "'" + replace(anvil_binstall_registry_name, "'", "''") + "'" } else { quote(anvil_binstall_registry_name) })
+    } else {
+        ""
+    }
+} else if anvil_binstall_source_url != "" {
+    " --index " + (if os() == "windows" { "'" + replace(anvil_binstall_source_url, "'", "''") + "'" } else { quote(anvil_binstall_source_url) })
+} else {
+    ""
 }
 anvil_cargo_install_toolchain := env("ANVIL_CARGO_INSTALL_TOOLCHAIN", env("RUSTUP_TOOLCHAIN", ""))
 bolero_command_prefix := if os() == "linux" { "" } else { "# " }
@@ -2911,16 +3122,20 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 # A newer local version is accepted. `binstall` prefers a prebuilt binary and
 # lets cargo-binstall compile when no binary strategy succeeds; installer mode
 # is caller policy.
+[private]
+_install-tool-binstall name minimum:
+    {{ cargo_binstall_command + anvil_binstall_registry_args + " --no-confirm --locked --version =" + minimum + " " + name }}
+
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
-_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
+_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
+    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { just_executable() + " _install-tool-binstall " + name + " " + minimum } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 [private]
-_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
+_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
     {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
 
 # Install cargo-each with the Cargo available to the setup caller.

@@ -7,6 +7,7 @@
 //! End-to-end contracts for the generated recipe surface.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -92,6 +93,129 @@ fn run_recipe(root: &Path, recipe: &str, environment: &[(&str, PathBuf)]) -> Out
         command.env(name, value);
     }
     command.output().unwrap()
+}
+
+/// Runs a Just expression with a synthetic Cargo installation inventory.
+fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> Output {
+    Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "installed_cargo_tools",
+            inventory,
+        ])
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
+/// Creates a cargo-binstall stand-in that prints the arguments it receives.
+fn write_recording_binstall(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("cargo-binstall-test.cmd");
+        write(&path, "@echo off\r\necho %*\r\nexit /b 0\r\n");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("cargo-binstall-test");
+        write(&path, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Creates a Cargo stand-in with an empty installed-tool inventory.
+fn write_empty_inventory_cargo(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("cargo.cmd");
+        write(&path, "@echo off\r\nexit /b 0\r\n");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("cargo");
+        write(&path, "#!/bin/sh\nexit 0\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Runs the binstall path with isolated Cargo registry configuration.
+fn run_binstall(root: &Path, cargo_home: &Path, environment: &[(&str, OsString)]) -> Output {
+    let tools = TempDir::new().unwrap();
+    let binstall = write_recording_binstall(tools.path());
+    let cargo = write_empty_inventory_cargo(tools.path());
+    let path = std::env::join_paths(
+        std::iter::once(cargo.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = Command::new("just");
+    command
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "_install-tool",
+            "anvil-registry-contract",
+            "999.0.0",
+            "binstall",
+        ])
+        .current_dir(root);
+    for name in [
+        "CARGO_REGISTRY_DEFAULT",
+        "CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
+        "CARGO_SOURCE_CORP_REGISTRY",
+        "CARGO_SOURCE_CORP_MIRROR_REGISTRY",
+        "CARGO_SOURCE_IGNORED_TOML_REGISTRY",
+        "CARGO_SOURCE_MIRROR_REGISTRY",
+        "CARGO_SOURCE_VENDORED_REGISTRY",
+        "CARGO_REGISTRIES_CORP_INDEX",
+        "CARGO_REGISTRIES_CORP_MIRROR_INDEX",
+        "CARGO_REGISTRIES_IGNORED_TOML_INDEX",
+        "CARGO_REGISTRIES_MIRROR_INDEX",
+        "CARGO_REGISTRIES_VENDORED_INDEX",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env("CARGO_HOME", cargo_home)
+        .env("ANVIL_CARGO_BINSTALL", binstall)
+        .env("PATH", path);
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+/// Extracts the successful stub cargo-binstall invocation from Just output.
+fn binstall_arguments(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Asserts the complete cargo-binstall argument vector.
+fn assert_binstall_arguments(output: &Output, registry_args: &str) {
+    assert_eq!(
+        binstall_arguments(output),
+        format!("{registry_args}--no-confirm --locked --version =999.0.0 anvil-registry-contract")
+    );
 }
 
 /// Reports whether the external interpreters needed by recipe contract tests exist.
@@ -425,7 +549,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
         "cargo install --locked --version =",
-        "cargo_binstall_command + \" --no-confirm --locked --version =",
+        "cargo_binstall_command + anvil_binstall_registry_args + \" --no-confirm --locked --version =",
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
@@ -438,6 +562,403 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
     assert!(!generated.setup.contains("set lists"));
     assert!(!recipes.contains("`rustup run {{"));
     assert!(!generated.helpers.contains("`rustc +{{"));
+}
+
+#[test]
+fn check_tool_accepts_registry_annotated_inventory() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\r\n    cargo-each\r\n";
+    let output = run_just_with_inventory(generated.temp.path(), inventory, &["_check-tool", "cargo-each", "0.9.0"]);
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
+}
+
+#[test]
+fn install_tool_skips_registry_annotated_satisfied_version() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-each\n";
+    let output = run_just_with_inventory(
+        generated.temp.path(),
+        inventory,
+        &["--dry-run", "_install-tool", "cargo-each", "0.9.0", "install"],
+    );
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(output.status.success(), "{output_text}");
+    assert!(output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
+    assert!(!output_text.contains("cargo install"));
+}
+
+#[test]
+fn cargo_binstall_found_accepts_registry_annotated_inventory() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let inventory = "cargo-binstall v1.26.2 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-binstall\n";
+    let output = Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "installed_cargo_tools",
+            inventory,
+            "--evaluate",
+            "cargo_binstall_found",
+        ])
+        .env_remove("ANVIL_CARGO_BINSTALL")
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
+}
+
+#[test]
+#[serial]
+fn binstall_without_source_replacement_uses_no_registry_flags() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_uses_home_named_registry_for_source_replacement() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [registries.corp]\nindex = \"sparse+https://packages.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--registry corp ");
+}
+
+#[test]
+#[serial]
+fn binstall_uses_home_source_url_when_named_registry_is_unavailable() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = 'corp'\n\n\
+         [source.corp]\nregistry = 'sparse+https://packages.example/index/'\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://packages.example/index/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_respects_repo_and_legacy_home_config_precedence() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"ignored-toml\"\n",
+    );
+    write(
+        &cargo_home.path().join("config"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [source.corp]\nregistry = \"sparse+https://legacy.example/index/\"\n",
+    );
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[source.corp]\nregistry = \"sparse+https://repo.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://repo.example/index/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_does_not_redirect_legacy_url_to_binstall_home_toml_registry() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [source.corp]\nregistry = \"sparse+https://legacy.example/index/\"\n",
+    );
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[registries.corp]\nindex = \"sparse+https://home-toml.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://legacy.example/index/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_reuses_named_registry_when_repo_and_home_urls_match() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [registries.corp]\nindex = \"sparse+https://packages.example/index/\"\n",
+    );
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [source.corp]\nregistry = \"sparse+https://packages.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--registry corp ");
+}
+
+#[test]
+#[serial]
+fn binstall_supports_dotted_keys_spaced_headers_and_distinct_quotes() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "source.crates-io.replace-with = 'corp'\n\
+         source.corp.registry = \"sparse+https://packages.example/o'hara/index/\"\n",
+    );
+    let dotted_output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+    assert_binstall_arguments(&dotted_output, "--index sparse+https://packages.example/o'hara/index/ ");
+
+    std::fs::remove_file(generated.temp.path().join(".cargo/config.toml")).unwrap();
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[ source . crates-io ]\nreplace-with = 'corp'\n\n\
+         [ source . corp ]\nregistry = 'sparse+https://packages.example/index/'\n",
+    );
+    let spaced_header_output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+    assert_binstall_arguments(&spaced_header_output, "--index sparse+https://packages.example/index/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_resolves_registry_replacement_from_environment() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    let source_environment = [
+        ("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", OsString::from("corp-mirror")),
+        (
+            "CARGO_SOURCE_CORP_MIRROR_REGISTRY",
+            OsString::from("sparse+https://source-env.example/index/"),
+        ),
+        (
+            "CARGO_REGISTRIES_CORP_MIRROR_INDEX",
+            OsString::from("sparse+https://registry-env.example/index/"),
+        ),
+    ];
+    let source_output = run_binstall(generated.temp.path(), cargo_home.path(), &source_environment);
+    assert_binstall_arguments(&source_output, "--index sparse+https://source-env.example/index/ ");
+
+    let registry_environment = [
+        ("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", OsString::from("corp-mirror")),
+        (
+            "CARGO_REGISTRIES_CORP_MIRROR_INDEX",
+            OsString::from("sparse+https://registry-env.example/index/"),
+        ),
+    ];
+    let registry_output = run_binstall(generated.temp.path(), cargo_home.path(), &registry_environment);
+    assert_binstall_arguments(&registry_output, "--registry corp-mirror ");
+}
+
+#[test]
+#[serial]
+fn binstall_ignores_vendored_source_replacement() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"vendored\"\n\n\
+         [source.vendored]\ndirectory = \"vendor\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_ignores_named_registry_when_replacement_source_is_non_remote() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [source.corp]\ndirectory = \"vendor\"\n\n\
+         [registries.corp]\nindex = \"sparse+https://packages.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+    let arguments = binstall_arguments(&output);
+
+    assert!(!arguments.contains("--registry"));
+    assert!(!arguments.contains("--index"));
+    assert_binstall_arguments(&output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_ignores_registry_from_config_toml_when_legacy_config_selects_vendor() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [source.corp]\ndirectory = \"vendor\"\n",
+    );
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[registries.corp]\nindex = \"sparse+https://ignored.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_defers_to_cargo_registry_default() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [registries.corp]\nindex = \"sparse+https://packages.example/index/\"\n",
+    );
+    let environment = [("CARGO_REGISTRY_DEFAULT", OsString::from("corp"))];
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &environment);
+
+    assert_binstall_arguments(&output, "");
+}
+
+#[test]
+fn install_mode_does_not_read_cargo_configuration() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let output = Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "installed_cargo_tools",
+            "",
+            "--set",
+            "anvil_repo_cargo_config",
+            "nonexistent-review-file",
+            "--dry-run",
+            "_install-tool",
+            "review",
+            "0.1.0",
+            "install",
+        ])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output_text.contains("cargo install --locked --version =0.1.0 review"));
 }
 
 #[test]

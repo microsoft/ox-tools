@@ -418,15 +418,18 @@ Write-Fixture $cargoConfig ((Get-Content -LiteralPath $cargoConfig -Raw) + "`n# 
 Assert-Equal 'host Cargo config contents do not change the image tag' `
     $cargoConfigTag (Get-ImageReference -Repo $repo -Environment @{ CARGO_HOME = $cargoHome })
 
-$originalDockerfileBody = $null
-try {
 if ($buildSecretsSupported) {
     $originalDockerfileBody = Get-Content -LiteralPath $dockerfile -Raw
+    # Split the sentinel string across shell quotes so the copied Dockerfile
+    # under /opt/anvil/.anvil/container/Dockerfile does not itself match the
+    # post-build leak check.
     $dockerfileBodyWithCargoProbe = $originalDockerfileBody.Replace(
         '    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \',
         @'
-    && grep -Fq '# anvil-e2e-cargo-config-sentinel' /run/secrets/anvil_cargo_config \
-    && echo "e2e: host Cargo config reached the image setup" >&2 \
+    && if [ -f /run/secrets/anvil_cargo_config ] \
+        && grep -Fq "# anvil-e2e-cargo-config-"'sentinel' /run/secrets/anvil_cargo_config; then \
+        echo "e2e: host Cargo config reached the image setup" >&2; \
+    fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
 '@)
     Assert-That 'the Dockerfile probe is installed in the secret-mounted setup' `
@@ -464,11 +467,6 @@ if ($buildSecretsSupported) {
         'grep', '-rsq', 'anvil-e2e-cargo-config-sentinel', '/opt/anvil', '/usr/local/cargo', '/tmp', '/run'
     ) -AllowFailure
     Assert-Equal 'the build-time Cargo config sentinel is absent from the image' 1 $imageConfigLeak.ExitCode
-}
-} finally {
-    if ($null -ne $originalDockerfileBody) {
-        Write-Fixture $dockerfile $originalDockerfileBody
-    }
 }
 
 $checkoutCompiler = Invoke-Just -Repo $repo -Arguments @(

@@ -144,12 +144,15 @@ container without granting write access to `/`.
 
 Anvil reads the host Cargo configuration from `$CARGO_HOME`, or `~/.cargo`
 when `CARGO_HOME` is unset. As Cargo does, Anvil gives the legacy `config`
-filename precedence over `config.toml` when both exist. A repository's
-`.cargo/config.toml` takes precedence over this
-host-level file when Cargo reads configuration. The host file is also supplied
-ephemerally to `anvil-setup binstall` during image creation, then removed
-before the layer is committed. This build-time input is never baked into image
-layers and never participates in the image tag.
+filename precedence over `config.toml` when both exist. Mounting this file at
+`/usr/local/cargo/config.toml` (`$CARGO_HOME/config.toml`) preserves Cargo's
+normal hierarchical merging with a repository's `.cargo/config.toml`
+(repository scalars override host values; arrays append). The host file is also
+supplied ephemerally to `anvil-setup binstall` during image creation, then
+removed before the layer is committed. This build-time input is never baked
+into image layers and never participates in the image tag. `anvil-setup
+binstall` applies `[source.crates-io]` replacement from this forwarded host
+Cargo configuration when installing the container's tools.
 
 Linked worktrees and separate-Git-directory clones are supported when their
 Git directory lies within the common directory. Redirected checkouts with

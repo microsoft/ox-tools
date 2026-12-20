@@ -108,6 +108,17 @@ supplied prebuilt executable path. The generated container uses the latter for
 its pinned binary, and setup invokes that exact path rather than relying on
 Cargo subcommand discovery through `PATH`.
 
+When `binstall` installs tools, setup follows Cargo's
+`[source.crates-io] replace-with` redirection. It passes the named registry to
+cargo-binstall when that configuration is readable through the binstall
+client's own Cargo configuration, and otherwise passes the resolved registry
+index from a source replacement or repository or legacy Cargo configuration.
+Directory and local-registry replacement sources are non-remote, so setup adds
+neither `--registry` nor `--index` for them even when a named registry index is
+also configured.
+`CARGO_REGISTRY_DEFAULT` selects cargo-binstall's own default-registry behavior,
+so setup does not add `--registry` or `--index` in that case.
+
 Generated recipes use no unstable Just features. Variadic container commands
 retain their whitespace-delimited string contract, and repositories do not need
 to enable unstable mode for the generated import.
