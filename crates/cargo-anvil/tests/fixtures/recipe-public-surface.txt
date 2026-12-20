@@ -57,5 +57,7 @@ anvil-container-down
 anvil-container-status
 anvil-container-tag
 [group("anvil-setup")]
+anvil-check-tool
+anvil-install-tool
 anvil-setup
 anvil-validate-prereqs

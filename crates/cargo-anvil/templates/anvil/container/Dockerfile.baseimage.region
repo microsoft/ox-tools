@@ -1,5 +1,7 @@
 # Prebuilt binaries installed by `anvil-setup binstall` link against this
 # image's glibc, so it tracks the Linux runner the generated workflows use.
+# The setup region verifies `flock` and installs its util-linux package when a
+# replacement base does not provide it.
 # Digest-pinned: a floating tag moves content under a reference that claims to
 # name fixed content.
 #

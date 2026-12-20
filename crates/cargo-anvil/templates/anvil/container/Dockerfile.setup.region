@@ -36,6 +36,12 @@ ARG ANVIL_ROOT_MSRV
 # removed before chmod and the layer commit, keeping it out of the image.
 RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
     : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+    && if ! command -v flock >/dev/null 2>&1; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends util-linux \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi \
+    && command -v flock >/dev/null 2>&1 \
     && rustup toolchain install stable --profile minimal \
     && setup_toolchain="${ANVIL_ROOT_MSRV}" \
     && if [ "${setup_toolchain}" = "none" ] \
@@ -57,7 +63,8 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
         && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
     fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
-        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
+        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable \
+        ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1 just anvil-setup binstall \
     && if [ -f /run/secrets/anvil_cargo_config ]; then \
         if [ "${had_cargo_config}" -eq 1 ]; then \
             cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
@@ -73,5 +80,5 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
             sed -i -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@?#[:space:]"\\]+@#\1#g' "${f}" || exit 1; \
         fi; \
     done \
-    && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
+    && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" "${CARGO_HOME}/anvil-workspace-tools" \
     && chmod -R a+rwX "${CARGO_HOME}" "${RUSTUP_HOME}"

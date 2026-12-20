@@ -486,13 +486,13 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         );
     }
     assert!(just.contains("cargo install --locked"), "{just}");
-    assert!(tools.contains("pwsh: just anvil-setup"), "{tools}");
+    assert!(tools.contains("& just anvil-setup"), "{tools}");
     let setup = &io.files[".anvil/setup.just"];
     for target in [
         "anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
         "anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs",
-        "_install-tool cargo-bolero",
-        "_check-tool cargo-bolero",
+        "anvil-install-tool cargo-bolero",
+        "anvil-check-tool cargo-bolero",
     ] {
         let command = setup.lines().find(|line| line.contains(target)).unwrap();
         assert!(command.contains("--justfile {{ quote(justfile()) }}"), "{command}");

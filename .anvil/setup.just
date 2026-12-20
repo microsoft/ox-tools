@@ -8,7 +8,10 @@ set lazy
 
 # Cargo's inventory is captured once, and only when a setup or validation
 # recipe actually references it.
-installed_cargo_tools := `cargo install --list`
+anvil_workspace_tools_active_root := env("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT", "")
+anvil_workspace_tools_active_root_arg := if os() == "windows" { "'" + replace(anvil_workspace_tools_active_root, "'", "''") + "'" } else { quote(anvil_workspace_tools_active_root) }
+installed_workspace_tools := if anvil_workspace_tools_active_root == "" { "" } else { shell("cargo install --list --root " + anvil_workspace_tools_active_root_arg) }
+installed_cargo_tools := installed_workspace_tools + "\n" + `cargo install --list`
 # Cargo prints a tool header as "<name> v<version>:" for a default crates.io
 # install. Redirected or alternative registries, git URLs, and local paths can
 # add a parenthesized source annotation containing spaces or colons. Capture
@@ -31,6 +34,17 @@ cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
 # ships and cargo-anvil updates its pinned cargo-binstall version to that release.
 # PowerShell is used intentionally to keep TOML parsing readable and maintainable.
 anvil_cargo_install_toolchain := env("ANVIL_CARGO_INSTALL_TOOLCHAIN", env("RUSTUP_TOOLCHAIN", ""))
+anvil_workspace_tools_script := justfile_directory() / ".anvil/workspace-tools.ps1"
+anvil_workspace_tools_script_arg := if os() == "windows" { "'" + replace(anvil_workspace_tools_script, "'", "''") + "'" } else { quote(anvil_workspace_tools_script) }
+anvil_repo_root_arg := if os() == "windows" { "'" + replace(justfile_directory(), "'", "''") + "'" } else { quote(justfile_directory()) }
+anvil_workspace_dir_arg := if os() == "windows" { "'" + replace(anvil_workspace_directory, "'", "''") + "'" } else { quote(anvil_workspace_directory) }
+anvil_skip_workspace_tools := env("ANVIL_SKIP_WORKSPACE_TOOLS", "")
+anvil_workspace_tools_image_build := env("ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD", "")
+anvil_workspace_tools_inventory := if path_exists(anvil_workspace_directory / "Cargo.toml") == "true" {
+    shell("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " inventory --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg)
+} else {
+    ""
+}
 bolero_command_prefix := if os() == "linux" { "" } else { "# " }
 anvil_nightly_sysroot := shell("rustup run " + rust_nightly + " rustc --print sysroot")
 anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-tuple")
@@ -399,33 +413,48 @@ _install-tool-binstall name minimum:
         & cargo binstall @extraArgs '--no-confirm' '--locked' '--version' "=$minimum" $name
     }
 
-# This uses the same cargo inventory header matching as cargo_binstall_version,
-# generalized to the requested tool name, including optional parenthesized
-# source annotations. An unmatched header leaves the inventory unchanged,
-# which marks the tool as not installed.
+# Prefer the package whose indented binary inventory owns the requested tool.
+# Only use a package-name header fallback when it has no binary lines, preserving
+# support for synthetic header-only inventories.
+[group("anvil-setup")]
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
-[private]
-_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name):
-    {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall " + name + " " + minimum } }}
+anvil-install-tool name minimum="" installer="install" \
+    is_workspace=(if replace(anvil_workspace_tools_inventory, "|" + name + "|", "") != anvil_workspace_tools_inventory { "true" } else { "false" }) \
+    binary_extracted=(if is_workspace == "true" { "" } else { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^[^\s]+ v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?\n(?:[ \t]+[^\r\n]+\r?\n)*?[ \t]+' + name + '(?:\.exe)?\r?$.*\z'), '$1') }) \
+    extracted=(if is_workspace == "true" { "" } else if binary_extracted == installed_cargo_tools { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^' + name + ' v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?(?:\n(?:[^\t ]|\z)|\z).*\z'), '$1') } else { binary_extracted }) \
+    found=(if is_workspace == "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) \
+    installed=(if found == "true" { extracted } else { "" }) \
+    satisfied=(if is_workspace == "true" { "false" } else if found == "true" { if minimum == "" { "true" } else { semver_matches(installed, ">=" + minimum) } } else { "false" }) \
+    minimum_arg=(if minimum == "" { "" } else if os() == "windows" { " --minimum '" + replace(minimum, "'", "''") + "'" } else { " --minimum " + quote(minimum) }) \
+    name_arg=(if os() == "windows" { "'" + replace(name, "'", "''") + "'" } else { quote(name) }) \
+    workspace_command=("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " install-tool --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg + " --name " + name_arg + minimum_arg) \
+    source_command=("cargo install --locked --version =" + minimum + " " + name) \
+    binary_command=(anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall " + name + " " + minimum):
+    {{ if is_workspace == "true" { "# workspace tool does not use cargo-binstall" } else if minimum == "" { "# external tool without a minimum version does not use cargo-binstall" } else if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
+    {{ if is_workspace == "true" { if anvil_skip_workspace_tools == "1" { "# " + name + " is a workspace tool; installed in isolated workspace-tools root" } else { workspace_command } } else if minimum == "" { if anvil_workspace_tools_image_build == "1" { "# " + name + " has no minimum version; deferred to container startup" } else { error("anvil-install-tool: '" + name + "' is not a workspace binary and no minimum version was specified") } } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,
 # so source annotations are ignored and an unchanged inventory means that the
 # tool is not installed.
-[private]
-_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
-    {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
+[group("anvil-setup")]
+anvil-check-tool name minimum="" enabled="true" \
+    binary_extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^[^\s]+ v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?\n(?:[ \t]+[^\r\n]+\r?\n)*?[ \t]+' + name + '(?:\.exe)?\r?$.*\z'), '$1') } else { "" }) \
+    extracted=(if enabled != "true" { "" } else if binary_extracted == installed_cargo_tools { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^' + name + ' v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?(?:\n(?:[^\t ]|\z)|\z).*\z'), '$1') } else { binary_extracted }) \
+    found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) \
+    installed=(if found == "true" { extracted } else { "" }) \
+    satisfied=(if enabled != "true" { "false" } else if found == "true" { if minimum == "" { "true" } else { semver_matches(installed, ">=" + minimum) } } else { "false" }):
+    {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { if minimum == "" { "# " + name + " " + installed + " is installed" } else { "# " + name + " " + installed + " satisfies >= " + minimum } } else if minimum == "" { error(name + " is required; run its setup recipe") } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
 
 # Install cargo-each with the Cargo available to the setup caller.
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)
+anvil-tool-cargo-each-install installer="install": (anvil-install-tool "cargo-each" cargo_each_version installer)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-each-validate-prereqs: (_check-tool "cargo-each" cargo_each_version)
+anvil-tool-cargo-each-validate-prereqs: (anvil-check-tool "cargo-each" cargo_each_version)
 
 [group("anvil-setup")]
 [private]
@@ -515,157 +544,158 @@ anvil-component-nightly-llvm-tools-validate-prereqs: anvil-toolchain-nightly-val
 # Cargo subcommands.
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-aprz-install installer="install": (_install-tool "cargo-aprz" cargo_aprz_version installer)
+anvil-tool-cargo-aprz-install installer="install": (anvil-install-tool "cargo-aprz" cargo_aprz_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-aprz-validate-prereqs: (_check-tool "cargo-aprz" cargo_aprz_version)
+anvil-tool-cargo-aprz-validate-prereqs: (anvil-check-tool "cargo-aprz" cargo_aprz_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ark-install installer="install": (_install-tool "cargo-ark" cargo_ark_version installer)
+anvil-tool-cargo-ark-install installer="install": (anvil-install-tool "cargo-ark" cargo_ark_version installer)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-audit-install installer="install": (_install-tool "cargo-audit" cargo_audit_version installer)
+anvil-tool-cargo-audit-install installer="install": (anvil-install-tool "cargo-audit" cargo_audit_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_version)
+anvil-tool-cargo-audit-validate-prereqs: (anvil-check-tool "cargo-audit" cargo_audit_version)
 
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-install installer="install":
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _check-tool cargo-bolero {{ cargo_bolero_version }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-check-tool cargo-bolero {{ cargo_bolero_version }}
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-careful-install installer="install": (_install-tool "cargo-careful" cargo_careful_version installer)
+anvil-tool-cargo-careful-install installer="install": (anvil-install-tool "cargo-careful" cargo_careful_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-careful-validate-prereqs: (_check-tool "cargo-careful" cargo_careful_version)
+anvil-tool-cargo-careful-validate-prereqs: (anvil-check-tool "cargo-careful" cargo_careful_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-check-external-types-install installer="install": (_install-tool "cargo-check-external-types" cargo_check_external_types_version installer)
+anvil-tool-cargo-check-external-types-install installer="install": (anvil-install-tool "cargo-check-external-types" cargo_check_external_types_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-check-external-types-validate-prereqs: (_check-tool "cargo-check-external-types" cargo_check_external_types_version)
+anvil-tool-cargo-check-external-types-validate-prereqs: (anvil-check-tool "cargo-check-external-types" cargo_check_external_types_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-coverage-gate-install installer="install": (_install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer)
+anvil-tool-cargo-coverage-gate-install installer="install": (anvil-install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-coverage-gate-validate-prereqs: (_check-tool "cargo-coverage-gate" cargo_coverage_gate_version)
+anvil-tool-cargo-coverage-gate-validate-prereqs: (anvil-check-tool "cargo-coverage-gate" cargo_coverage_gate_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-delta-install installer="install": (_install-tool "cargo-delta" cargo_delta_version installer)
+anvil-tool-cargo-delta-install installer="install": (anvil-install-tool "cargo-delta" cargo_delta_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-delta-validate-prereqs: (_check-tool "cargo-delta" cargo_delta_version)
+anvil-tool-cargo-delta-validate-prereqs: (anvil-check-tool "cargo-delta" cargo_delta_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-deny-install installer="install": (_install-tool "cargo-deny" cargo_deny_version installer)
+anvil-tool-cargo-deny-install installer="install": (anvil-install-tool "cargo-deny" cargo_deny_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-deny-validate-prereqs: (_check-tool "cargo-deny" cargo_deny_version)
+anvil-tool-cargo-deny-validate-prereqs: (anvil-check-tool "cargo-deny" cargo_deny_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-doc2readme-install installer="install": (_install-tool "cargo-doc2readme" cargo_doc2readme_version installer)
+anvil-tool-cargo-doc2readme-install installer="install": (anvil-install-tool "cargo-doc2readme" cargo_doc2readme_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-doc2readme-validate-prereqs: (_check-tool "cargo-doc2readme" cargo_doc2readme_version)
+anvil-tool-cargo-doc2readme-validate-prereqs: (anvil-check-tool "cargo-doc2readme" cargo_doc2readme_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install": (_install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer)
+anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install": (anvil-install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-cyclic-deps-validate-prereqs: (_check-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version)
+anvil-tool-cargo-ensure-no-cyclic-deps-validate-prereqs: (anvil-check-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-default-features-install installer="install": (_install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer)
+anvil-tool-cargo-ensure-no-default-features-install installer="install": (anvil-install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-default-features-validate-prereqs: (_check-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version)
+anvil-tool-cargo-ensure-no-default-features-validate-prereqs: (anvil-check-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-test-features-install installer="install": (_install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer)
+anvil-tool-cargo-ensure-no-test-features-install installer="install": (anvil-install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-test-features-validate-prereqs: (_check-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version)
+anvil-tool-cargo-ensure-no-test-features-validate-prereqs: (anvil-check-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-hack-install installer="install": (_install-tool "cargo-hack" cargo_hack_version installer)
+anvil-tool-cargo-hack-install installer="install": (anvil-install-tool "cargo-hack" cargo_hack_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-hack-validate-prereqs: (_check-tool "cargo-hack" cargo_hack_version)
+anvil-tool-cargo-hack-validate-prereqs: (anvil-check-tool "cargo-hack" cargo_hack_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-heather-install installer="install": (_install-tool "cargo-heather" cargo_heather_version installer)
+anvil-tool-cargo-heather-install installer="install": (anvil-install-tool "cargo-heather" cargo_heather_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-heather-validate-prereqs: (_check-tool "cargo-heather" cargo_heather_version)
+anvil-tool-cargo-heather-validate-prereqs: (anvil-check-tool "cargo-heather" cargo_heather_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-llvm-cov-install installer="install": (_install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer)
+anvil-tool-cargo-llvm-cov-install installer="install": (anvil-install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-llvm-cov-validate-prereqs: (_check-tool "cargo-llvm-cov" cargo_llvm_cov_version)
+anvil-tool-cargo-llvm-cov-validate-prereqs: (anvil-check-tool "cargo-llvm-cov" cargo_llvm_cov_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-gamma-install installer="install": (_install-tool "cargo-gamma" cargo_gamma_version installer)
+anvil-tool-cargo-gamma-install installer="install": (anvil-install-tool "cargo-gamma" cargo_gamma_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-gamma-validate-prereqs: (_check-tool "cargo-gamma" cargo_gamma_version)
+anvil-tool-cargo-gamma-validate-prereqs: (anvil-check-tool "cargo-gamma" cargo_gamma_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-nextest-install installer="install": (_install-tool "cargo-nextest" cargo_nextest_version installer)
+anvil-tool-cargo-nextest-install installer="install": (anvil-install-tool "cargo-nextest" cargo_nextest_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-nextest-validate-prereqs: (_check-tool "cargo-nextest" cargo_nextest_version)
+anvil-tool-cargo-nextest-validate-prereqs: (anvil-check-tool "cargo-nextest" cargo_nextest_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-sort-install installer="install": (_install-tool "cargo-sort" cargo_sort_version installer)
+anvil-tool-cargo-sort-install installer="install": (anvil-install-tool "cargo-sort" cargo_sort_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-sort-validate-prereqs: (_check-tool "cargo-sort" cargo_sort_version)
+anvil-tool-cargo-sort-validate-prereqs: (anvil-check-tool "cargo-sort" cargo_sort_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellotron-install installer="install": (_install-tool "cargo-spellotron" cargo_spellotron_version installer)
+anvil-tool-cargo-spellotron-install installer="install": (anvil-install-tool "cargo-spellotron" cargo_spellotron_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellotron-validate-prereqs: (_check-tool "cargo-spellotron" cargo_spellotron_version)
+anvil-tool-cargo-spellotron-validate-prereqs: (anvil-check-tool "cargo-spellotron" cargo_spellotron_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-udeps-install installer="install": (_install-tool "cargo-udeps" cargo_udeps_version installer)
+anvil-tool-cargo-udeps-install installer="install": (anvil-install-tool "cargo-udeps" cargo_udeps_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-udeps-validate-prereqs: (_check-tool "cargo-udeps" cargo_udeps_version)
+anvil-tool-cargo-udeps-validate-prereqs: (anvil-check-tool "cargo-udeps" cargo_udeps_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-unused-deps" cargo_unused_deps_version installer)
+anvil-tool-cargo-unused-deps-install installer="install": (anvil-install-tool "cargo-unused-deps" cargo_unused_deps_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
+anvil-tool-cargo-unused-deps-validate-prereqs: (anvil-check-tool "cargo-unused-deps" cargo_unused_deps_version)
 
 # Setup installs exact catalog pins; validation accepts equal or newer tools.
 # Change pins in cargo-anvil's catalog and regenerate rather than editing this
@@ -741,17 +771,27 @@ anvil-full-validate-prereqs: \
     anvil-pr-validate-prereqs \
     anvil-scheduled-validate-prereqs
 
+# Install the tools that calculate and consume impact state.
+[private]
+anvil-impact-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-delta-install installer)
+
+# Validate the tools that calculate and consume impact state.
+[private]
+anvil-impact-validate-prereqs: anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
 anvil-setup installer="install": \
     (anvil-full-setup installer) \
     (anvil-audit-setup installer) \
-    (anvil-tool-cargo-delta-install installer) \
+    (anvil-impact-setup installer) \
     (anvil-pr-release-setup installer)
 
 # Validate required tools and components, not advisory release prerequisites.
 [group("anvil-setup")]
-anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-impact-validate-prereqs
 
 # Install prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
@@ -1014,7 +1054,7 @@ anvil-miri-tree-borrows-validate-prereqs: anvil-component-nightly-miri-validate-
 [group("anvil-setup")]
 [private]
 anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
+    {{ if os() == "windows" { "& " } else { "" } }}{{ if os() == "windows" { "'" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { "'" + replace(justfile(), "'", "''") + "'" } else { quote(justfile()) } }} _anvil-msrv-test-setup
 
 [private]
 _anvil-msrv-test-setup:
@@ -1024,7 +1064,7 @@ _anvil-msrv-test-setup:
 [group("anvil-setup")]
 [private]
 anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-validate-prereqs
+    {{ if os() == "windows" { "& " } else { "" } }}{{ if os() == "windows" { "'" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { "'" + replace(justfile(), "'", "''") + "'" } else { quote(justfile()) } }} _anvil-msrv-test-validate-prereqs
 
 [private]
 _anvil-msrv-test-validate-prereqs:

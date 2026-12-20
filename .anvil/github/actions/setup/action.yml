@@ -8,13 +8,13 @@ inputs:
   group:
     description: |
       Which anvil group to install setup for (e.g. "pr-fast",
-      "pr-test", "scheduled-advisories"). Special values:
+      "pr-test", "impact", "scheduled-advisories"). Special values:
         - "" (default): install the full catalog via
           `just anvil-setup` -- use for local "give me everything"
           flows.
         - "none": skip tool installation entirely; just restore the
-          Cargo cache and bootstrap just + binstall. Used by
-          anvil-impact, which installs cargo-each and cargo-delta afterwards.
+          Cargo cache and bootstrap just + binstall. Available for
+          bootstrap-only callers that do not need Anvil prerequisites.
         - a name containing only lowercase letters, digits, and hyphens:
           install only that group's prerequisites via
           `just anvil-<group>-setup`.
@@ -146,7 +146,9 @@ runs:
       run: |
         $minimum = [version]'1.53.0'
         $installed = if (Get-Command just -ErrorAction SilentlyContinue) {
-          [version]((& just --version) -replace '^just\s+', '')
+          $justVersion = & just --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [version]($justVersion -replace '^just\s+', '')
         } else {
           $null
         }
@@ -158,11 +160,88 @@ runs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         }
-        $installed = [version]((& just --version) -replace '^just\s+', '')
+        $justVersion = & just --version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $installed = [version]($justVersion -replace '^just\s+', '')
         if ($installed -lt $minimum) {
           Write-Error "cargo-anvil requires just >= $minimum; found '$installed'. Install with: cargo install --locked --version '>=$minimum' just"
           exit 1
         }
+
+    - name: Plan workspace tools
+      id: workspace-tools-plan
+      if: inputs.group != 'none'
+      shell: pwsh -NoProfile -Command ". '{0}'"
+      env:
+        ANVIL_GROUP: ${{ inputs.group }}
+      run: |
+        if ($env:ANVIL_GROUP -ne '' -and $env:ANVIL_GROUP -cnotmatch '^[a-z0-9-]+$') {
+          Write-Error "Invalid Anvil group; expected lowercase letters, digits, and hyphens."
+          exit 2
+        }
+
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+        $planArgs = @(
+          '-NoProfile', '-File', '.anvil/workspace-tools.ps1', 'plan',
+          '--repo-root', '.', '--workspace-dir', "."
+        )
+        if (-not [string]::IsNullOrEmpty($env:ANVIL_GROUP)) {
+          $planArgs += @('--group', $env:ANVIL_GROUP)
+        }
+        $planJson = & pwsh @planArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $plan = $planJson | ConvertFrom-Json
+        $fingerprint = [string]$plan.fingerprint
+        $wsRoot = Join-Path $cargoHome 'anvil-workspace-tools'
+        $wsPath = Join-Path $wsRoot $fingerprint
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "has_workspace_tools=$($plan.has_workspace_tools.ToString().ToLowerInvariant())"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "fingerprint=$fingerprint"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "cargo_home=$cargoHome"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "workspace_tools_root=$wsRoot"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "workspace_tools_path=$wsPath"
+
+    - name: Restore workspace tools cache
+      id: workspace-tools-cache
+      if: steps.workspace-tools-plan.outputs.has_workspace_tools == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: anvil-ws-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.workspace-tools-plan.outputs.fingerprint }}
+        path: ${{ steps.workspace-tools-plan.outputs.workspace_tools_path }}
+
+    - name: Install workspace tools
+      if: steps.workspace-tools-plan.outputs.has_workspace_tools == 'true'
+      shell: pwsh -NoProfile -Command ". '{0}'"
+      env:
+        ANVIL_GROUP: ${{ inputs.group }}
+        ANVIL_CARGO_HOME: ${{ steps.workspace-tools-plan.outputs.cargo_home }}
+        ANVIL_WS_ROOT: ${{ steps.workspace-tools-plan.outputs.workspace_tools_root }}
+        ANVIL_WS_FINGERPRINT: ${{ steps.workspace-tools-plan.outputs.fingerprint }}
+      run: |
+        $ensureArgs = @(
+          '-NoProfile', '-File', '.anvil/workspace-tools.ps1', 'ensure',
+          '--repo-root', '.', '--workspace-dir', ".",
+          '--root', $env:ANVIL_WS_ROOT
+        )
+        if (-not [string]::IsNullOrEmpty($env:ANVIL_GROUP)) {
+          $ensureArgs += @('--group', $env:ANVIL_GROUP)
+        }
+        $activeRoot = (& pwsh @ensureArgs)
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if (-not ([System.IO.Path]::GetFileName($activeRoot.Trim()) -ceq $env:ANVIL_WS_FINGERPRINT)) {
+          Write-Error "Workspace tools fingerprint mismatch; planned '$env:ANVIL_WS_FINGERPRINT' but activated '$activeRoot'."
+          exit 1
+        }
+
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:ANVIL_CARGO_HOME 'bin')
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $activeRoot 'bin')
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT=$activeRoot"
+
+    - name: Save workspace tools cache
+      if: success() && steps.workspace-tools-plan.outputs.has_workspace_tools == 'true' && steps.workspace-tools-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.workspace-tools-cache.outputs.cache-primary-key }}
+        path: ${{ steps.workspace-tools-plan.outputs.workspace_tools_path }}
 
     # Install the full catalog, no tools, or one group's prerequisites.
     - name: Install anvil toolchains + tools
@@ -171,6 +250,7 @@ runs:
       env:
         JUST_VERBOSE: "1"
         ANVIL_GROUP: ${{ inputs.group }}
+        ANVIL_SKIP_WORKSPACE_TOOLS: "1"
         GITHUB_TOKEN: ${{ github.token }}
       # Empty means the full catalog; `none` skips tools; any other value names
       # a group. GitHub opts into binaries while ADO uses source installation.

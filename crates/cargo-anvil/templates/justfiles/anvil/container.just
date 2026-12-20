@@ -219,7 +219,7 @@ anvil-container-tag:
         'rust-toolchain.toml', 'rust-toolchain', 'Cargo.toml',
         '.anvil', '.anvil/anvil.just', '.anvil/checks.just',
         '.anvil/groups.just', '.anvil/helpers.just', '.anvil/setup.just',
-        '.anvil/container.just', '.anvil/container'
+        '.anvil/container.just', '.anvil/workspace-tools.ps1', '.anvil/container'
     )) {
         $item = Get-Item -LiteralPath (Join-Path $repoRoot $declared) -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
@@ -236,6 +236,7 @@ anvil-container-tag:
     [void]$declaredText.Add($dockerfile)
     [void]$declaredText.Add("$dockerfile.dockerignore")
     [void]$declaredText.Add($hookRel)
+    [void]$declaredText.Add('.anvil/workspace-tools.ps1')
     # Everything under `.anvil/container/`, not a fixed list of three files.
     # The Dockerfile is composed -- anvil owns regions inside it and the
     # repository owns the gaps -- and a repository that adds a `COPY` in one of
@@ -272,7 +273,8 @@ anvil-container-tag:
         '.anvil/groups.just',
         '.anvil/helpers.just',
         '.anvil/setup.just',
-        '.anvil/container.just'
+        '.anvil/container.just',
+        '.anvil/workspace-tools.ps1'
     )
 
     # A symlink is refused rather than digested. The engine copies the link
@@ -359,6 +361,7 @@ anvil-container-tag:
         '.anvil/helpers.just',
         '.anvil/setup.just',
         '.anvil/container.just',
+        '.anvil/workspace-tools.ps1',
         'rust-toolchain.toml',
         'rust-toolchain'
     )
@@ -789,6 +792,16 @@ anvil-container *command:
     $image = (& '{{ replace(just_executable(), "'", "''") }}' _anvil-container-image) | Select-Object -Last 1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    $inspectJson = & $engineExe @enginePrefix image inspect $image
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $inspected = @($inspectJson | ConvertFrom-Json)
+    if ($inspected.Count -lt 1 -or [string]::IsNullOrWhiteSpace($inspected[0].Id)) {
+        Write-Error "anvil: failed to resolve immutable image ID for '$image'"
+        exit 1
+    }
+    $imageId = [string]$inspected[0].Id
+    $env:ANVIL_CONTAINER_IMAGE_ID = $imageId
+
     $repoRoot = '{{ replace(justfile_directory(), "'", "''") }}'
     $engineRoot = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $repoRoot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -913,6 +926,7 @@ anvil-container *command:
     # would change the tag, build a new image, and still run the old tools.
     $runArgs += @('-v', '{{anvil_container_name}}-cargo-registry:/usr/local/cargo/registry')
     $runArgs += @('-v', '{{anvil_container_name}}-cargo-git:/usr/local/cargo/git')
+    $runArgs += @('-v', '{{anvil_container_name}}-workspace-tools:/usr/local/cargo/anvil-workspace-tools')
     # Match the caller's uid/gid on Linux. Without this everything the run
     # writes under the bind mount -- target/, generated files -- lands as root
     # on the host, and the next native cargo build or git clean fails with
@@ -953,6 +967,8 @@ anvil-container *command:
     # process set, and so the subset it must unset again.
     $forwardedEnv = @()
     $hookEnv = @()
+    $forwardedEnv += 'ANVIL_CONTAINER_IMAGE_ID'
+    $runArgs += @('-e', "ANVIL_CONTAINER_IMAGE_ID=$imageId")
 
     if ($forwardGithubToken) {
         $forwardedEnv += 'GITHUB_TOKEN'
@@ -1048,11 +1064,9 @@ anvil-container *command:
     }
 
     try {
-        # --pull=never: the reference names content that is already here, either
-        # built locally or fetched by the resolve hook, so a miss is a bug to
-        # surface rather than an invitation to fetch something unrelated.
-        $runArgs += @('--pull=never', '-w', $containerCwd, $image)
-        if (-not $interactive) { $runArgs += $argv }
+        $wrapper = 'while :; do active=$(pwsh -NoProfile -File /workspace/repo/.anvil/workspace-tools.ps1 ensure --repo-root /workspace/repo --root /usr/local/cargo/anvil-workspace-tools --prune 10) || exit $?; if [ -z "$active" ]; then break; fi; touch "$active.lease" || exit $?; exec 9<"$active.lease"; flock -s 9 || exit $?; if [ -f "$active/.ready" ]; then export ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT="$active"; export PATH="$active/bin:$CARGO_HOME/bin:$PATH"; break; fi; exec 9<&-; done; exec "$@"'
+        $targetCmd = if ($interactive) { @('bash') } else { $argv }
+        $runArgs += @('--pull=never', '-w', $containerCwd, $imageId, 'sh', '-c', $wrapper, '--') + $targetCmd
         # WSLENV exports the forwarded names into the WSL environment, which is
         # where the engine reads their values from when it runs there. Without
         # it, `-e NAME` reaches an engine that cannot see NAME and forwards
@@ -1066,8 +1080,15 @@ anvil-container *command:
         if ($engineExe -eq 'wsl.exe' -and $forwardedEnv.Count -gt 0) {
             $env:WSLENV = (@($env:WSLENV) + ($forwardedEnv | ForEach-Object { "$_/u" }) | Where-Object { $_ }) -join ':'
         }
-        & $engineExe @enginePrefix @runArgs
-        exit $LASTEXITCODE
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $engineExe
+        $psi.UseShellExecute = $false
+        foreach ($arg in @($enginePrefix) + @($runArgs)) {
+            $psi.ArgumentList.Add([string]$arg)
+        }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $proc.WaitForExit()
+        exit $proc.ExitCode
     } finally {
         foreach ($name in $hookEnv) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
         if ($gitFile) { Remove-Item -LiteralPath $gitFile -Force -ErrorAction SilentlyContinue }
@@ -1142,7 +1163,11 @@ anvil-container-down:
     # be able to tell that it failed. `-f` already exits 0 for a volume that
     # does not exist, so this cannot fire spuriously.
     $failed = @()
-    foreach ($vol in @('{{anvil_container_name}}-cargo-registry', '{{anvil_container_name}}-cargo-git')) {
+    foreach ($vol in @(
+        '{{anvil_container_name}}-cargo-registry',
+        '{{anvil_container_name}}-cargo-git',
+        '{{anvil_container_name}}-workspace-tools'
+    )) {
         & $engineExe @enginePrefix volume rm -f $vol
         if ($LASTEXITCODE -ne 0) { $failed += $vol }
     }

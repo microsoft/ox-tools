@@ -207,12 +207,20 @@ mod tests {
         let just = SETUP_ACTION
             .find("    - name: Install just\n")
             .expect("setup action must install just");
+        let workspace_plan = SETUP_ACTION
+            .find("    - name: Plan workspace tools\n")
+            .expect("setup action must plan workspace tools");
+        let workspace_ensure = SETUP_ACTION
+            .find("    - name: Install workspace tools\n")
+            .expect("setup action must install workspace tools");
         let tools = SETUP_ACTION
             .find("    - name: Install anvil toolchains + tools\n")
             .expect("setup action must install Anvil prerequisites");
 
         assert!(toolchain < just);
-        assert!(toolchain < tools);
+        assert!(just < workspace_plan);
+        assert!(workspace_plan < workspace_ensure);
+        assert!(workspace_ensure < tools);
         assert!(SETUP_ACTION.contains("run: rustup toolchain install --profile minimal"));
     }
 

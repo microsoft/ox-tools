@@ -204,12 +204,17 @@ fn write_recording_binstall(directory: &Path) -> PathBuf {
     }
 }
 
-/// Creates a Cargo stand-in with an empty installed-tool inventory.
+/// Creates a Cargo stand-in with no installed or workspace-local tools.
 fn write_empty_inventory_cargo(directory: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let path = directory.join("cargo.cmd");
-        write(&path, "@echo off\r\nexit /b 0\r\n");
+        write(
+            &path,
+            "@echo off\r\n\
+             if \"%~1\"==\"metadata\" echo {\"packages\":[],\"workspace_members\":[]}\r\n\
+             exit /b 0\r\n",
+        );
         path
     }
     #[cfg(not(windows))]
@@ -217,7 +222,10 @@ fn write_empty_inventory_cargo(directory: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
         let path = directory.join("cargo");
-        write(&path, "#!/bin/sh\nexit 0\n");
+        write(
+            &path,
+            "#!/bin/sh\nif [ \"$1\" = metadata ]; then printf '%s\\n' '{\"packages\":[],\"workspace_members\":[]}'; fi\n",
+        );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -239,7 +247,7 @@ fn run_binstall(root: &Path, cargo_home: &Path, environment: &[(&str, OsString)]
             "Justfile",
             "--color",
             "never",
-            "_install-tool",
+            "anvil-install-tool",
             "anvil-registry-contract",
             "999.0.0",
             "binstall",
@@ -603,7 +611,7 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
     assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(
-        "anvil-tool-cargo-spellotron-install installer=\"install\": (_install-tool \"cargo-spellotron\" cargo_spellotron_version installer)"
+        "anvil-tool-cargo-spellotron-install installer=\"install\": (anvil-install-tool \"cargo-spellotron\" cargo_spellotron_version installer)"
     ));
 }
 #[test]
@@ -611,14 +619,14 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
     let generated = generated();
     let recipes = &generated.setup;
     for contract in [
-        "installed_cargo_tools := `cargo install --list`",
+        "installed_cargo_tools := installed_workspace_tools + \"\\n\" + `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
         "cargo install --locked --version =",
         r#"[script("pwsh", "-NoProfile")]"#,
         "_install-tool-binstall name minimum:",
         r#"anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall ""#,
         r#"& cargo binstall @extraArgs '--no-confirm' '--locked' '--version' "=$minimum" $name"#,
-        r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
+        r#"anvil-tool-cargo-each-install installer="install": (anvil-install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
     }
@@ -640,7 +648,7 @@ fn check_tool_accepts_registry_annotated_inventory() {
 
     let generated = generated();
     let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\r\n    cargo-each\r\n";
-    let output = run_just_with_inventory(generated.temp.path(), inventory, &["_check-tool", "cargo-each", "0.9.0"]);
+    let output = run_just_with_inventory(generated.temp.path(), inventory, &["anvil-check-tool", "cargo-each", "0.9.0"]);
 
     assert!(
         output.status.success(),
@@ -667,7 +675,7 @@ fn install_tool_skips_registry_annotated_satisfied_version() {
     let output = run_just_with_inventory(
         generated.temp.path(),
         inventory,
-        &["--dry-run", "_install-tool", "cargo-each", "0.9.0", "install"],
+        &["--dry-run", "anvil-install-tool", "cargo-each", "0.9.0", "install"],
     );
     let output_text = format!(
         "{}{}",
@@ -1262,7 +1270,7 @@ fn install_mode_does_not_read_cargo_configuration() {
             "installed_cargo_tools",
             "",
             "--dry-run",
-            "_install-tool",
+            "anvil-install-tool",
             "review",
             "0.1.0",
             "install",
@@ -1319,11 +1327,11 @@ fn msrv_recipes_use_only_the_declared_root_version() {
     );
     assert!(generated.setup.contains(
         "anvil-msrv-test-setup installer=\"install\": (anvil-tool-cargo-each-install installer)\n    \
-         {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup"
+         {{ if os() == \"windows\" { \"& \" } else { \"\" } }}{{ if os() == \"windows\" { \"'\" + replace(just_executable(), \"'\", \"''\") + \"'\" } else { quote(just_executable()) } }} --justfile {{ if os() == \"windows\" { \"'\" + replace(justfile(), \"'\", \"''\") + \"'\" } else { quote(justfile()) } }} _anvil-msrv-test-setup"
     ));
     assert!(generated.setup.contains(
         "anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs\n    \
-         {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-validate-prereqs"
+         {{ if os() == \"windows\" { \"& \" } else { \"\" } }}{{ if os() == \"windows\" { \"'\" + replace(just_executable(), \"'\", \"''\") + \"'\" } else { quote(just_executable()) } }} --justfile {{ if os() == \"windows\" { \"'\" + replace(justfile(), \"'\", \"''\") + \"'\" } else { quote(justfile()) } }} _anvil-msrv-test-validate-prereqs"
     ));
     assert!(!generated.setup.contains("cargo each {{ anvil_msrv_workspace_selection }}"));
     assert!(
@@ -1345,6 +1353,20 @@ fn miri_setup_includes_the_cargo_each_driver() {
         "anvil-miri-validate-prereqs: anvil-component-nightly-miri-validate-prereqs \
          anvil-component-nightly-rust-src-validate-prereqs \
          anvil-tool-cargo-each-validate-prereqs"
+    ));
+}
+
+#[test]
+fn impact_setup_uses_the_public_tool_recipes() {
+    let setup = generated().setup;
+    assert!(setup.contains(
+        "anvil-impact-setup installer=\"install\": \\\n    \
+         (anvil-tool-cargo-each-install installer) \\\n    \
+         (anvil-tool-cargo-delta-install installer)"
+    ));
+    assert!(setup.contains(
+        "anvil-impact-validate-prereqs: anvil-tool-cargo-each-validate-prereqs \
+         anvil-tool-cargo-delta-validate-prereqs"
     ));
 }
 

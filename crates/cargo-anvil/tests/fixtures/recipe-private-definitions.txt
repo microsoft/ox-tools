@@ -2,6 +2,14 @@ anvil-build-setup installer="install": anvil-toolchain-stable-install
 
 anvil-clippy-setup installer="install": anvil-component-default-clippy-install
 
+anvil-impact-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-delta-install installer)
+
+anvil-impact-validate-prereqs: anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+
+_install-tool-binstall name minimum:
+
 anvil-pr-fast-setup installer="install": \
     (anvil-tool-cargo-delta-install installer) \
     (anvil-fmt-setup installer) \
@@ -24,7 +32,9 @@ anvil-pr-setup installer="install": \
     (anvil-pr-fast-setup installer) \
     (anvil-pr-slow-setup installer)
 
-anvil-tool-cargo-audit-install installer="install": (_install-tool "cargo-audit" cargo_audit_version installer)
+anvil-pr-fuzzing-setup installer="install": (anvil-tool-cargo-delta-install installer) (anvil-bolero-setup installer)
+
+anvil-tool-cargo-audit-install installer="install": (anvil-install-tool "cargo-audit" cargo_audit_version installer)
 
 anvil-component-default-clippy-install: anvil-toolchain-stable-install (_install-component "default" "clippy")
 
@@ -54,4 +64,4 @@ anvil-pr-validate-prereqs: \
     anvil-pr-fast-validate-prereqs \
     anvil-pr-slow-validate-prereqs
 
-anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_version)
+anvil-tool-cargo-audit-validate-prereqs: (anvil-check-tool "cargo-audit" cargo_audit_version)

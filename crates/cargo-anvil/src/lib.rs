@@ -58,6 +58,8 @@
 //! **Just 1.53.0 or newer**, Git, and rustup. PowerShell 7.6+ (`pwsh`) is
 //! needed for container commands, `binstall` tool setup
 //! (`just anvil-setup binstall`), and as the recipe interpreter on Windows.
+//! PowerShell 7.0+ is required for workspace-tool resolution on every
+//! platform. Workspace-local tools require a current `Cargo.lock`.
 //! They target one Cargo workspace or single-crate package, at the repository
 //! root or in a nested directory. Generated files stay at the Git root.
 //! Older adopter toolchains and multi-workspace orchestration are unsupported.
@@ -210,6 +212,12 @@
 //!
 //! Generated checks validate their prerequisites before executing and provide
 //! an installation hint when something is missing.
+//! A binary that belongs to the current workspace uses the public
+//! `anvil-install-tool` and `anvil-check-tool` recipes instead of standalone
+//! `cargo install --path` commands. This gives local setup, CI, and container
+//! execution one source-aware installation and validation path. A custom
+//! workspace tool can use an empty minimum version; non-workspace tools require
+//! a catalog or crates.io minimum.
 //!
 //! ## Check catalog
 //!
@@ -455,16 +463,15 @@
 //! Only use credentials with reviewed, trusted code: recipes and hooks run on
 //! the host, and opt-in prevents accidental exposure, not malicious code.
 //!
-//! The image contains the same tool versions used by the generated checks.
+//! The image contains the catalog tool versions used by the generated checks.
 //! Its tag is derived from the Dockerfile and its ignore file, the generated
 //! recipe tree, the declared root MSRV, and a root `rust-toolchain` file where
 //! the repository owns one, so changes to those inputs select a different
 //! image. Docker is
 //! supported; Podman is available on a best-effort basis. Repositories that
 //! need private feeds can add a host-side credential hook without embedding
-//! credentials in the image or command line. See
-//! `docs/design/containers.md` for setup, security boundaries, and advanced
-//! customization.
+//! credentials in the image or command line. The generated container
+//! documentation covers setup, security boundaries, and advanced customization.
 //!
 //! ## Building another tool on the engine
 //!
@@ -524,10 +531,6 @@
 //! The `memory_catalog` example includes a complete downstream catalog and
 //! an in-memory `UpdateIo` implementation. Historical fixtures can be loaded
 //! using `include_str!` rather than read or copied at test runtime.
-//!
-//! More detailed design and operational guidance is available in the
-//! `docs/design/` folder.
-
 #![deny(unsafe_code)]
 
 pub(crate) mod anvil;

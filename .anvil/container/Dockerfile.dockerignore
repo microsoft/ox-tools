@@ -15,6 +15,7 @@
 !.anvil/helpers.just
 !.anvil/setup.just
 !.anvil/container.just
+!.anvil/workspace-tools.ps1
 !.anvil/container
 .anvil/container/**/*.anvil-proposed
 !rust-toolchain.toml

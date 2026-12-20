@@ -3,7 +3,7 @@
 
 [package]
 name = "cargo-anvil"
-version = "0.36.0"
+version = "0.37.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -85,6 +85,10 @@ required-features = ["test-util"]
 
 [[test]]
 name = "snapshots"
+required-features = ["test-util"]
+
+[[test]]
+name = "workspace_tools"
 required-features = ["test-util"]
 
 [[test]]

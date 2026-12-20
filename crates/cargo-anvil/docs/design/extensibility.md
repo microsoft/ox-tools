@@ -36,6 +36,11 @@ replacement with `with_body` preserves its path, backend gate, and region
 identity. New recipes need imports and group membership where applicable;
 adding a file alone does not make Just execute it.
 
+`artifacts::justfile::setup::workspace_tools()` emits the owned
+`.anvil/workspace-tools.ps1` helper in every generated layout, including
+local-only generation. Derived catalogs can inspect or replace that artifact
+through the standard catalog operations.
+
 Owned files are identified by repository-relative path. Managed regions are
 identified by host and region ID. Region IDs must be unique within the
 resolved host, including when multiple selectors resolve to the same file.
@@ -75,6 +80,14 @@ mirror the source responsibilities: for example, `checks::clippy()`,
 chooses without searching the built-in catalog or depending on section identity
 strings. The update algorithm, preservation rules, and on-disk format are
 shared by all catalogs.
+
+The generated helper discovers workspace-local binaries referenced by custom
+`anvil-install-tool` recipes. Derived catalogs and repository customizations
+should add workspace-local tools to their setup/check groups through
+`anvil-install-tool` and `anvil-check-tool`. Standalone `cargo install --path`
+commands bypass unified prerequisite validation, source-aware CI caching,
+`PATH` precedence, and container reuse. They also recreate platform-specific
+bootstrap logic that the generated flow already provides.
 
 ## Running the catalog
 

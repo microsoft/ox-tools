@@ -16,12 +16,22 @@ The recipe validators currently check toolchain availability and workspace MSRV
 compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
-Local execution also requires rustup and **just 1.53.0+**. PowerShell 7.6+
-(`pwsh`) is needed for container commands, `binstall` tool setup
-(`just anvil-setup binstall`), and as the recipe interpreter on Windows.
-Non-container recipes use portable Just logic and Cargo tools. Impact analysis
-uses cargo-delta. Setup installs catalog tools and Rust components; install the
-prerequisites needed by the selected recipes before invoking them.
+Local execution also requires rustup and **just 1.53.0+**. PowerShell 7.0 or
+newer (`pwsh`) is required for workspace-tool resolution on every platform.
+PowerShell 7.6 or newer is required for `binstall` Cargo source-redirection
+setup and container commands. Windows recipe execution uses PowerShell 7.0 or
+newer.
+Adoption configures the root Justfile to run Windows recipes through PowerShell.
+Impact analysis uses cargo-delta. Setup installs catalog tools and Rust
+components; install the prerequisites needed by the selected recipes before
+invoking them.
+
+Workspace-tool discovery and installation use locked Cargo metadata and a
+current `Cargo.lock`. Run `cargo generate-lockfile` when the file is missing,
+or `cargo update --workspace` when Cargo reports a stale lockfile. Setup does
+not fall back to unlocked metadata. The helper reads Cargo metadata from the
+selected workspace directory while retaining the Git repository root for
+Justfile discovery and source fingerprinting.
 
 When adopting Anvil 0.34.0, check `just --version` in the same environment
 that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before
@@ -38,6 +48,7 @@ running the regenerated recipes. For a Cargo installation, use
 | `.anvil/groups.just` | Check groups and PR/scheduled/full tiers. |
 | `.anvil/helpers.just` | Private recipes and shared definitions. |
 | `.anvil/setup.just` | Tool pins, setup recipes, and prerequisite validation. |
+| `.anvil/workspace-tools.ps1` | Discovers, fingerprints, validates, and installs workspace-local Cargo tools. |
 | `.anvil/container.just` | Container commands and helpers; optional when a derived catalog removes container support. |
 | `.anvil/container/` | Container image definition. |
 
@@ -100,14 +111,37 @@ Setup can target a check, group, tier, or the whole catalog. The default
 and falls back to source builds. Setup bootstraps cargo-binstall if needed.
 GitHub setup uses `binstall`; ADO uses source installation.
 
-Cargo tools are installed at their exact catalog versions. Already-installed
-versions at or above the catalog minimum are accepted and are not downgraded.
-Pins are recorded in `.anvil/setup.just`. Bootstrap utilities such as cargo-binstall
-are not covered by the catalog's exact-version guarantee. Setup recognizes
-cargo-binstall either from Cargo's install inventory or from an explicitly
-supplied prebuilt executable path. The generated container uses the latter for
-its pinned binary, and setup invokes that exact path rather than relying on
-Cargo subcommand discovery through `PATH`.
+`anvil-install-tool name minimum="" installer="install"` provides one
+installation path for catalog tools and repository-added tools. For a binary
+target in the current workspace, it installs from the locked local path with
+`--bin <name>` and validates the workspace package version when `minimum` is
+nonempty. It does not use `--force`; Cargo remains responsible for rejecting
+conflicting binary ownership. A workspace package that has the requested name
+but no matching binary target, ambiguous binary ownership, and a matching
+binary target that declares `required-features` all fail explicitly.
+
+For non-workspace tools, a nonempty `minimum` selects the installer and exact
+catalog version. `anvil-check-tool name minimum="" enabled="true"` validates
+the installed version and is a no-op when `enabled` is not `true`. Tool checks
+recognize crates.io, path, and Git install entries, including a binary installed
+under a differently named owning package. An installed version at or above the
+minimum is accepted and is not downgraded.
+
+Both recipes use Cargo-compatible SemVer `>=` prerelease behavior. For example,
+prerelease `1.2.0-beta.1` does not satisfy `>=1.0.0`; stable `1.0.0` and a
+later prerelease of the same `1.0.0` release do satisfy
+`>=1.0.0-beta.1`. Every distinct nonempty minimum declared for a
+workspace-local tool applies.
+
+An empty `minimum` accepts any installed version for an existing tool. It is
+valid for a custom workspace-local tool, but a non-workspace tool with an empty
+minimum fails because setup cannot select a crates.io version. Pins for
+catalog tools are recorded in `.anvil/setup.just`. Bootstrap utilities such as
+cargo-binstall are not covered by the catalog's exact-version guarantee.
+Setup recognizes cargo-binstall either from Cargo's install inventory or from
+an explicitly supplied prebuilt executable path. The generated container uses
+the latter for its pinned binary, and setup invokes that exact path rather
+than relying on Cargo subcommand discovery through `PATH`.
 
 When `binstall` installs tools, setup follows Cargo's
 `[source.crates-io] replace-with` redirection. It passes the named registry to
@@ -133,6 +167,42 @@ to enable unstable mode for the generated import.
 Container images compile Cargo tools with current stable Rust, while repository
 components and checks continue to use the selected workspace toolchain. The
 MSRV group still installs and tests the declared minimum separately.
+
+### Workspace-local tools: why and how to use the Anvil flow
+
+Wire a Cargo binary that belongs to the same workspace through
+`anvil-install-tool` and `anvil-check-tool`. Add the installation recipe to
+the customized setup group that uses it and add the check recipe to the same
+group's prerequisite validation. For example:
+
+```just
+my-prereq-install: (anvil-install-tool "cargo-my-tool" "")
+my-prereq-validate: (anvil-check-tool "cargo-my-tool" "")
+```
+
+Compose those recipes into the appropriate custom check or setup group, such
+as a customized `anvil-pr-fast-setup`. Do not replace this flow with standalone
+`cargo install --path` commands plus separate CI and container scripts. The
+standalone approach installs into different roots, duplicates setup and
+validation logic, and cannot participate in Anvil's generated cache and
+prerequisite lifecycle.
+
+Routing workspace-local tools through the Anvil flow provides one uniform
+setup and check path across local machines, GitHub Actions, Azure DevOps, and
+`just anvil-container`. It also provides:
+
+- source-aware CI caching based on each tool's resolved transitive workspace
+  path-dependency closure, without hand-maintained cache globs or stale
+  binaries;
+- reuse in containers through a bounded fingerprint volume, including
+  best-effort least-recently-used retention (`N=10`) of inactive entries,
+  without adding workspace source or workspace tools to the base image;
+- simultaneous tool-publication and catalog-pin pull requests, because setup
+  can build the current workspace tool before the published crates.io version
+  exists;
+- fail-fast prerequisite validation before a check starts, so missing or
+  incompatible workspace-local tools do not fail later as command-not-found
+  errors.
 
 ### System prerequisites
 

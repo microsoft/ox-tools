@@ -18,6 +18,11 @@
   documented support limit is enforced unless the code enforces it.
 - Keep `src/lib.rs` as the crate README source and regenerate with
   `just anvil-readme --fix`. Do not hand-edit `README.md`.
+- Keep `.anvil/workspace-tools.ps1` compatible with PowerShell 7.0 and its
+  .NET runtime. Do not use APIs introduced in .NET 5 or newer.
+- Access optional Cargo metadata only after checking
+  `$obj.PSObject.Properties['<property>']` under strict mode. This is
+  especially important for `required-features`, which Cargo omits when empty.
 
 ## Source ownership
 

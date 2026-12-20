@@ -326,6 +326,8 @@ pub const fn add(left: u64, right: u64) -> u64 {
     left + right
 }
 '@
+Write-Step 'generating the fixture Cargo.lock'
+Invoke-Native -Command 'cargo' -Arguments @('generate-lockfile') -WorkingDirectory $repo | Out-Null
 Write-Fixture (Join-Path $repo 'rust-toolchain.toml') @'
 [toolchain]
 channel = "1.95"

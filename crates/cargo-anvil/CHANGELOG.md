@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-21
+
+- ⚠️ Breaking
+
+  - cargo-anvil: require PowerShell 7.6+ for binstall tool setup
+
+- ✨ Features
+
+  - cargo-anvil: forward host Cargo config into anvil-container builds and runs
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: discover nested workspace Cargo configs in binstall
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
+  - cargo-anvil: sanitize container install metadata URL credentials and ANSI test output
+  - cargo-anvil: address PR #526 review feedback for install root and Cargo source precedence
+  - cargo-anvil: honor Cargo source replacement in binstall setup and alt-registry inventory
+
+- 📚 Documentation
+
+  - cargo-anvil: reference upstream cargo-binstall#3008 for source-redirection workaround
+  - cargo-anvil: explain Cargo inventory and TOML regexes in tools.just
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.36.0 changelog with breaking PowerShell 7.6+ entry
+  - cargo-anvil: refresh 0.36.0 changelog from cargo-anvil-v0.35.4 boundary
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: replace tools.just TOML regex variables with a PowerShell recipe
+
 ## [0.36.0] - 2026-12-21
 
 - ⚠️ Breaking

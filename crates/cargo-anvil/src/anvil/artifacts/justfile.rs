@@ -32,12 +32,17 @@ const GROUPS_JUST_PATH: &str = ".anvil/groups.just";
 const HELPERS_JUST_PATH: &str = ".anvil/helpers.just";
 /// Repo-root-relative path of tool pins and setup/validation recipes.
 const SETUP_JUST_PATH: &str = ".anvil/setup.just";
+/// Repo-root-relative path of the workspace tool runtime helper.
+const WORKSPACE_TOOLS_PS1_PATH: &str = ".anvil/workspace-tools.ps1";
 
 /// Contents of `justfiles/anvil/setup/versions.just` baked into the binary.
 const VERSIONS_JUST: &str = include_str!("../../../templates/justfiles/anvil/setup/versions.just");
 
 /// Contents of `justfiles/anvil/setup/tools.just` baked into the binary.
 const TOOLS_JUST: &str = include_str!("../../../templates/justfiles/anvil/setup/tools.just");
+
+/// Contents of `templates/anvil/workspace-tools.ps1` baked into the binary.
+const WORKSPACE_TOOLS_PS1: &str = include_str!("../../../templates/anvil/workspace-tools.ps1");
 
 /// Contents of `justfiles/anvil/helpers/common.just` baked into the binary.
 /// Holds shared MSRV and unscoped-tier helpers.
@@ -452,7 +457,7 @@ pub(crate) const fn scaffold() -> &'static str {
 
 /// Shared setup artifacts.
 pub mod setup {
-    use super::{Artifact, SETUP_JUST_PATH, TOOLS_JUST, VERSIONS_JUST, template_section};
+    use super::{Artifact, SETUP_JUST_PATH, TOOLS_JUST, VERSIONS_JUST, WORKSPACE_TOOLS_PS1, WORKSPACE_TOOLS_PS1_PATH, template_section};
 
     /// Pinned toolchain and cargo-subcommand version declarations.
     #[must_use]
@@ -464,6 +469,12 @@ pub mod setup {
     #[must_use]
     pub fn tools() -> Artifact {
         template_section(SETUP_JUST_PATH, "justfiles/anvil/setup/tools.just", TOOLS_JUST)
+    }
+
+    /// Workspace-local tool discovery, installation, and cache management.
+    #[must_use]
+    pub fn workspace_tools() -> Artifact {
+        Artifact::owned_file(WORKSPACE_TOOLS_PS1_PATH, WORKSPACE_TOOLS_PS1)
     }
 
     /// Check setup and prerequisite sections.

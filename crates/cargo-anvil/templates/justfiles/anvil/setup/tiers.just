@@ -44,14 +44,24 @@ anvil-full-validate-prereqs: \
     anvil-pr-validate-prereqs \
     anvil-scheduled-validate-prereqs
 
+# Install the tools that calculate and consume impact state.
+[private]
+anvil-impact-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-delta-install installer)
+
+# Validate the tools that calculate and consume impact state.
+[private]
+anvil-impact-validate-prereqs: anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
 anvil-setup installer="install": \
     (anvil-full-setup installer) \
     (anvil-audit-setup installer) \
-    (anvil-tool-cargo-delta-install installer) \
+    (anvil-impact-setup installer) \
     (anvil-pr-release-setup installer)
 
 # Validate required tools and components, not advisory release prerequisites.
 [group("anvil-setup")]
-anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-impact-validate-prereqs

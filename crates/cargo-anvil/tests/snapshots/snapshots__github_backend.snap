@@ -38,7 +38,7 @@ alias anvil := anvil-pr
 [group("anvil")]
 [env("RUSTUP_TOOLCHAIN", anvil_impact_toolchain)]
 [env("GIT_LFS_SKIP_SMUDGE", "1")]
-anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required") (_anvil-impact-consume-flag "unsafe-rs-touched") && _anvil-impact-detect-unsafe
+anvil-impact: (anvil-check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required") (_anvil-impact-consume-flag "unsafe-rs-touched") && _anvil-impact-detect-unsafe
     @{{ anvil_impact_skip_prefix }}{{ if anvil_impact_config_arg != "" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --modified --format packages --output {{ quote(anvil_impact_input_dir + "/modified.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --affected --format packages --output {{ quote(anvil_impact_input_dir + "/affected.packages") }}
@@ -249,6 +249,8 @@ anvil-unused-deps fix="false": anvil-unused-deps-validate-prereqs anvil-impact
 # >>> anvil-managed: anvil-container-base-image
 # Prebuilt binaries installed by `anvil-setup binstall` link against this
 # image's glibc, so it tracks the Linux runner the generated workflows use.
+# The setup region verifies `flock` and installs its util-linux package when a
+# replacement base does not provide it.
 # Digest-pinned: a floating tag moves content under a reference that claims to
 # name fixed content.
 #
@@ -362,6 +364,12 @@ ARG ANVIL_ROOT_MSRV
 # removed before chmod and the layer commit, keeping it out of the image.
 RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
     : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+    && if ! command -v flock >/dev/null 2>&1; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends util-linux \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi \
+    && command -v flock >/dev/null 2>&1 \
     && rustup toolchain install stable --profile minimal \
     && setup_toolchain="${ANVIL_ROOT_MSRV}" \
     && if [ "${setup_toolchain}" = "none" ] \
@@ -383,7 +391,8 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
         && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
     fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
-        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
+        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable \
+        ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1 just anvil-setup binstall \
     && if [ -f /run/secrets/anvil_cargo_config ]; then \
         if [ "${had_cargo_config}" -eq 1 ]; then \
             cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
@@ -399,7 +408,7 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
             sed -i -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@?#[:space:]"\\]+@#\1#g' "${f}" || exit 1; \
         fi; \
     done \
-    && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
+    && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" "${CARGO_HOME}/anvil-workspace-tools" \
     && chmod -R a+rwX "${CARGO_HOME}" "${RUSTUP_HOME}"
 # <<< anvil-managed: anvil-container-setup
 
@@ -432,6 +441,7 @@ CMD ["bash"]
 !.anvil/helpers.just
 !.anvil/setup.just
 !.anvil/container.just
+!.anvil/workspace-tools.ps1
 !.anvil/container
 .anvil/container/**/*.anvil-proposed
 !rust-toolchain.toml
@@ -660,7 +670,7 @@ anvil-container-tag:
         'rust-toolchain.toml', 'rust-toolchain', 'Cargo.toml',
         '.anvil', '.anvil/anvil.just', '.anvil/checks.just',
         '.anvil/groups.just', '.anvil/helpers.just', '.anvil/setup.just',
-        '.anvil/container.just', '.anvil/container'
+        '.anvil/container.just', '.anvil/workspace-tools.ps1', '.anvil/container'
     )) {
         $item = Get-Item -LiteralPath (Join-Path $repoRoot $declared) -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
@@ -677,6 +687,7 @@ anvil-container-tag:
     [void]$declaredText.Add($dockerfile)
     [void]$declaredText.Add("$dockerfile.dockerignore")
     [void]$declaredText.Add($hookRel)
+    [void]$declaredText.Add('.anvil/workspace-tools.ps1')
     # Everything under `.anvil/container/`, not a fixed list of three files.
     # The Dockerfile is composed -- anvil owns regions inside it and the
     # repository owns the gaps -- and a repository that adds a `COPY` in one of
@@ -713,7 +724,8 @@ anvil-container-tag:
         '.anvil/groups.just',
         '.anvil/helpers.just',
         '.anvil/setup.just',
-        '.anvil/container.just'
+        '.anvil/container.just',
+        '.anvil/workspace-tools.ps1'
     )
 
     # A symlink is refused rather than digested. The engine copies the link
@@ -800,6 +812,7 @@ anvil-container-tag:
         '.anvil/helpers.just',
         '.anvil/setup.just',
         '.anvil/container.just',
+        '.anvil/workspace-tools.ps1',
         'rust-toolchain.toml',
         'rust-toolchain'
     )
@@ -1230,6 +1243,16 @@ anvil-container *command:
     $image = (& '{{ replace(just_executable(), "'", "''") }}' _anvil-container-image) | Select-Object -Last 1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    $inspectJson = & $engineExe @enginePrefix image inspect $image
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $inspected = @($inspectJson | ConvertFrom-Json)
+    if ($inspected.Count -lt 1 -or [string]::IsNullOrWhiteSpace($inspected[0].Id)) {
+        Write-Error "anvil: failed to resolve immutable image ID for '$image'"
+        exit 1
+    }
+    $imageId = [string]$inspected[0].Id
+    $env:ANVIL_CONTAINER_IMAGE_ID = $imageId
+
     $repoRoot = '{{ replace(justfile_directory(), "'", "''") }}'
     $engineRoot = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $repoRoot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1354,6 +1377,7 @@ anvil-container *command:
     # would change the tag, build a new image, and still run the old tools.
     $runArgs += @('-v', '{{anvil_container_name}}-cargo-registry:/usr/local/cargo/registry')
     $runArgs += @('-v', '{{anvil_container_name}}-cargo-git:/usr/local/cargo/git')
+    $runArgs += @('-v', '{{anvil_container_name}}-workspace-tools:/usr/local/cargo/anvil-workspace-tools')
     # Match the caller's uid/gid on Linux. Without this everything the run
     # writes under the bind mount -- target/, generated files -- lands as root
     # on the host, and the next native cargo build or git clean fails with
@@ -1394,6 +1418,8 @@ anvil-container *command:
     # process set, and so the subset it must unset again.
     $forwardedEnv = @()
     $hookEnv = @()
+    $forwardedEnv += 'ANVIL_CONTAINER_IMAGE_ID'
+    $runArgs += @('-e', "ANVIL_CONTAINER_IMAGE_ID=$imageId")
 
     if ($forwardGithubToken) {
         $forwardedEnv += 'GITHUB_TOKEN'
@@ -1489,11 +1515,9 @@ anvil-container *command:
     }
 
     try {
-        # --pull=never: the reference names content that is already here, either
-        # built locally or fetched by the resolve hook, so a miss is a bug to
-        # surface rather than an invitation to fetch something unrelated.
-        $runArgs += @('--pull=never', '-w', $containerCwd, $image)
-        if (-not $interactive) { $runArgs += $argv }
+        $wrapper = 'while :; do active=$(pwsh -NoProfile -File /workspace/repo/.anvil/workspace-tools.ps1 ensure --repo-root /workspace/repo --root /usr/local/cargo/anvil-workspace-tools --prune 10) || exit $?; if [ -z "$active" ]; then break; fi; touch "$active.lease" || exit $?; exec 9<"$active.lease"; flock -s 9 || exit $?; if [ -f "$active/.ready" ]; then export ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT="$active"; export PATH="$active/bin:$CARGO_HOME/bin:$PATH"; break; fi; exec 9<&-; done; exec "$@"'
+        $targetCmd = if ($interactive) { @('bash') } else { $argv }
+        $runArgs += @('--pull=never', '-w', $containerCwd, $imageId, 'sh', '-c', $wrapper, '--') + $targetCmd
         # WSLENV exports the forwarded names into the WSL environment, which is
         # where the engine reads their values from when it runs there. Without
         # it, `-e NAME` reaches an engine that cannot see NAME and forwards
@@ -1507,8 +1531,15 @@ anvil-container *command:
         if ($engineExe -eq 'wsl.exe' -and $forwardedEnv.Count -gt 0) {
             $env:WSLENV = (@($env:WSLENV) + ($forwardedEnv | ForEach-Object { "$_/u" }) | Where-Object { $_ }) -join ':'
         }
-        & $engineExe @enginePrefix @runArgs
-        exit $LASTEXITCODE
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $engineExe
+        $psi.UseShellExecute = $false
+        foreach ($arg in @($enginePrefix) + @($runArgs)) {
+            $psi.ArgumentList.Add([string]$arg)
+        }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $proc.WaitForExit()
+        exit $proc.ExitCode
     } finally {
         foreach ($name in $hookEnv) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
         if ($gitFile) { Remove-Item -LiteralPath $gitFile -Force -ErrorAction SilentlyContinue }
@@ -1583,7 +1614,11 @@ anvil-container-down:
     # be able to tell that it failed. `-f` already exits 0 for a volume that
     # does not exist, so this cannot fire spuriously.
     $failed = @()
-    foreach ($vol in @('{{anvil_container_name}}-cargo-registry', '{{anvil_container_name}}-cargo-git')) {
+    foreach ($vol in @(
+        '{{anvil_container_name}}-cargo-registry',
+        '{{anvil_container_name}}-cargo-git',
+        '{{anvil_container_name}}-workspace-tools'
+    )) {
         & $engineExe @enginePrefix volume rm -f $vol
         if ($LASTEXITCODE -ne 0) { $failed += $vol }
     }
@@ -1619,21 +1654,9 @@ outputs:
 runs:
   using: composite
   steps:
-    # anvil-setup with group=none bootstraps the rust toolchain +
-    # just + binstall + cache, but skips the full catalog install.
-    # We follow it with the two tools used by the shared recipe. This keeps the
-    # impact stage lean -- it's
-    # the critical-path gating dep for every PR-tier group job.
     - uses: ./.anvil/github/actions/setup
       with:
-        group: none
-    - name: Install impact tools
-      shell: bash
-      env:
-        JUST_VERBOSE: "1"
-      run: |
-        just anvil-tool-cargo-each-install binstall
-        just anvil-tool-cargo-delta-install binstall
+        group: impact
     - name: Compute impact
       id: compute
       shell: bash
@@ -1937,13 +1960,13 @@ inputs:
   group:
     description: |
       Which anvil group to install setup for (e.g. "pr-fast",
-      "pr-test", "scheduled-advisories"). Special values:
+      "pr-test", "impact", "scheduled-advisories"). Special values:
         - "" (default): install the full catalog via
           `just anvil-setup` -- use for local "give me everything"
           flows.
         - "none": skip tool installation entirely; just restore the
-          Cargo cache and bootstrap just + binstall. Used by
-          anvil-impact, which installs cargo-each and cargo-delta afterwards.
+          Cargo cache and bootstrap just + binstall. Available for
+          bootstrap-only callers that do not need Anvil prerequisites.
         - a name containing only lowercase letters, digits, and hyphens:
           install only that group's prerequisites via
           `just anvil-<group>-setup`.
@@ -2075,7 +2098,9 @@ runs:
       run: |
         $minimum = [version]'1.53.0'
         $installed = if (Get-Command just -ErrorAction SilentlyContinue) {
-          [version]((& just --version) -replace '^just\s+', '')
+          $justVersion = & just --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [version]($justVersion -replace '^just\s+', '')
         } else {
           $null
         }
@@ -2087,11 +2112,88 @@ runs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         }
-        $installed = [version]((& just --version) -replace '^just\s+', '')
+        $justVersion = & just --version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $installed = [version]($justVersion -replace '^just\s+', '')
         if ($installed -lt $minimum) {
           Write-Error "cargo-anvil requires just >= $minimum; found '$installed'. Install with: cargo install --locked --version '>=$minimum' just"
           exit 1
         }
+
+    - name: Plan workspace tools
+      id: workspace-tools-plan
+      if: inputs.group != 'none'
+      shell: pwsh -NoProfile -Command ". '{0}'"
+      env:
+        ANVIL_GROUP: ${{ inputs.group }}
+      run: |
+        if ($env:ANVIL_GROUP -ne '' -and $env:ANVIL_GROUP -cnotmatch '^[a-z0-9-]+$') {
+          Write-Error "Invalid Anvil group; expected lowercase letters, digits, and hyphens."
+          exit 2
+        }
+
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+        $planArgs = @(
+          '-NoProfile', '-File', '.anvil/workspace-tools.ps1', 'plan',
+          '--repo-root', '.', '--workspace-dir', "."
+        )
+        if (-not [string]::IsNullOrEmpty($env:ANVIL_GROUP)) {
+          $planArgs += @('--group', $env:ANVIL_GROUP)
+        }
+        $planJson = & pwsh @planArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $plan = $planJson | ConvertFrom-Json
+        $fingerprint = [string]$plan.fingerprint
+        $wsRoot = Join-Path $cargoHome 'anvil-workspace-tools'
+        $wsPath = Join-Path $wsRoot $fingerprint
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "has_workspace_tools=$($plan.has_workspace_tools.ToString().ToLowerInvariant())"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "fingerprint=$fingerprint"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "cargo_home=$cargoHome"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "workspace_tools_root=$wsRoot"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "workspace_tools_path=$wsPath"
+
+    - name: Restore workspace tools cache
+      id: workspace-tools-cache
+      if: steps.workspace-tools-plan.outputs.has_workspace_tools == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: anvil-ws-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.workspace-tools-plan.outputs.fingerprint }}
+        path: ${{ steps.workspace-tools-plan.outputs.workspace_tools_path }}
+
+    - name: Install workspace tools
+      if: steps.workspace-tools-plan.outputs.has_workspace_tools == 'true'
+      shell: pwsh -NoProfile -Command ". '{0}'"
+      env:
+        ANVIL_GROUP: ${{ inputs.group }}
+        ANVIL_CARGO_HOME: ${{ steps.workspace-tools-plan.outputs.cargo_home }}
+        ANVIL_WS_ROOT: ${{ steps.workspace-tools-plan.outputs.workspace_tools_root }}
+        ANVIL_WS_FINGERPRINT: ${{ steps.workspace-tools-plan.outputs.fingerprint }}
+      run: |
+        $ensureArgs = @(
+          '-NoProfile', '-File', '.anvil/workspace-tools.ps1', 'ensure',
+          '--repo-root', '.', '--workspace-dir', ".",
+          '--root', $env:ANVIL_WS_ROOT
+        )
+        if (-not [string]::IsNullOrEmpty($env:ANVIL_GROUP)) {
+          $ensureArgs += @('--group', $env:ANVIL_GROUP)
+        }
+        $activeRoot = (& pwsh @ensureArgs)
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if (-not ([System.IO.Path]::GetFileName($activeRoot.Trim()) -ceq $env:ANVIL_WS_FINGERPRINT)) {
+          Write-Error "Workspace tools fingerprint mismatch; planned '$env:ANVIL_WS_FINGERPRINT' but activated '$activeRoot'."
+          exit 1
+        }
+
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:ANVIL_CARGO_HOME 'bin')
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $activeRoot 'bin')
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT=$activeRoot"
+
+    - name: Save workspace tools cache
+      if: success() && steps.workspace-tools-plan.outputs.has_workspace_tools == 'true' && steps.workspace-tools-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.workspace-tools-cache.outputs.cache-primary-key }}
+        path: ${{ steps.workspace-tools-plan.outputs.workspace_tools_path }}
 
     # Install the full catalog, no tools, or one group's prerequisites.
     - name: Install anvil toolchains + tools
@@ -2100,6 +2202,7 @@ runs:
       env:
         JUST_VERBOSE: "1"
         ANVIL_GROUP: ${{ inputs.group }}
+        ANVIL_SKIP_WORKSPACE_TOOLS: "1"
         GITHUB_TOKEN: ${{ github.token }}
       # Empty means the full catalog; `none` skips tools; any other value names
       # a group. GitHub opts into binaries while ADO uses source installation.
@@ -2566,7 +2669,10 @@ set lazy
 
 # Cargo's inventory is captured once, and only when a setup or validation
 # recipe actually references it.
-installed_cargo_tools := `cargo install --list`
+anvil_workspace_tools_active_root := env("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT", "")
+anvil_workspace_tools_active_root_arg := if os() == "windows" { "'" + replace(anvil_workspace_tools_active_root, "'", "''") + "'" } else { quote(anvil_workspace_tools_active_root) }
+installed_workspace_tools := if anvil_workspace_tools_active_root == "" { "" } else { shell("cargo install --list --root " + anvil_workspace_tools_active_root_arg) }
+installed_cargo_tools := installed_workspace_tools + "\n" + `cargo install --list`
 # Cargo prints a tool header as "<name> v<version>:" for a default crates.io
 # install. Redirected or alternative registries, git URLs, and local paths can
 # add a parenthesized source annotation containing spaces or colons. Capture
@@ -2589,6 +2695,17 @@ cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
 # ships and cargo-anvil updates its pinned cargo-binstall version to that release.
 # PowerShell is used intentionally to keep TOML parsing readable and maintainable.
 anvil_cargo_install_toolchain := env("ANVIL_CARGO_INSTALL_TOOLCHAIN", env("RUSTUP_TOOLCHAIN", ""))
+anvil_workspace_tools_script := justfile_directory() / ".anvil/workspace-tools.ps1"
+anvil_workspace_tools_script_arg := if os() == "windows" { "'" + replace(anvil_workspace_tools_script, "'", "''") + "'" } else { quote(anvil_workspace_tools_script) }
+anvil_repo_root_arg := if os() == "windows" { "'" + replace(justfile_directory(), "'", "''") + "'" } else { quote(justfile_directory()) }
+anvil_workspace_dir_arg := if os() == "windows" { "'" + replace(anvil_workspace_directory, "'", "''") + "'" } else { quote(anvil_workspace_directory) }
+anvil_skip_workspace_tools := env("ANVIL_SKIP_WORKSPACE_TOOLS", "")
+anvil_workspace_tools_image_build := env("ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD", "")
+anvil_workspace_tools_inventory := if path_exists(anvil_workspace_directory / "Cargo.toml") == "true" {
+    shell("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " inventory --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg)
+} else {
+    ""
+}
 bolero_command_prefix := if os() == "linux" { "" } else { "# " }
 anvil_nightly_sysroot := shell("rustup run " + rust_nightly + " rustc --print sysroot")
 anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-tuple")
@@ -2957,33 +3074,48 @@ _install-tool-binstall name minimum:
         & cargo binstall @extraArgs '--no-confirm' '--locked' '--version' "=$minimum" $name
     }
 
-# This uses the same cargo inventory header matching as cargo_binstall_version,
-# generalized to the requested tool name, including optional parenthesized
-# source annotations. An unmatched header leaves the inventory unchanged,
-# which marks the tool as not installed.
+# Prefer the package whose indented binary inventory owns the requested tool.
+# Only use a package-name header fallback when it has no binary lines, preserving
+# support for synthetic header-only inventories.
+[group("anvil-setup")]
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
-[private]
-_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name):
-    {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall " + name + " " + minimum } }}
+anvil-install-tool name minimum="" installer="install" \
+    is_workspace=(if replace(anvil_workspace_tools_inventory, "|" + name + "|", "") != anvil_workspace_tools_inventory { "true" } else { "false" }) \
+    binary_extracted=(if is_workspace == "true" { "" } else { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^[^\s]+ v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?\n(?:[ \t]+[^\r\n]+\r?\n)*?[ \t]+' + name + '(?:\.exe)?\r?$.*\z'), '$1') }) \
+    extracted=(if is_workspace == "true" { "" } else if binary_extracted == installed_cargo_tools { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^' + name + ' v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?(?:\n(?:[^\t ]|\z)|\z).*\z'), '$1') } else { binary_extracted }) \
+    found=(if is_workspace == "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) \
+    installed=(if found == "true" { extracted } else { "" }) \
+    satisfied=(if is_workspace == "true" { "false" } else if found == "true" { if minimum == "" { "true" } else { semver_matches(installed, ">=" + minimum) } } else { "false" }) \
+    minimum_arg=(if minimum == "" { "" } else if os() == "windows" { " --minimum '" + replace(minimum, "'", "''") + "'" } else { " --minimum " + quote(minimum) }) \
+    name_arg=(if os() == "windows" { "'" + replace(name, "'", "''") + "'" } else { quote(name) }) \
+    workspace_command=("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " install-tool --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg + " --name " + name_arg + minimum_arg) \
+    source_command=("cargo install --locked --version =" + minimum + " " + name) \
+    binary_command=(anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall " + name + " " + minimum):
+    {{ if is_workspace == "true" { "# workspace tool does not use cargo-binstall" } else if minimum == "" { "# external tool without a minimum version does not use cargo-binstall" } else if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
+    {{ if is_workspace == "true" { if anvil_skip_workspace_tools == "1" { "# " + name + " is a workspace tool; installed in isolated workspace-tools root" } else { workspace_command } } else if minimum == "" { if anvil_workspace_tools_image_build == "1" { "# " + name + " has no minimum version; deferred to container startup" } else { error("anvil-install-tool: '" + name + "' is not a workspace binary and no minimum version was specified") } } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,
 # so source annotations are ignored and an unchanged inventory means that the
 # tool is not installed.
-[private]
-_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
-    {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
+[group("anvil-setup")]
+anvil-check-tool name minimum="" enabled="true" \
+    binary_extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^[^\s]+ v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?\n(?:[ \t]+[^\r\n]+\r?\n)*?[ \t]+' + name + '(?:\.exe)?\r?$.*\z'), '$1') } else { "" }) \
+    extracted=(if enabled != "true" { "" } else if binary_extracted == installed_cargo_tools { replace_regex(installed_cargo_tools, ('(?ms)\A.*?^' + name + ' v([^:\s\r\n]+)(?: \([^\r\n]+\))?:\r?(?:\n(?:[^\t ]|\z)|\z).*\z'), '$1') } else { binary_extracted }) \
+    found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) \
+    installed=(if found == "true" { extracted } else { "" }) \
+    satisfied=(if enabled != "true" { "false" } else if found == "true" { if minimum == "" { "true" } else { semver_matches(installed, ">=" + minimum) } } else { "false" }):
+    {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { if minimum == "" { "# " + name + " " + installed + " is installed" } else { "# " + name + " " + installed + " satisfies >= " + minimum } } else if minimum == "" { error(name + " is required; run its setup recipe") } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
 
 # Install cargo-each with the Cargo available to the setup caller.
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)
+anvil-tool-cargo-each-install installer="install": (anvil-install-tool "cargo-each" cargo_each_version installer)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-each-validate-prereqs: (_check-tool "cargo-each" cargo_each_version)
+anvil-tool-cargo-each-validate-prereqs: (anvil-check-tool "cargo-each" cargo_each_version)
 
 [group("anvil-setup")]
 [private]
@@ -3073,157 +3205,158 @@ anvil-component-nightly-llvm-tools-validate-prereqs: anvil-toolchain-nightly-val
 # Cargo subcommands.
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-aprz-install installer="install": (_install-tool "cargo-aprz" cargo_aprz_version installer)
+anvil-tool-cargo-aprz-install installer="install": (anvil-install-tool "cargo-aprz" cargo_aprz_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-aprz-validate-prereqs: (_check-tool "cargo-aprz" cargo_aprz_version)
+anvil-tool-cargo-aprz-validate-prereqs: (anvil-check-tool "cargo-aprz" cargo_aprz_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ark-install installer="install": (_install-tool "cargo-ark" cargo_ark_version installer)
+anvil-tool-cargo-ark-install installer="install": (anvil-install-tool "cargo-ark" cargo_ark_version installer)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-audit-install installer="install": (_install-tool "cargo-audit" cargo_audit_version installer)
+anvil-tool-cargo-audit-install installer="install": (anvil-install-tool "cargo-audit" cargo_audit_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_version)
+anvil-tool-cargo-audit-validate-prereqs: (anvil-check-tool "cargo-audit" cargo_audit_version)
 
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-install installer="install":
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _check-tool cargo-bolero {{ cargo_bolero_version }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-check-tool cargo-bolero {{ cargo_bolero_version }}
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-careful-install installer="install": (_install-tool "cargo-careful" cargo_careful_version installer)
+anvil-tool-cargo-careful-install installer="install": (anvil-install-tool "cargo-careful" cargo_careful_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-careful-validate-prereqs: (_check-tool "cargo-careful" cargo_careful_version)
+anvil-tool-cargo-careful-validate-prereqs: (anvil-check-tool "cargo-careful" cargo_careful_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-check-external-types-install installer="install": (_install-tool "cargo-check-external-types" cargo_check_external_types_version installer)
+anvil-tool-cargo-check-external-types-install installer="install": (anvil-install-tool "cargo-check-external-types" cargo_check_external_types_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-check-external-types-validate-prereqs: (_check-tool "cargo-check-external-types" cargo_check_external_types_version)
+anvil-tool-cargo-check-external-types-validate-prereqs: (anvil-check-tool "cargo-check-external-types" cargo_check_external_types_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-coverage-gate-install installer="install": (_install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer)
+anvil-tool-cargo-coverage-gate-install installer="install": (anvil-install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-coverage-gate-validate-prereqs: (_check-tool "cargo-coverage-gate" cargo_coverage_gate_version)
+anvil-tool-cargo-coverage-gate-validate-prereqs: (anvil-check-tool "cargo-coverage-gate" cargo_coverage_gate_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-delta-install installer="install": (_install-tool "cargo-delta" cargo_delta_version installer)
+anvil-tool-cargo-delta-install installer="install": (anvil-install-tool "cargo-delta" cargo_delta_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-delta-validate-prereqs: (_check-tool "cargo-delta" cargo_delta_version)
+anvil-tool-cargo-delta-validate-prereqs: (anvil-check-tool "cargo-delta" cargo_delta_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-deny-install installer="install": (_install-tool "cargo-deny" cargo_deny_version installer)
+anvil-tool-cargo-deny-install installer="install": (anvil-install-tool "cargo-deny" cargo_deny_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-deny-validate-prereqs: (_check-tool "cargo-deny" cargo_deny_version)
+anvil-tool-cargo-deny-validate-prereqs: (anvil-check-tool "cargo-deny" cargo_deny_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-doc2readme-install installer="install": (_install-tool "cargo-doc2readme" cargo_doc2readme_version installer)
+anvil-tool-cargo-doc2readme-install installer="install": (anvil-install-tool "cargo-doc2readme" cargo_doc2readme_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-doc2readme-validate-prereqs: (_check-tool "cargo-doc2readme" cargo_doc2readme_version)
+anvil-tool-cargo-doc2readme-validate-prereqs: (anvil-check-tool "cargo-doc2readme" cargo_doc2readme_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install": (_install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer)
+anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install": (anvil-install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-cyclic-deps-validate-prereqs: (_check-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version)
+anvil-tool-cargo-ensure-no-cyclic-deps-validate-prereqs: (anvil-check-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-default-features-install installer="install": (_install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer)
+anvil-tool-cargo-ensure-no-default-features-install installer="install": (anvil-install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-default-features-validate-prereqs: (_check-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version)
+anvil-tool-cargo-ensure-no-default-features-validate-prereqs: (anvil-check-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-test-features-install installer="install": (_install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer)
+anvil-tool-cargo-ensure-no-test-features-install installer="install": (anvil-install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-ensure-no-test-features-validate-prereqs: (_check-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version)
+anvil-tool-cargo-ensure-no-test-features-validate-prereqs: (anvil-check-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-hack-install installer="install": (_install-tool "cargo-hack" cargo_hack_version installer)
+anvil-tool-cargo-hack-install installer="install": (anvil-install-tool "cargo-hack" cargo_hack_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-hack-validate-prereqs: (_check-tool "cargo-hack" cargo_hack_version)
+anvil-tool-cargo-hack-validate-prereqs: (anvil-check-tool "cargo-hack" cargo_hack_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-heather-install installer="install": (_install-tool "cargo-heather" cargo_heather_version installer)
+anvil-tool-cargo-heather-install installer="install": (anvil-install-tool "cargo-heather" cargo_heather_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-heather-validate-prereqs: (_check-tool "cargo-heather" cargo_heather_version)
+anvil-tool-cargo-heather-validate-prereqs: (anvil-check-tool "cargo-heather" cargo_heather_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-llvm-cov-install installer="install": (_install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer)
+anvil-tool-cargo-llvm-cov-install installer="install": (anvil-install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-llvm-cov-validate-prereqs: (_check-tool "cargo-llvm-cov" cargo_llvm_cov_version)
+anvil-tool-cargo-llvm-cov-validate-prereqs: (anvil-check-tool "cargo-llvm-cov" cargo_llvm_cov_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-gamma-install installer="install": (_install-tool "cargo-gamma" cargo_gamma_version installer)
+anvil-tool-cargo-gamma-install installer="install": (anvil-install-tool "cargo-gamma" cargo_gamma_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-gamma-validate-prereqs: (_check-tool "cargo-gamma" cargo_gamma_version)
+anvil-tool-cargo-gamma-validate-prereqs: (anvil-check-tool "cargo-gamma" cargo_gamma_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-nextest-install installer="install": (_install-tool "cargo-nextest" cargo_nextest_version installer)
+anvil-tool-cargo-nextest-install installer="install": (anvil-install-tool "cargo-nextest" cargo_nextest_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-nextest-validate-prereqs: (_check-tool "cargo-nextest" cargo_nextest_version)
+anvil-tool-cargo-nextest-validate-prereqs: (anvil-check-tool "cargo-nextest" cargo_nextest_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-sort-install installer="install": (_install-tool "cargo-sort" cargo_sort_version installer)
+anvil-tool-cargo-sort-install installer="install": (anvil-install-tool "cargo-sort" cargo_sort_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-sort-validate-prereqs: (_check-tool "cargo-sort" cargo_sort_version)
+anvil-tool-cargo-sort-validate-prereqs: (anvil-check-tool "cargo-sort" cargo_sort_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellotron-install installer="install": (_install-tool "cargo-spellotron" cargo_spellotron_version installer)
+anvil-tool-cargo-spellotron-install installer="install": (anvil-install-tool "cargo-spellotron" cargo_spellotron_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-spellotron-validate-prereqs: (_check-tool "cargo-spellotron" cargo_spellotron_version)
+anvil-tool-cargo-spellotron-validate-prereqs: (anvil-check-tool "cargo-spellotron" cargo_spellotron_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-udeps-install installer="install": (_install-tool "cargo-udeps" cargo_udeps_version installer)
+anvil-tool-cargo-udeps-install installer="install": (anvil-install-tool "cargo-udeps" cargo_udeps_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-udeps-validate-prereqs: (_check-tool "cargo-udeps" cargo_udeps_version)
+anvil-tool-cargo-udeps-validate-prereqs: (anvil-check-tool "cargo-udeps" cargo_udeps_version)
 
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-unused-deps" cargo_unused_deps_version installer)
+anvil-tool-cargo-unused-deps-install installer="install": (anvil-install-tool "cargo-unused-deps" cargo_unused_deps_version installer)
 [group("anvil-setup")]
 [private]
-anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
+anvil-tool-cargo-unused-deps-validate-prereqs: (anvil-check-tool "cargo-unused-deps" cargo_unused_deps_version)
 
 # Setup installs exact catalog pins; validation accepts equal or newer tools.
 # Change pins in cargo-anvil's catalog and regenerate rather than editing this
@@ -3299,17 +3432,27 @@ anvil-full-validate-prereqs: \
     anvil-pr-validate-prereqs \
     anvil-scheduled-validate-prereqs
 
+# Install the tools that calculate and consume impact state.
+[private]
+anvil-impact-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-delta-install installer)
+
+# Validate the tools that calculate and consume impact state.
+[private]
+anvil-impact-validate-prereqs: anvil-tool-cargo-each-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
 anvil-setup installer="install": \
     (anvil-full-setup installer) \
     (anvil-audit-setup installer) \
-    (anvil-tool-cargo-delta-install installer) \
+    (anvil-impact-setup installer) \
     (anvil-pr-release-setup installer)
 
 # Validate required tools and components, not advisory release prerequisites.
 [group("anvil-setup")]
-anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-tool-cargo-delta-validate-prereqs
+anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs anvil-impact-validate-prereqs
 
 # Install prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
@@ -3572,7 +3715,7 @@ anvil-miri-tree-borrows-validate-prereqs: anvil-component-nightly-miri-validate-
 [group("anvil-setup")]
 [private]
 anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
+    {{ if os() == "windows" { "& " } else { "" } }}{{ if os() == "windows" { "'" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { "'" + replace(justfile(), "'", "''") + "'" } else { quote(justfile()) } }} _anvil-msrv-test-setup
 
 [private]
 _anvil-msrv-test-setup:
@@ -3582,7 +3725,7 @@ _anvil-msrv-test-setup:
 [group("anvil-setup")]
 [private]
 anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-validate-prereqs
+    {{ if os() == "windows" { "& " } else { "" } }}{{ if os() == "windows" { "'" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { "'" + replace(justfile(), "'", "''") + "'" } else { quote(justfile()) } }} _anvil-msrv-test-validate-prereqs
 
 [private]
 _anvil-msrv-test-validate-prereqs:
@@ -3850,6 +3993,1787 @@ anvil-scheduled-exhaustive-validate-prereqs: \
     anvil-cargo-hack-validate-prereqs \
     anvil-bench-validate-prereqs
 
+=== .anvil/workspace-tools.ps1 ===
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+# GENERATED BY cargo-anvil. DO NOT EDIT DIRECTLY unless you intend to depart from anvil-provided defaults.
+# Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
+
+#Requires -Version 7.0
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+
+function Write-Diagnostic {
+    param([string]$Message)
+
+    [Console]::Error.WriteLine($Message)
+}
+
+function Invoke-NativeText {
+    param(
+        [Parameter(Mandatory)]
+        [string]$File,
+        [Parameter(Mandatory)]
+        [string[]]$Arguments
+    )
+
+    $previous = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $output = & $File @Arguments
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $previous
+    }
+
+    if ($exitCode -ne 0) {
+        throw "$File exited with code $exitCode."
+    }
+
+    return ($output -join [Environment]::NewLine)
+}
+
+# Resolves an input path against the caller's directory before workspace execution.
+function Resolve-AbsolutePath {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path,
+        [Parameter(Mandatory)]
+        [string]$Base
+    )
+
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+
+    return [System.IO.Path]::GetFullPath((Join-Path $Base $Path))
+}
+
+# Runs workspace-sensitive commands from the selected Cargo workspace.
+function Invoke-InWorkspace {
+    param(
+        [Parameter(Mandatory)]
+        [string]$WorkspaceDir,
+        [Parameter(Mandatory)]
+        [scriptblock]$Action
+    )
+
+    Push-Location -LiteralPath $WorkspaceDir
+    try {
+        & $Action
+    } finally {
+        Pop-Location
+    }
+}
+
+function Get-OptionalProperty {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Object,
+        [Parameter(Mandatory)]
+        [string]$Name,
+        $Default = $null
+    )
+
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $Default
+    }
+
+    return $property.Value
+}
+
+function Get-EffectiveToolchain {
+    if ($env:ANVIL_CARGO_INSTALL_TOOLCHAIN) {
+        return $env:ANVIL_CARGO_INSTALL_TOOLCHAIN
+    }
+
+    if ($env:RUSTUP_TOOLCHAIN) {
+        return $env:RUSTUP_TOOLCHAIN
+    }
+
+    return ''
+}
+
+function Invoke-WithEffectiveToolchain {
+    param(
+        [Parameter(Mandatory)]
+        [scriptblock]$Action
+    )
+
+    $toolchain = Get-EffectiveToolchain
+    $hadToolchain = Test-Path Env:RUSTUP_TOOLCHAIN
+    $previousToolchain = $null
+    if ($hadToolchain) {
+        $previousToolchain = $env:RUSTUP_TOOLCHAIN
+    }
+
+    try {
+        if ($toolchain -ne '') {
+            $env:RUSTUP_TOOLCHAIN = $toolchain
+        }
+        & $Action
+    } finally {
+        if ($hadToolchain) {
+            $env:RUSTUP_TOOLCHAIN = $previousToolchain
+        } else {
+            Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-CargoMetadata {
+    param([Parameter(Mandatory)][string]$WorkspaceDir)
+
+    $manifest = [System.IO.Path]::GetFullPath((Join-Path $WorkspaceDir 'Cargo.toml'))
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        $json = Invoke-WithEffectiveToolchain {
+            Invoke-NativeText -File 'cargo' -Arguments @(
+                'metadata',
+                '--locked',
+                '--format-version',
+                '1',
+                '--manifest-path',
+                $manifest
+            )
+        }
+    } catch {
+        throw "cargo metadata --locked failed. Run 'cargo generate-lockfile' or 'cargo update --workspace' if Cargo.lock is missing or stale. $_"
+    }
+
+    try {
+        return $json | ConvertFrom-Json
+    } catch {
+        throw "cargo metadata returned invalid JSON: $_ Run 'cargo generate-lockfile' or 'cargo update --workspace' if Cargo.lock is missing or stale."
+    }
+}
+
+function Get-WorkspaceIndex {
+    param([Parameter(Mandatory)][object]$Metadata)
+
+    $memberIds = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($id in @($Metadata.workspace_members)) {
+        [void]$memberIds.Add([string]$id)
+    }
+
+    $packagesByName = @{}
+    $packagesById = @{}
+    $binsByName = @{}
+    foreach ($package in @($Metadata.packages)) {
+        $packageId = [string]$package.id
+        $packagesById[$packageId] = $package
+        if (-not $memberIds.Contains($packageId)) {
+            continue
+        }
+
+        $packageName = [string]$package.name
+        $packagesByName[$packageName] = $package
+        foreach ($target in @($package.targets)) {
+            $kinds = @(Get-OptionalProperty -Object $target -Name 'kind' -Default @())
+            if (-not ($kinds -contains 'bin')) {
+                continue
+            }
+
+            $targetName = [string]$target.name
+            if (-not $binsByName.ContainsKey($targetName)) {
+                $binsByName[$targetName] = [System.Collections.Generic.List[object]]::new()
+            }
+            $binsByName[$targetName].Add([pscustomobject]@{
+                Package = $package
+                Target = $target
+            })
+        }
+    }
+
+    return [pscustomobject]@{
+        MemberIds = $memberIds
+        PackagesByName = $packagesByName
+        PackagesById = $packagesById
+        BinsByName = $binsByName
+    }
+}
+
+function ConvertFrom-SemVer {
+    param([Parameter(Mandatory)][string]$Version)
+
+    if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+        throw "Invalid SemVer version '$Version'."
+    }
+
+    $major = [System.UInt64]::Parse($Matches[1])
+    $minor = [System.UInt64]::Parse($Matches[2])
+    $patch = [System.UInt64]::Parse($Matches[3])
+    $prereleaseText = $Matches[5]
+    $prerelease = @()
+    if ($prereleaseText) {
+        $prerelease = @($prereleaseText -split '\.')
+        foreach ($identifier in $prerelease) {
+            if ($identifier -match '^[0-9]+$' -and $identifier.Length -gt 1 -and $identifier.StartsWith('0')) {
+                throw "Invalid SemVer prerelease identifier in '$Version'."
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Major = $major
+        Minor = $minor
+        Patch = $patch
+        Prerelease = [string[]]$prerelease
+    }
+}
+
+function Compare-SemVerCore {
+    param(
+        [Parameter(Mandatory)][object]$Left,
+        [Parameter(Mandatory)][object]$Right
+    )
+
+    if ($Left.Major -ne $Right.Major) {
+        return [Math]::Sign([decimal]$Left.Major - [decimal]$Right.Major)
+    }
+    if ($Left.Minor -ne $Right.Minor) {
+        return [Math]::Sign([decimal]$Left.Minor - [decimal]$Right.Minor)
+    }
+    if ($Left.Patch -ne $Right.Patch) {
+        return [Math]::Sign([decimal]$Left.Patch - [decimal]$Right.Patch)
+    }
+
+    return 0
+}
+
+function Compare-Prerelease {
+    param(
+        [Parameter(Mandatory)][string[]]$Left,
+        [Parameter(Mandatory)][string[]]$Right
+    )
+
+    for ($index = 0; $index -lt [Math]::Min($Left.Count, $Right.Count); $index += 1) {
+        $leftIdentifier = $Left[$index]
+        $rightIdentifier = $Right[$index]
+        if ($leftIdentifier -ceq $rightIdentifier) {
+            continue
+        }
+
+        $leftIsNumber = $leftIdentifier -match '^[0-9]+$'
+        $rightIsNumber = $rightIdentifier -match '^[0-9]+$'
+        if ($leftIsNumber -and $rightIsNumber) {
+            $lengthComparison = $leftIdentifier.Length.CompareTo($rightIdentifier.Length)
+            if ($lengthComparison -ne 0) {
+                return $lengthComparison
+            }
+            return [System.StringComparer]::Ordinal.Compare($leftIdentifier, $rightIdentifier)
+        }
+        if ($leftIsNumber) {
+            return -1
+        }
+        if ($rightIsNumber) {
+            return 1
+        }
+
+        return [System.StringComparer]::Ordinal.Compare($leftIdentifier, $rightIdentifier)
+    }
+
+    return $Left.Count.CompareTo($Right.Count)
+}
+
+function Test-SemVerMinimum {
+    param(
+        [Parameter(Mandatory)][string]$Installed,
+        [Parameter(Mandatory)][string]$Minimum
+    )
+
+    $installedVersion = ConvertFrom-SemVer -Version $Installed
+    $minimumVersion = ConvertFrom-SemVer -Version $Minimum
+    $coreComparison = Compare-SemVerCore -Left $installedVersion -Right $minimumVersion
+    $installedPrerelease = @($installedVersion.Prerelease)
+    $minimumPrerelease = @($minimumVersion.Prerelease)
+
+    if ($minimumPrerelease.Count -eq 0 -and $installedPrerelease.Count -gt 0) {
+        return $false
+    }
+
+    if ($minimumPrerelease.Count -gt 0 -and $installedPrerelease.Count -gt 0) {
+        if ($coreComparison -ne 0) {
+            return $false
+        }
+
+        return (Compare-Prerelease -Left $installedPrerelease -Right $minimumPrerelease) -ge 0
+    }
+
+    return $coreComparison -ge 0
+}
+
+function Resolve-WorkspaceTool {
+    param(
+        [Parameter(Mandatory)][object]$Index,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Minimums
+    )
+
+    if ($Index.BinsByName.ContainsKey($Name)) {
+        $candidates = @($Index.BinsByName[$Name])
+        if ($candidates.Count -gt 1) {
+            throw "Workspace binary '$Name' is ambiguous: multiple workspace packages own this binary."
+        }
+
+        $candidate = $candidates[0]
+        $requiredFeatures = @(Get-OptionalProperty -Object $candidate.Target -Name 'required-features' -Default @())
+        if ($requiredFeatures.Count -gt 0) {
+            throw "Workspace binary '$Name' declares required-features, which workspace tool installation does not support."
+        }
+
+        $version = [string]$candidate.Package.version
+        foreach ($minimum in $Minimums) {
+            if ($minimum -ne '' -and -not (Test-SemVerMinimum -Installed $version -Minimum $minimum)) {
+                throw "Workspace package '$($candidate.Package.name)' version '$version' does not satisfy '>=$minimum' for binary '$Name'."
+            }
+        }
+
+        $distinctMinimums = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::Ordinal
+        )
+        foreach ($minimum in $Minimums) {
+            if ($minimum -ne '') {
+                [void]$distinctMinimums.Add($minimum)
+            }
+        }
+        $sortedMinimums = Get-OrdinalSortedStrings -Values @($distinctMinimums)
+
+        return [pscustomobject]@{
+            Bin = $Name
+            Package = [string]$candidate.Package.name
+            Version = $version
+            Minimums = [string[]]$sortedMinimums
+            CrateDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath([string]$candidate.Package.manifest_path))
+            PackageId = [string]$candidate.Package.id
+        }
+    }
+
+    if ($Index.PackagesByName.ContainsKey($Name)) {
+        throw "Workspace package '$Name' is library-only and has no matching binary target; refusing to fall back to crates.io."
+    }
+
+    return $null
+}
+
+function Get-JustExpressionValue {
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        $Expression,
+        [Parameter(Mandatory)][hashtable]$Bindings,
+        [Parameter(Mandatory)][object]$Document,
+        [Parameter(Mandatory)][string]$CurrentJustfile,
+        [Parameter(Mandatory)][hashtable]$AssignmentStack
+    )
+
+    if ($Expression -is [string] -or $Expression -is [bool] -or $Expression -is [int] -or $Expression -is [long]) {
+        return [string]$Expression
+    }
+
+    if ($null -eq $Expression) {
+        return ''
+    }
+
+    $expressionArray = @($Expression)
+    if ($expressionArray.Count -eq 1 -and $expressionArray[0] -is [System.Array]) {
+        return Get-JustExpressionValue -Expression $expressionArray[0] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+    }
+    if ($expressionArray.Count -eq 0 -or $expressionArray[0] -isnot [string]) {
+        throw 'Unsupported Just expression shape in reachable recipe.'
+    }
+
+    $kind = [string]$expressionArray[0]
+    switch ($kind) {
+        'variable' {
+            $name = [string]$expressionArray[1]
+            if ($Bindings.ContainsKey($name)) {
+                return [string]$Bindings[$name]
+            }
+
+            $assignmentProperty = $Document.assignments.PSObject.Properties[$name]
+            if ($null -eq $assignmentProperty) {
+                throw "Unsupported Just variable '$name' in reachable recipe (bound parameters: $(@($Bindings.Keys) -join ', '))."
+            }
+            if ($AssignmentStack.ContainsKey($name)) {
+                throw "Cyclic Just assignment '$name'."
+            }
+
+            $AssignmentStack[$name] = $true
+            try {
+                return Get-JustExpressionValue -Expression $assignmentProperty.Value.value -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            } finally {
+                [void]$AssignmentStack.Remove($name)
+            }
+        }
+        'concatenate' {
+            $left = Get-JustExpressionValue -Expression $expressionArray[1] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            $right = Get-JustExpressionValue -Expression $expressionArray[2] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            return $left + $right
+        }
+        'group' {
+            return Get-JustExpressionValue -Expression $expressionArray[1] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+        }
+        'call' {
+            $name = [string]$expressionArray[1]
+            switch ($name) {
+                'just_executable' { return '__ANVIL_JUST_EXECUTABLE__' }
+                'justfile' { return '__ANVIL_CURRENT_JUSTFILE__' }
+                'quote' {
+                    return Get-JustExpressionValue -Expression $expressionArray[2] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+                }
+                'replace' {
+                    if ($expressionArray.Count -ne 5) {
+                        throw 'Just replace() requires source, old, and new string arguments.'
+                    }
+                    $value = Get-JustExpressionValue -Expression $expressionArray[2] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+                    $old = Get-JustExpressionValue -Expression $expressionArray[3] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+                    $new = Get-JustExpressionValue -Expression $expressionArray[4] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+                    return $value.Replace($old, $new)
+                }
+                'os' {
+                    if ($IsWindows) { return 'windows' }
+                    if ($IsMacOS) { return 'macos' }
+                    return 'linux'
+                }
+                default {
+                    throw "Unsupported dynamic Just call '$name' in reachable recipe."
+                }
+            }
+        }
+        'if' {
+            $condition = Get-JustExpressionValue -Expression $expressionArray[1] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            $branch = 2
+            if ($condition -ne 'true') {
+                $branch = 3
+            }
+            return Get-JustExpressionValue -Expression $expressionArray[$branch] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+        }
+        'conditional' {
+            $condition = Get-JustExpressionValue -Expression $expressionArray[1] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            $branch = 2
+            if ($condition -ne 'true') {
+                $branch = 3
+            }
+            return Get-JustExpressionValue -Expression $expressionArray[$branch] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+        }
+        '==' {
+            $left = Get-JustExpressionValue -Expression $expressionArray[1] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            $right = Get-JustExpressionValue -Expression $expressionArray[2] -Bindings $Bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack $AssignmentStack
+            if ($left -ceq $right) {
+                return 'true'
+            }
+            return 'false'
+        }
+        default {
+            throw "Unsupported Just expression '$kind' in reachable recipe."
+        }
+    }
+}
+
+function New-JustBindings {
+    param(
+        [Parameter(Mandatory)][object]$Recipe,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Arguments,
+        [Parameter(Mandatory)][object]$Document,
+        [Parameter(Mandatory)][string]$CurrentJustfile
+    )
+
+    $bindings = @{}
+    $parameters = @($Recipe.parameters)
+    if ($Arguments.Count -gt $parameters.Count) {
+        throw "Recipe '$($Recipe.name)' received too many positional arguments."
+    }
+
+    for ($index = 0; $index -lt $parameters.Count; $index += 1) {
+        $parameter = $parameters[$index]
+        $value = $null
+        $hasValue = $index -lt $Arguments.Count
+        if ($hasValue) {
+            $value = Get-JustExpressionValue -Expression $Arguments[$index] -Bindings $bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack @{}
+        } elseif ($null -ne (Get-OptionalProperty -Object $parameter -Name 'default')) {
+            $value = Get-JustExpressionValue -Expression $parameter.default -Bindings $bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack @{}
+        } elseif ([string]$parameter.kind -ne 'singular') {
+            $value = ''
+        } else {
+            throw "Recipe '$($Recipe.name)' is missing required argument '$($parameter.name)'."
+        }
+
+        $bindings[[string]$parameter.name] = [string]$value
+    }
+
+    return $bindings
+}
+
+function Split-JustCommand {
+    param([Parameter(Mandatory)][string]$Command)
+
+    $tokens = [System.Collections.Generic.List[string]]::new()
+    $token = [System.Text.StringBuilder]::new()
+    $quote = $null
+    $escaped = $false
+    $hasToken = $false
+    foreach ($character in $Command.ToCharArray()) {
+        if ($escaped) {
+            [void]$token.Append($character)
+            $hasToken = $true
+            $escaped = $false
+            continue
+        }
+        if ($character -eq '\') {
+            $escaped = $true
+            continue
+        }
+        if ($null -ne $quote) {
+            if ($character -eq $quote) {
+                $quote = $null
+            } else {
+                [void]$token.Append($character)
+            }
+            continue
+        }
+        if ($character -eq '"' -or $character -eq "'") {
+            $quote = [string]$character
+            $hasToken = $true
+            continue
+        }
+        if ([char]::IsWhiteSpace($character)) {
+            if ($hasToken) {
+                $tokens.Add($token.ToString())
+                [void]$token.Clear()
+                $hasToken = $false
+            }
+            continue
+        }
+        [void]$token.Append($character)
+        $hasToken = $true
+    }
+
+    if ($escaped) {
+        [void]$token.Append('\')
+        $hasToken = $true
+    }
+    if ($null -ne $quote) {
+        throw 'Unterminated quote in nested Just invocation.'
+    }
+    if ($hasToken) {
+        $tokens.Add($token.ToString())
+    }
+
+    return @($tokens)
+}
+
+function Test-CurrentJustfileToken {
+    param(
+        [Parameter(Mandatory)][string]$Token,
+        [Parameter(Mandatory)][string]$CurrentJustfile
+    )
+
+    if ($Token -ceq '__ANVIL_CURRENT_JUSTFILE__') {
+        return $true
+    }
+    try {
+        $tokenPath = if ([System.IO.Path]::IsPathRooted($Token)) {
+            [System.IO.Path]::GetFullPath($Token)
+        } else {
+            [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetDirectoryName($CurrentJustfile)) $Token))
+        }
+        $currentPath = [System.IO.Path]::GetFullPath($CurrentJustfile)
+    } catch {
+        return $false
+    }
+    $comparison = if ($IsWindows) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        [System.StringComparison]::Ordinal
+    }
+    return $tokenPath.Equals($currentPath, $comparison)
+}
+
+function Test-JustExpressionContainsJustExecutable {
+    param([Parameter(Mandatory)][AllowNull()]$Expression)
+
+    if ($Expression -is [string] -or $Expression -isnot [System.Array]) {
+        return $false
+    }
+
+    $items = @($Expression)
+    if ($items.Count -ge 2 -and $items[0] -is [string] -and $items[0] -ceq 'call' -and $items[1] -is [string] -and $items[1] -ceq 'just_executable') {
+        return $true
+    }
+    if ($items.Count -ge 2 -and $items[0] -is [string] -and $items[0] -ceq 'variable' -and $items[1] -is [string] -and $items[1] -ceq 'anvil_just_command') {
+        return $true
+    }
+    foreach ($item in $items) {
+        if (Test-JustExpressionContainsJustExecutable -Expression $item) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Add-DiscoveredTool {
+    param(
+        [Parameter(Mandatory)][System.Collections.Generic.Dictionary[string, object]]$Tools,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Minimum
+    )
+
+    $entry = $null
+    if (-not $Tools.TryGetValue($Name, [ref]$entry)) {
+        $entry = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::Ordinal
+        )
+        $Tools[$Name] = $entry
+    }
+    if ($Minimum -ne '') {
+        [void]$entry.Add($Minimum)
+    }
+}
+
+function Visit-JustRecipe {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Arguments,
+        [Parameter(Mandatory)][hashtable]$Visited,
+        [Parameter(Mandatory)][System.Collections.Generic.Dictionary[string, object]]$Tools,
+        [Parameter(Mandatory)][object]$Document,
+        [Parameter(Mandatory)][string]$CurrentJustfile
+    )
+
+    $recipeProperty = $Document.recipes.PSObject.Properties[$Name]
+    if ($null -eq $recipeProperty) {
+        throw "Reachable Just recipe '$Name' does not exist in '$CurrentJustfile'."
+    }
+    $recipe = $recipeProperty.Value
+    $bindings = New-JustBindings -Recipe $recipe -Arguments $Arguments -Document $Document -CurrentJustfile $CurrentJustfile
+    $boundValues = @($recipe.parameters | ForEach-Object { $bindings[[string]$_.name] })
+    $key = $Name + '|' + ($boundValues | ConvertTo-Json -Compress -Depth 10)
+    if ($Visited.ContainsKey($key)) {
+        return
+    }
+    $Visited[$key] = $true
+
+    foreach ($dependency in @($recipe.dependencies)) {
+        try {
+            $dependencyName = [string]$dependency.recipe
+            $dependencyArguments = @(Get-OptionalProperty -Object $dependency -Name 'arguments' -Default @())
+            if ($dependencyName -ceq 'anvil-install-tool' -or $dependencyName -ceq '_install-tool') {
+                if ($dependencyArguments.Count -lt 1) {
+                    throw "Reachable '$dependencyName' dependency lacks a tool name."
+                }
+                $toolName = Get-JustExpressionValue -Expression $dependencyArguments[0] -Bindings $bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack @{}
+                $minimum = ''
+                if ($dependencyArguments.Count -gt 1) {
+                    $minimum = Get-JustExpressionValue -Expression $dependencyArguments[1] -Bindings $bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack @{}
+                }
+                Add-DiscoveredTool -Tools $Tools -Name $toolName -Minimum $minimum
+            } else {
+                $evaluatedArguments = @(
+                    $dependencyArguments | ForEach-Object {
+                        Get-JustExpressionValue -Expression $_ -Bindings $bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack @{}
+                    }
+                )
+                Visit-JustRecipe -Name $dependencyName -Arguments $evaluatedArguments -Visited $Visited -Tools $Tools -Document $Document -CurrentJustfile $CurrentJustfile
+            }
+        } catch {
+            throw "While evaluating dependency '$($dependency.recipe)' of recipe '$Name': $_"
+        }
+    }
+
+    foreach ($line in @($recipe.body)) {
+        $nestedJust = $false
+        foreach ($candidate in @($line)) {
+            if (Test-JustExpressionContainsJustExecutable -Expression $candidate) {
+                $nestedJust = $true
+                break
+            }
+        }
+        if (-not $nestedJust) {
+            continue
+        }
+
+        $parts = [System.Collections.Generic.List[object]]::new()
+        foreach ($part in @($line)) {
+            if ($part -is [string]) {
+                $parts.Add($part)
+            } elseif ($part -is [System.Array]) {
+                $parts.Add((
+                    Get-JustExpressionValue -Expression $part -Bindings $bindings -Document $Document -CurrentJustfile $CurrentJustfile -AssignmentStack @{}
+                ))
+            } else {
+                throw "Unsupported Just recipe body fragment in '$Name'."
+            }
+        }
+
+        try {
+            $command = ($parts -join '')
+            if ($command.StartsWith('# ')) {
+                continue
+            }
+            if (-not $command.Contains('__ANVIL_JUST_EXECUTABLE__')) {
+                continue
+            }
+        } catch {
+            throw "While evaluating body of recipe '$Name': $_"
+        }
+
+        $tokens = @(Split-JustCommand -Command $command)
+        $justExecutableIndex = 0
+        if ($tokens.Count -gt 0 -and $tokens[0] -ceq '&') {
+            if (-not $IsWindows) {
+                throw "Nested Just invocation in '$Name' uses a PowerShell call operator outside Windows."
+            }
+            $justExecutableIndex = 1
+        }
+        if ($tokens.Count -le $justExecutableIndex -or $tokens[$justExecutableIndex] -cne '__ANVIL_JUST_EXECUTABLE__') {
+            throw "Nested Just invocation in '$Name' uses an unsupported command prefix."
+        }
+
+        $recipes = [System.Collections.Generic.List[object]]::new()
+        $index = $justExecutableIndex + 1
+        while ($index -lt $tokens.Count) {
+            $token = $tokens[$index]
+            if ($token -ceq '--justfile' -or $token -ceq '-f') {
+                if (($index + 1) -ge $tokens.Count -or
+                    -not (Test-CurrentJustfileToken -Token $tokens[$index + 1] -CurrentJustfile $CurrentJustfile)) {
+                    throw "Nested Just invocation in '$Name' targets an unrecognized justfile."
+                }
+                $index += 2
+                continue
+            }
+            if ($token -ceq '--set') {
+                throw "Nested Just invocation in '$Name' uses '--set' overrides, which are unsupported in nested setup invocations."
+            }
+            if ($token.StartsWith('-')) {
+                throw "Nested Just invocation in '$Name' uses unsupported option '$token'."
+            }
+
+            $calleeName = $token
+            $calleeProperty = $Document.recipes.PSObject.Properties[$calleeName]
+            if ($null -eq $calleeProperty) {
+                throw "Nested Just invocation in '$Name' calls unknown recipe '$calleeName'."
+            }
+            $callee = $calleeProperty.Value
+            $parameterCount = @($callee.parameters).Count
+            $calleeArguments = [System.Collections.Generic.List[object]]::new()
+            $index += 1
+            for ($parameterIndex = 0; $parameterIndex -lt $parameterCount -and $index -lt $tokens.Count; $parameterIndex += 1) {
+                $parameter = @($callee.parameters)[$parameterIndex]
+                $nextIsRecipe = $false
+                if ([string]$parameter.kind -eq 'singular' -and $null -ne (Get-OptionalProperty -Object $parameter -Name 'default')) {
+                    if ($Document.recipes.PSObject.Properties.Name -ccontains $tokens[$index]) {
+                        $nextIsRecipe = $true
+                    }
+                }
+                if ($nextIsRecipe) {
+                    break
+                }
+                $calleeArguments.Add($tokens[$index])
+                $index += 1
+            }
+            $recipes.Add([pscustomobject]@{
+                Name = $calleeName
+                Arguments = @($calleeArguments)
+            })
+        }
+
+        foreach ($invocation in $recipes) {
+            $renderedArguments = @($invocation.Arguments)
+            if ($invocation.Name -ceq 'anvil-install-tool' -or $invocation.Name -ceq '_install-tool') {
+                if ($renderedArguments.Count -lt 1) {
+                    throw "Nested Just invocation in '$Name' calls '$($invocation.Name)' without a tool name."
+                }
+                Add-DiscoveredTool -Tools $Tools -Name ([string]$renderedArguments[0]) -Minimum $(if ($renderedArguments.Count -gt 1) { [string]$renderedArguments[1] } else { '' })
+            } else {
+                Visit-JustRecipe -Name $invocation.Name -Arguments $renderedArguments -Visited $Visited -Tools $Tools -Document $Document -CurrentJustfile $CurrentJustfile
+            }
+        }
+    }
+}
+
+function Get-DiscoveredTools {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Group
+    )
+
+    $justfile = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot 'Justfile'))
+    $json = Invoke-NativeText -File 'just' -Arguments @(
+        '--justfile',
+        $justfile,
+        '--dump',
+        '--dump-format',
+        'json'
+    )
+    $document = $json | ConvertFrom-Json
+    $rootRecipe = if ($Group -eq '') { 'anvil-setup' } else { "anvil-$Group-setup" }
+    $tools = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    Visit-JustRecipe -Name $rootRecipe -Arguments @() -Visited @{} -Tools $tools -Document $document -CurrentJustfile $justfile
+
+    return $tools
+}
+
+function Get-WorkspacePlan {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$WorkspaceDir,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Group,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ImageId
+    )
+
+    $metadata = Get-CargoMetadata -WorkspaceDir $WorkspaceDir
+    if ($null -eq $metadata) {
+        return $null
+    }
+    $index = Get-WorkspaceIndex -Metadata $metadata
+    $discovered = Get-DiscoveredTools -RepoRoot $RepoRoot -Group $Group
+    $resolved = [System.Collections.Generic.List[object]]::new()
+    $discoveredNames = @($discovered.Keys)
+    [Array]::Sort($discoveredNames, [System.StringComparer]::Ordinal)
+    foreach ($name in $discoveredNames) {
+        $minimums = @($discovered[$name])
+        [Array]::Sort($minimums, [System.StringComparer]::Ordinal)
+        $tool = Resolve-WorkspaceTool -Index $index -Name $name -Minimums $minimums
+        if ($null -ne $tool) {
+            $resolved.Add($tool)
+        }
+    }
+
+    if ($resolved.Count -eq 0) {
+        return [pscustomobject]@{
+            Metadata = $metadata
+            Index = $index
+            Tools = @()
+            Fingerprint = ''
+        }
+    }
+
+    $fingerprint = Get-WorkspaceFingerprint -RepoRoot $RepoRoot -WorkspaceDir $WorkspaceDir -Metadata $metadata -Index $index -Tools @($resolved) -ImageId $ImageId
+    return [pscustomobject]@{
+        Metadata = $metadata
+        Index = $index
+        Tools = @(Get-OrdinalSortedTools -Tools @($resolved))
+        Fingerprint = $fingerprint
+    }
+}
+
+function Get-OrdinalSortedStrings {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Values)
+
+    if ($Values.Count -eq 0) {
+        return ,([string[]]@())
+    }
+
+    $sorted = [string[]]@($Values)
+    [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    return $sorted
+}
+
+function Get-OrdinalSortedTools {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Tools)
+
+    $names = [string[]]@($Tools | ForEach-Object { [string]$_.Bin })
+    $names = Get-OrdinalSortedStrings -Values $names
+    $toolsByName = @{}
+    foreach ($tool in $Tools) {
+        $toolsByName[[string]$tool.Bin] = $tool
+    }
+    return @($names | ForEach-Object { $toolsByName[$_] })
+}
+
+function Write-HashRecord {
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.HashAlgorithm]$Hash,
+        [Parameter(Mandatory)][string]$Tag,
+        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes
+    )
+
+    $prefix = [System.Text.Encoding]::UTF8.GetBytes("$Tag $($Bytes.Length) ")
+    [void]$Hash.TransformBlock($prefix, 0, $prefix.Length, $null, 0)
+    if ($Bytes.Length -gt 0) {
+        [void]$Hash.TransformBlock($Bytes, 0, $Bytes.Length, $null, 0)
+    }
+    $newline = [byte[]](10)
+    [void]$Hash.TransformBlock($newline, 0, $newline.Length, $null, 0)
+}
+
+function Write-HashSource {
+    param(
+        [Parameter(Mandatory)][System.Security.Cryptography.HashAlgorithm]$Hash,
+        [Parameter(Mandatory)][string]$RelativePath,
+        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Content
+    )
+
+    $path = [System.Text.Encoding]::UTF8.GetBytes($RelativePath)
+    $prefix = [System.Text.Encoding]::UTF8.GetBytes("file $($path.Length) ")
+    $separator = [System.Text.Encoding]::UTF8.GetBytes(" $($Content.Length) ")
+    $suffix = [byte[]](10)
+    [void]$Hash.TransformBlock($prefix, 0, $prefix.Length, $null, 0)
+    [void]$Hash.TransformBlock($path, 0, $path.Length, $null, 0)
+    [void]$Hash.TransformBlock($separator, 0, $separator.Length, $null, 0)
+    if ($Content.Length -gt 0) {
+        [void]$Hash.TransformBlock($Content, 0, $Content.Length, $null, 0)
+    }
+    [void]$Hash.TransformBlock($suffix, 0, $suffix.Length, $null, 0)
+}
+
+function Get-RelativePath {
+    param(
+        [Parameter(Mandatory)][string]$Base,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    $relative = [System.IO.Path]::GetRelativePath($Base, $Path)
+    return $relative.Replace([System.IO.Path]::DirectorySeparatorChar, '/')
+}
+
+function Test-PathWithin {
+    param(
+        [Parameter(Mandatory)][string]$Base,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    $baseWithSeparator = $Base.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $comparison = if ($IsWindows) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        [System.StringComparison]::Ordinal
+    }
+    return $fullPath.Equals([System.IO.Path]::GetFullPath($Base), $comparison) -or
+        $fullPath.StartsWith($baseWithSeparator, $comparison)
+}
+
+function Invoke-GitFiles {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string[]]$Directories
+    )
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = 'git'
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.ArgumentList.Add('-C')
+    $startInfo.ArgumentList.Add($RepoRoot)
+    $startInfo.ArgumentList.Add('ls-files')
+    $startInfo.ArgumentList.Add('-z')
+    $startInfo.ArgumentList.Add('--cached')
+    $startInfo.ArgumentList.Add('--others')
+    $startInfo.ArgumentList.Add('--exclude-standard')
+    $startInfo.ArgumentList.Add('--')
+    foreach ($directory in $Directories) {
+        $startInfo.ArgumentList.Add($directory)
+    }
+
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    [void]$process.Start()
+    $memory = [System.IO.MemoryStream]::new()
+    try {
+        $process.StandardOutput.BaseStream.CopyTo($memory)
+        $standardError = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+        if ($exitCode -ne 0) {
+            throw "git ls-files exited with code ${exitCode}: $standardError"
+        }
+        $bytes = $memory.ToArray()
+    } finally {
+        $memory.Dispose()
+        $process.Dispose()
+    }
+
+    $files = [System.Collections.Generic.List[string]]::new()
+    $start = 0
+    for ($index = 0; $index -lt $bytes.Length; $index += 1) {
+        if ($bytes[$index] -ne 0) {
+            continue
+        }
+        if ($index -gt $start) {
+            $files.Add(
+                [System.Text.Encoding]::UTF8.GetString($bytes, $start, $index - $start)
+            )
+        }
+        $start = $index + 1
+    }
+    return @($files)
+}
+
+function Get-RecursiveSourceFiles {
+    param([Parameter(Mandatory)][string]$Directory)
+
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
+        throw "Local path dependency directory '$Directory' does not exist."
+    }
+
+    $files = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force -ErrorAction Stop)) {
+        $relative = Get-RelativePath -Base $Directory -Path $file.FullName
+        if ($relative -match '(^|/)target/' -or $relative -match '(^|/)\.git/') {
+            continue
+        }
+        $files.Add($file.FullName)
+    }
+    return @($files)
+}
+
+function Get-ReachableLocalPackages {
+    param(
+        [Parameter(Mandatory)][object]$Metadata,
+        [Parameter(Mandatory)][object]$Index,
+        [Parameter(Mandatory)][object[]]$Tools
+    )
+
+    $nodesById = @{}
+    foreach ($node in @($Metadata.resolve.nodes)) {
+        $nodesById[[string]$node.id] = $node
+    }
+
+    $visited = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    $localPackages = [System.Collections.Generic.List[object]]::new()
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    foreach ($tool in $Tools) {
+        $pending.Push([string]$tool.PackageId)
+    }
+
+    while ($pending.Count -gt 0) {
+        $packageId = $pending.Pop()
+        if (-not $visited.Add($packageId)) {
+            continue
+        }
+        $package = $Index.PackagesById[$packageId]
+        $source = Get-OptionalProperty -Object $package -Name 'source'
+        if ($null -eq $source) {
+            $localPackages.Add($package)
+        }
+
+        if (-not $nodesById.ContainsKey($packageId)) {
+            continue
+        }
+        foreach ($dependency in @($nodesById[$packageId].deps)) {
+            $kinds = @(Get-OptionalProperty -Object $dependency -Name 'dep_kinds' -Default @())
+            $retain = $kinds.Count -eq 0
+            foreach ($kind in $kinds) {
+                $kindName = Get-OptionalProperty -Object $kind -Name 'kind'
+                if ($null -eq $kindName -or $kindName -ceq 'build') {
+                    $retain = $true
+                }
+            }
+            if ($retain) {
+                $pending.Push([string]$dependency.pkg)
+            }
+        }
+    }
+
+    return @($localPackages)
+}
+
+function Get-SourceFiles {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][object]$Metadata,
+        [Parameter(Mandatory)][object]$Index,
+        [Parameter(Mandatory)][object[]]$Tools
+    )
+
+    $packages = @(Get-ReachableLocalPackages -Metadata $Metadata -Index $Index -Tools $Tools)
+    $inRepoDirectories = [System.Collections.Generic.List[string]]::new()
+    $outOfRepoDirectories = [System.Collections.Generic.List[string]]::new()
+    $seenDirectories = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($package in $packages) {
+        $directory = [System.IO.Path]::GetDirectoryName(
+            [System.IO.Path]::GetFullPath([string]$package.manifest_path)
+        )
+        if (-not $seenDirectories.Add($directory)) {
+            continue
+        }
+        if (Test-PathWithin -Base $RepoRoot -Path $directory) {
+            $inRepoDirectories.Add((Get-RelativePath -Base $RepoRoot -Path $directory))
+        } else {
+            $outOfRepoDirectories.Add($directory)
+        }
+    }
+
+    $filesByPath = [System.Collections.Generic.Dictionary[string, string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    $insideWorkTree = $false
+    $gitOutput = ''
+    $previous = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $gitOutput = & git -C $RepoRoot rev-parse --is-inside-work-tree
+        $gitExitCode = $LASTEXITCODE
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $previous
+    }
+    if ($gitExitCode -eq 0 -and (($gitOutput -join '').Trim() -ceq 'true')) {
+        $insideWorkTree = $true
+    }
+
+    if ($insideWorkTree -and $inRepoDirectories.Count -gt 0) {
+        foreach ($relative in @(Invoke-GitFiles -RepoRoot $RepoRoot -Directories @($inRepoDirectories))) {
+            $normalized = $relative.Replace('\', '/')
+            if ($normalized -match '(^|/)target/' -or $normalized -match '(^|/)\.git/') {
+                continue
+            }
+            $fullPath = Join-Path $RepoRoot ($normalized.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+            if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+                $filesByPath[$normalized] = $fullPath
+            }
+        }
+    } elseif ($inRepoDirectories.Count -gt 0) {
+        foreach ($relativeDirectory in @($inRepoDirectories)) {
+            $directory = Join-Path $RepoRoot $relativeDirectory
+            foreach ($fullPath in @(Get-RecursiveSourceFiles -Directory $directory)) {
+                $filesByPath[(Get-RelativePath -Base $RepoRoot -Path $fullPath)] = $fullPath
+            }
+        }
+    }
+
+    foreach ($directory in @($outOfRepoDirectories)) {
+        foreach ($fullPath in @(Get-RecursiveSourceFiles -Directory $directory)) {
+            $relative = Get-RelativePath -Base $RepoRoot -Path $fullPath
+            $key = if ($relative.StartsWith('../')) {
+                $relative
+            } else {
+                'external/' + $relative
+            }
+            $filesByPath[$key] = $fullPath
+        }
+    }
+
+    $keys = @($filesByPath.Keys)
+    [Array]::Sort($keys, [System.StringComparer]::Ordinal)
+    $result = [System.Collections.Generic.List[object]]::new()
+    foreach ($key in $keys) {
+        $result.Add([pscustomobject]@{
+            RelativePath = $key
+            FullPath = [string]$filesByPath[$key]
+        })
+    }
+    return @($result)
+}
+
+function Get-WorkspaceFingerprint {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$WorkspaceDir,
+        [Parameter(Mandatory)][object]$Metadata,
+        [Parameter(Mandatory)][object]$Index,
+        [Parameter(Mandatory)][object[]]$Tools,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ImageId
+    )
+
+    $hash = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $utf8 = [System.Text.UTF8Encoding]::new($false)
+        Write-HashRecord -Hash $hash -Tag 'schema' -Bytes $utf8.GetBytes('anvil-workspace-tools-v2')
+
+        $operatingSystem = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
+        $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+        Write-HashRecord -Hash $hash -Tag 'platform' -Bytes $utf8.GetBytes("$operatingSystem-$architecture")
+        Write-HashRecord -Hash $hash -Tag 'image' -Bytes $utf8.GetBytes($ImageId)
+
+        $rustcVersion = Invoke-WithEffectiveToolchain {
+            Invoke-NativeText -File 'rustc' -Arguments @('-vV')
+        }
+        $environmentNames = [System.Collections.Generic.List[string]]::new()
+        foreach ($name in @(
+            'ANVIL_CARGO_INSTALL_TOOLCHAIN',
+            'RUSTUP_TOOLCHAIN',
+            'CARGO_BUILD_TARGET',
+            'RUSTFLAGS',
+            'CARGO_ENCODED_RUSTFLAGS'
+        )) {
+            $environmentNames.Add($name)
+        }
+        foreach ($name in @(Get-ChildItem Env: | ForEach-Object { $_.Name })) {
+            if ($name.StartsWith('CARGO_PROFILE_RELEASE_', [System.StringComparison]::Ordinal) -or
+                $name.StartsWith('CARGO_TARGET_', [System.StringComparison]::Ordinal)) {
+                $environmentNames.Add($name)
+            }
+        }
+        $environmentSet = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::Ordinal
+        )
+        foreach ($name in $environmentNames) {
+            [void]$environmentSet.Add($name)
+        }
+        $environmentNames = Get-OrdinalSortedStrings -Values @($environmentSet)
+        $toolchainBuilder = [System.Text.StringBuilder]::new()
+        [void]$toolchainBuilder.Append($rustcVersion)
+        foreach ($name in $environmentNames) {
+            $value = if ($name -ceq 'RUSTUP_TOOLCHAIN') {
+                Get-EffectiveToolchain
+            } else {
+                [System.Environment]::GetEnvironmentVariable($name)
+            }
+            [void]$toolchainBuilder.Append("`n$name=")
+            [void]$toolchainBuilder.Append($(if ($null -eq $value) { '' } else { $value }))
+        }
+        Write-HashRecord -Hash $hash -Tag 'toolchain' -Bytes $utf8.GetBytes($toolchainBuilder.ToString())
+
+        $repoPath = [System.IO.Path]::GetFullPath($RepoRoot)
+        $current = [System.IO.Path]::GetFullPath($WorkspaceDir)
+        $comparison = if ($IsWindows) {
+            [System.StringComparison]::OrdinalIgnoreCase
+        } else {
+            [System.StringComparison]::Ordinal
+        }
+        while ($true) {
+            $configDirectory = Get-RelativePath -Base $repoPath -Path $current
+            foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
+                $path = Join-Path $current $name
+                if (Test-Path -LiteralPath $path -PathType Leaf) {
+                    $tagPath = if ($configDirectory -eq '.') { $name } else { "$configDirectory/$name" }
+                    Write-HashRecord -Hash $hash -Tag "cargo-config:$tagPath" -Bytes ([System.IO.File]::ReadAllBytes($path))
+                }
+            }
+            if ($current.Equals($repoPath, $comparison)) {
+                break
+            }
+            $parent = [System.IO.Path]::GetDirectoryName($current)
+            if ([string]::IsNullOrEmpty($parent) -or -not (Test-PathWithin -Base $repoPath -Path $parent)) {
+                throw "Workspace directory '$WorkspaceDir' is outside repository root '$RepoRoot'."
+            }
+            $current = $parent
+        }
+        foreach ($relative in @('Cargo.toml', 'Cargo.lock')) {
+            $path = Join-Path $WorkspaceDir $relative
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw "Required fingerprint input '$relative' does not exist. Run 'cargo generate-lockfile' or 'cargo update --workspace'."
+            }
+            Write-HashRecord -Hash $hash -Tag "workspace-manifest:$relative" -Bytes ([System.IO.File]::ReadAllBytes($path))
+        }
+
+        $toolRecords = [System.Collections.Generic.List[string]]::new()
+        foreach ($tool in @(Get-OrdinalSortedTools -Tools $Tools)) {
+            $relativeCrate = Get-RelativePath -Base $RepoRoot -Path $tool.CrateDir
+            $toolRecords.Add("$($tool.Bin) $($tool.Package) $($tool.Version) $relativeCrate")
+        }
+        Write-HashRecord -Hash $hash -Tag 'tools' -Bytes $utf8.GetBytes(($toolRecords -join "`n"))
+
+        foreach ($file in @(Get-SourceFiles -RepoRoot $RepoRoot -Metadata $Metadata -Index $Index -Tools $Tools)) {
+            $contentBytes = [System.IO.File]::ReadAllBytes([string]$file.FullPath)
+            Write-HashSource -Hash $hash -RelativePath ([string]$file.RelativePath) -Content $contentBytes
+        }
+
+        $empty = [byte[]]@()
+        $hash.TransformFinalBlock($empty, 0, 0)
+        return ((-join ($hash.Hash | ForEach-Object { $_.ToString('x2') })).Substring(0, 32))
+    } finally {
+        $hash.Dispose()
+    }
+}
+
+function Get-ExpectedExecutable {
+    param(
+        [Parameter(Mandatory)][string]$BinDirectory,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $fileName = if ($IsWindows) { "$Name.exe" } else { $Name }
+    return Join-Path $BinDirectory $fileName
+}
+
+function Invoke-CargoInstallPath {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][object]$Tool
+    )
+
+    Invoke-WithEffectiveToolchain {
+        $previous = $PSNativeCommandUseErrorActionPreference
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            & cargo install --locked --root $Root --path $Tool.CrateDir --bin $Tool.Bin
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $previous
+        }
+        if ($exitCode -ne 0) {
+            throw "cargo install failed for '$($Tool.Bin)' with exit code $exitCode."
+        }
+    }
+}
+
+function Get-CargoInstallLedger {
+    param([Parameter(Mandatory)][string]$Root)
+
+    return Invoke-WithEffectiveToolchain {
+        Invoke-NativeText -File 'cargo' -Arguments @('install', '--list', '--root', $Root)
+    }
+}
+
+function Test-ReadyStamp {
+    param(
+        [Parameter(Mandatory)][string]$TargetDir,
+        [Parameter(Mandatory)][object]$Plan
+    )
+
+    $readyPath = Join-Path $TargetDir '.ready'
+    if (-not (Test-Path -LiteralPath $readyPath -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $stamp = [System.IO.File]::ReadAllText($readyPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        $schema = Get-OptionalProperty -Object $stamp -Name 'schema'
+        $fingerprint = Get-OptionalProperty -Object $stamp -Name 'fingerprint'
+        $toolsProperty = $stamp.PSObject.Properties['tools']
+        if ($schema -isnot [string] -or $fingerprint -isnot [string] -or
+            $null -eq $toolsProperty -or $toolsProperty.Value -isnot [System.Array]) {
+            Write-Diagnostic "Workspace tool cache '$TargetDir' has a malformed .ready stamp; rebuilding it."
+            return $false
+        }
+        $stampTools = [System.Collections.Generic.List[object]]::new()
+        foreach ($stampTool in @($toolsProperty.Value)) {
+            $bin = Get-OptionalProperty -Object $stampTool -Name 'bin'
+            $package = Get-OptionalProperty -Object $stampTool -Name 'package'
+            $version = Get-OptionalProperty -Object $stampTool -Name 'version'
+            if ($bin -isnot [string] -or [string]::IsNullOrEmpty($bin) -or
+                $package -isnot [string] -or [string]::IsNullOrEmpty($package) -or
+                $version -isnot [string] -or [string]::IsNullOrEmpty($version)) {
+                Write-Diagnostic "Workspace tool cache '$TargetDir' has malformed tool metadata; rebuilding it."
+                return $false
+            }
+            $stampTools.Add([pscustomobject]@{
+                Bin = $bin
+                Package = $package
+                Version = $version
+            })
+        }
+
+        if ($schema -cne 'anvil-workspace-tools-v2' -or
+            $fingerprint -cne $Plan.Fingerprint) {
+            Write-Diagnostic "Workspace tool cache '$TargetDir' has a mismatched .ready stamp; rebuilding it."
+            return $false
+        }
+
+        if ($stampTools.Count -ne @($Plan.Tools).Count) {
+            Write-Diagnostic "Workspace tool cache '$TargetDir' has an unexpected tool count; rebuilding it."
+            return $false
+        }
+        foreach ($tool in @($Plan.Tools)) {
+            $match = @($stampTools | Where-Object {
+                $_.Package -ceq $tool.Package -and
+                $_.Bin -ceq $tool.Bin -and
+                $_.Version -ceq $tool.Version
+            })
+            if ($match.Count -ne 1) {
+                Write-Diagnostic "Workspace tool cache '$TargetDir' does not contain the expected tool metadata for '$($tool.Bin)'; rebuilding it."
+                return $false
+            }
+        }
+    } catch {
+        Write-Diagnostic "Workspace tool cache '$TargetDir' has a corrupt .ready stamp; rebuilding it."
+        return $false
+    }
+
+    foreach ($tool in @($Plan.Tools)) {
+        $executable = Get-ExpectedExecutable -BinDirectory (Join-Path $TargetDir 'bin') -Name $tool.Bin
+        if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+            Write-Diagnostic "Workspace tool cache '$TargetDir' is missing '$($tool.Bin)'; rebuilding it."
+            return $false
+        }
+    }
+
+    try {
+        $ledger = Get-CargoInstallLedger -Root $TargetDir
+        foreach ($tool in @($Plan.Tools)) {
+            $packageHeader = "$($tool.Package) v$($tool.Version)"
+            $ownsBinary = $false
+            $inPackage = $false
+            foreach ($line in @($ledger -split "`r?`n")) {
+                if ($line -notmatch '^[ \t]') {
+                    $inPackage = $line -ceq "${packageHeader}:" -or
+                        ($line.StartsWith("$packageHeader (", [System.StringComparison]::Ordinal) -and $line.EndsWith('):'))
+                } elseif ($inPackage -and ($line.Trim() -ceq $tool.Bin -or $line.Trim() -ceq "$($tool.Bin).exe")) {
+                    $ownsBinary = $true
+                    break
+                }
+            }
+            if (-not $ownsBinary) {
+                Write-Diagnostic "Cargo's install ledger for '$TargetDir' is missing '$($tool.Package)' binary '$($tool.Bin)'; rebuilding it."
+                return $false
+            }
+        }
+    } catch {
+        Write-Diagnostic "Cargo's install ledger for '$TargetDir' is unreadable; rebuilding it. $_"
+        return $false
+    }
+
+    return $true
+}
+
+function New-ExclusiveFileLock {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [bool]$Retry = $true,
+        [bool]$ReportWait = $false
+    )
+
+    $reported = $false
+    while ($true) {
+        try {
+            return [System.IO.FileStream]::new(
+                $Path,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+        } catch [System.IO.IOException] {
+            if (-not $Retry) {
+                return $null
+            }
+            if ($ReportWait -and -not $reported) {
+                Write-Diagnostic "Waiting for workspace tool cache lock '$Path'."
+                $reported = $true
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+function Remove-TargetDirectoryWithLease {
+    param(
+        [Parameter(Mandatory)][string]$TargetDir,
+        [Parameter(Mandatory)][System.IO.FileStream]$Lease
+    )
+
+    if ($null -ne $Lease -and (Test-Path -LiteralPath $TargetDir)) {
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Write-ReadyStamp {
+    param(
+        [Parameter(Mandatory)][string]$TargetDir,
+        [Parameter(Mandatory)][object]$Plan
+    )
+
+    $stampTools = @(
+        $Plan.Tools | ForEach-Object {
+            [ordered]@{
+                package = $_.Package
+                bin = $_.Bin
+                version = $_.Version
+            }
+        }
+    )
+    $stamp = [ordered]@{
+        schema = 'anvil-workspace-tools-v2'
+        fingerprint = $Plan.Fingerprint
+        tools = $stampTools
+        utc = [DateTime]::UtcNow.ToString('o')
+    }
+    $temporary = Join-Path $TargetDir ".ready.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    $ready = Join-Path $TargetDir '.ready'
+    try {
+        [System.IO.File]::WriteAllText(
+            $temporary,
+            ($stamp | ConvertTo-Json -Depth 10 -Compress),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        [System.IO.File]::Move($temporary, $ready, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temporary) {
+            Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-Prune {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$ActiveFingerprint,
+        [Parameter(Mandatory)][int]$Count
+    )
+
+    if ($Count -le 0) {
+        return
+    }
+
+    $candidates = @(
+        Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^[0-9a-f]{32}$' -and $_.Name -cne $ActiveFingerprint } |
+            Sort-Object -Property @{ Expression = {
+                $ready = Join-Path $_.FullName '.ready'
+                if (Test-Path -LiteralPath $ready -PathType Leaf) {
+                    (Get-Item -LiteralPath $ready).LastWriteTimeUtc
+                } else {
+                    $_.LastWriteTimeUtc
+                }
+            } } -Descending
+    )
+    $toRemove = @($candidates | Select-Object -Skip ([Math]::Max(0, $Count - 1)))
+    foreach ($candidate in $toRemove) {
+        $buildLock = $null
+        $lease = $null
+        try {
+            $buildLock = New-ExclusiveFileLock -Path (Join-Path $Root "$($candidate.Name).build.lock") -Retry $false
+            if ($null -eq $buildLock) {
+                continue
+            }
+            $lease = New-ExclusiveFileLock -Path (Join-Path $Root "$($candidate.Name).lease") -Retry $false
+            if ($null -eq $lease) {
+                continue
+            }
+            Remove-Item -LiteralPath $candidate.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        } finally {
+            if ($null -ne $lease) {
+                $lease.Dispose()
+            }
+            if ($null -ne $buildLock) {
+                $buildLock.Dispose()
+            }
+        }
+    }
+}
+
+function Invoke-Ensure {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$WorkspaceDir,
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Group,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ImageId,
+        [Parameter(Mandatory)][int]$Prune
+    )
+
+    $plan = Get-WorkspacePlan -RepoRoot $RepoRoot -WorkspaceDir $WorkspaceDir -Group $Group -ImageId $ImageId
+    if ($null -eq $plan -or @($plan.Tools).Count -eq 0) {
+        return
+    }
+
+    [System.IO.Directory]::CreateDirectory($Root) | Out-Null
+    $targetDir = Join-Path $Root $plan.Fingerprint
+    $buildLockPath = Join-Path $Root "$($plan.Fingerprint).build.lock"
+    $leasePath = Join-Path $Root "$($plan.Fingerprint).lease"
+    $buildLock = New-ExclusiveFileLock -Path $buildLockPath -Retry $true -ReportWait $true
+    try {
+        $lease = $null
+        try {
+            if (Test-ReadyStamp -TargetDir $targetDir -Plan $plan) {
+                [System.IO.File]::SetLastWriteTimeUtc((Join-Path $targetDir '.ready'), [DateTime]::UtcNow)
+            } else {
+                $lease = New-ExclusiveFileLock -Path $leasePath -Retry $true -ReportWait $true
+                if (Test-Path -LiteralPath $targetDir) {
+                    Remove-TargetDirectoryWithLease -TargetDir $targetDir -Lease $lease
+                }
+                [System.IO.Directory]::CreateDirectory($targetDir) | Out-Null
+                try {
+                    foreach ($tool in @(Get-OrdinalSortedTools -Tools @($plan.Tools))) {
+                        Invoke-CargoInstallPath -Root $targetDir -Tool $tool
+                    }
+                    Write-ReadyStamp -TargetDir $targetDir -Plan $plan
+                } catch {
+                    Remove-TargetDirectoryWithLease -TargetDir $targetDir -Lease $lease
+                    throw
+                }
+            }
+        } finally {
+            if ($null -ne $lease) {
+                $lease.Dispose()
+            }
+        }
+    } finally {
+        $buildLock.Dispose()
+    }
+
+    Invoke-Prune -Root $Root -ActiveFingerprint $plan.Fingerprint -Count $Prune
+    [Console]::Out.WriteLine($targetDir)
+}
+
+function Get-OptionValue {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$Name,
+        [string]$Default = ''
+    )
+
+    $index = [Array]::IndexOf($Arguments, $Name)
+    if ($index -lt 0) {
+        return $Default
+    }
+    if (($index + 1) -ge $Arguments.Count) {
+        throw "Option '$Name' requires a value."
+    }
+    return $Arguments[$index + 1]
+}
+
+function Get-RequiredOptionValue {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $value = Get-OptionValue -Arguments $Arguments -Name $Name
+    if ($value -eq '') {
+        throw "Required option '$Name' was not provided."
+    }
+    return $value
+}
+
+# Resolves a caller-selected Cargo workspace without letting it leave the repository.
+function Resolve-WorkspaceDirectory {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$WorkspaceDir
+    )
+
+    if ($WorkspaceDir -eq '') {
+        return [System.IO.Path]::GetFullPath($RepoRoot)
+    }
+
+    $path = Resolve-AbsolutePath -Path $WorkspaceDir -Base $RepoRoot
+    if (-not (Test-PathWithin -Base $RepoRoot -Path $path)) {
+        throw "Workspace directory '$WorkspaceDir' is outside repository root '$RepoRoot'."
+    }
+    return $path
+}
+
+function Assert-NoUnknownOptions {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
+        [Parameter(Mandatory)][string[]]$Allowed
+    )
+
+    for ($index = 0; $index -lt $Arguments.Count; $index += 2) {
+        if ($Arguments[$index] -notin $Allowed) {
+            throw "Unknown option '$($Arguments[$index])'."
+        }
+        if (($index + 1) -ge $Arguments.Count) {
+            throw "Option '$($Arguments[$index])' requires a value."
+        }
+    }
+}
+
+try {
+    if ($args.Count -lt 1) {
+        throw 'Expected one of: inventory, install-tool, plan, ensure.'
+    }
+    $subcommand = [string]$args[0]
+    $options = [string[]]@($args | Select-Object -Skip 1)
+    $callerDirectory = (Get-Location).Path
+    switch ($subcommand) {
+        'inventory' {
+            Assert-NoUnknownOptions -Arguments $options -Allowed @('--repo-root', '--workspace-dir')
+            $repoRoot = Resolve-AbsolutePath -Path (Get-RequiredOptionValue -Arguments $options -Name '--repo-root') -Base $callerDirectory
+            $workspaceDir = Resolve-WorkspaceDirectory -RepoRoot $repoRoot -WorkspaceDir (Get-OptionValue -Arguments $options -Name '--workspace-dir')
+            if (-not (Test-Path -LiteralPath (Join-Path $workspaceDir 'Cargo.toml') -PathType Leaf)) {
+                exit 0
+            }
+            Invoke-InWorkspace -WorkspaceDir $workspaceDir -Action {
+                $metadata = Get-CargoMetadata -WorkspaceDir $workspaceDir
+                $index = Get-WorkspaceIndex -Metadata $metadata
+                foreach ($packageId in @($metadata.workspace_members)) {
+                    $package = $index.PackagesById[[string]$packageId]
+                    [Console]::Out.WriteLine("pkg|$($package.name)|$($package.version)|")
+                }
+                $binNames = Get-OrdinalSortedStrings -Values @($index.BinsByName.Keys)
+                foreach ($name in $binNames) {
+                    foreach ($candidate in @($index.BinsByName[$name])) {
+                        [Console]::Out.WriteLine("bin|$name|$($candidate.Package.name)|$($candidate.Package.version)|")
+                    }
+                }
+            }
+        }
+        'install-tool' {
+            Assert-NoUnknownOptions -Arguments $options -Allowed @('--repo-root', '--workspace-dir', '--name', '--minimum')
+            $repoRoot = Resolve-AbsolutePath -Path (Get-RequiredOptionValue -Arguments $options -Name '--repo-root') -Base $callerDirectory
+            $workspaceDir = Resolve-WorkspaceDirectory -RepoRoot $repoRoot -WorkspaceDir (Get-OptionValue -Arguments $options -Name '--workspace-dir')
+            $name = Get-RequiredOptionValue -Arguments $options -Name '--name'
+            $minimum = Get-OptionValue -Arguments $options -Name '--minimum'
+            $installRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            $installRoot = Resolve-AbsolutePath -Path $installRoot -Base $callerDirectory
+            Invoke-InWorkspace -WorkspaceDir $workspaceDir -Action {
+                $metadata = Get-CargoMetadata -WorkspaceDir $workspaceDir
+                if ($null -eq $metadata) {
+                    throw "'$workspaceDir' is not a Cargo workspace."
+                }
+                $index = Get-WorkspaceIndex -Metadata $metadata
+                $minimums = [string[]]@()
+                if ($minimum -ne '') {
+                    $minimums = [string[]]@($minimum)
+                }
+                $tool = Resolve-WorkspaceTool -Index $index -Name $name -Minimums $minimums
+                if ($null -eq $tool) {
+                    throw "Tool '$name' is not a workspace binary; refusing to install it as a local workspace tool."
+                }
+                Invoke-CargoInstallPath -Root $installRoot -Tool $tool
+            }
+        }
+        'plan' {
+            Assert-NoUnknownOptions -Arguments $options -Allowed @('--repo-root', '--workspace-dir', '--group', '--image-id')
+            $repoRoot = Resolve-AbsolutePath -Path (Get-RequiredOptionValue -Arguments $options -Name '--repo-root') -Base $callerDirectory
+            $workspaceDir = Resolve-WorkspaceDirectory -RepoRoot $repoRoot -WorkspaceDir (Get-OptionValue -Arguments $options -Name '--workspace-dir')
+            $group = Get-OptionValue -Arguments $options -Name '--group'
+            $imageId = Get-OptionValue -Arguments $options -Name '--image-id' -Default $(if ($env:ANVIL_CONTAINER_IMAGE_ID) { $env:ANVIL_CONTAINER_IMAGE_ID } else { '' })
+            Invoke-InWorkspace -WorkspaceDir $workspaceDir -Action {
+                $plan = Get-WorkspacePlan -RepoRoot $repoRoot -WorkspaceDir $workspaceDir -Group $group -ImageId $imageId
+                $toolOutput = [System.Collections.Generic.List[object]]::new()
+                if ($null -ne $plan) {
+                    foreach ($tool in @($plan.Tools)) {
+                        $toolOutput.Add([ordered]@{
+                            bin = $tool.Bin
+                            package = $tool.Package
+                            version = $tool.Version
+                            minimums = [string[]]@($tool.Minimums)
+                            crate_dir = $tool.CrateDir
+                        })
+                    }
+                }
+                $payload = [ordered]@{
+                    has_workspace_tools = $toolOutput.Count -gt 0
+                    fingerprint = if ($toolOutput.Count -gt 0) { $plan.Fingerprint } else { '' }
+                    tools = @($toolOutput)
+                }
+                [Console]::Out.WriteLine(($payload | ConvertTo-Json -Depth 10 -Compress))
+            }
+        }
+        'ensure' {
+            Assert-NoUnknownOptions -Arguments $options -Allowed @('--repo-root', '--workspace-dir', '--root', '--group', '--image-id', '--prune')
+            $repoRoot = Resolve-AbsolutePath -Path (Get-RequiredOptionValue -Arguments $options -Name '--repo-root') -Base $callerDirectory
+            $workspaceDir = Resolve-WorkspaceDirectory -RepoRoot $repoRoot -WorkspaceDir (Get-OptionValue -Arguments $options -Name '--workspace-dir')
+            $root = Resolve-AbsolutePath -Path (Get-RequiredOptionValue -Arguments $options -Name '--root') -Base $callerDirectory
+            $group = Get-OptionValue -Arguments $options -Name '--group'
+            $imageId = Get-OptionValue -Arguments $options -Name '--image-id' -Default $(if ($env:ANVIL_CONTAINER_IMAGE_ID) { $env:ANVIL_CONTAINER_IMAGE_ID } else { '' })
+            $pruneText = Get-OptionValue -Arguments $options -Name '--prune' -Default '0'
+            $prune = 0
+            if (-not [int]::TryParse($pruneText, [ref]$prune)) {
+                throw "Invalid --prune value '$pruneText'."
+            }
+            Invoke-InWorkspace -WorkspaceDir $workspaceDir -Action {
+                Invoke-Ensure -RepoRoot $repoRoot -WorkspaceDir $workspaceDir -Root $root -Group $group -ImageId $imageId -Prune $prune
+            }
+        }
+        default {
+            throw "Unknown subcommand '$subcommand'."
+        }
+    }
+} catch {
+    Write-Diagnostic "workspace-tools: $_"
+    exit 1
+}
+
 === .delta.toml ===
 # >>> anvil-managed: anvil-delta
 # Changes to these workspace-level inputs conservatively affect every package.
@@ -3917,6 +5841,11 @@ as the source of truth for local verification.
   rather than repeating the whole tier during iteration.
 - Regenerate crate README files with `just anvil-readme --fix`; do not edit
   generated crate README files manually.
+- Wire repository-local Cargo binaries through `anvil-install-tool` and
+  `anvil-check-tool`, including them in the customized setup and prerequisite
+  groups that use them. Do not add raw `cargo install --path` steps to local,
+  CI, or container workflows; the Anvil flow provides source-aware caching,
+  validation, and container activation.
 - Format source with `just anvil-fmt --fix`.
 - Generated GitHub Actions dependency pins are maintained by cargo-anvil.
   Upgrade Anvil and regenerate rather than editing generated workflows.

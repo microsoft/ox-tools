@@ -14,8 +14,9 @@ credentials, runner pools, and additional checks.
   declared in the workspace `Cargo.toml`. This is separate from the minimum
   supported toolchain in an adopting repository.
 - Generated recipes require **Just 1.53.0 or newer**, Git, rustup, and the
-  prerequisites of the selected checks. PowerShell Core (`pwsh`) is required
-  for container orchestration and as the recipe interpreter on Windows.
+  prerequisites of the selected checks. PowerShell 7.0 or newer (`pwsh`) is
+  required for tool setup and workspace-tool resolution on every platform.
+  Container orchestration and Windows recipe execution use the same runtime.
   Impact analysis uses cargo-delta's managed snapshots and portable Just logic.
   `just anvil-setup` installs catalog tools and pinned public toolchains; it
   does not provision private toolchains, credentials,
@@ -87,6 +88,9 @@ credentials, runner pools, and additional checks.
   runner and group restrictions.
 - Containers provide a Linux environment, not isolation from untrusted
   repository code. Docker is supported; Podman is best-effort.
+- Workspace-local tool installation requires a current `Cargo.lock`. Run
+  `cargo generate-lockfile` to create one or `cargo update --workspace` to
+  refresh it.
 - One anvil-family tool owns a repository at a time. Catalogs are compiled
   into that tool; there are no runtime plugins.
 - Updates preserve repository edits but are not repository-wide transactions.

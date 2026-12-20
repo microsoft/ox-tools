@@ -132,6 +132,17 @@ installs the selected group's tools and public toolchains. Custom/path
 toolchains remain the runner owner's responsibility. Self-hosted runners must
 provision system dependencies themselves.
 
+Workspace-tool preparation runs before external scoped setup. The setup action
+discovers the selected group's workspace-local Cargo binaries, restores and
+ensures their fingerprint-specific cache, and places the active workspace-tool
+directory ahead of `$CARGO_HOME/bin` on `PATH`. This ordering makes a
+workspace-provided tool available even during a cold setup, including
+`pr-msrv` toolchain discovery. External setup then skips workspace-tool
+installation so it does not pollute the shared `$CARGO_HOME/bin` cache.
+
+Impact preparation uses the same setup action with `group: impact`; it does
+not maintain a separate manual tool bootstrap.
+
 The cargo-binstall action receives up to three outer attempts with bounded
 delays. Any action failure is retryable, including HTTP responses that the
 action's internal curl policy omits and failures from its platform-specific
@@ -145,8 +156,16 @@ architecture, Cargo configuration and toolchain files at both the repository
 and selected workspace roots, catalog versions, and job. Both legacy and TOML
 configuration filenames participate when present. Jobs can restore other jobs'
 installs within the same cache generation. `Cargo.lock` changes do not
-invalidate installed tools. Build outputs and impact artifacts are not part
-of this cache.
+invalidate installed external tools. Workspace-local tools use a
+separate source-aware cache keyed by the resolved tool fingerprint, including
+the relevant workspace path-dependency inputs and the execution toolchain.
+Build outputs and impact artifacts are not part of either cache.
+
+The setup action skips all workspace-tool cache and installation steps when
+the selected group discovers no workspace-local tools. A workspace-tool cache
+entry is saved only after the workspace-tool preparation step succeeds and
+only on a cache miss; a failed preparation never produces a reusable cache
+entry.
 
 The test and MSRV jobs enable disk cleanup on GitHub-hosted runners, removing
 unused preinstalled non-Rust toolchains. Cleanup is disabled by default in the

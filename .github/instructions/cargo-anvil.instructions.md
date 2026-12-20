@@ -29,6 +29,11 @@ as the source of truth for local verification.
   rather than repeating the whole tier during iteration.
 - Regenerate crate README files with `just anvil-readme --fix`; do not edit
   generated crate README files manually.
+- Wire repository-local Cargo binaries through `anvil-install-tool` and
+  `anvil-check-tool`, including them in the customized setup and prerequisite
+  groups that use them. Do not add raw `cargo install --path` steps to local,
+  CI, or container workflows; the Anvil flow provides source-aware caching,
+  validation, and container activation.
 - Format source with `just anvil-fmt --fix`.
 - Generated GitHub Actions dependency pins are maintained by cargo-anvil.
   Upgrade Anvil and regenerate rather than editing generated workflows.

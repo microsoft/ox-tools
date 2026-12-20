@@ -188,15 +188,33 @@ bootstrap-only setup for `none`, or that group's prerequisites otherwise.
 ADO installs catalog tools from source with `--locked`; it does not use
 cargo-binstall.
 
+Workspace-tool preparation runs before the selected group's external setup.
+The template discovers, caches, and ensures the fingerprint-specific
+workspace-tool directory, then places its `bin` directory ahead of
+`$CARGO_HOME/bin` on `PATH`. This ordering supports cold `pr-msrv` setup when
+the workspace supplies a tool required for toolchain discovery. External
+setup skips workspace-tool installation so external and workspace-local tools
+remain in separate cache roots.
+
+Impact preparation uses `setup.yml` with `group: impact`, rather than a
+separate manual setup sequence.
+
 ## Caching
 
 Cache identity includes OS, architecture, optional Cargo configuration and
 toolchain files at both the repository and selected workspace roots, and catalog
 versions. Absent Cargo configuration files do not prevent cache lookup.
-Manifest and lockfile changes do not
-invalidate installed tools. Build outputs, rustup toolchains, and impact
-artifacts are not cached. Check steps disable incremental compilation.
-The setup template exposes no cache-namespace override.
+Manifest and lockfile changes do not invalidate installed external tools.
+Workspace-local tools use a
+separate source-aware cache keyed by the resolved tool fingerprint, including
+the relevant workspace path-dependency inputs and the execution toolchain. Build
+outputs, rustup toolchains, and impact artifacts are not cached. Check steps
+disable incremental compilation. The setup template exposes no
+cache-namespace override.
+
+The template skips workspace-tool cache and installation steps when the group
+discovers no workspace-local tools. ADO `Cache@2` saves a workspace-tool cache
+entry after a successful job only, and only when the restore missed.
 
 The root pipeline controls service connections, variable groups, and approval
 gates. Keep scheduled-only credentials out of PR pipelines; compliance

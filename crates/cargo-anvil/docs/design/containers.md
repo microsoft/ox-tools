@@ -19,8 +19,11 @@ See [local execution](./local.md) for the recipes it wraps,
 
 ## 1. Prerequisites
 
-The host needs Git, `just`, PowerShell Core (`pwsh`), and a running container
-engine. Anvil installs none of these and manages no virtual machine.
+The host needs Git, `just`, PowerShell 7.0 or newer (`pwsh`), and a running
+container engine. Anvil installs none of these and manages no virtual machine.
+Workspace-local tool resolution requires a current `Cargo.lock`; run
+`cargo generate-lockfile` to create one or `cargo update --workspace` to
+refresh it.
 
 The image installs tools through `just anvil-setup binstall`. Cargo tools use
 current stable Rust so source fallbacks are not limited by an older workspace
@@ -41,7 +44,7 @@ succeed or its checksum does not match the pinned value.
 | `just anvil-container <command…>` | Run a command; without arguments, open a shell. |
 | `just anvil-container-tag` | Print the input-derived image reference without building. |
 | `just anvil-container-status` | Report the engine, mount point, image reference, and local availability; never build or pull. An unreachable engine is reported as unknown. |
-| `just anvil-container-down` | Remove this repository's Cargo cache volumes, retaining the image. |
+| `just anvil-container-down` | Remove this repository's download and workspace-tool cache volumes, retaining the image. |
 
 Arguments are whitespace-delimited: an argument containing spaces does not
 round-trip through the variadic recipe. Use the run-environment hook for such
@@ -69,6 +72,9 @@ finally { Remove-Item Env:ANVIL_CONTAINER_NO_CACHE }
 ## 3. Generated files and image contents
 
 - `.anvil/container.just`: generated recipes.
+- `.anvil/workspace-tools.ps1`: generated workspace-tool discovery and
+  installation helper, included in the image's input set and available at
+  runtime.
 - `.anvil/container/Dockerfile.dockerignore`: generated build-context filter.
 - `.anvil/container/Dockerfile`: repository-owned file with five Anvil-managed
   regions. Add custom instructions in the gaps; regeneration preserves them.
@@ -87,10 +93,16 @@ Edits inside managed regions require reconciliation; use gaps for additions.
 | `anvil-container-setup` | Packages or configuration needed by repository checks at run time. |
 | `anvil-container-entry` | Final Dockerfile overrides; preserve the launcher's environment and mount contract. |
 
-The build context admits only `.anvil/container/`, the six generated
-`.anvil/*.just` files, and root toolchain files. `.anvil-proposed` files are
-excluded. The resolved root MSRV is passed as a build argument; workspace
-source and its manifest are mounted at run time, not built into the image.
+The build context admits only `.anvil/container/`, the generated
+`.anvil/*.just` files, `.anvil/workspace-tools.ps1`, and root toolchain files.
+`.anvil-proposed` files are excluded. The resolved root MSRV is passed as a
+build argument; workspace source and its manifest are mounted at run time,
+not built into the image.
+
+Image construction installs only externally resolvable catalog tools. When
+customized setup includes a workspace-local tool with an empty minimum,
+`ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1` defers that installation until container
+startup, when the repository is mounted and can be inspected.
 
 Put certificates, installer scripts, and other files needed by custom `COPY`
 instructions under `.anvil/container/`. They then participate in both the build
@@ -101,8 +113,8 @@ copied into the image.
 
 The reference is `anvil-<repo>:<16 hex characters>`. The tag is derived from:
 
-- Every file under `.anvil/container/` and the generated `.anvil/*.just`
-  recipe set, excluding `.anvil-proposed` files.
+- Every file under `.anvil/container/`, the generated `.anvil/*.just` recipe
+  set, and `.anvil/workspace-tools.ps1`, excluding `.anvil-proposed` files.
 - Root `rust-toolchain.toml` and `rust-toolchain`, when present.
 - The resolved root MSRV, not the full manifest.
 
@@ -114,8 +126,11 @@ Windows. Symlinks in image inputs are refused. Recipe and declared text-input
 line endings are normalized for hashing.
 
 A run first reuses the local tag, then tries `Anvil-ResolveImage`, then builds.
-Any recipe edit can change the tag, even if it does not affect tool installation.
-Use `anvil-container-tag` to obtain the reference rather than duplicating the
+It inspects the selected image's immutable ID and uses that exact image for
+both workspace-tool fingerprinting and execution, so a mutable tag cannot
+select different contents between those operations. Any recipe or helper edit
+can change the tag, even if it does not affect tool installation. Use
+`anvil-container-tag` to obtain the reference rather than duplicating the
 hashing algorithm.
 
 **The tag identifies build inputs, not verified image contents or a
@@ -137,6 +152,7 @@ run from inside the repository. Its working directory is mapped beneath
 | `anvil-<repo>-cargo-registry` volume | `/usr/local/cargo/registry` |
 | `anvil-<repo>-cargo-git` volume | `/usr/local/cargo/git` |
 | Host Cargo `config.toml` or legacy `config`, read-only | `/usr/local/cargo/config.toml` |
+| `anvil-<repo>-workspace-tools` volume | `/usr/local/cargo/anvil-workspace-tools` |
 
 The `/workspace` parent is writable. cargo-delta creates temporary baseline
 worktrees beside the Git root, so this layout keeps those worktrees inside the
@@ -163,13 +179,23 @@ Tools and toolchains come from the image, not host Cargo or rustup directories.
 `target/` remains on the repository bind mount; switching between native and
 container builds can trigger recompilation.
 
+At startup, the generated helper resolves workspace-local tools from the
+mounted repository and installs them into a fingerprint-specific directory in
+the workspace-tools volume. The active directory's `bin` precedes the
+image's `$CARGO_HOME/bin` on `PATH`, so the current workspace build wins over an
+older external binary. The command holds a shared lease for the entire
+workload; active fingerprints cannot be pruned. Pruning is best-effort and
+retains at most `N=10` inactive fingerprint directories by least-recently-used
+order. `N=10` is a default retention bound, not a guarantee that every inactive
+entry is removable.
+
 The image includes Git LFS so cargo-delta can create baseline worktrees in
 repositories whose checkout hooks require it. Baseline content still skips LFS
 smudging during impact analysis.
 
 Image and volume names use the sanitized repository directory name. Checkouts
-with the same sanitized name share download caches, so `anvil-container-down`
-can affect another checkout.
+with the same sanitized name share download and workspace-tool caches, so
+`anvil-container-down` can affect another checkout.
 
 Linux engines run as the invoking non-root user's UID/GID; engines reached
 through WSL use the WSL user's IDs. Docker Desktop handles Windows/macOS

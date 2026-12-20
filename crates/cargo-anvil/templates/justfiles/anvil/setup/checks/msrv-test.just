@@ -8,7 +8,7 @@
 [group("anvil-setup")]
 [private]
 anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
+    {{ if os() == "windows" { "& " } else { "" } }}{{ if os() == "windows" { "'" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { "'" + replace(justfile(), "'", "''") + "'" } else { quote(justfile()) } }} _anvil-msrv-test-setup
 
 [private]
 _anvil-msrv-test-setup:
@@ -18,7 +18,7 @@ _anvil-msrv-test-setup:
 [group("anvil-setup")]
 [private]
 anvil-msrv-test-validate-prereqs: anvil-tool-cargo-each-validate-prereqs
-    {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-validate-prereqs
+    {{ if os() == "windows" { "& " } else { "" } }}{{ if os() == "windows" { "'" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) } }} --justfile {{ if os() == "windows" { "'" + replace(justfile(), "'", "''") + "'" } else { quote(justfile()) } }} _anvil-msrv-test-validate-prereqs
 
 [private]
 _anvil-msrv-test-validate-prereqs:

@@ -108,6 +108,7 @@ pub(crate) fn anvil_artifacts() -> Vec<Artifact> {
 
     out.extend(justfile::headers());
     out.push(justfile::setup::tools());
+    out.push(justfile::setup::workspace_tools());
     out.push(justfile::setup::versions());
     out.push(justfile::helpers::common());
     out.push(justfile::helpers::impact());
@@ -337,6 +338,7 @@ mod tests {
             region::delta(),
             region::clippy(),
             region::gitattributes(),
+            justfile::setup::workspace_tools(),
             github::setup_action(),
             github::just_problem_matcher(),
             github::run_group_action(),

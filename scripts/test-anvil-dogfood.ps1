@@ -229,6 +229,35 @@ function Invoke-Just {
     Invoke-Native -Command 'just' -Arguments $Arguments -WorkingDirectory $RepoRoot -Environment $env -AllowFailure:$AllowFailure
 }
 
+function Invoke-JustWithInput {
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$InputText,
+        [switch]$AllowFailure
+    )
+
+    $previousEngine = $env:ANVIL_CONTAINER_ENGINE
+    $previousLocation = Get-Location
+    try {
+        $env:ANVIL_CONTAINER_ENGINE = $script:CurrentEngine
+        Set-Location -LiteralPath $RepoRoot
+        $stdout = $InputText | & just @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        Set-Location -LiteralPath $previousLocation
+        if ($null -eq $previousEngine) {
+            Remove-Item Env:ANVIL_CONTAINER_ENGINE -ErrorAction SilentlyContinue
+        } else {
+            $env:ANVIL_CONTAINER_ENGINE = $previousEngine
+        }
+    }
+
+    if (-not $AllowFailure -and $exitCode -ne 0) {
+        throw "just $($Arguments -join ' ') failed with exit code $exitCode"
+    }
+    [pscustomobject]@{ ExitCode = $exitCode; Output = ($stdout -join "`n") }
+}
+
 function Get-ImageReference {
     # anvil-container-status reports the reference without building it.
     $status = Invoke-Just -Arguments @('anvil-container-status') -AllowFailure
@@ -317,7 +346,8 @@ function Invoke-Suite([string]$EngineName) {
         '.anvil/groups.just',
         '.anvil/helpers.just',
         '.anvil/setup.just',
-        '.anvil/container.just'
+        '.anvil/container.just',
+        '.anvil/workspace-tools.ps1'
     )) {
         Assert-That "$artifact is present" (Test-Path -LiteralPath (Join-Path $RepoRoot $artifact))
     }
@@ -401,6 +431,21 @@ function Invoke-Suite([string]$EngineName) {
     Assert-Equal 'anvil-fmt runs inside the image' 0 $fmt.ExitCode
     if ($fmt.ExitCode -ne 0) { Write-Tail "$($fmt.StdOut)`n$($fmt.StdErr)" }
 
+    $workspaceTool = Invoke-Just -Arguments ($ContainerArguments + @('which', 'cargo-each')) -AllowFailure
+    Assert-Equal 'cargo-each resolves inside the container' 0 $workspaceTool.ExitCode
+    Assert-That 'the workspace-tools cache precedes cargo home on PATH' `
+        ($workspaceTool.StdOut.Trim() -match '^/usr/local/cargo/anvil-workspace-tools/[0-9a-f]{32}/bin/cargo-each$') `
+        $workspaceTool.StdOut
+
+    $stdin = Invoke-JustWithInput -Arguments ($ContainerArguments + @('cat')) `
+        -InputText 'dogfood-stdin'
+    Assert-Equal 'non-interactive stdin reaches the container command' 'dogfood-stdin' $stdin.Output.Trim()
+
+    $commandSuccess = Invoke-Just -Arguments ($ContainerArguments + @('true')) -AllowFailure
+    Assert-Equal 'a successful container command returns zero' 0 $commandSuccess.ExitCode
+    $commandFailure = Invoke-Just -Arguments ($ContainerArguments + @('false')) -AllowFailure
+    Assert-Equal 'a failed container command preserves its exit code' 1 $commandFailure.ExitCode
+
     Write-Section "$EngineName : image reuse"
 
     $secondReference = Get-ImageReference
@@ -435,6 +480,7 @@ function Invoke-Suite([string]$EngineName) {
         @{ File = '.anvil/helpers.just';   Why = 'private orchestration and impact definitions affect execution' }
         @{ File = '.anvil/setup.just';     Why = 'pins and install recipes decide what is installed' }
         @{ File = '.anvil/container.just'; Why = 'the driver passes build args, secrets and hook output into the build' }
+        @{ File = '.anvil/workspace-tools.ps1'; Why = 'workspace tool discovery and installation define the runtime image' }
     )
 
     foreach ($case in $cases) {

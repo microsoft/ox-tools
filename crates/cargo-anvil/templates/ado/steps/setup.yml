@@ -89,13 +89,76 @@ steps:
   - ${{ if eq(parameters.group, 'none') }}:
       - pwsh: 'Write-Host "anvil-setup: group=none, skipping tool install"'
         displayName: anvil setup (group=none -- skip tool install)
-  - ${{ elseif eq(parameters.group, '') }}:
-      - pwsh: just anvil-setup
+  - ${{ if ne(parameters.group, 'none') }}:
+      - pwsh: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $group = '${{ parameters.group }}'
+          $planArgs = @(
+            '-NoProfile', '-File', '.anvil/workspace-tools.ps1', 'plan',
+            '--repo-root', '.', '--workspace-dir', @ANVIL_WORKSPACE_DIR_JSON@
+          )
+          if (-not [string]::IsNullOrEmpty($group)) {
+            $planArgs += @('--group', $group)
+          }
+          $planJson = & pwsh @planArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $plan = $planJson | ConvertFrom-Json
+          $fingerprint = [string]$plan.fingerprint
+          $wsRoot = Join-Path $cargoHome 'anvil-workspace-tools'
+          $wsPath = Join-Path $wsRoot $fingerprint
+          Write-Host "##vso[task.setvariable variable=anvil_has_workspace_tools]$($plan.has_workspace_tools.ToString().ToLowerInvariant())"
+          Write-Host "##vso[task.setvariable variable=anvil_workspace_tools_fingerprint]$fingerprint"
+          Write-Host "##vso[task.setvariable variable=anvil_cargo_home]$cargoHome"
+          Write-Host "##vso[task.setvariable variable=anvil_workspace_tools_root]$wsRoot"
+          Write-Host "##vso[task.setvariable variable=anvil_workspace_tools_path]$wsPath"
+        displayName: anvil setup (plan workspace tools)
+
+      - task: Cache@2
+        condition: and(succeeded(), eq(variables['anvil_has_workspace_tools'], 'true'))
+        inputs:
+          key: 'anvil-ws-v1 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_workspace_tools_fingerprint)"'
+          path: '$(anvil_workspace_tools_path)'
+        displayName: anvil setup (cache workspace tools)
+
+      - pwsh: |
+          $group = '${{ parameters.group }}'
+          $ensureArgs = @(
+            '-NoProfile', '-File', '.anvil/workspace-tools.ps1', 'ensure',
+            '--repo-root', '.', '--workspace-dir', @ANVIL_WORKSPACE_DIR_JSON@,
+            '--root', '$(anvil_workspace_tools_root)'
+          )
+          if (-not [string]::IsNullOrEmpty($group)) {
+            $ensureArgs += @('--group', $group)
+          }
+          $activeRoot = (& pwsh @ensureArgs)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expectedFingerprint = '$(anvil_workspace_tools_fingerprint)'
+          if (-not ([System.IO.Path]::GetFileName($activeRoot.Trim()) -ceq $expectedFingerprint)) {
+            Write-Error "Workspace tools fingerprint mismatch; planned '$expectedFingerprint' but activated '$activeRoot'."
+            exit 1
+          }
+
+          $cargoBin = Join-Path '$(anvil_cargo_home)' 'bin'
+          $activeRootBin = Join-Path $activeRoot 'bin'
+          Write-Host "##vso[task.prependpath]$cargoBin"
+          Write-Host "##vso[task.prependpath]$activeRootBin"
+          Write-Host "##vso[task.setvariable variable=ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT]$activeRoot"
+        condition: and(succeeded(), eq(variables['anvil_has_workspace_tools'], 'true'))
+        displayName: anvil setup (install workspace tools)
+
+  - ${{ if eq(parameters.group, '') }}:
+      - pwsh: |
+          & just anvil-setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         displayName: anvil setup (install full catalog)
         env:
           JUST_VERBOSE: "1"
-  - ${{ else }}:
-      - pwsh: just anvil-${{ parameters.group }}-setup
+          ANVIL_SKIP_WORKSPACE_TOOLS: "1"
+  - ${{ if and(ne(parameters.group, ''), ne(parameters.group, 'none')) }}:
+      - pwsh: |
+          & just anvil-${{ parameters.group }}-setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         displayName: anvil setup (install ${{ parameters.group }} prerequisites)
         env:
           JUST_VERBOSE: "1"
+          ANVIL_SKIP_WORKSPACE_TOOLS: "1"
