@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.35.4"
-catalog_checksum = "sha256:8d5e3824bdac6d875ec9cc43c861b388482ed524d44dfd349830ac7aa8fb760e"
+tool_version = "0.36.0"
+catalog_checksum = "sha256:a018437f349ce849ead39d6e21477ac63db71dc0d2fbcde3846cf96e8f9aaa46"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -13,7 +13,7 @@ checksum = "sha256:3093d9f3fe5271e56f204555b81fdeb3a120307e6b47d467d74e9dbd84af5
 
 [[file]]
 path = ".anvil/container.just"
-checksum = "sha256:cc8f39b122bc9864df5823204be039a24b418c9285f5f8806ee4fe67c163261e"
+checksum = "sha256:4603032003082b2e8051e752a30ae654d02de3566593b8fdfe81567114e8a2b8"
 
 [[file]]
 path = ".anvil/container/Dockerfile.dockerignore"
@@ -105,7 +105,7 @@ checksum = "sha256:0eed89eb9d077f29513f8a719b2bcf394164e52c338d6981eabd08ce439bd
 [[region]]
 host = ".anvil/container/Dockerfile"
 id = "anvil-container-setup"
-checksum = "sha256:ca8525b428792d61f89754ceebb71bf59a9b8a89adb317e7e9c1062094b9eec8"
+checksum = "sha256:bb9695c45e40f3e83338d577c5ab4cacb0fa5b9afe9d6bd4fde52bba24500d19"
 
 [[region]]
 host = ".anvil/container/Dockerfile"

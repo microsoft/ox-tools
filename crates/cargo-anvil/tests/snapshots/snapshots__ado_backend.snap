@@ -1238,7 +1238,11 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 WORKDIR /opt/anvil
 COPY . ./
 ARG ANVIL_ROOT_MSRV
-RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+# The host Cargo configuration stays outside CARGO_HOME so recursive chmod
+# cannot hit its read-only EROFS mount. Its temporary copy is restored or
+# removed before chmod and the layer commit, keeping it out of the image.
+RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
+    : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
     && rustup toolchain install stable --profile minimal \
     && setup_toolchain="${ANVIL_ROOT_MSRV}" \
     && if [ "${setup_toolchain}" = "none" ] \
@@ -1251,8 +1255,24 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
         && rustup default "${setup_toolchain}"; \
     fi \
     && printf "import '.anvil/anvil.just'\n" > Justfile \
+    && had_cargo_config=0 \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ -f "${CARGO_HOME}/config.toml" ]; then \
+            cp "${CARGO_HOME}/config.toml" /tmp/anvil-prior-cargo-config.toml \
+            && had_cargo_config=1; \
+        fi \
+        && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
+    fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
         ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ "${had_cargo_config}" -eq 1 ]; then \
+            cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
+            && rm -f /tmp/anvil-prior-cargo-config.toml; \
+        else \
+            rm -f "${CARGO_HOME}/config.toml"; \
+        fi; \
+    fi \
     && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
     && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
@@ -1406,6 +1426,27 @@ _anvil-container-path host_path:
         exit 1
     }
     Write-Output $translated.Trim()
+
+# Find the host Cargo configuration using the same filename precedence as
+# Cargo. Build and run paths share this helper so they never forward different
+# files when both spellings exist.
+[private]
+[script("pwsh", "-NoProfile")]
+_anvil-cargo-config:
+    $ErrorActionPreference = 'Stop'
+    $cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+        $env:CARGO_HOME
+    } else {
+        Join-Path $HOME '.cargo'
+    }
+    foreach ($name in @('config', 'config.toml')) {
+        $candidate = Join-Path $cargoHome $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Write-Output (Resolve-Path -LiteralPath $candidate).Path
+            exit 0
+        }
+    }
+    exit 0
 
 # Require the exact Dockerfile name because BuildKit derives
 # `Dockerfile.dockerignore` from it. A case variant would silently widen the
@@ -1906,6 +1947,10 @@ _anvil-container-image:
                 exit 1
             }
             foreach ($id in $secrets.Keys) {
+                if ($id -ieq 'anvil_cargo_config') {
+                    Write-Error "anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"
+                    exit 1
+                }
                 if ([string]::IsNullOrWhiteSpace($secrets[$id])) {
                     Write-Error "anvil: Anvil-BuildSecrets returned an empty value for secret '$id'"
                     exit 1
@@ -1919,7 +1964,36 @@ _anvil-container-image:
         }
     }
 
+    $hookSecretCount = $secretArgs.Count
+    $stagedCargoConfig = $null
     try {
+        $hostCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-cargo-config
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $hostCargoConfig = "$hostCargoConfig".Trim()
+        if (-not [string]::IsNullOrWhiteSpace($hostCargoConfig)) {
+            if ($IsWindows -and $engineCmd[-1] -eq 'podman' -and -not $engine.StartsWith('wsl.exe|')) {
+                [Console]::Error.WriteLine(
+                    "anvil: native Windows Podman does not support build secrets, so build-time host Cargo config forwarding is skipped; run-time bind-mounting still applies")
+            } else {
+                $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $hostCargoConfig
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                $engineCargoConfig = "$engineCargoConfig".Trim()
+                if ($engineCargoConfig.Contains(',')) {
+                    $stagedCargoConfig = Join-Path ([System.IO.Path]::GetTempPath()) "anvil-cargo-config-$([System.Guid]::NewGuid().ToString('N')).toml"
+                    Copy-Item -LiteralPath $hostCargoConfig -Destination $stagedCargoConfig
+                    $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $stagedCargoConfig
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    $engineCargoConfig = "$engineCargoConfig".Trim()
+                    if ($engineCargoConfig.Contains(',')) {
+                        Write-Error "anvil: the container engine cannot forward a Cargo config path containing a comma, including the temporary path '$engineCargoConfig'; change the system temporary directory to a path without commas"
+                        exit 1
+                    }
+                }
+                $secretArgs += "id=anvil_cargo_config,src=$engineCargoConfig"
+                [Console]::Error.WriteLine("anvil: forwarding host Cargo config for build: $hostCargoConfig")
+            }
+        }
+
         # Progress goes to stderr: callers capture this recipe's stdout to learn
         # the image reference, so anything else written there becomes part of it.
         [Console]::Error.WriteLine("anvil: building $image (inputs changed or first run)")
@@ -1963,9 +2037,9 @@ _anvil-container-image:
             # consistently -- podman on Windows cannot mount one at all, and
             # fails with a path error that names neither the secret nor the
             # engine. Say so once, rather than leaving that to be rediscovered.
-            if ($secretArgs.Count -gt 0) {
+            if ($hookSecretCount -gt 0) {
                 [Console]::Error.WriteLine(
-                    "anvil: the build passed $($secretArgs.Count) secret(s) from $hookRel. " +
+                    "anvil: the build passed $hookSecretCount secret(s) from $hookRel. " +
                     "If the failure above is about a temp file or path, the engine may not support " +
                     "build secrets on this host.")
             }
@@ -1973,6 +2047,9 @@ _anvil-container-image:
         }
     } finally {
         foreach ($name in $secretEnv) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        if ($stagedCargoConfig) {
+            Remove-Item -LiteralPath $stagedCargoConfig -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Write-Output $image
@@ -2060,6 +2137,16 @@ anvil-container *command:
     $runArgs = @('run', '--rm', '--platform', 'linux/amd64')
     $runArgs += $interactive ? '-it' : '-i'
     $runArgs += @('-v', "${engineRoot}:{{anvil_container_workdir}}")
+
+    $hostCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-cargo-config
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $hostCargoConfig = "$hostCargoConfig".Trim()
+    if (-not [string]::IsNullOrWhiteSpace($hostCargoConfig)) {
+        $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $hostCargoConfig
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $engineCargoConfig = "$engineCargoConfig".Trim()
+        $runArgs += @('-v', "${engineCargoConfig}:/usr/local/cargo/config.toml:ro")
+    }
 
     # A checkout whose `.git` is a file keeps its real git directory elsewhere:
     # a linked worktree points into the main clone, `--separate-git-dir` and a

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-20
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: use cargo-gamma 0.9.3 for mutation checks ([#516](https://github.com/microsoft/ox-tools/pull/516))
+  - cargo-anvil: wait for impact files before scoped checks read them ([#496](https://github.com/microsoft/ox-tools/pull/496))
+
 ## [0.35.4] - 2026-12-18
 
 - 🐛 Bug Fixes

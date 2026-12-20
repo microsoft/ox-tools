@@ -7,10 +7,12 @@
 //! End-to-end contracts for the generated recipe surface.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use cargo_anvil::Catalog;
 use cargo_anvil::test_support::{Cli, run_update};
+use serial_test::serial;
 use tempfile::TempDir;
 
 fn write(path: &Path, contents: &str) {
@@ -78,6 +80,82 @@ fn generated_with_catalog(catalog: &Catalog) -> Generated {
 
 fn generated() -> Generated {
     generated_with_catalog(&Catalog::anvil())
+}
+
+/// Runs an emitted recipe contract in the generated workspace.
+fn run_recipe(root: &Path, recipe: &str, environment: &[(&str, PathBuf)]) -> Output {
+    let mut command = Command::new("just");
+    command
+        .args(["--justfile", "Justfile", "--color", "never", recipe])
+        .current_dir(root);
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+/// Reports whether the external interpreters needed by recipe contract tests exist.
+fn recipe_tools_available() -> bool {
+    ["git", "just", "pwsh"]
+        .iter()
+        .all(|tool| Command::new(tool).arg("--version").output().is_ok())
+}
+
+/// Creates a selectable engine executable that no test is expected to reach.
+fn write_failing_engine(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("docker.cmd");
+        write(&path, "@echo off\r\nexit /b 1\r\n");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("docker");
+        write(&path, "#!/bin/sh\nexit 1\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Creates an engine that records a build argument vector without running Docker.
+fn write_recording_engine(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("docker.cmd");
+        write(
+            &directory.join("record-engine.ps1"),
+            "$ErrorActionPreference = 'Stop'\r\n\
+             $PSNativeCommandUseErrorActionPreference = $true\r\n\
+             Set-Content -LiteralPath $env:ANVIL_TEST_ENGINE_LOG -Value @($args)\r\n",
+        );
+        write(
+            &path,
+            "@echo off\r\n\
+             if \"%~1\"==\"--version\" exit /b 0\r\n\
+             if not \"%~1\"==\"build\" exit /b 1\r\n\
+             pwsh -NoProfile -File \"%~dp0record-engine.ps1\" %*\r\n\
+             exit /b %ERRORLEVEL%\r\n",
+        );
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("docker");
+        write(
+            &path,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"build\" ]; then printf '%s\\n' \"$@\" > \"$ANVIL_TEST_ENGINE_LOG\"; exit 0; fi\n\
+             exit 1\n",
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
 }
 
 #[test]
@@ -539,6 +617,210 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
     assert!(generated.container.contains(r#"anvil_container_workdir := "/workspace/repo""#));
     assert!(dockerfile.contains("RUN mkdir -p /workspace/repo && chmod 1777 /workspace"));
     assert!(dockerfile.contains("WORKDIR /workspace/repo"));
+}
+
+#[test]
+#[serial]
+fn cargo_config_prefers_legacy_spelling_over_toml() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(&cargo_home.path().join("config.toml"), "[net]\noffline = true\n");
+    write(&cargo_home.path().join("config"), "[net]\noffline = false\n");
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", cargo_home.path().to_path_buf())],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        cargo_home.path().join("config").display().to_string()
+    );
+}
+
+#[test]
+#[serial]
+fn cargo_config_uses_toml_when_legacy_spelling_is_absent() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(&cargo_home.path().join("config.toml"), "[net]\noffline = true\n");
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", cargo_home.path().to_path_buf())],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        cargo_home.path().join("config.toml").display().to_string()
+    );
+}
+
+#[test]
+#[serial]
+fn cargo_config_resolves_relative_cargo_home_to_an_absolute_path() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = generated.temp.path().join("cargo-home");
+    let config = cargo_home.join("config");
+    write(&config, "[net]\noffline = true\n");
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", PathBuf::from("cargo-home"))],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let actual = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    assert!(actual.is_absolute());
+    assert_eq!(actual, config);
+}
+
+#[test]
+#[serial]
+fn cargo_config_outputs_nothing_when_absent() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", cargo_home.path().to_path_buf())],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+}
+
+#[test]
+#[serial]
+fn build_secret_stages_cargo_config_paths_containing_commas() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+
+    let cargo_home = generated.temp.path().join("cargo, home");
+    write(&cargo_home.join("config"), "[net]\noffline = true\n");
+    let tools = TempDir::new().unwrap();
+    let engine = write_recording_engine(tools.path());
+    let engine_log = generated.temp.path().join("engine-arguments.txt");
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new("just")
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-image"])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_TEST_ENGINE_LOG", &engine_log)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let arguments = std::fs::read_to_string(&engine_log).unwrap();
+    let staged = arguments
+        .lines()
+        .find_map(|argument| argument.strip_prefix("id=anvil_cargo_config,src="))
+        .map_or_else(|| panic!("missing staged Cargo config secret path: {arguments}"), PathBuf::from);
+    assert!(!staged.to_string_lossy().contains(','));
+    assert!(
+        staged.file_name().unwrap().to_string_lossy().starts_with("anvil-cargo-config-"),
+        "{staged:?}"
+    );
+    assert!(!staged.exists(), "the staged Cargo config must be removed: {staged:?}");
+}
+
+#[test]
+#[serial]
+fn build_secrets_reject_reserved_host_cargo_config_id() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+    let tools = TempDir::new().unwrap();
+    let engine = write_failing_engine(tools.path());
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &generated.temp.path().join(".anvil/container/hooks.ps1"),
+        "function Anvil-BuildSecrets {\n    @{ Secrets = @{ anvil_cargo_config = 'reserved' } }\n}\n",
+    );
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = Command::new("just");
+    command
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-image"])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env("CARGO_HOME", cargo_home.path());
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

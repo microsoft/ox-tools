@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-anvil"
-version = "0.35.4"
+version = "0.36.0"
 dependencies = [
  "assert_cmd",
  "clap",
