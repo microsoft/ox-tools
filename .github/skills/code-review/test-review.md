@@ -8,11 +8,21 @@ This guide is the repository's test policy. Within its scope it takes precedence
 
 ## Determinism first
 
-**Determinism is the primary focus.** A test must reach the same verdict from the same controlled inputs, independent of test order, parallel tests, host state, and timing. Determinism also makes tests fast: a test that avoids real I/O, wall-clock timers, network access, and subprocesses runs in-process in microseconds and never needs retries.
+**Determinism is the primary focus.** A test must reach the same verdict from the same controlled inputs, independent of test order, parallel tests, host state, and timing. Ordinary scenario matrices should use controlled doubles so they stay fast, deterministic, and free from uncontrolled I/O. A test may use real operating-system interactions when those interactions are the implementation detail or API contract that the test owns.
 
 Code that performs I/O or system calls, reads clocks, or uses randomness must support controlled test doubles through an abstraction ([M-MOCKABLE-SYSCALLS](https://microsoft.github.io/rust-guidelines/guidelines/libs/resilience/#M-MOCKABLE-SYSCALLS)). When no existing abstraction controls a dependency, recommend adding one.
 
-Expose test-only public APIs only when they provide customer-useful fakes behind a non-default `test-util` feature. Keep internal mocks private. Use `#[cfg(test)]` for unit tests, `private-test-util` in a private implementation crate, or an unpublished testing crate for a public package. Do not expand the public API for internal testing needs alone.
+A private crate is always private API. A crate is private when it has `publish = false`, or when its documentation defines its API as internal-only. This remains true when the crate is published so that a public facade crate can re-export parts of it.
+
+Use these rules to expose test support:
+
+- A public API crate exposes a non-default `test-util` feature only for customer-facing fakes that help users test their own code. The crate must not expand its API only to support its own integration tests.
+- A separate `publish = false` crate such as `foo_testing` hosts shared internal integration-test helpers that do not depend on the public crate under test. Add that crate only as a dev-dependency. Its whole API is private test-only API, so it does not need a feature gate.
+- A private implementation crate hosts shared internal fixtures needed by the public facade's tests. The fixtures use implementation-owned types directly; they do not depend on the public facade. Expose them behind `private-test-util`, and let the facade's tests enable that feature on the implementation crate through a dev-dependency. This avoids a dependency cycle.
+- A private API crate can expose shared internal helpers as `pub` items behind a non-default `private-test-util` feature. A dedicated `publish = false` testing-only crate can expose those helpers directly.
+- Unit-test mocks stay in `#[cfg(test)]` in every crate.
+
+Do not expand a public crate's API only for its own tests. These crate boundaries keep public customer support separate from private test support.
 
 Conditionally compiled test-only code must not change what unconditionally compiled production code does.
 
@@ -41,7 +51,7 @@ Doctests are documentation, not the test suite of record. They are compiled and 
 
 1. Read the changed tests, their setup and cleanup, and the exercised production path. Identify the contract and every uncontrolled dependency.
 2. Check input control, state isolation, and synchronization first, then assertions.
-3. Exercise the contract through the narrowest API that owns it, with collaborators mocked; prefer the public API from `tests/` when it suffices. For concurrency, verify invariants across explored schedules, not one fixed schedule.
+3. Exercise the contract through the narrowest API that owns it, with collaborators mocked. Use unit tests in `src/` for private implementation contracts that public APIs cannot exercise, and use `tests/` for public API contracts and explicit process isolation. For concurrency, verify invariants across explored schedules, not one fixed schedule.
 4. Report only evidenced defects: cite the source, name the wrong outcome or uncontrolled dependency, and recommend the smallest fix that preserves coverage. Skip style nits.
 
 Passing CI, stable snapshots, stress reruns, or a closed bug do not prove determinism or a root-cause fix. Distinguish harness defects from product races, and preserve security checks and meaningful assertions.
@@ -58,9 +68,9 @@ Markers: `reqwest::`, `TcpStream::connect`, `UdpSocket::bind`.
 
 ### Processes
 
-Unit tests must not spawn processes. Mock the process runner, or call the library entry point that the binary wraps in-process with explicit arguments, environment, working directory, and I/O.
+Mock the process runner, or call the library entry point that the binary wraps in-process, for ordinary scenario matrices. Pass explicit arguments, environment, working directory, and I/O to that entry point.
 
-Preserve real subprocess coverage in Cargo integration tests under `tests/` when process behavior itself is the documented contract. For these tests, prepare shared test executables before invoking the test runner and pass their exact paths. Fixture constructors must not invoke Cargo or `rustc`.
+Real subprocess tests are allowed in unit tests when they exercise private operating-system or process implementation details. They are also allowed in integration tests for public API contracts or explicit process isolation. For these tests, prepare shared test executables before invoking the test runner and pass their exact paths. Tests and fixture constructors must never invoke Cargo or `rustc`.
 
 Do not spawn processes for unrelated scenario matrices. Mock the process runner for those cases.
 
@@ -86,9 +96,9 @@ Markers: `SystemTime::now`, `Instant::now`, `Utc::now`, `thread_rng`, `rand::rng
 
 ### Fixtures
 
-Unit tests must not access the filesystem at runtime. Use in-memory values, byte buffers, `include_str!`, or `include_bytes!`.
+Prefer in-memory values, byte buffers, `include_str!`, or `include_bytes!` for ordinary test inputs.
 
-Cargo integration tests can cover real filesystem behavior. These tests must create isolated temporary directories under the OS temporary path, such as `tempfile::TempDir`, and clean them up when the test ends.
+Real filesystem tests may be unit tests of private operating-system implementation details or integration tests of public API contracts. They must create isolated operating-system temporary directories, such as `tempfile::TempDir`, and clean them up when the test ends.
 
 Treat everything under the Git worktree, including gitignored paths, as read-only in tests.
 
@@ -96,7 +106,9 @@ Markers: `fs::write`, `File::create`, `create_dir_all`.
 
 ### Cargo crate build scripts
 
-In a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`), flag an added or changed step when only test code consumes its output or setting. This includes generating a deterministic test fixture or helper and probing a tool solely for a test. Cite the step and the test code that consumes the result. Leave steps needed by production builds alone, even when tests also use their output.
+Do not add test-only steps to a crate's Cargo build script (`build.rs` or the path set by `package.build` in `Cargo.toml`). This includes generating ad-hoc deterministic test fixtures or helpers and probing tools solely for tests. Flag each added or changed test-only step that falls outside the exception below, and cite the test code that consumes its output or setting.
+
+An API or ecosystem tool can use `build.rs` as the standard way to generate code for production scenarios. For example, gRPC and protobuf tools generate production code and benchmark code as well as test code. In these cases, the same `build.rs` pattern can generate code for tests, including tests in dedicated test crates.
 
 Prepare shared integration-test executables through test orchestration before invoking the test runner. Do not prepare them inside crate build scripts or fixture constructors. Pass their exact paths to the tests.
 
@@ -108,25 +120,29 @@ Markers: `OUT_DIR`, `rustc-env`, `rustc-cfg`.
 
 Tests must use test-local state, even when this requires redesigning the code under test. Share only immutable inputs.
 
-Shared mutable state is permitted only when a design document explicitly accepts the limitation. In an approved case, every reader and writer must hold mutual exclusion from setup through cleanup. Restore the original state before releasing the lock whether the test succeeds or fails.
+Unit tests must not modify thread-global or process-global state. Prefer a design that does not depend on global state. When a test must modify global state and refactoring is impractical, isolate it in a dedicated Cargo integration test binary under `tests/` so that it runs in its own process. Serialize it with other global-state-modifying tests in the same binary. Every reader and writer must hold mutual exclusion from setup through cleanup. Restore the original state before releasing the lock, whether the test succeeds or fails.
 
-A same-process lock, such as `#[serial(resource)]`, only serializes tests within one process. If an approved shared mutable resource is external and processes can access it concurrently, such as under `cargo nextest`, every accessing process must use cross-process synchronization. For example, use `serial_test`'s `file_serial` with the same lock file in every accessing process.
+If that isolated integration test also needs private implementation details, use the private implementation crate pattern: the `foo` facade declares a dev-dependency on `foo_impl` with `private-test-util`, and its integration tests under `tests/` use that dependency to reach private test hooks. Do not expose `private-test-util` from a public API crate for this purpose.
 
-For real filesystem behavior, give each integration test its own temporary directory, such as a `tempfile::TempDir`, that the test removes when it ends.
+A same-process lock, such as `#[serial(resource)]`, only serializes tests within one process. If an isolated test uses a shared mutable external resource that processes can access concurrently, such as under `cargo nextest`, every accessing process must use cross-process synchronization. For example, use `serial_test`'s `file_serial` with the same lock file in every accessing process.
+
+For real filesystem behavior, give each test its own temporary directory, such as a `tempfile::TempDir`, that the test removes when it ends.
 
 ### Global state
 
-Inject owned state where possible. Process-global state is permitted only when a design document explicitly accepts the limitation. In an approved case, every same-process reader and writer must hold mutual exclusion from setup through cleanup. Restore the original state before releasing the lock whether the test succeeds or fails.
+Inject owned state where possible. Unit tests must not modify thread-global or process-global state. Design production logic without global state whenever practical. When modification is unavoidable and refactoring is impractical, place the test in a dedicated Cargo integration test binary under `tests/`. Use a dedicated binary per independently mutable global resource, or serialize the modifying tests that share a binary. Every same-process reader and writer of an isolated test's shared global state must hold mutual exclusion from setup through cleanup. Restore the original state before releasing the lock, whether the test succeeds or fails.
+
+Deterministic infrastructure with a process-lifetime scope, such as a global tracing subscriber, is an exception to the per-test lock-and-restore rule when repository policy explicitly requires one shared initialization. When a test binary uses process-global capture helpers, every test in that binary must be serialized, for example with `#[serial]`, not only the tests that emit into the sink. Thread-local capture can remain local to its test.
 
 Atomics, save-and-restore without mutual exclusion, and partial locks do not provide isolation. Thread-local state works only when all observed work stays on that thread.
 
-Tests must produce the same result under `cargo test` and `cargo nextest`. They must not rely on runner-specific process isolation or execution order. When process isolation is mandatory, place the tests in separate integration test binaries.
+Tests must produce the same result under `cargo test` and `cargo nextest`. They must not rely on runner-specific execution order. Put tests that require process isolation in separate Cargo integration test binaries under `tests/`.
 
 Markers: `static`, `AtomicUsize`, `thread_local!`, `set_hook`, `set_global_default`.
 
 ### Process environment and paths
 
-Tests must not mutate the process environment or working directory, or depend on host-specific fixture paths. Pass environment and working directory as explicit inputs; use synthetic paths for mocked I/O or stable checked-in fixture paths.
+Ordinary tests must not mutate the process environment or working directory, or depend on host-specific fixture paths. Pass environment and working directory as explicit inputs; use synthetic paths for mocked I/O or stable checked-in fixture paths. Environment and working-directory mutation is process-global state, so a test that must exercise that real behavior belongs in an isolated Cargo integration test binary and must restore the original state through cleanup.
 
 Markers: `set_var`, `remove_var`, `set_current_dir`, `current_dir`.
 
@@ -134,7 +150,7 @@ Markers: `set_var`, `remove_var`, `set_current_dir`, `current_dir`.
 
 Ordinary tests must prefer mocked filesystem and metadata operations. They must not depend on permission changes, lock races, mandatory privileges, or host-specific metadata.
 
-Allow real integration coverage in isolated OS temporary directories when filesystem or metadata behavior is the documented contract. Preserve production security checks instead of relaxing them for fixtures.
+Real filesystem and metadata tests may be unit tests of private operating-system implementation details or integration tests of public API contracts. Keep them in isolated OS temporary directories and preserve production security checks instead of relaxing them for fixtures.
 
 Markers: `set_permissions`, `symlink`.
 
@@ -200,16 +216,22 @@ Do not require a full pipeline to test a utility; call the utility directly with
 
 ### Test helpers
 
-Expose a public customer-facing fake behind a non-default `test-util` feature only when customers benefit from it. Keep internal mocks private:
+A private crate is always private API. A crate is private when it has `publish = false`, or when its documentation defines its API as internal-only. This remains true when the crate is published so that a public facade crate can re-export parts of it. A published crate that users are meant to use directly is a public API crate.
 
-- Use `#[cfg(test)]` for internal unit-test mocks.
-- Host shared internal fixtures that depend on the crate under test in the implementation package behind `private-test-util`. This avoids a dependency cycle.
-- For shared internal fixtures that do not depend on the crate under test, use a separate `publish = false` testing package for a public package.
-- For shared internal fixtures that do not depend on the crate under test, use `private-test-util` for a private package.
+Apply these rules:
 
-Do not expand a public package's API only to support its integration tests. Do not compile a shared helper module under `tests/` into multiple integration test binaries.
+- A public API crate exposes a non-default `test-util` feature only for customer-facing fakes. These fakes help users test their own code. Do not expand this crate's public API only to support its own integration tests.
+- A separate `publish = false` crate such as `foo_testing` hosts shared internal integration-test helpers that do not depend on the public crate under test. Add that crate only as a dev-dependency. Its whole API is private test-only API, so it does not need a feature gate.
+- A private implementation crate hosts shared internal fixtures needed by the public facade's tests. The fixtures use implementation-owned types directly; they do not depend on the public facade. Expose them as `pub` items behind a non-default `private-test-util` feature, and let the facade's tests enable that feature on the implementation crate through a dev-dependency. This avoids a dependency cycle.
+- A private API crate can expose shared internal test helpers as `pub` items behind a non-default `private-test-util` feature. Its `pub` items are still private API.
+- A dedicated `publish = false` testing-only crate such as `foo_testing` can expose its test helpers directly without a feature gate.
+- Unit-test mocks stay in `#[cfg(test)]` in every crate.
 
-Markers: test-only `pub` items outside `#[cfg(test)]`, `default =` in `[features]`.
+Do not compile a shared helper module under `tests/` into multiple integration test binaries. Use a shared support crate instead.
+
+Prefer a dedicated `publish = false` `foo_testing` crate, or `private-test-util` on a private crate, over merging integration test binaries with different feature requirements. Merge integration test binaries only when all consumers have the exact same Cargo `required-features`. Do not gate test cases in an integration test binary with `#[cfg(feature = "...")]`, because this hides skipped tests when the feature is disabled. Declare feature requirements with Cargo `[[test]] required-features` instead.
+
+Markers: Expected: customer-facing fakes behind a non-default `test-util` feature on a public API crate, `pub` test helpers in a `publish = false` testing-only crate, or `pub` helpers behind `private-test-util` on a private API crate. Violations: other test-only `pub` items on a public API crate outside `#[cfg(test)]`, or test features enabled by `default =` in `[features]`.
 
 ### Runtime
 
@@ -223,13 +245,13 @@ Markers: `.elapsed()`, `timeout`, large iteration counts, `loom::model`.
 
 ### Miri
 
-Miri tests must finish within 10 seconds. Reduce workloads with `cfg(miri)` before considering a skip. Use a reasoned `#[cfg_attr(miri, ignore = "...")]` only as a last resort when a test truly requires a large dataset or an unsupported dependency.
+Miri tests must finish within 10 seconds. Reduce workloads with `cfg(miri)` before considering an exclusion. Prefer a reasoned `#[cfg_attr(miri, ignore = "...")]` for an individual scenario. This includes a pure-safe scenario that only duplicates retained safe coverage and has no Miri-specific value, as well as a scenario that requires a large dataset or an unsupported dependency. Name the retained coverage in the reason.
 
-Keep the scope on one test. Do not exclude a whole module. Preserve a small invariant-focused Miri case when possible.
+Use a reasoned `cfg(not(miri))` exclusion for an entire pure-safe module or integration target only when it duplicates coverage retained by other selected Miri tests. The reason must identify the retained tests and the relevant unsafe path. Preserve a small invariant-focused Miri case when possible.
 
 Hand-rolled synchronization requires multithreaded tests under Miri. It also requires many-seeds Miri coverage in a scheduled run.
 
-Markers: `cfg(not(miri))` on whole modules, `cfg_attr(miri, ignore)` without a reason, `stress`, large iteration counts.
+Markers: `cfg(not(miri))` without a retained-coverage reason, `cfg_attr(miri, ignore)` without a reason, `stress`, large iteration counts.
 
 ### Flaky test fixes
 

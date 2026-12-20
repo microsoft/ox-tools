@@ -57,17 +57,18 @@ secrets in the shell environment rather than interpolating them into Just
 command text. Local Just runs are unchanged.
 
 The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. The rules flag added or changed Cargo
-crate build script steps when only test code consumes the output or setting. Steps
-needed by production builds remain outside this rule, even when tests also use
-their output. Tests use test-local state. Shared or process-global mutable state
-is permitted only when a design document explicitly accepts the limitation; in
-that case, every reader and writer holds mutual exclusion from setup through
-cleanup and restores the original state before releasing the lock whether the
-test succeeds or fails. External shared mutable resources accessed across
-processes, such as under `cargo nextest`, require cross-process synchronization;
-`serial_test`'s `file_serial` can provide this when every process uses the same
-lock file.
+under `.github/skills/code-review/`. The rules flag added or changed test-only
+Cargo crate build script steps while allowing standard production code-generation
+patterns, such as gRPC and protobuf generation, to be reused for tests. Unit
+tests do not modify thread-global or process-global state. When modifying global
+state is unavoidable and refactoring is impractical, tests run in a dedicated
+Cargo integration test binary under `tests/`; every same-process reader and
+writer of that shared state holds mutual exclusion from setup through cleanup,
+and modifying tests restore the original state before releasing the lock whether
+the test succeeds or fails.
+External shared mutable resources accessed across processes, such as under
+`cargo nextest`, require cross-process synchronization; `serial_test`'s
+`file_serial` can provide this when every process uses the same lock file.
 
 These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
