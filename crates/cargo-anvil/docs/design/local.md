@@ -114,6 +114,9 @@ When `binstall` installs tools, setup follows Cargo's
 cargo-binstall when that configuration is readable through the binstall
 client's own Cargo configuration, and otherwise passes the resolved registry
 index from a source replacement or repository or legacy Cargo configuration.
+For nested workspaces, setup merges repository configuration from the Cargo
+workspace toward the repository root, letting nearer values override inherited
+values without reading configuration above the repository.
 Quoted TOML source names preserve dots as part of the name, and setup derives
 Cargo environment keys by replacing hyphens and dots with underscores. URL
 comparison is case-sensitive so only identical registry and source indexes use

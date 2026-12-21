@@ -2609,6 +2609,7 @@ _install-tool-binstall name minimum:
     $PSNativeCommandUseErrorActionPreference = $true
 
     $repoRoot = '{{ replace(justfile_directory(), "'", "''") }}'
+    $workspaceDir = '{{ replace(anvil_workspace_directory, "'", "''") }}'
     $name = '{{ replace(name, "'", "''") }}'
     $minimum = '{{ replace(minimum, "'", "''") }}'
 
@@ -2788,14 +2789,64 @@ _install-tool-binstall name minimum:
 
     $extraArgs = @()
     if ([string]::IsNullOrEmpty($env:CARGO_REGISTRY_DEFAULT)) {
-        $repoConfigPath = ''
-        foreach ($candidate in @(
-            (Join-Path $repoRoot '.cargo/config'),
-            (Join-Path $repoRoot '.cargo/config.toml')
-        )) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $repoConfigPath = $candidate
+        $repoRootFull = [System.IO.Path]::TrimEndingDirectorySeparator(
+            [System.IO.Path]::GetFullPath($repoRoot)
+        )
+        $workspaceDirFull = [System.IO.Path]::TrimEndingDirectorySeparator(
+            [System.IO.Path]::GetFullPath($workspaceDir)
+        )
+        $pathComparison = if ($IsWindows) {
+            [StringComparison]::OrdinalIgnoreCase
+        } else {
+            [StringComparison]::Ordinal
+        }
+
+        # Nested workspaces inherit repository Cargo configuration, with nearer
+        # directories winning, without walking outside the repository root.
+        $repoConfigDirs = @()
+        $dir = $workspaceDirFull
+        $repoRootEncountered = $false
+        while ($true) {
+            $repoConfigDirs += $dir
+            if ([string]::Equals($dir, $repoRootFull, $pathComparison)) {
+                $repoRootEncountered = $true
                 break
+            }
+
+            $parent = [System.IO.Path]::GetDirectoryName($dir)
+            if ([string]::IsNullOrEmpty($parent) -or
+                [string]::Equals($parent, $dir, $pathComparison)) {
+                break
+            }
+            $dir = $parent
+        }
+
+        if (-not $repoRootEncountered) {
+            $repoConfigDirs = @($workspaceDirFull)
+            if (-not [string]::Equals($workspaceDirFull, $repoRootFull, $pathComparison)) {
+                $repoConfigDirs += $repoRootFull
+            }
+        }
+        [array]::Reverse($repoConfigDirs)
+
+        $repoConfig = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($dir in $repoConfigDirs) {
+            $repoConfigPath = ''
+            foreach ($candidate in @(
+                (Join-Path $dir '.cargo/config'),
+                (Join-Path $dir '.cargo/config.toml')
+            )) {
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    $repoConfigPath = $candidate
+                    break
+                }
+            }
+
+            if ($repoConfigPath) {
+                $directoryConfig = Read-CargoConfig $repoConfigPath
+                foreach ($entry in $directoryConfig.GetEnumerator()) {
+                    $repoConfig[$entry.Key] = $entry.Value
+                }
             }
         }
 
@@ -2816,7 +2867,6 @@ _install-tool-binstall name minimum:
             }
         }
         $homeTomlPath = Join-Path $cargoHome 'config.toml'
-        $repoConfig = if ($repoConfigPath) { Read-CargoConfig $repoConfigPath } else { @{} }
         $homeConfig = if ($homeConfigPath) { Read-CargoConfig $homeConfigPath } else { @{} }
         $homeTomlConfig = if (Test-Path -LiteralPath $homeTomlPath -PathType Leaf) {
             Read-CargoConfig $homeTomlPath

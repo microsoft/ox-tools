@@ -83,6 +83,61 @@ fn generated() -> Generated {
     generated_with_catalog(&Catalog::anvil())
 }
 
+/// Generates an Anvil fixture whose Cargo workspace is below the repository root.
+fn generated_nested() -> Generated {
+    let temp = TempDir::new().unwrap();
+    let clear_git_environment = |command: &mut Command| {
+        for variable in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            command.env_remove(variable);
+        }
+    };
+    write(
+        &temp.path().join("sources/Rust/Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crate\"]\n\
+         [workspace.package]\nrust-version = \"1.95\"\n",
+    );
+    write(
+        &temp.path().join("sources/Rust/crate/Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         rust-version = \"1.95\"\n",
+    );
+    write(&temp.path().join("sources/Rust/crate/src/lib.rs"), "pub fn value() -> u8 { 1 }\n");
+    let mut init = Command::new("git");
+    clear_git_environment(&mut init);
+    assert!(init.args(["init", "--quiet"]).current_dir(temp.path()).status().unwrap().success());
+    let mut add = Command::new("git");
+    clear_git_environment(&mut add);
+    assert!(add.args(["add", "--all"]).current_dir(temp.path()).status().unwrap().success());
+    run_update(
+        &Catalog::anvil(),
+        &Cli {
+            backends: Vec::new(),
+            no_backends: true,
+            dry_run: false,
+            force: false,
+        },
+        temp.path(),
+    )
+    .unwrap();
+    let read = |name: &str| std::fs::read_to_string(temp.path().join(".anvil").join(name)).unwrap_or_default();
+    Generated {
+        hub: read("anvil.just"),
+        checks: read("checks.just"),
+        groups: read("groups.just"),
+        helpers: read("helpers.just"),
+        setup: read("setup.just"),
+        container: read("container.just"),
+        temp,
+    }
+}
+
 /// Removes terminal control sequences that obscure diagnostic text in assertions.
 fn strip_ansi_csi_sequences(input: &str) -> String {
     let mut stripped = String::with_capacity(input.len());
@@ -736,6 +791,30 @@ fn binstall_respects_repo_and_legacy_home_config_precedence() {
     let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
 
     assert_binstall_arguments(&output, "--index sparse+https://repo.example/index/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_merges_nested_workspace_repository_configuration() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated_nested();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"root-mirror\"\n\n\
+         [source.root-mirror]\nregistry = \"sparse+https://root.example/index/\"\n\n\
+         [source.nested-mirror]\nregistry = \"sparse+https://nested.example/index/\"\n",
+    );
+    write(
+        &generated.temp.path().join("sources/Rust/.cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"nested-mirror\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://nested.example/index/ ");
 }
 
 #[test]
