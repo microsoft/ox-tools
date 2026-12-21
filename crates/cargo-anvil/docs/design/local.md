@@ -113,6 +113,10 @@ When `binstall` installs tools, setup follows Cargo's
 cargo-binstall when that configuration is readable through the binstall
 client's own Cargo configuration, and otherwise passes the resolved registry
 index from a source replacement or repository or legacy Cargo configuration.
+Quoted TOML source names preserve dots as part of the name, and setup derives
+Cargo environment keys by replacing hyphens and dots with underscores. URL
+comparison is case-sensitive so only identical registry and source indexes use
+the named registry.
 Directory and local-registry replacement sources are non-remote, so setup adds
 neither `--registry` nor `--index` for them even when a named registry index is
 also configured.

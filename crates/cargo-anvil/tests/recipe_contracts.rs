@@ -180,11 +180,13 @@ fn run_binstall(root: &Path, cargo_home: &Path, environment: &[(&str, OsString)]
         "CARGO_SOURCE_CORP_MIRROR_REGISTRY",
         "CARGO_SOURCE_IGNORED_TOML_REGISTRY",
         "CARGO_SOURCE_MIRROR_REGISTRY",
+        "CARGO_SOURCE_MY_MIRROR_REGISTRY",
         "CARGO_SOURCE_VENDORED_REGISTRY",
         "CARGO_REGISTRIES_CORP_INDEX",
         "CARGO_REGISTRIES_CORP_MIRROR_INDEX",
         "CARGO_REGISTRIES_IGNORED_TOML_INDEX",
         "CARGO_REGISTRIES_MIRROR_INDEX",
+        "CARGO_REGISTRIES_MY_MIRROR_INDEX",
         "CARGO_REGISTRIES_VENDORED_INDEX",
     ] {
         command.env_remove(name);
@@ -549,7 +551,9 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
         "cargo install --locked --version =",
-        "cargo_binstall_command + anvil_binstall_registry_args + \" --no-confirm --locked --version =",
+        r#"[script("pwsh", "-NoProfile")]"#,
+        "_install-tool-binstall name minimum:",
+        r#"& cargo binstall @extraArgs '--no-confirm' '--locked' '--version' "=$minimum" $name"#,
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
@@ -774,6 +778,77 @@ fn binstall_reuses_named_registry_when_repo_and_home_urls_match() {
 
 #[test]
 #[serial]
+fn binstall_ignores_quotes_in_trailing_comments() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"mirror\" # use \"corp\"\n\n\
+         [registries.mirror]\nindex = \"sparse+https://packages.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--registry mirror ");
+}
+
+#[test]
+#[serial]
+fn binstall_uses_index_when_registry_urls_differ_by_case() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [registries.corp]\nindex = \"sparse+https://packages.example/feed/\"\n",
+    );
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[source.corp]\nregistry = \"sparse+https://packages.example/Feed/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://packages.example/Feed/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_supports_dotted_quoted_source_names() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"my.mirror\"\n\n\
+         [source.\"my.mirror\"]\nregistry = \"sparse+https://config.example/index/\"\n",
+    );
+    let config_output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+    assert_binstall_arguments(&config_output, "--index sparse+https://config.example/index/ ");
+
+    std::fs::remove_file(generated.temp.path().join(".cargo/config.toml")).unwrap();
+    let environment = [
+        ("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", OsString::from("my.mirror")),
+        (
+            "CARGO_SOURCE_MY_MIRROR_REGISTRY",
+            OsString::from("sparse+https://environment.example/index/"),
+        ),
+    ];
+    let environment_output = run_binstall(generated.temp.path(), cargo_home.path(), &environment);
+    assert_binstall_arguments(&environment_output, "--index sparse+https://environment.example/index/ ");
+}
+
+#[test]
+#[serial]
 fn binstall_supports_dotted_keys_spaced_headers_and_distinct_quotes() {
     if !recipe_tools_available() {
         return;
@@ -934,9 +1009,6 @@ fn install_mode_does_not_read_cargo_configuration() {
             "--set",
             "installed_cargo_tools",
             "",
-            "--set",
-            "anvil_repo_cargo_config",
-            "nonexistent-review-file",
             "--dry-run",
             "_install-tool",
             "review",
@@ -959,6 +1031,8 @@ fn install_mode_does_not_read_cargo_configuration() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output_text.contains("cargo install --locked --version =0.1.0 review"));
+    assert!(!output_text.contains("_install-tool-binstall"));
+    assert!(!output_text.contains("Read-CargoConfig"));
 }
 
 #[test]
