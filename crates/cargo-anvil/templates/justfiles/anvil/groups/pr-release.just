@@ -7,4 +7,4 @@
 # Observe release checks without failing pull-request validation.
 [group("anvil")]
 anvil-pr-release:
-    -just anvil-release-dependencies
+    -{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-release-dependencies

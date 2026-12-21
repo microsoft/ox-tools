@@ -49,6 +49,10 @@ const TEST_REVIEW_RULES: &str = include_str!("../../../templates/github/test-rev
 #[inline]
 #[must_use]
 pub fn setup_action() -> Artifact {
+    super::root_artifact(setup_action_template())
+}
+
+pub(super) fn setup_action_template() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".anvil/github/actions/setup/action.yml", SETUP_ACTION)
 }
 

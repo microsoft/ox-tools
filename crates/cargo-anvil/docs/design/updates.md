@@ -21,6 +21,14 @@ state is refused rather than guessed. Clean legacy generated files retire or
 move through the normal ownership rules; edited files are preserved for manual
 reconciliation.
 
+If a nested workspace still has a workspace-local `.anvil/manifest.toml` or
+`.anvil.lock`, generation refuses before writing a second tree at the Git root.
+Preserve repository-specific edits, then retire the old generated files and
+managed regions listed in that ownership manifest. Then remove the workspace-local
+`.anvil/manifest.toml` and `.anvil.lock` if present before rerunning. This
+includes the nested Justfile's generated imports; deleting only the manifest
+leaves stale infrastructure behind. Automatic relocation is not supported.
+
 Checksums normalize CRLF to LF but otherwise treat whitespace as content.
 Region checksums cover the body, not markers or surrounding repository text.
 The manifest is refreshed after artifact application; dry runs never write it.

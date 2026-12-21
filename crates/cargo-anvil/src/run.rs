@@ -64,18 +64,19 @@ fn run_with_current_dir(catalog: &Catalog, cli: &Cli, current_dir: io::Result<Pa
     Ok(if cli.dry_run { outcome.plan.dry_run_exit_code() } else { 0 })
 }
 
-/// Run the update flow against the workspace containing `start_dir`.
+/// Run the update flow at the Git root containing `start_dir`, discovering
+/// its Cargo workspace separately.
 ///
-/// Exposed for integration tests that want to drive the algorithm
-/// without `std::process::exit`.
+/// Without Git, uses the enclosing Cargo root. Returns the CLI outcome without
+/// exiting the process.
 ///
 /// # Errors
 ///
 /// Propagates errors from any subsystem (workspace discovery, manifest
 /// I/O, emitter, plan application).
 pub fn run_update(catalog: &Catalog, args: &Cli, start_dir: &Path) -> Result<RunOutcome, AppError> {
-    let root = workspace::find_workspace_root(start_dir)?;
-    let mut io = crate::io::RepositoryIo { root: &root };
+    let root = workspace::find_repository_root(start_dir)?;
+    let mut io = crate::io::RepositoryIo::new(&root);
     update_with_backend_resolution(catalog, args, &mut io, || {
         let backends = backend::resolve(&args.backends, args.no_backends, &root)?;
         info!(
@@ -133,6 +134,24 @@ fn update_with_backend_resolution(
             let io = shared.borrow();
             let io = &**io;
             let workspace = workspace::load_workspace_with_io(io)?;
+            if let Some(directory) = Path::new(&workspace.manifest_relpath)
+                .parent()
+                .filter(|directory| !directory.as_os_str().is_empty())
+            {
+                for name in [crate::manifest::MANIFEST_FILE_NAME, crate::manifest::LEGACY_MANIFEST_FILE_NAME] {
+                    let path = directory.join(name);
+                    if io.read_file(&path)?.is_some() {
+                        bail!(
+                            "existing workspace-local Anvil ownership at {}; \
+                             refusing to create a second generated tree at the Git repository root. \
+                             Preserve user edits and retire the workspace-local generated files and \
+                             managed regions recorded by that manifest. Then remove the workspace-local \
+                             .anvil/manifest.toml and .anvil.lock if present before rerunning. No files were changed.",
+                            path.display()
+                        );
+                    }
+                }
+            }
             let backends = backends()?;
             let mut hosts = HostTextCache {
                 io: Some(io),
@@ -306,6 +325,8 @@ fn build_plan_with_hosts(
     catalog: &Catalog,
     hosts: &mut HostTextCache,
 ) -> Result<Plan, AppError> {
+    let rendered_catalog = catalog.for_workspace(workspace);
+    let catalog = &rendered_catalog;
     validate_expanded_section_ownership(workspace, backends, catalog)?;
     let mut plan = Plan::default();
     // Hosts already reported as unsafe to compose. Every region targeting one
@@ -411,7 +432,7 @@ fn build_plan_with_hosts(
         .iter()
         .any(|(_, id)| id == WORKSPACE_SPELLOTRON_REGION_ID || id == SPELLOTRON_REGION_ID)
     {
-        note_spelling_migration_leftovers(repo_root, &mut plan, hosts)?;
+        note_spelling_migration_leftovers(repo_root, &workspace.manifest_relpath, &mut plan, hosts)?;
     }
 
     Ok(plan)
@@ -421,7 +442,12 @@ fn build_plan_with_hosts(
 ///
 /// The files are repository-owned, so Anvil only explains what is left to migrate rather than
 /// deleting them.
-fn note_spelling_migration_leftovers(repo_root: &Path, plan: &mut Plan, hosts: &mut HostTextCache) -> Result<(), AppError> {
+fn note_spelling_migration_leftovers(
+    repo_root: &Path,
+    workspace_manifest: &str,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+) -> Result<(), AppError> {
     if hosts.get_or_read(repo_root, "spellcheck.toml")?.is_some() {
         plan.note(
             "spellcheck.toml configures cargo-spellcheck, which anvil-spellcheck no longer runs. \
@@ -431,7 +457,19 @@ fn note_spelling_migration_leftovers(repo_root: &Path, plan: &mut Plan, hosts: &
     if hosts.get_or_read(repo_root, ".spelling")?.is_some() {
         let spellotron = hosts.get_or_read(repo_root, "spellotron.toml")?;
         let manifest = hosts.get_or_read(repo_root, "Cargo.toml")?;
-        if !reads_word_file(spellotron.as_deref(), manifest.as_deref(), repo_root, ".spelling") {
+        let mut referenced = reads_word_file(spellotron.as_deref(), manifest.as_deref(), repo_root, ".spelling");
+        for directory in Path::new(workspace_manifest)
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .filter(|directory| !directory.as_os_str().is_empty())
+        {
+            let config = hosts.get_or_read(repo_root, &directory.join("spellotron.toml").to_string_lossy())?;
+            let manifest = hosts.get_or_read(repo_root, &directory.join("Cargo.toml").to_string_lossy())?;
+            let word_file = format!("{}.spelling", "../".repeat(directory.components().count()));
+            referenced |= reads_word_file(config.as_deref(), manifest.as_deref(), &repo_root.join(directory), &word_file);
+        }
+        if !referenced {
             plan.note(
                 ".spelling is a cargo-spellcheck word list that no Spellotron configuration reads. \
                  Move its words into a word list named by `word-files` in spellotron.toml, then delete .spelling.",
@@ -1207,7 +1245,7 @@ fn region_host_paths<'a>(workspace: &'a Workspace, spec: &'a RegionSpec) -> Vec<
         HostSelector::Path(path) => vec![path.as_str()],
         HostSelector::WorkspaceCargoToml => {
             if workspace.has_workspace_table {
-                vec!["Cargo.toml"]
+                vec![workspace.manifest_relpath.as_str()]
             } else {
                 Vec::new()
             }
@@ -1216,7 +1254,7 @@ fn region_host_paths<'a>(workspace: &'a Workspace, spec: &'a RegionSpec) -> Vec<
             if workspace.has_workspace_table {
                 Vec::new()
             } else {
-                vec!["Cargo.toml"]
+                vec![workspace.manifest_relpath.as_str()]
             }
         }
         HostSelector::EachMemberManifest => workspace.members.iter().map(|member| member.manifest_relpath.as_str()).collect(),
@@ -2502,6 +2540,7 @@ mod tests {
             Path::new("in-memory-markers"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -2552,6 +2591,7 @@ mod tests {
             Path::new("in-memory-placement"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -2654,6 +2694,7 @@ mod tests {
             Path::new("memory"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -2720,6 +2761,7 @@ mod tests {
                 Path::new("memory"),
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 &manifest,
@@ -2756,6 +2798,7 @@ mod tests {
             Path::new("memory"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -2859,6 +2902,7 @@ mod tests {
             Path::new("memory"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -3021,6 +3065,7 @@ mod tests {
             Path::new("in-memory-retirement"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -3088,6 +3133,7 @@ mod tests {
         let root = Path::new("scripted-root");
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let mut hosts = HostTextCache {
@@ -3153,6 +3199,7 @@ mod tests {
             Path::new("in-memory-retirement"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -3190,6 +3237,7 @@ mod tests {
     fn array_placement_validation_is_scoped_to_the_recorded_json_host_and_format() {
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let root = Path::new("in-memory-placement");
@@ -3313,6 +3361,7 @@ mod tests {
             members: vec![crate::workspace::WorkspaceMember {
                 manifest_relpath: "crates/example/Cargo.toml".to_owned(),
             }],
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: true,
         };
 
@@ -3336,6 +3385,7 @@ mod tests {
             members: vec![crate::workspace::WorkspaceMember {
                 manifest_relpath: "crates/example/Cargo.toml".to_owned(),
             }],
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: true,
         };
 
@@ -3364,6 +3414,7 @@ mod tests {
             members: vec![crate::workspace::WorkspaceMember {
                 manifest_relpath: "crates/example/Cargo.toml".to_owned(),
             }],
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: true,
         };
 
@@ -3394,6 +3445,7 @@ mod tests {
             .unwrap();
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: true,
         };
 
@@ -3525,6 +3577,7 @@ mod tests {
             Path::new("in-memory-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             manifest,
@@ -3559,6 +3612,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             manifest,
@@ -3593,6 +3647,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -3723,6 +3778,7 @@ mod tests {
         let root = Path::new("in-memory-dependabot-planning");
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let catalog = Catalog::builder(test_cli())
@@ -4078,6 +4134,7 @@ mod tests {
         let root = Path::new("in-memory-planning-read-failure");
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let hosts = || HostTextCache {
@@ -4117,6 +4174,7 @@ mod tests {
         let root = Path::new("in-memory-array-ownership");
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let array = TomlArrayRegionSpec {
@@ -4262,6 +4320,7 @@ mod tests {
                 repo_root,
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 &manifest,
@@ -4305,6 +4364,7 @@ mod tests {
         };
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let plan = build_plan_with_hosts(
@@ -4349,6 +4409,7 @@ mod tests {
             Path::new("in-memory-owned-resolution"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -4384,6 +4445,7 @@ mod tests {
                 Path::new("scripted-root"),
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 &Manifest::default(),
@@ -4439,6 +4501,7 @@ mod tests {
             Path::new("in-memory-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -4590,6 +4653,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -4612,6 +4676,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &projected,
@@ -4647,6 +4712,7 @@ mod tests {
                 Path::new("in-memory-json-array-tests"),
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 &Manifest::default(),
@@ -4666,6 +4732,7 @@ mod tests {
                 Path::new("in-memory-json-array-tests"),
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 &manifest,
@@ -4733,6 +4800,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -4764,6 +4832,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -4784,6 +4853,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -4804,6 +4874,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -4869,6 +4940,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -4926,6 +4998,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -4946,6 +5019,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &updated_manifest,
@@ -4991,6 +5065,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5036,6 +5111,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5117,6 +5193,7 @@ mod tests {
                 Path::new("in-memory-json-region-tests"),
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 previous,
@@ -5186,6 +5263,7 @@ mod tests {
                     Path::new("in-memory-json-region-tests"),
                     &Workspace {
                         members: Vec::new(),
+                        manifest_relpath: "Cargo.toml".to_owned(),
                         has_workspace_table: false,
                     },
                     &manifest,
@@ -5247,6 +5325,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5286,6 +5365,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &projected,
@@ -5326,6 +5406,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5368,6 +5449,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5470,6 +5552,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5525,6 +5608,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -5546,6 +5630,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5578,6 +5663,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5649,6 +5735,7 @@ mod tests {
             Path::new("in-memory-json-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5718,6 +5805,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5784,6 +5872,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5805,6 +5894,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &projected,
@@ -5876,6 +5966,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5905,6 +5996,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &projected,
@@ -5961,6 +6053,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -5985,6 +6078,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &projected,
@@ -6055,6 +6149,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &Manifest::default(),
@@ -6076,6 +6171,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &adopted_manifest,
@@ -6097,6 +6193,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &retired_manifest,
@@ -6214,6 +6311,7 @@ mod tests {
             Path::new("in-memory-json-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -6444,6 +6542,7 @@ mod tests {
                 Path::new("in-memory-array-tests"),
                 &Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
                 &manifest,
@@ -6490,6 +6589,7 @@ mod tests {
             Path::new("in-memory-array-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -6870,6 +6970,7 @@ mod tests {
                 HostSelector::WorkspaceCargoToml,
                 Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: true,
                 },
             ),
@@ -6877,6 +6978,7 @@ mod tests {
                 HostSelector::SingleCrateCargoToml,
                 Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 },
             ),
@@ -6886,6 +6988,7 @@ mod tests {
                     members: vec![workspace::WorkspaceMember {
                         manifest_relpath: "Cargo.toml".to_owned(),
                     }],
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: true,
                 },
             ),
@@ -6934,6 +7037,7 @@ mod tests {
                 members: vec![workspace::WorkspaceMember {
                     manifest_relpath: "Cargo.toml".to_owned(),
                 }],
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: selector != HostSelector::SingleCrateCargoToml,
             };
             for reverse in [false, true] {
@@ -7013,6 +7117,7 @@ mod tests {
                 }
                 let workspace = Workspace {
                     members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
                     has_workspace_table: false,
                 };
                 let mut hosts = memory_hosts();
@@ -7060,6 +7165,7 @@ mod tests {
         }
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: false,
         };
         let mut hosts = memory_hosts();
@@ -8329,6 +8435,7 @@ mod tests {
             Path::new("in-memory-managed-region-tests"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &previous,
@@ -8575,6 +8682,7 @@ mod tests {
             Path::new("in-memory-live-syntax"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -8616,6 +8724,7 @@ mod tests {
             Path::new("in-memory-retirement-order"),
             &Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table: false,
             },
             &manifest,
@@ -9554,7 +9663,7 @@ mod tests {
                 hosts.texts.insert((*path).to_owned(), Some((*text).to_owned()));
             }
             let mut plan = Plan::default();
-            note_spelling_migration_leftovers(Path::new("memory"), &mut plan, &mut hosts).unwrap();
+            note_spelling_migration_leftovers(Path::new("memory"), "Cargo.toml", &mut plan, &mut hosts).unwrap();
             plan.notes().to_vec()
         };
         let spelling = |config: &str| notes(&[(".spelling", "word\n"), ("spellotron.toml", config)]);
@@ -9608,21 +9717,37 @@ mod tests {
 
     #[test]
     fn spelling_migration_leftovers_propagate_read_failures() {
-        let files = ["spellcheck.toml", ".spelling", "spellotron.toml", "Cargo.toml"];
+        let files = [
+            "spellcheck.toml",
+            ".spelling",
+            "spellotron.toml",
+            "Cargo.toml",
+            "rust/spellotron.toml",
+            "rust/Cargo.toml",
+        ];
         for unreadable in files {
             let mut hosts = HostTextCache {
-                read: |_| Err(app_err!("unreadable")),
+                read: |path| Err(app_err!("unreadable {}", path.display())),
                 ..HostTextCache::default()
             };
             for file in files.into_iter().take_while(|file| *file != unreadable) {
-                let _ = hosts
-                    .texts
-                    .insert(file.to_owned(), (file == ".spelling").then(|| "word\n".to_owned()));
+                let _ = hosts.texts.insert(
+                    file.replace('/', std::path::MAIN_SEPARATOR_STR),
+                    (file == ".spelling").then(|| "word\n".to_owned()),
+                );
             }
 
-            let result = note_spelling_migration_leftovers(Path::new("memory"), &mut Plan::default(), &mut hosts);
+            let result = note_spelling_migration_leftovers(Path::new("memory"), "rust/Cargo.toml", &mut Plan::default(), &mut hosts);
 
-            let _ = result.expect_err(unreadable);
+            assert_eq!(
+                result.expect_err(unreadable).to_string(),
+                format!(
+                    "unreadable {}",
+                    Path::new("memory")
+                        .join(unreadable.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .display()
+                )
+            );
         }
     }
 
@@ -9657,6 +9782,7 @@ mod tests {
             hosts.set("spellcheck.toml", "[Hunspell]\n".to_owned());
             let workspace = Workspace {
                 members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
                 has_workspace_table,
             };
             build_plan_with_hosts(Path::new("memory"), &workspace, &Manifest::default(), &[], catalog, &mut hosts)
@@ -9691,6 +9817,7 @@ mod tests {
         };
         let workspace = Workspace {
             members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
             has_workspace_table: true,
         };
         let result = build_plan_with_hosts(
@@ -9773,7 +9900,11 @@ mod tests {
             host: ".delta.toml".to_owned(),
             id: DELTA_REGION_ID.to_owned(),
         };
-        let expected_checksum = checksum_str(include_str!("../templates/regions/delta.toml"));
+        let expected_checksum = checksum_str(
+            &crate::workspace::load_workspace(tmp.path())
+                .unwrap()
+                .render(include_str!("../templates/regions/delta.toml")),
+        );
         assert_eq!(saved.regions.get(&key).map(String::as_str), Some(expected_checksum.as_str()));
 
         let second = run_update(&Catalog::anvil(), &local_only(), tmp.path()).unwrap();
