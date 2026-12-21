@@ -2,12 +2,25 @@
 
 ## [Unreleased]
 
-## [0.36.0] - 2026-12-20
+## [0.36.0] - 2026-12-21
+
+- ✨ Features
+
+  - cargo-anvil: forward host Cargo config into anvil-container builds and runs
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: use cargo-gamma 0.9.3 for mutation checks ([#516](https://github.com/microsoft/ox-tools/pull/516))
-  - cargo-anvil: wait for impact files before scoped checks read them ([#496](https://github.com/microsoft/ox-tools/pull/496))
+  - cargo-anvil: address PR #526 review feedback for install root and Cargo source precedence
+  - cargo-anvil: honor Cargo source replacement in binstall setup and alt-registry inventory
+
+- 📚 Documentation
+
+  - cargo-anvil: reference upstream cargo-binstall#3008 for source-redirection workaround
+  - cargo-anvil: explain Cargo inventory and TOML regexes in tools.just
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: replace tools.just TOML regex variables with a PowerShell recipe
 
 ## [0.35.4] - 2026-12-18
 
