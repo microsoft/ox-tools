@@ -16,11 +16,12 @@ The recipe validators currently check toolchain availability and workspace MSRV
 compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
 validation with an older compiler does not make that configuration supported.
 
-Local execution also requires rustup and **just 1.53.0+**. PowerShell 7+
-(`pwsh`) is needed for container commands and as the recipe interpreter on
-Windows. Non-container recipes use portable Just logic and Cargo tools. Impact
-analysis uses cargo-delta. Setup installs catalog tools and Rust components;
-install the prerequisites needed by the selected recipes before invoking them.
+Local execution also requires rustup and **just 1.53.0+**. PowerShell 7.6+
+(`pwsh`) is needed for container commands, `binstall` tool setup
+(`just anvil-setup binstall`), and as the recipe interpreter on Windows.
+Non-container recipes use portable Just logic and Cargo tools. Impact analysis
+uses cargo-delta. Setup installs catalog tools and Rust components; install the
+prerequisites needed by the selected recipes before invoking them.
 
 When adopting Anvil 0.34.0, check `just --version` in the same environment
 that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before

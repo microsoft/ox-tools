@@ -28,6 +28,7 @@ ARG CARGO_BINSTALL_SHA256=9e0e064f189a9abb9f8df5fb93c3c810ef5cc19e7212d998c7a64c
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
+    CARGO_INSTALL_ROOT=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_NO_UPDATE_CHECK=1 \
     PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

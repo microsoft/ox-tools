@@ -173,23 +173,12 @@ fn run_binstall(root: &Path, cargo_home: &Path, environment: &[(&str, OsString)]
             "binstall",
         ])
         .current_dir(root);
-    for name in [
-        "CARGO_REGISTRY_DEFAULT",
-        "CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
-        "CARGO_SOURCE_CORP_REGISTRY",
-        "CARGO_SOURCE_CORP_MIRROR_REGISTRY",
-        "CARGO_SOURCE_IGNORED_TOML_REGISTRY",
-        "CARGO_SOURCE_MIRROR_REGISTRY",
-        "CARGO_SOURCE_MY_MIRROR_REGISTRY",
-        "CARGO_SOURCE_VENDORED_REGISTRY",
-        "CARGO_REGISTRIES_CORP_INDEX",
-        "CARGO_REGISTRIES_CORP_MIRROR_INDEX",
-        "CARGO_REGISTRIES_IGNORED_TOML_INDEX",
-        "CARGO_REGISTRIES_MIRROR_INDEX",
-        "CARGO_REGISTRIES_MY_MIRROR_INDEX",
-        "CARGO_REGISTRIES_VENDORED_INDEX",
-    ] {
-        command.env_remove(name);
+    command.env_remove("CARGO_REGISTRY_DEFAULT");
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("CARGO_SOURCE_") || upper.starts_with("CARGO_REGISTRIES_") {
+            command.env_remove(&name);
+        }
     }
     command
         .env("CARGO_HOME", cargo_home)
@@ -994,6 +983,103 @@ fn binstall_defers_to_cargo_registry_default() {
 }
 
 #[test]
+#[serial]
+fn binstall_defers_to_home_toml_registry_default() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[registry]\ndefault = 'private'\n\n\
+         [source.crates-io]\nreplace-with = 'corp'\n\n\
+         [registries.corp]\nindex = 'sparse+https://packages.example/index/'\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_follows_source_replacement_chains_and_stops_cycles() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    let config_path = cargo_home.path().join("config.toml");
+    write(
+        &config_path,
+        "[source.crates-io]\nreplace-with = 'upstream'\n\n\
+         [source.upstream]\nreplace-with = 'corp'\n\n\
+         [source.corp]\nregistry = 'sparse+https://corp.example/index/'\n",
+    );
+    let chained_output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+    assert_binstall_arguments(&chained_output, "--index sparse+https://corp.example/index/ ");
+
+    write(
+        &config_path,
+        "[source.crates-io]\nreplace-with = 'a'\n\n\
+         [source.a]\nreplace-with = 'b'\n\
+         registry = 'sparse+https://cycle.example/index/'\n\n\
+         [source.b]\nreplace-with = 'a'\n",
+    );
+    let cyclic_output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+    assert_binstall_arguments(&cyclic_output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_prefers_home_source_registry_over_repo_registry_index() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = 'corp'\n\n\
+         [source.corp]\nregistry = 'sparse+https://home.example/index/'\n",
+    );
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[registries.corp]\nindex = 'sparse+https://repo.example/index/'\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://home.example/index/ ");
+}
+
+#[test]
+#[serial]
+fn binstall_uses_explicit_source_url_when_home_registry_replaces_itself() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source.crates-io]\nreplace-with = 'corp'\n\n\
+         [registries.corp]\nindex = 'sparse+https://home.example/index/'\n\
+         replace-with = 'other'\n",
+    );
+    write(
+        &generated.temp.path().join(".cargo/config.toml"),
+        "[source.corp]\nregistry = 'sparse+https://home.example/index/'\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://home.example/index/ ");
+}
+
+#[test]
 fn install_mode_does_not_read_cargo_configuration() {
     if !recipe_tools_available() {
         return;
@@ -1210,6 +1296,7 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
     assert!(generated.container.contains(r#"anvil_container_workdir := "/workspace/repo""#));
+    assert!(dockerfile.contains("CARGO_INSTALL_ROOT=/usr/local/cargo"));
     assert!(dockerfile.contains("RUN mkdir -p /workspace/repo && chmod 1777 /workspace"));
     assert!(dockerfile.contains("WORKDIR /workspace/repo"));
 }
