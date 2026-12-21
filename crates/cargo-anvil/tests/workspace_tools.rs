@@ -1005,8 +1005,13 @@ fn custom_unversioned_tools_and_image_build_deferral_work() {
     fs::remove_file(fixture.root.join("Cargo.lock")).unwrap();
     fs::remove_file(fixture.root.join("Cargo.toml")).unwrap();
     environment.insert("ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD".to_owned(), "1".to_owned());
-    let deferred = run("just", &["anvil-install-tool", "cargo-foo", ""], &fixture.root, environment);
+    environment.insert(
+        "ANVIL_WORKSPACE_TOOLS_INVENTORY".to_owned(),
+        "pkg|cargo-foo|1.0.0|\nbin|cargo-foo|cargo-foo|1.0.0|".to_owned(),
+    );
+    let deferred = run("just", &["anvil-install-tool", "cargo-foo", "1.0.0"], &fixture.root, environment);
     assert_success(&deferred);
+    assert!(combined(&deferred).contains("# cargo-foo is deferred to container startup"));
     let refused = run(
         "just",
         &["anvil-install-tool", "cargo-foo", ""],
@@ -1067,7 +1072,7 @@ fn real_install_uses_isolated_root_and_exact_binary_ownership() {
     assert_success(&output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("new foo"));
     #[cfg(unix)]
-    assert_ne!(fs::read_to_string(old_bin).unwrap(), old_contents + "changed");
+    assert_eq!(fs::read_to_string(old_bin).unwrap(), old_contents);
     assert_success(&run(
         "just",
         &["anvil-check-tool", "cargo-foo", ""],
@@ -1075,6 +1080,81 @@ fn real_install_uses_isolated_root_and_exact_binary_ownership() {
         environment.clone(),
     ));
     assert_success(&run("just", &["anvil-check-tool", "cargo-alt", ""], &fixture.root, environment));
+}
+
+#[test]
+fn lowercase_root_justfile_is_discovered() {
+    let fixture = create_tool_fixture("1.0.0", "cargo-foo", "cargo-foo", "");
+    let root_justfile = fs::read_to_string(fixture.root.join("Justfile")).unwrap();
+    fs::remove_file(fixture.root.join("Justfile")).unwrap();
+    write(&fixture.root.join("justfile"), &root_justfile);
+
+    let plan = fixture.plan("custom");
+    assert_eq!(plan["tools"][0]["bin"], "cargo-foo");
+}
+
+#[test]
+fn cargo_home_config_changes_workspace_tool_fingerprint_and_cache_entry() {
+    let fixture = create_tool_fixture("1.0.0", "cargo-foo", "cargo-foo", "");
+    let ws_root = fixture.temp.path().join("workspace-tools");
+    let original_fingerprint = fingerprint(&fixture, "custom");
+    let original_active = fixture.ensure("custom", &ws_root);
+    let installed = original_active.join("bin").join(executable_name("cargo-foo"));
+    assert!(installed.is_file());
+    let stale = b"stale cached binary";
+    fs::write(&installed, stale).unwrap();
+
+    write(
+        &fixture.cargo_home.join("config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"anvil_cargo_home_config_changed\"]\n",
+    );
+
+    let changed_fingerprint = fingerprint(&fixture, "custom");
+    assert_ne!(changed_fingerprint, original_fingerprint);
+    let changed_active = fixture.ensure("custom", &ws_root);
+    assert_ne!(changed_active, original_active);
+    let rebuilt = changed_active.join("bin").join(executable_name("cargo-foo"));
+    assert!(rebuilt.is_file());
+    assert_ne!(fs::read(rebuilt).unwrap(), stale);
+}
+
+#[test]
+fn relative_cargo_home_config_is_resolved_from_workspace_directory() {
+    let fixture = create_tool_fixture("1.0.0", "cargo-foo", "cargo-foo", "");
+    let workspace = fixture.root.join("sources/Rust");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::rename(fixture.root.join("Cargo.toml"), workspace.join("Cargo.toml")).unwrap();
+    fs::rename(fixture.root.join("Cargo.lock"), workspace.join("Cargo.lock")).unwrap();
+    fs::rename(fixture.root.join("tool"), workspace.join("tool")).unwrap();
+    fs::rename(fixture.root.join("src"), workspace.join("src")).unwrap();
+    let relative_cargo_home = "relative-cargo-home";
+    write(&workspace.join(relative_cargo_home).join("config"), "[net]\noffline = true\n");
+    let mut environment = fixture.environment();
+    environment.insert("CARGO_HOME".to_owned(), relative_cargo_home.to_owned());
+    let fingerprint = |environment: HashMap<String, String>| {
+        let output = fixture.helper_with_environment(
+            &[
+                "plan",
+                "--repo-root",
+                fixture.root.to_str().unwrap(),
+                "--workspace-dir",
+                workspace.to_str().unwrap(),
+                "--group",
+                "custom",
+            ],
+            environment,
+        );
+        assert_success(&output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let original = fingerprint(environment.clone());
+
+    write(&workspace.join(relative_cargo_home).join("config"), "[net]\noffline = false\n");
+
+    assert_ne!(fingerprint(environment), original);
 }
 
 #[test]
@@ -1660,6 +1740,7 @@ fn generated_ci_workspace_tool_snippets_execute_and_fail_closed() {
     assert_success(&output);
     assert!(fs::read_to_string(output_file).unwrap().contains("has_workspace_tools=false"));
 
+    let real_pwsh = find_executable("pwsh", &std::env::var("PATH").unwrap());
     let (script, mut environment) = make_plan_script(&fixture, "github", "ci");
     let failure_shim = fixture.temp.path().join("failing-pwsh");
     fs::create_dir_all(&failure_shim).unwrap();
@@ -1677,13 +1758,26 @@ fn generated_ci_workspace_tool_snippets_execute_and_fail_closed() {
     #[cfg(not(windows))]
     write_executable(&failure_shim.join("pwsh"), "#!/bin/sh\nexit 23\n");
     prepend_path(&mut environment, &failure_shim);
+    #[cfg(windows)]
+    {
+        // PowerShell resolves its own executable before PATH. Select the first
+        // other executable so the injected failure shim remains authoritative.
+        let body = fs::read_to_string(&script).unwrap().replace(
+            "$planJson = & pwsh @planArgs",
+            "$pathPwsh = @(Get-Command pwsh -CommandType Application -All).Source |
+                Where-Object { $_ -ne (Join-Path $PSHOME 'pwsh.exe') } |
+                Select-Object -First 1
+            $planJson = & $pathPwsh @planArgs",
+        );
+        write(&script, &body);
+    }
     let output_file = fixture.temp.path().join("failure-output.txt");
     environment.insert("GITHUB_OUTPUT".to_owned(), output_file.to_string_lossy().into_owned());
     let failure = run(
-        "pwsh",
+        &real_pwsh,
         &["-NoProfile", "-File", script.to_str().unwrap()],
         &fixture.root,
         environment,
     );
-    assert_eq!(failure.status.code(), Some(23));
+    assert_eq!(failure.status.code(), Some(23), "{}", combined(&failure));
 }

@@ -99,9 +99,10 @@ The build context admits only `.anvil/container/`, the generated
 build argument; workspace source and its manifest are mounted at run time,
 not built into the image.
 
-Image construction installs only externally resolvable catalog tools. When
-customized setup includes a workspace-local tool with an empty minimum,
-`ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1` defers that installation until container
+Image construction installs only externally resolvable catalog tools. The
+driver carries the workspace-tool inventory into the build because the build
+context excludes workspace manifests. `ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1`
+defers every workspace-local tool, including versioned tools, until container
 startup, when the repository is mounted and can be inspected.
 
 Put certificates, installer scripts, and other files needed by custom `COPY`
@@ -117,6 +118,8 @@ The reference is `anvil-<repo>:<16 hex characters>`. The tag is derived from:
   set, and `.anvil/workspace-tools.ps1`, excluding `.anvil-proposed` files.
 - Root `rust-toolchain.toml` and `rust-toolchain`, when present.
 - The resolved root MSRV, not the full manifest.
+- The workspace-tool inventory when the repository declares workspace-local
+  tools.
 
 Hook source is included; hook output and credentials are not. File paths,
 contents, and modes contribute to identity. Tracked modes come from Git's
@@ -180,8 +183,8 @@ Tools and toolchains come from the image, not host Cargo or rustup directories.
 container builds can trigger recompilation.
 
 At startup, the generated helper resolves workspace-local tools from the
-mounted repository and installs them into a fingerprint-specific directory in
-the workspace-tools volume. The active directory's `bin` precedes the
+selected Cargo workspace in the mounted repository and installs them into a
+fingerprint-specific directory in the workspace-tools volume. The active directory's `bin` precedes the
 image's `$CARGO_HOME/bin` on `PATH`, so the current workspace build wins over an
 older external binary. The command holds a shared lease for the entire
 workload; active fingerprints cannot be pruned. Pruning is best-effort and

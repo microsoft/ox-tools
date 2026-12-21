@@ -810,7 +810,20 @@ function Get-DiscoveredTools {
         [Parameter(Mandatory)][AllowEmptyString()][string]$Group
     )
 
-    $justfile = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot 'Justfile'))
+    # Preserve the spelling of an existing conventional root Justfile. Just
+    # accepts all three names, but passing a hard-coded spelling fails on
+    # case-sensitive filesystems when only another spelling exists.
+    $justfile = $null
+    foreach ($name in @('Justfile', 'justfile', '.justfile')) {
+        $candidate = Join-Path $RepoRoot $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $justfile = [System.IO.Path]::GetFullPath($candidate)
+            break
+        }
+    }
+    if ($null -eq $justfile) {
+        $justfile = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot 'Justfile'))
+    }
     $json = Invoke-NativeText -File 'just' -Arguments @(
         '--justfile',
         $justfile,
@@ -1242,13 +1255,17 @@ function Get-WorkspaceFingerprint {
         } else {
             [System.StringComparison]::Ordinal
         }
+        $hashedCargoConfigs = [System.Collections.Generic.HashSet[string]]::new(
+            $(if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal })
+        )
         while ($true) {
             $configDirectory = Get-RelativePath -Base $repoPath -Path $current
             foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
-                $path = Join-Path $current $name
+                $path = [System.IO.Path]::GetFullPath((Join-Path $current $name))
                 if (Test-Path -LiteralPath $path -PathType Leaf) {
                     $tagPath = if ($configDirectory -eq '.') { $name } else { "$configDirectory/$name" }
                     Write-HashRecord -Hash $hash -Tag "cargo-config:$tagPath" -Bytes ([System.IO.File]::ReadAllBytes($path))
+                    [void]$hashedCargoConfigs.Add($path)
                 }
             }
             if ($current.Equals($repoPath, $comparison)) {
@@ -1260,6 +1277,29 @@ function Get-WorkspaceFingerprint {
             }
             $current = $parent
         }
+
+        # Cargo reads one file directly under CARGO_HOME. The legacy spelling
+        # wins when both names exist, and global configuration is not limited
+        # to the repository ancestry already hashed above.
+        $cargoHome = if ([string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+            Join-Path ([System.Environment]::GetFolderPath('UserProfile')) '.cargo'
+        } elseif (-not [System.IO.Path]::IsPathRooted($env:CARGO_HOME)) {
+            # Cargo resolves this relative path from the workspace tool build
+            # command's working directory, so the fingerprint must do the same.
+            Join-Path $WorkspaceDir $env:CARGO_HOME
+        } else {
+            $env:CARGO_HOME
+        }
+        foreach ($name in @('config', 'config.toml')) {
+            $cargoHomeConfig = [System.IO.Path]::GetFullPath((Join-Path $cargoHome $name))
+            if (Test-Path -LiteralPath $cargoHomeConfig -PathType Leaf) {
+                if (-not $hashedCargoConfigs.Contains($cargoHomeConfig)) {
+                    Write-HashRecord -Hash $hash -Tag "cargo-home-config:$name" -Bytes ([System.IO.File]::ReadAllBytes($cargoHomeConfig))
+                }
+                break
+            }
+        }
+
         foreach ($relative in @('Cargo.toml', 'Cargo.lock')) {
             $path = Join-Path $WorkspaceDir $relative
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {

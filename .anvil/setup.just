@@ -40,7 +40,10 @@ anvil_repo_root_arg := if os() == "windows" { "'" + replace(justfile_directory()
 anvil_workspace_dir_arg := if os() == "windows" { "'" + replace(anvil_workspace_directory, "'", "''") + "'" } else { quote(anvil_workspace_directory) }
 anvil_skip_workspace_tools := env("ANVIL_SKIP_WORKSPACE_TOOLS", "")
 anvil_workspace_tools_image_build := env("ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD", "")
-anvil_workspace_tools_inventory := if path_exists(anvil_workspace_directory / "Cargo.toml") == "true" {
+anvil_workspace_tools_inventory_override := env("ANVIL_WORKSPACE_TOOLS_INVENTORY", "")
+anvil_workspace_tools_inventory := if anvil_workspace_tools_inventory_override != "" {
+    anvil_workspace_tools_inventory_override
+} else if path_exists(anvil_workspace_directory / "Cargo.toml") == "true" {
     shell("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " inventory --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg)
 } else {
     ""
@@ -426,13 +429,14 @@ anvil-install-tool name minimum="" installer="install" \
     found=(if is_workspace == "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) \
     installed=(if found == "true" { extracted } else { "" }) \
     satisfied=(if is_workspace == "true" { "false" } else if found == "true" { if minimum == "" { "true" } else { semver_matches(installed, ">=" + minimum) } } else { "false" }) \
+    image_build_deferred=(if anvil_workspace_tools_image_build != "1" { "false" } else if is_workspace == "true" { "true" } else if minimum == "" { "true" } else { "false" }) \
     minimum_arg=(if minimum == "" { "" } else if os() == "windows" { " --minimum '" + replace(minimum, "'", "''") + "'" } else { " --minimum " + quote(minimum) }) \
     name_arg=(if os() == "windows" { "'" + replace(name, "'", "''") + "'" } else { quote(name) }) \
     workspace_command=("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " install-tool --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg + " --name " + name_arg + minimum_arg) \
     source_command=("cargo install --locked --version =" + minimum + " " + name) \
     binary_command=(anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall " + name + " " + minimum):
     {{ if is_workspace == "true" { "# workspace tool does not use cargo-binstall" } else if minimum == "" { "# external tool without a minimum version does not use cargo-binstall" } else if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if is_workspace == "true" { if anvil_skip_workspace_tools == "1" { "# " + name + " is a workspace tool; installed in isolated workspace-tools root" } else { workspace_command } } else if minimum == "" { if anvil_workspace_tools_image_build == "1" { "# " + name + " has no minimum version; deferred to container startup" } else { error("anvil-install-tool: '" + name + "' is not a workspace binary and no minimum version was specified") } } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
+    {{ if image_build_deferred == "true" { "# " + name + " is deferred to container startup" } else if is_workspace == "true" { if anvil_skip_workspace_tools == "1" { "# " + name + " is a workspace tool; installed in isolated workspace-tools root" } else { workspace_command } } else if minimum == "" { error("anvil-install-tool: '" + name + "' is not a workspace binary and no minimum version was specified") } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,

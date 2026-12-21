@@ -359,6 +359,7 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 WORKDIR /opt/anvil
 COPY . ./
 ARG ANVIL_ROOT_MSRV
+ARG ANVIL_WORKSPACE_TOOLS_INVENTORY=""
 # The host Cargo configuration stays outside CARGO_HOME so recursive chmod
 # cannot hit its read-only EROFS mount. Its temporary copy is restored or
 # removed before chmod and the layer commit, keeping it out of the image.
@@ -392,6 +393,7 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
     fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
         ANVIL_CARGO_INSTALL_TOOLCHAIN=stable \
+        ANVIL_WORKSPACE_TOOLS_INVENTORY="${ANVIL_WORKSPACE_TOOLS_INVENTORY}" \
         ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1 just anvil-setup binstall \
     && if [ -f /run/secrets/anvil_cargo_config ]; then \
         if [ "${had_cargo_config}" -eq 1 ]; then \
@@ -625,6 +627,7 @@ anvil-container-tag:
     $rootMsrv = & '{{ replace(just_executable(), "'", "''") }}' _anvil-root-msrv
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $rootMsrv = "$rootMsrv".Trim()
+    $workspaceToolsInventory = '{{ replace(anvil_workspace_tools_inventory, "'", "''") }}'
 
     # The ignore file is named rather than left to the walk, so that it going
     # missing is a hard failure at the check below. The walk cannot notice an
@@ -878,6 +881,34 @@ anvil-container-tag:
         $msrvHeader = [System.Text.Encoding]::UTF8.GetBytes('msrv ' + $msrvBytes.Length + ' ')
         [void]$sha.TransformBlock($msrvHeader, 0, $msrvHeader.Length, $null, 0)
         [void]$sha.TransformBlock($msrvBytes, 0, $msrvBytes.Length, $null, 0)
+        # Tool versions determine what gets deferred into the running workspace,
+        # but changing one does not change the container image. Inventory
+        # records identify packages and binaries independently of their version.
+        $workspaceToolIdentities = @(
+            $workspaceToolsInventory -split "`r?`n" |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                ForEach-Object {
+                    $fields = $_ -split '\|'
+                    if ($fields[0] -eq 'pkg') {
+                        $fields[0..1] -join '|'
+                    } elseif ($fields[0] -eq 'bin') {
+                        $fields[0..2] -join '|'
+                    } else {
+                        $_
+                    }
+                } |
+                Sort-Object -Unique
+        )
+        $workspaceToolsRecord = $workspaceToolIdentities -join "`n"
+        if (-not [string]::IsNullOrEmpty($workspaceToolsRecord)) {
+            $workspaceToolsBytes = [System.Text.Encoding]::UTF8.GetBytes($workspaceToolsRecord)
+            $workspaceToolsHeader = [System.Text.Encoding]::UTF8.GetBytes(
+                'workspace-tools ' + $workspaceToolsBytes.Length + ' ')
+            [void]$sha.TransformBlock(
+                $workspaceToolsHeader, 0, $workspaceToolsHeader.Length, $null, 0)
+            [void]$sha.TransformBlock(
+                $workspaceToolsBytes, 0, $workspaceToolsBytes.Length, $null, 0)
+        }
         foreach ($rel in $ordered) {
             $path = Join-Path $repoRoot $rel
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -951,6 +982,7 @@ _anvil-container-image:
     $rootMsrv = & '{{ replace(just_executable(), "'", "''") }}' _anvil-root-msrv
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $rootMsrv = "$rootMsrv".Trim()
+    $workspaceToolsInventory = '{{ replace(anvil_workspace_tools_inventory, "'", "''") }}'
     $dockerfile = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-dockerfile
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $dockerfile = "$dockerfile".Trim()
@@ -1148,7 +1180,8 @@ _anvil-container-image:
             'build', '--platform', 'linux/amd64',
             '--file', "$engineRoot/$dockerfile",
             '--tag', $image,
-            '--build-arg', "ANVIL_ROOT_MSRV=$rootMsrv"
+            '--build-arg', "ANVIL_ROOT_MSRV=$rootMsrv",
+            '--build-arg', "ANVIL_WORKSPACE_TOOLS_INVENTORY=$workspaceToolsInventory"
         )
         # BuildKit reads `<dockerfile>.dockerignore` on its own; buildah reads
         # only a context-root ignore file and needs to be pointed at ours. Named
@@ -1278,6 +1311,13 @@ anvil-container *command:
         '{{anvil_container_workdir}}'
     } else {
         '{{anvil_container_workdir}}/' + $rel
+    }
+    $relWorkspace = [System.IO.Path]::GetRelativePath(
+        $repoRoot, '{{ replace(anvil_workspace_directory, "'", "''") }}') -replace '\\', '/'
+    $containerWorkspaceDir = if ($relWorkspace -eq '.' -or [string]::IsNullOrEmpty($relWorkspace)) {
+        '{{anvil_container_workdir}}'
+    } else {
+        '{{anvil_container_workdir}}/' + $relWorkspace
     }
 
     $interactive = $argv.Count -eq 0
@@ -1515,9 +1555,11 @@ anvil-container *command:
     }
 
     try {
-        $wrapper = 'while :; do active=$(pwsh -NoProfile -File /workspace/repo/.anvil/workspace-tools.ps1 ensure --repo-root /workspace/repo --root /usr/local/cargo/anvil-workspace-tools --prune 10) || exit $?; if [ -z "$active" ]; then break; fi; touch "$active.lease" || exit $?; exec 9<"$active.lease"; flock -s 9 || exit $?; if [ -f "$active/.ready" ]; then export ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT="$active"; export PATH="$active/bin:$CARGO_HOME/bin:$PATH"; break; fi; exec 9<&-; done; exec "$@"'
+        $wrapper = 'ws="$1"; shift; while :; do active=$(pwsh -NoProfile -File /workspace/repo/.anvil/workspace-tools.ps1 ensure --repo-root /workspace/repo --workspace-dir "$ws" --root /usr/local/cargo/anvil-workspace-tools --prune 10) || exit $?; if [ -z "$active" ]; then break; fi; touch "$active.lease" || exit $?; exec 9<"$active.lease"; flock -s 9 || exit $?; if [ -f "$active/.ready" ]; then export ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT="$active"; export PATH="$active/bin:$CARGO_HOME/bin:$PATH"; break; fi; exec 9<&-; done; exec "$@"'
         $targetCmd = if ($interactive) { @('bash') } else { $argv }
-        $runArgs += @('--pull=never', '-w', $containerCwd, $imageId, 'sh', '-c', $wrapper, '--') + $targetCmd
+        $runArgs += @(
+            '--pull=never', '-w', $containerCwd, $imageId, 'sh', '-c', $wrapper, '--', $containerWorkspaceDir
+        ) + $targetCmd
         # WSLENV exports the forwarded names into the WSL environment, which is
         # where the engine reads their values from when it runs there. Without
         # it, `-e NAME` reaches an engine that cannot see NAME and forwards
@@ -2701,7 +2743,10 @@ anvil_repo_root_arg := if os() == "windows" { "'" + replace(justfile_directory()
 anvil_workspace_dir_arg := if os() == "windows" { "'" + replace(anvil_workspace_directory, "'", "''") + "'" } else { quote(anvil_workspace_directory) }
 anvil_skip_workspace_tools := env("ANVIL_SKIP_WORKSPACE_TOOLS", "")
 anvil_workspace_tools_image_build := env("ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD", "")
-anvil_workspace_tools_inventory := if path_exists(anvil_workspace_directory / "Cargo.toml") == "true" {
+anvil_workspace_tools_inventory_override := env("ANVIL_WORKSPACE_TOOLS_INVENTORY", "")
+anvil_workspace_tools_inventory := if anvil_workspace_tools_inventory_override != "" {
+    anvil_workspace_tools_inventory_override
+} else if path_exists(anvil_workspace_directory / "Cargo.toml") == "true" {
     shell("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " inventory --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg)
 } else {
     ""
@@ -3087,13 +3132,14 @@ anvil-install-tool name minimum="" installer="install" \
     found=(if is_workspace == "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) \
     installed=(if found == "true" { extracted } else { "" }) \
     satisfied=(if is_workspace == "true" { "false" } else if found == "true" { if minimum == "" { "true" } else { semver_matches(installed, ">=" + minimum) } } else { "false" }) \
+    image_build_deferred=(if anvil_workspace_tools_image_build != "1" { "false" } else if is_workspace == "true" { "true" } else if minimum == "" { "true" } else { "false" }) \
     minimum_arg=(if minimum == "" { "" } else if os() == "windows" { " --minimum '" + replace(minimum, "'", "''") + "'" } else { " --minimum " + quote(minimum) }) \
     name_arg=(if os() == "windows" { "'" + replace(name, "'", "''") + "'" } else { quote(name) }) \
     workspace_command=("pwsh -NoProfile -File " + anvil_workspace_tools_script_arg + " install-tool --repo-root " + anvil_repo_root_arg + " --workspace-dir " + anvil_workspace_dir_arg + " --name " + name_arg + minimum_arg) \
     source_command=("cargo install --locked --version =" + minimum + " " + name) \
     binary_command=(anvil_just_command + " --justfile " + quote(justfile()) + " _install-tool-binstall " + name + " " + minimum):
     {{ if is_workspace == "true" { "# workspace tool does not use cargo-binstall" } else if minimum == "" { "# external tool without a minimum version does not use cargo-binstall" } else if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if is_workspace == "true" { if anvil_skip_workspace_tools == "1" { "# " + name + " is a workspace tool; installed in isolated workspace-tools root" } else { workspace_command } } else if minimum == "" { if anvil_workspace_tools_image_build == "1" { "# " + name + " has no minimum version; deferred to container startup" } else { error("anvil-install-tool: '" + name + "' is not a workspace binary and no minimum version was specified") } } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
+    {{ if image_build_deferred == "true" { "# " + name + " is deferred to container startup" } else if is_workspace == "true" { if anvil_skip_workspace_tools == "1" { "# " + name + " is a workspace tool; installed in isolated workspace-tools root" } else { workspace_command } } else if minimum == "" { error("anvil-install-tool: '" + name + "' is not a workspace binary and no minimum version was specified") } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,
@@ -4806,7 +4852,20 @@ function Get-DiscoveredTools {
         [Parameter(Mandatory)][AllowEmptyString()][string]$Group
     )
 
-    $justfile = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot 'Justfile'))
+    # Preserve the spelling of an existing conventional root Justfile. Just
+    # accepts all three names, but passing a hard-coded spelling fails on
+    # case-sensitive filesystems when only another spelling exists.
+    $justfile = $null
+    foreach ($name in @('Justfile', 'justfile', '.justfile')) {
+        $candidate = Join-Path $RepoRoot $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $justfile = [System.IO.Path]::GetFullPath($candidate)
+            break
+        }
+    }
+    if ($null -eq $justfile) {
+        $justfile = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot 'Justfile'))
+    }
     $json = Invoke-NativeText -File 'just' -Arguments @(
         '--justfile',
         $justfile,
@@ -5238,13 +5297,17 @@ function Get-WorkspaceFingerprint {
         } else {
             [System.StringComparison]::Ordinal
         }
+        $hashedCargoConfigs = [System.Collections.Generic.HashSet[string]]::new(
+            $(if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal })
+        )
         while ($true) {
             $configDirectory = Get-RelativePath -Base $repoPath -Path $current
             foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
-                $path = Join-Path $current $name
+                $path = [System.IO.Path]::GetFullPath((Join-Path $current $name))
                 if (Test-Path -LiteralPath $path -PathType Leaf) {
                     $tagPath = if ($configDirectory -eq '.') { $name } else { "$configDirectory/$name" }
                     Write-HashRecord -Hash $hash -Tag "cargo-config:$tagPath" -Bytes ([System.IO.File]::ReadAllBytes($path))
+                    [void]$hashedCargoConfigs.Add($path)
                 }
             }
             if ($current.Equals($repoPath, $comparison)) {
@@ -5256,6 +5319,29 @@ function Get-WorkspaceFingerprint {
             }
             $current = $parent
         }
+
+        # Cargo reads one file directly under CARGO_HOME. The legacy spelling
+        # wins when both names exist, and global configuration is not limited
+        # to the repository ancestry already hashed above.
+        $cargoHome = if ([string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+            Join-Path ([System.Environment]::GetFolderPath('UserProfile')) '.cargo'
+        } elseif (-not [System.IO.Path]::IsPathRooted($env:CARGO_HOME)) {
+            # Cargo resolves this relative path from the workspace tool build
+            # command's working directory, so the fingerprint must do the same.
+            Join-Path $WorkspaceDir $env:CARGO_HOME
+        } else {
+            $env:CARGO_HOME
+        }
+        foreach ($name in @('config', 'config.toml')) {
+            $cargoHomeConfig = [System.IO.Path]::GetFullPath((Join-Path $cargoHome $name))
+            if (Test-Path -LiteralPath $cargoHomeConfig -PathType Leaf) {
+                if (-not $hashedCargoConfigs.Contains($cargoHomeConfig)) {
+                    Write-HashRecord -Hash $hash -Tag "cargo-home-config:$name" -Bytes ([System.IO.File]::ReadAllBytes($cargoHomeConfig))
+                }
+                break
+            }
+        }
+
         foreach ($relative in @('Cargo.toml', 'Cargo.lock')) {
             $path = Join-Path $WorkspaceDir $relative
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {

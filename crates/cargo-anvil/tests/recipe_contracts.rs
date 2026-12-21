@@ -56,6 +56,10 @@ fn generated_with_catalog(catalog: &Catalog) -> Generated {
          rust-version = \"1.95\"\n",
     );
     write(&temp.path().join("crate/src/lib.rs"), "pub fn value() -> u8 { 1 }\n");
+    write(
+        &temp.path().join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    );
     run_update(
         catalog,
         &Cli {
@@ -109,6 +113,10 @@ fn generated_nested() -> Generated {
          rust-version = \"1.95\"\n",
     );
     write(&temp.path().join("sources/Rust/crate/src/lib.rs"), "pub fn value() -> u8 { 1 }\n");
+    write(
+        &temp.path().join("sources/Rust/Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    );
     let mut init = Command::new("git");
     clear_git_environment(&mut init);
     assert!(init.args(["init", "--quiet"]).current_dir(temp.path()).status().unwrap().success());
@@ -299,6 +307,16 @@ fn recipe_tools_available() -> bool {
         .all(|tool| Command::new(tool).arg("--version").output().is_ok())
 }
 
+fn native_tool_directory() -> Option<PathBuf> {
+    for directory in std::env::split_paths(&std::env::var_os("PATH")?) {
+        let candidate = directory.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        if candidate.is_file() && !candidate.to_string_lossy().contains(".msrustup") {
+            return Some(directory);
+        }
+    }
+    None
+}
+
 /// Creates a selectable engine executable that no test is expected to reach.
 fn write_failing_engine(directory: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -322,21 +340,32 @@ fn write_failing_engine(directory: &Path) -> PathBuf {
 fn write_recording_engine(directory: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let path = directory.join("docker.cmd");
+        let source = directory.join("record-engine.rs");
+        let path = directory.join("docker.exe");
         write(
-            &directory.join("record-engine.ps1"),
-            "$ErrorActionPreference = 'Stop'\r\n\
-             $PSNativeCommandUseErrorActionPreference = $true\r\n\
-             Set-Content -LiteralPath $env:ANVIL_TEST_ENGINE_LOG -Value @($args)\r\n",
+            &source,
+            r#"fn main() {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments == ["--version"] {
+        return;
+    }
+    if arguments.first().map(String::as_str) != Some("build") {
+        std::process::exit(1);
+    }
+    std::fs::write(
+        std::env::var_os("ANVIL_TEST_ENGINE_LOG").unwrap(),
+        arguments.join("\n"),
+    )
+    .unwrap();
+}
+"#,
         );
-        write(
-            &path,
-            "@echo off\r\n\
-             if \"%~1\"==\"--version\" exit /b 0\r\n\
-             if not \"%~1\"==\"build\" exit /b 1\r\n\
-             pwsh -NoProfile -File \"%~dp0record-engine.ps1\" %*\r\n\
-             exit /b %ERRORLEVEL%\r\n",
-        );
+        let output = Command::new("rustc")
+            .args([source.to_str().unwrap(), "-o", path.to_str().unwrap()])
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         path
     }
     #[cfg(not(windows))]
@@ -349,6 +378,63 @@ fn write_recording_engine(directory: &Path) -> PathBuf {
             "#!/bin/sh\n\
              if [ \"$1\" = \"--version\" ]; then exit 0; fi\n\
              if [ \"$1\" = \"build\" ]; then printf '%s\\n' \"$@\" > \"$ANVIL_TEST_ENGINE_LOG\"; exit 0; fi\n\
+             exit 1\n",
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Creates an engine that records the argument vector from a container run.
+fn write_container_run_engine(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let source = directory.join("container-engine.rs");
+        let path = directory.join("docker.exe");
+        write(
+            &source,
+            r##"fn main() {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    match arguments.first().map(String::as_str) {
+        Some("--version") => {}
+        Some("build") => {}
+        Some("image") if arguments.get(1).map(String::as_str) == Some("inspect") => {
+            println!(r#"[{{"Id":"sha256:fixture"}}]"#);
+        }
+        Some("run") => {
+            std::fs::write(
+                std::env::var_os("ANVIL_TEST_ENGINE_LOG").unwrap(),
+                arguments.join("\n"),
+            )
+            .unwrap();
+        }
+        _ => std::process::exit(1),
+    }
+}
+"##,
+        );
+        let output = Command::new("rustc")
+            .args([source.to_str().unwrap(), "-o", path.to_str().unwrap()])
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("docker");
+        write(
+            &path,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"build\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then\n\
+               printf '%s\\n' '[{\"Id\":\"sha256:fixture\"}]'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"run\" ]; then printf '%s\\n' \"$@\" > \"$ANVIL_TEST_ENGINE_LOG\"; exit 0; fi\n\
              exit 1\n",
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1612,7 +1698,9 @@ fn build_secret_stages_cargo_config_paths_containing_commas() {
     let engine = write_recording_engine(tools.path());
     let engine_log = generated.temp.path().join("engine-arguments.txt");
     let path = std::env::join_paths(
-        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        std::iter::once(engine.parent().unwrap().to_path_buf())
+            .chain(native_tool_directory())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
     let output = Command::new("just")
@@ -1623,6 +1711,7 @@ fn build_secret_stages_cargo_config_paths_containing_commas() {
         .env("ANVIL_CONTAINER_ENGINE", "docker")
         .env("ANVIL_CONTAINER_NO_CACHE", "1")
         .env("CARGO_HOME", &cargo_home)
+        .env("RUSTUP_TOOLCHAIN", "1.99.1")
         .output()
         .unwrap();
 
@@ -1673,7 +1762,9 @@ fn build_secrets_reject_reserved_host_cargo_config_id() {
         "function Anvil-BuildSecrets {\n    @{ Secrets = @{ anvil_cargo_config = 'reserved' } }\n}\n",
     );
     let path = std::env::join_paths(
-        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        std::iter::once(engine.parent().unwrap().to_path_buf())
+            .chain(native_tool_directory())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
     let mut command = Command::new("just");
@@ -1684,6 +1775,7 @@ fn build_secrets_reject_reserved_host_cargo_config_id() {
         .env("NO_COLOR", "1")
         .env("ANVIL_CONTAINER_ENGINE", "docker")
         .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env("RUSTUP_TOOLCHAIN", "1.99.1")
         .env("CARGO_HOME", cargo_home.path());
     let output = command.output().unwrap();
 
@@ -1700,6 +1792,120 @@ fn build_secrets_reject_reserved_host_cargo_config_id() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+#[serial]
+fn nested_workspace_container_passes_container_workspace_directory() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated_nested();
+    let tools = TempDir::new().unwrap();
+    let engine = write_container_run_engine(tools.path());
+    let engine_log = generated.temp.path().join("container-run-arguments.txt");
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf())
+            .chain(native_tool_directory())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "anvil-container",
+            "just",
+            "anvil-fmt",
+            "--fix",
+        ])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_TEST_ENGINE_LOG", &engine_log)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let arguments = std::fs::read_to_string(&engine_log).unwrap();
+    let arguments = arguments.lines().collect::<Vec<_>>();
+    let invocation = ["--", "/workspace/repo/sources/Rust", "just", "anvil-fmt", "--fix"];
+    assert!(
+        arguments.windows(invocation.len()).any(|window| window == invocation),
+        "container run did not forward the nested workspace and target command:\n{}",
+        arguments.join("\n")
+    );
+    let wrapper = arguments
+        .iter()
+        .find(|argument| {
+            argument.contains("workspace-tools.ps1 ensure")
+                && argument.contains("--workspace-dir \"$ws\"")
+                && argument.contains("exec \"$@\"")
+        })
+        .unwrap_or_else(|| panic!("missing workspace tool wrapper:\n{}", arguments.join("\n")));
+    assert!(
+        wrapper.contains("--repo-root /workspace/repo"),
+        "workspace tool wrapper lost the repository root: {wrapper}"
+    );
+}
+
+#[test]
+#[serial]
+fn container_tag_ignores_workspace_tool_versions_but_tracks_tools() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let git_init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+    let tag = |inventory: &str| {
+        let output = Command::new("just")
+            .args(["--justfile", "Justfile", "--color", "never", "anvil-container-tag"])
+            .current_dir(generated.temp.path())
+            .env("ANVIL_WORKSPACE_TOOLS_INVENTORY", inventory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    let alpha = "pkg|cargo-alpha|1.0.0|\nbin|cargo-alpha-cli|cargo-alpha|1.0.0|";
+    let updated_alpha = "pkg|cargo-alpha|9.0.0|\nbin|cargo-alpha-cli|cargo-alpha|9.0.0|";
+    let alpha_and_beta = concat!(
+        "pkg|cargo-alpha|1.0.0|\n",
+        "bin|cargo-alpha-cli|cargo-alpha|1.0.0|\n",
+        "pkg|cargo-beta|1.0.0|\n",
+        "bin|cargo-beta-cli|cargo-beta|1.0.0|"
+    );
+
+    assert_eq!(tag(alpha), tag(updated_alpha));
+    assert_ne!(tag(alpha), tag(alpha_and_beta));
+    assert_ne!(tag(alpha_and_beta), tag(alpha));
 }
 
 #[test]

@@ -116,6 +116,7 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 WORKDIR /opt/anvil
 COPY . ./
 ARG ANVIL_ROOT_MSRV
+ARG ANVIL_WORKSPACE_TOOLS_INVENTORY=""
 # The host Cargo configuration stays outside CARGO_HOME so recursive chmod
 # cannot hit its read-only EROFS mount. Its temporary copy is restored or
 # removed before chmod and the layer commit, keeping it out of the image.
@@ -149,6 +150,7 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
     fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
         ANVIL_CARGO_INSTALL_TOOLCHAIN=stable \
+        ANVIL_WORKSPACE_TOOLS_INVENTORY="${ANVIL_WORKSPACE_TOOLS_INVENTORY}" \
         ANVIL_WORKSPACE_TOOLS_IMAGE_BUILD=1 just anvil-setup binstall \
     && if [ -f /run/secrets/anvil_cargo_config ]; then \
         if [ "${had_cargo_config}" -eq 1 ]; then \

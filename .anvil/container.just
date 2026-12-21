@@ -175,6 +175,7 @@ anvil-container-tag:
     $rootMsrv = & '{{ replace(just_executable(), "'", "''") }}' _anvil-root-msrv
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $rootMsrv = "$rootMsrv".Trim()
+    $workspaceToolsInventory = '{{ replace(anvil_workspace_tools_inventory, "'", "''") }}'
 
     # The ignore file is named rather than left to the walk, so that it going
     # missing is a hard failure at the check below. The walk cannot notice an
@@ -428,6 +429,34 @@ anvil-container-tag:
         $msrvHeader = [System.Text.Encoding]::UTF8.GetBytes('msrv ' + $msrvBytes.Length + ' ')
         [void]$sha.TransformBlock($msrvHeader, 0, $msrvHeader.Length, $null, 0)
         [void]$sha.TransformBlock($msrvBytes, 0, $msrvBytes.Length, $null, 0)
+        # Tool versions determine what gets deferred into the running workspace,
+        # but changing one does not change the container image. Inventory
+        # records identify packages and binaries independently of their version.
+        $workspaceToolIdentities = @(
+            $workspaceToolsInventory -split "`r?`n" |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                ForEach-Object {
+                    $fields = $_ -split '\|'
+                    if ($fields[0] -eq 'pkg') {
+                        $fields[0..1] -join '|'
+                    } elseif ($fields[0] -eq 'bin') {
+                        $fields[0..2] -join '|'
+                    } else {
+                        $_
+                    }
+                } |
+                Sort-Object -Unique
+        )
+        $workspaceToolsRecord = $workspaceToolIdentities -join "`n"
+        if (-not [string]::IsNullOrEmpty($workspaceToolsRecord)) {
+            $workspaceToolsBytes = [System.Text.Encoding]::UTF8.GetBytes($workspaceToolsRecord)
+            $workspaceToolsHeader = [System.Text.Encoding]::UTF8.GetBytes(
+                'workspace-tools ' + $workspaceToolsBytes.Length + ' ')
+            [void]$sha.TransformBlock(
+                $workspaceToolsHeader, 0, $workspaceToolsHeader.Length, $null, 0)
+            [void]$sha.TransformBlock(
+                $workspaceToolsBytes, 0, $workspaceToolsBytes.Length, $null, 0)
+        }
         foreach ($rel in $ordered) {
             $path = Join-Path $repoRoot $rel
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -501,6 +530,7 @@ _anvil-container-image:
     $rootMsrv = & '{{ replace(just_executable(), "'", "''") }}' _anvil-root-msrv
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $rootMsrv = "$rootMsrv".Trim()
+    $workspaceToolsInventory = '{{ replace(anvil_workspace_tools_inventory, "'", "''") }}'
     $dockerfile = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-dockerfile
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $dockerfile = "$dockerfile".Trim()
@@ -698,7 +728,8 @@ _anvil-container-image:
             'build', '--platform', 'linux/amd64',
             '--file', "$engineRoot/$dockerfile",
             '--tag', $image,
-            '--build-arg', "ANVIL_ROOT_MSRV=$rootMsrv"
+            '--build-arg', "ANVIL_ROOT_MSRV=$rootMsrv",
+            '--build-arg', "ANVIL_WORKSPACE_TOOLS_INVENTORY=$workspaceToolsInventory"
         )
         # BuildKit reads `<dockerfile>.dockerignore` on its own; buildah reads
         # only a context-root ignore file and needs to be pointed at ours. Named
@@ -828,6 +859,13 @@ anvil-container *command:
         '{{anvil_container_workdir}}'
     } else {
         '{{anvil_container_workdir}}/' + $rel
+    }
+    $relWorkspace = [System.IO.Path]::GetRelativePath(
+        $repoRoot, '{{ replace(anvil_workspace_directory, "'", "''") }}') -replace '\\', '/'
+    $containerWorkspaceDir = if ($relWorkspace -eq '.' -or [string]::IsNullOrEmpty($relWorkspace)) {
+        '{{anvil_container_workdir}}'
+    } else {
+        '{{anvil_container_workdir}}/' + $relWorkspace
     }
 
     $interactive = $argv.Count -eq 0
@@ -1065,9 +1103,11 @@ anvil-container *command:
     }
 
     try {
-        $wrapper = 'while :; do active=$(pwsh -NoProfile -File /workspace/repo/.anvil/workspace-tools.ps1 ensure --repo-root /workspace/repo --root /usr/local/cargo/anvil-workspace-tools --prune 10) || exit $?; if [ -z "$active" ]; then break; fi; touch "$active.lease" || exit $?; exec 9<"$active.lease"; flock -s 9 || exit $?; if [ -f "$active/.ready" ]; then export ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT="$active"; export PATH="$active/bin:$CARGO_HOME/bin:$PATH"; break; fi; exec 9<&-; done; exec "$@"'
+        $wrapper = 'ws="$1"; shift; while :; do active=$(pwsh -NoProfile -File /workspace/repo/.anvil/workspace-tools.ps1 ensure --repo-root /workspace/repo --workspace-dir "$ws" --root /usr/local/cargo/anvil-workspace-tools --prune 10) || exit $?; if [ -z "$active" ]; then break; fi; touch "$active.lease" || exit $?; exec 9<"$active.lease"; flock -s 9 || exit $?; if [ -f "$active/.ready" ]; then export ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT="$active"; export PATH="$active/bin:$CARGO_HOME/bin:$PATH"; break; fi; exec 9<&-; done; exec "$@"'
         $targetCmd = if ($interactive) { @('bash') } else { $argv }
-        $runArgs += @('--pull=never', '-w', $containerCwd, $imageId, 'sh', '-c', $wrapper, '--') + $targetCmd
+        $runArgs += @(
+            '--pull=never', '-w', $containerCwd, $imageId, 'sh', '-c', $wrapper, '--', $containerWorkspaceDir
+        ) + $targetCmd
         # WSLENV exports the forwarded names into the WSL environment, which is
         # where the engine reads their values from when it runs there. Without
         # it, `-e NAME` reaches an engine that cannot see NAME and forwards

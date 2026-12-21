@@ -31,7 +31,11 @@ current `Cargo.lock`. Run `cargo generate-lockfile` when the file is missing,
 or `cargo update --workspace` when Cargo reports a stale lockfile. Setup does
 not fall back to unlocked metadata. The helper reads Cargo metadata from the
 selected workspace directory while retaining the Git repository root for
-Justfile discovery and source fingerprinting.
+Justfile discovery and source fingerprinting. Root discovery accepts
+`Justfile`, `justfile`, and `.justfile`. Workspace-tool fingerprints include
+repository Cargo configuration and the active Cargo-home `config` or
+`config.toml`, so global rustflags and related Cargo build settings invalidate
+cached binaries.
 
 When adopting Anvil 0.34.0, check `just --version` in the same environment
 that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before
