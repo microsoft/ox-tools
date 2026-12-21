@@ -160,7 +160,8 @@ fn run_recipe(root: &Path, recipe: &str, environment: &[(&str, PathBuf)]) -> Out
     let mut command = Command::new("just");
     command
         .args(["--justfile", "Justfile", "--color", "never", recipe])
-        .current_dir(root);
+        .current_dir(root)
+        .env_remove("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT");
     for (name, value) in environment {
         command.env(name, value);
     }
@@ -181,6 +182,7 @@ fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> 
         ])
         .args(arguments)
         .current_dir(root)
+        .env_remove("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT")
         .output()
         .unwrap()
 }
@@ -263,7 +265,8 @@ fn run_binstall(root: &Path, cargo_home: &Path, environment: &[(&str, OsString)]
     command
         .env("CARGO_HOME", cargo_home)
         .env("ANVIL_CARGO_BINSTALL", binstall)
-        .env("PATH", path);
+        .env("PATH", path)
+        .env_remove("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT");
     for (name, value) in environment {
         command.env(name, value);
     }

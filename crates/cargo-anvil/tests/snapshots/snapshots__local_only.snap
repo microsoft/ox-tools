@@ -4889,12 +4889,12 @@ function Invoke-Prune {
     }
 
     $candidates = @(
-        Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match '^[0-9a-f]{32}$' -and $_.Name -cne $ActiveFingerprint } |
             Sort-Object -Property @{ Expression = {
                 $ready = Join-Path $_.FullName '.ready'
                 if (Test-Path -LiteralPath $ready -PathType Leaf) {
-                    (Get-Item -LiteralPath $ready).LastWriteTimeUtc
+                    (Get-Item -LiteralPath $ready -Force).LastWriteTimeUtc
                 } else {
                     $_.LastWriteTimeUtc
                 }

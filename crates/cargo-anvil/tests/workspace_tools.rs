@@ -149,6 +149,7 @@ fn run(command: impl AsRef<OsStr>, arguments: &[&str], root: &Path, environment:
     let mut child = Command::new(command);
     child.args(arguments).current_dir(root);
     child.env_remove("RUSTUP_TOOLCHAIN");
+    child.env_remove("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT");
     for (name, value) in environment {
         child.env(name, value);
     }
@@ -645,8 +646,13 @@ fn helper_uses_nested_cargo_workspace_under_repository_root() {
         }
     }
     let just_log = fs::read_to_string(shim.join("just.log")).unwrap();
-    assert!(
-        just_log.contains(&format!("--justfile\t{}", fixture.root.join("Justfile").to_string_lossy())),
+    let justfile = just_log
+        .lines()
+        .find_map(|invocation| invocation.split('\t').skip_while(|field| *field != "--justfile").nth(1))
+        .unwrap();
+    assert_eq!(
+        fs::canonicalize(justfile).unwrap(),
+        fs::canonicalize(fixture.root.join("Justfile")).unwrap(),
         "the repository Justfile was not selected: {just_log}"
     );
 }
@@ -879,10 +885,11 @@ fn fuzzing_discovery_nested_just_and_ast_fail_closed_are_executable() {
         "import '.anvil/anvil.just'\n",
     );
     for package in ["cargo-each", "cargo-delta", "cargo-bolero"] {
+        let version = if package == "cargo-bolero" { "0.13.5" } else { "0.9.0" };
         write(
             &fuzz_fixture.root.join(format!("{package}/Cargo.toml")),
             &format!(
-                "[package]\nname = \"{package}\"\nversion = \"0.9.0\"\nedition = \"2024\"\n\
+                "[package]\nname = \"{package}\"\nversion = \"{version}\"\nedition = \"2024\"\n\
                  [[bin]]\nname = \"{package}\"\npath = \"src/main.rs\"\n"
             ),
         );
