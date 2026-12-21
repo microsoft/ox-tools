@@ -2888,6 +2888,12 @@ set lazy
 # Cargo's inventory is captured once, and only when a setup or validation
 # recipe actually references it.
 installed_cargo_tools := `cargo install --list`
+# Cargo prints a tool header as "<name> v<version>:" for a default crates.io
+# install. Redirected or alternative registries, git URLs, and local paths can
+# add a parenthesized source annotation containing spaces or colons. Capture
+# only the version token and ignore that annotation; if no cargo-binstall header
+# matches, keep the full inventory unchanged so callers can detect that the
+# tool is not installed.
 cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z', '$1')
 cargo_binstall_path := env("ANVIL_CARGO_BINSTALL", "")
 cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& '" + replace(cargo_binstall_path, "'", "''") + "'" } else { quote(cargo_binstall_path) }
@@ -2926,6 +2932,16 @@ anvil_cargo_home_toml := if path_exists(anvil_cargo_home / "config.toml") == "tr
 anvil_repo_cargo_config_text := if anvil_repo_cargo_config == "" { "" } else { read(anvil_repo_cargo_config) }
 anvil_home_cargo_config_text := if anvil_home_cargo_config == "" { "" } else { read(anvil_home_cargo_config) }
 anvil_cargo_home_toml_text := if anvil_cargo_home_toml == "" { "" } else { read(anvil_cargo_home_toml) }
+# Each table/dotted pair extracts one TOML string from the Cargo configuration.
+# A table form finds a [source.crates-io] header, allowing whitespace and
+# optional quotes around its segments plus a trailing # comment, then scans
+# only non-header lines for replace-with. A dotted form reads
+# source.crates-io.replace-with directly. Scanning stops at the next [...] header
+# without lookahead because Rust's regex engine does not support it.
+# Single- and double-quoted values are matched separately so an opposite-kind
+# quote inside a value does not end it. If no header or assignment matches,
+# replace_regex leaves the original text unchanged; the following comparisons
+# interpret that unchanged text as an absent replacement.
 anvil_repo_crates_io_replace_with := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
 anvil_repo_crates_io_dotted_replace_with := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\.[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
 anvil_home_crates_io_replace_with := replace_regex(anvil_home_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?crates-io[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?replace-with[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
@@ -2951,6 +2967,9 @@ anvil_binstall_registry_name := if env("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", ""
 } else {
     anvil_home_replace_with
 }
+# Source names are limited to letters, digits, underscores, dots, and hyphens.
+# This validation prevents source-name interpolation from introducing regex
+# metacharacters into the patterns below.
 anvil_binstall_registry_name_valid := if anvil_binstall_registry_name == "" {
     "false"
 } else if anvil_binstall_registry_name == "crates-io" {
@@ -2962,6 +2981,12 @@ anvil_binstall_registry_name_valid := if anvil_binstall_registry_name == "" {
 }
 anvil_binstall_registry_env_key := uppercase(replace(anvil_binstall_registry_name, "-", "_"))
 anvil_binstall_registry_escaped := replace(anvil_binstall_registry_name, ".", "\\.")
+# These patterns use the same table-or-dotted TOML forms for the validated
+# replacement source name. [source.<name>].registry supplies a remote registry
+# URL, while directory and local-registry identify vendored or local sources
+# that cargo-binstall cannot query remotely. cargo-binstall reads
+# [registries.<name>].index and [registries.<name>].replace-with as named
+# registry definitions from $CARGO_HOME/config.toml.
 anvil_binstall_repo_source_registry_table := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?registry[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
 anvil_binstall_repo_source_registry_dotted := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\.[ \\t]*[\"']?registry[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
 anvil_binstall_repo_source_non_remote_table := replace_regex(anvil_repo_cargo_config_text, "(?ms)\\A.*?^[ \\t]*\\[[ \\t]*[\"']?source[\"']?[ \\t]*\\.[ \\t]*[\"']?" + anvil_binstall_registry_escaped + "[\"']?[ \\t]*\\][ \\t]*(?:\\#[^\\r\\n]*)?\\r?\\n(?:[ \\t]*[^\\[ \\t\\r\\n][^\\r\\n]*(?:\\r?\\n|\\z)|[ \\t]*(?:\\r?\\n|\\z))*?^[ \\t]*[\"']?(?:directory|local-registry)[\"']?[ \\t]*=[ \\t]*(?:\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)')[^\\r\\n]*(?:\\r?\\n|\\z).*\\z", "$1$2")
@@ -3126,6 +3151,10 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 _install-tool-binstall name minimum:
     {{ cargo_binstall_command + anvil_binstall_registry_args + " --no-confirm --locked --version =" + minimum + " " + name }}
 
+# This uses the same cargo inventory header matching as cargo_binstall_version,
+# generalized to the requested tool name, including optional parenthesized
+# source annotations. An unmatched header leaves the inventory unchanged,
+# which marks the tool as not installed.
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
@@ -3134,6 +3163,9 @@ _install-tool name minimum installer="install" extracted=(replace_regex(installe
     {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { just_executable() + " _install-tool-binstall " + name + " " + minimum } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
+# The version extraction follows the cargo_binstall_version header convention,
+# so source annotations are ignored and an unchanged inventory means that the
+# tool is not installed.
 [private]
 _check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
     {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
