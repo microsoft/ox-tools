@@ -2265,6 +2265,12 @@ fn nested_workspace_container_passes_container_workspace_directory() {
         "container run did not forward the nested workspace and target command:\n{}",
         arguments.join("\n")
     );
+    let image_environment = ["-e", "ANVIL_CONTAINER_IMAGE_ID=sha256:fixture"];
+    assert!(
+        arguments.windows(image_environment.len()).any(|window| window == image_environment),
+        "container run did not forward the immutable image identity:\n{}",
+        arguments.join("\n")
+    );
     let wrapper = arguments
         .iter()
         .find(|argument| {

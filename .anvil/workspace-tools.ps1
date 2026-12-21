@@ -80,13 +80,25 @@ function Get-TomlTableBodies {
         [bool]$Array = $false
     )
 
-    $escapedName = [regex]::Escape($Name)
-    $headerPattern = if ($Array) {
-        "(?m)^[ \t]*\[\[[ \t]*$escapedName[ \t]*\]\][ \t]*(?:#.*)?\r?$"
-    } else {
-        "(?m)^[ \t]*\[[ \t]*$escapedName[ \t]*\][ \t]*(?:#.*)?\r?$"
-    }
-    $headers = @([regex]::Matches($Text, $headerPattern))
+    $expectedSegments = @(Get-TomlDottedKeySegments -Text $Name)
+    $keySegment = '"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+'
+    $dottedKey = "(?:$keySegment)(?:[ \t]*\.[ \t]*(?:$keySegment))*"
+    $headerPattern = "(?m)^[ \t]*(?:\[\[[ \t]*(?<arrayName>$dottedKey)[ \t]*\]\]|\[[ \t]*(?<name>$dottedKey)[ \t]*\])[ \t]*(?:#.*)?\r?$"
+    $headers = @(
+        [regex]::Matches($Text, $headerPattern) | Where-Object {
+            $isArray = $_.Groups['arrayName'].Success
+            $headerName = if ($isArray) { $_.Groups['arrayName'].Value } else { $_.Groups['name'].Value }
+            $segments = @(Get-TomlDottedKeySegments -Text $headerName)
+            $isArray -eq $Array -and $segments.Count -eq $expectedSegments.Count -and
+                -not @(
+                    for ($segmentIndex = 0; $segmentIndex -lt $segments.Count; $segmentIndex += 1) {
+                        if ($segments[$segmentIndex] -cne $expectedSegments[$segmentIndex]) {
+                            $true
+                        }
+                    }
+                )
+        }
+    )
     $bodies = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $headers.Count; $index += 1) {
         $start = $headers[$index].Index + $headers[$index].Length
@@ -325,6 +337,39 @@ function Test-CargoWorkspacePattern {
     return $false
 }
 
+# Tests exclusions as literal directory prefixes with explicit-member precedence.
+function Test-WorkspaceExclusion {
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceDir,
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Members,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Excludes
+    )
+
+    $excluded = $false
+    foreach ($exclude in $Excludes) {
+        $excludedDirectory = Resolve-AbsolutePath -Base $WorkspaceDir -Path $exclude
+        if (Test-PathWithin -Base $excludedDirectory -Path $Directory) {
+            $excluded = $true
+            break
+        }
+    }
+    if (-not $excluded) {
+        return $false
+    }
+
+    foreach ($member in $Members) {
+        if ($member.IndexOfAny([char[]]@('*', '?', '[')) -ge 0) {
+            continue
+        }
+        $memberDirectory = Resolve-AbsolutePath -Base $WorkspaceDir -Path $member.TrimEnd('/')
+        if (Test-PathWithin -Base $memberDirectory -Path $Directory) {
+            return $false
+        }
+    }
+    return $true
+}
+
 # Lists Cargo manifests below the repository without descending into generated or VCS trees.
 function Get-CargoManifestFilesUnderRepo {
     param([Parameter(Mandatory)][string]$RepoRoot)
@@ -458,70 +503,171 @@ function Get-TomlStringValuePrefix {
     return $null
 }
 
+# Classifies the exact Cargo dependency table prefix in a TOML dotted key.
+function Get-CargoDependencyTableDescriptor {
+    param(
+        [Parameter(Mandatory)][string[]]$Segments,
+        [switch]$Header
+    )
+
+    $dependencyIndex = -1
+    $scope = $null
+    $scopeSegments = @()
+    if ($Segments.Count -ge 2 -and $Segments[0] -ceq 'workspace' -and
+        $Segments[1] -ceq 'dependencies') {
+        $scope = 'workspace'
+        $dependencyIndex = 1
+        $scopeSegments = @('workspace')
+    } elseif ($Segments.Count -ge 3 -and $Segments[0] -ceq 'target') {
+        $dependencyIndex = 2
+        $scope = 'member'
+        $scopeSegments = @($Segments[0..1])
+    } elseif ($Segments.Count -ge 1) {
+        $dependencyIndex = 0
+        $scope = 'member'
+    } else {
+        return $null
+    }
+
+    $dependencyKind = $null
+    $legacy = $false
+    $tableName = $Segments[$dependencyIndex]
+    if ($tableName -ceq 'dependencies') {
+        $dependencyKind = 'dependencies'
+    } elseif ($tableName -ceq 'dev-dependencies') {
+        $dependencyKind = 'dev-dependencies'
+    } elseif ($tableName -ceq 'build-dependencies') {
+        $dependencyKind = 'build-dependencies'
+    } elseif ($tableName -ceq 'dev_dependencies') {
+        $dependencyKind = 'dev-dependencies'
+        $legacy = $true
+    } elseif ($tableName -ceq 'build_dependencies') {
+        $dependencyKind = 'build-dependencies'
+        $legacy = $true
+    } else {
+        return $null
+    }
+
+    if ($scope -ceq 'workspace' -and ($legacy -or $dependencyKind -cne 'dependencies')) {
+        return $null
+    }
+    if ($Header) {
+        $maximumCount = $dependencyIndex + 2
+        if ($Segments.Count -ne $dependencyIndex + 1 -and $Segments.Count -ne $maximumCount) {
+            return $null
+        }
+    }
+
+    $package = if ($Segments.Count -gt $dependencyIndex + 1) {
+        $Segments[$dependencyIndex + 1]
+    } else {
+        $null
+    }
+    $dependencyKey = "$(ConvertTo-Json -InputObject @($scopeSegments) -Compress)|$dependencyKind"
+    return [pscustomobject]@{
+        Scope = $scope
+        DependencyIndex = $dependencyIndex
+        Package = $package
+        DependencyKey = $dependencyKey
+        Legacy = $legacy
+    }
+}
+
 # Lists dependency path and inheritance assignments from Cargo TOML tables.
 function Get-TomlDependencyAssignments {
     param([Parameter(Mandatory)][string]$Text)
 
     $textWithoutComments = Remove-TomlComments -Text $Text
+    $keySegment = '"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+'
+    $dottedKey = "(?:$keySegment)(?:[ \t]*\.[ \t]*(?:$keySegment))*"
     $headers = @([regex]::Matches(
         $textWithoutComments,
-        '(?m)^[ \t]*(?:\[\[(?<name>[^\]\r\n]+)\]\]|\[(?<name>[^\]\r\n]+)\])[ \t]*\r?$'
+        "(?m)^[ \t]*(?:\[\[[ \t]*(?<arrayName>$dottedKey)[ \t]*\]\]|\[[ \t]*(?<name>$dottedKey)[ \t]*\])[ \t]*\r?$"
     ))
-    $assignments = [System.Collections.Generic.List[object]]::new()
-    for ($index = 0; $index -lt $headers.Count; $index += 1) {
-        $tableSegments = @(Get-TomlDottedKeySegments -Text $headers[$index].Groups['name'].Value)
-        $scope = $null
-        $tablePackage = $null
-        if ($tableSegments.Count -ge 2 -and $tableSegments[0] -ceq 'workspace' -and
-            $tableSegments[1] -ceq 'dependencies') {
-            $scope = 'workspace'
-            if ($tableSegments.Count -eq 3) {
-                $tablePackage = $tableSegments[2]
-            }
+    $tables = [System.Collections.Generic.List[object]]::new()
+    $hyphenatedDependencyTables = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($header in $headers) {
+        $headerName = if ($header.Groups['arrayName'].Success) {
+            $header.Groups['arrayName'].Value
         } else {
-            for ($segmentIndex = 0; $segmentIndex -lt $tableSegments.Count; $segmentIndex += 1) {
-                if ($tableSegments[$segmentIndex] -in @('dependencies', 'dev-dependencies', 'build-dependencies')) {
-                    $scope = 'member'
-                    if ($tableSegments.Count -eq $segmentIndex + 2) {
-                        $tablePackage = $tableSegments[$segmentIndex + 1]
-                    }
-                    break
-                }
-            }
+            $header.Groups['name'].Value
         }
-        if ($null -eq $scope) {
-            continue
+        $tableSegments = @(Get-TomlDottedKeySegments -Text $headerName)
+        $descriptor = Get-CargoDependencyTableDescriptor -Segments $tableSegments -Header
+        if ($null -ne $descriptor -and -not $descriptor.Legacy) {
+            [void]$hyphenatedDependencyTables.Add([string]$descriptor.DependencyKey)
         }
+        $tables.Add([pscustomobject]@{
+            Header = $header
+            Segments = $tableSegments
+            Descriptor = $descriptor
+        })
+    }
 
-        $start = $headers[$index].Index + $headers[$index].Length
-        $end = if ($index + 1 -lt $headers.Count) { $headers[$index + 1].Index } else {
+    $ranges = [System.Collections.Generic.List[object]]::new()
+    $rootEnd = if ($tables.Count -gt 0) { $tables[0].Header.Index } else { $textWithoutComments.Length }
+    $ranges.Add([pscustomobject]@{
+        Segments = [string[]]@()
+        Start = 0
+        End = $rootEnd
+    })
+    for ($index = 0; $index -lt $tables.Count; $index += 1) {
+        $table = $tables[$index]
+        $start = $table.Header.Index + $table.Header.Length
+        $end = if ($index + 1 -lt $tables.Count) {
+            $tables[$index + 1].Header.Index
+        } else {
             $textWithoutComments.Length
         }
-        $body = $textWithoutComments.Substring($start, $end - $start)
-        foreach ($assignment in @([regex]::Matches(
-            $body,
-            '(?m)^[ \t]*(?<key>(?:"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+)(?:[ \t]*\.[ \t]*(?:"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+))*)[ \t]*=[ \t]*(?<value>[^\r\n]*)\r?$'
-        ))) {
+        $ranges.Add([pscustomobject]@{
+            Segments = $table.Segments
+            Start = $start
+            End = $end
+        })
+    }
+
+    $assignmentMatches = '(?m)^[ \t]*(?<key>(?:"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+)(?:[ \t]*\.[ \t]*(?:"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+))*)[ \t]*=[ \t]*(?<value>[^\r\n]*)\r?$'
+    foreach ($range in $ranges) {
+        $body = $textWithoutComments.Substring($range.Start, $range.End - $range.Start)
+        foreach ($assignment in @([regex]::Matches($body, $assignmentMatches))) {
             $keySegments = @(Get-TomlDottedKeySegments -Text $assignment.Groups['key'].Value)
+            $combinedSegments = @($range.Segments) + @($keySegments)
+            $descriptor = Get-CargoDependencyTableDescriptor -Segments $combinedSegments
+            if ($null -ne $descriptor -and -not $descriptor.Legacy) {
+                [void]$hyphenatedDependencyTables.Add([string]$descriptor.DependencyKey)
+            }
+        }
+    }
+
+    $assignments = [System.Collections.Generic.List[object]]::new()
+    foreach ($range in $ranges) {
+        $body = $textWithoutComments.Substring($range.Start, $range.End - $range.Start)
+        foreach ($assignment in @([regex]::Matches($body, $assignmentMatches))) {
+            $keySegments = @(Get-TomlDottedKeySegments -Text $assignment.Groups['key'].Value)
+            $combinedSegments = @($range.Segments) + @($keySegments)
+            $descriptor = Get-CargoDependencyTableDescriptor -Segments $combinedSegments
+            if ($null -eq $descriptor -or
+                ($descriptor.Legacy -and
+                    $hyphenatedDependencyTables.Contains([string]$descriptor.DependencyKey))) {
+                continue
+            }
+
             $value = $assignment.Groups['value'].Value
-            $name = $tablePackage
+            $name = $descriptor.Package
             $path = $null
             $inheritsWorkspace = $false
+            $segmentAfterPackage = $descriptor.DependencyIndex + 2
 
-            if ($null -ne $name) {
-                if ($keySegments.Count -eq 1 -and $keySegments[0] -ceq 'path') {
+            if ($null -ne $name -and $combinedSegments.Count -eq $segmentAfterPackage + 1) {
+                if ($combinedSegments[-1] -ceq 'path') {
                     $path = Get-TomlStringValuePrefix -Text $value
-                } elseif ($keySegments.Count -eq 1 -and $keySegments[0] -ceq 'workspace') {
+                } elseif ($combinedSegments[-1] -ceq 'workspace') {
                     $inheritsWorkspace = $value.Trim() -match '^true(?:\s|$)'
                 }
-            } elseif ($keySegments.Count -ge 2 -and $keySegments[-1] -ceq 'path') {
-                $name = $keySegments[-2]
-                $path = Get-TomlStringValuePrefix -Text $value
-            } elseif ($keySegments.Count -ge 2 -and $keySegments[-1] -ceq 'workspace') {
-                $name = $keySegments[-2]
-                $inheritsWorkspace = $value.Trim() -match '^true(?:\s|$)'
-            } elseif ($keySegments.Count -eq 1 -and $value.Trim().StartsWith('{')) {
-                $name = $keySegments[0]
+            } elseif ($combinedSegments.Count -eq $segmentAfterPackage -and
+                $value.Trim().StartsWith('{')) {
                 $inline = [regex]::Match($value, '^\s*\{(?<body>.*)\}\s*$')
                 if ($inline.Success) {
                     $inlineBody = $inline.Groups['body'].Value
@@ -537,11 +683,53 @@ function Get-TomlDependencyAssignments {
                         '(?:^|,)[ \t]*workspace[ \t]*=[ \t]*true(?:[ \t]*(?:,|$))'
                     )
                 }
+            } elseif ($combinedSegments.Count -eq $descriptor.DependencyIndex + 1 -and
+                $value.Trim().StartsWith('{')) {
+                $inline = [regex]::Match($value, '^\s*\{(?<body>.*)\}\s*$')
+                if ($inline.Success) {
+                    foreach ($entry in @([regex]::Matches(
+                        $inline.Groups['body'].Value,
+                        "(?:^|,)[ \t]*(?<key>$dottedKey)[ \t]*=[ \t]*(?<value>\{[^{}]*\}|`"(?:\\.|[^`"])*`"|`'[^`']*`'|[^,{}]+)"
+                    ))) {
+                        $entrySegments = @(Get-TomlDottedKeySegments -Text $entry.Groups['key'].Value)
+                        $entryValue = $entry.Groups['value'].Value
+                        $entryPath = $null
+                        $entryInheritsWorkspace = $false
+
+                        if ($entrySegments.Count -eq 2) {
+                            if ($entrySegments[1] -ceq 'path') {
+                                $entryPath = Get-TomlStringValuePrefix -Text $entryValue
+                            } elseif ($entrySegments[1] -ceq 'workspace') {
+                                $entryInheritsWorkspace = $entryValue.Trim() -ceq 'true'
+                            }
+                        } elseif ($entrySegments.Count -eq 1 -and $entryValue.Trim().StartsWith('{')) {
+                            $pathMatch = [regex]::Match(
+                                $entryValue,
+                                '(?:^\{|,)[ \t]*(?:"path"|''path''|path)[ \t]*=[ \t]*(?<value>"(?:\\.|[^"])*"|''[^'']*'')'
+                            )
+                            if ($pathMatch.Success) {
+                                $entryPath = Get-TomlStringValuePrefix -Text $pathMatch.Groups['value'].Value
+                            }
+                            $entryInheritsWorkspace = [regex]::IsMatch(
+                                $entryValue,
+                                '(?:^\{|,)[ \t]*(?:"workspace"|''workspace''|workspace)[ \t]*=[ \t]*true(?:[ \t]*(?:,|\}))'
+                            )
+                        }
+
+                        $assignments.Add([pscustomobject]@{
+                            Scope = $descriptor.Scope
+                            Name = $entrySegments[0]
+                            Path = $entryPath
+                            InheritsWorkspace = $entryInheritsWorkspace
+                        })
+                    }
+                }
+                continue
             }
 
             if ($null -ne $name) {
                 $assignments.Add([pscustomobject]@{
-                    Scope = $scope
+                    Scope = $descriptor.Scope
                     Name = $name
                     Path = $path
                     InheritsWorkspace = $inheritsWorkspace
@@ -657,7 +845,11 @@ function Get-WorkspaceManifestInventory {
                 continue
             }
             if (-not (Test-CargoWorkspacePattern -Path $relative -Patterns $members) -or
-                (Test-CargoWorkspacePattern -Path $relative -Patterns $excludes)) {
+                (Test-WorkspaceExclusion `
+                    -WorkspaceDir $WorkspaceDir `
+                    -Directory $directory `
+                    -Members $members `
+                    -Excludes $excludes)) {
                 continue
             }
             [void]$memberDirectories.Add([System.IO.Path]::GetFullPath($directory))
@@ -684,8 +876,11 @@ function Get-WorkspaceManifestInventory {
                 -not (Test-Path -LiteralPath (Join-Path $dependencyDirectory 'Cargo.toml') -PathType Leaf)) {
                 continue
             }
-            $relative = Get-RelativePath -Base $WorkspaceDir -Path $dependencyDirectory
-            if (Test-CargoWorkspacePattern -Path $relative -Patterns $excludes) {
+            if (Test-WorkspaceExclusion `
+                -WorkspaceDir $WorkspaceDir `
+                -Directory $dependencyDirectory `
+                -Members $members `
+                -Excludes $excludes) {
                 continue
             }
             if (Test-DependencyBelongsToSeparateWorkspace `
@@ -1983,6 +2178,7 @@ function Get-WorkspaceFingerprint {
             'ANVIL_CARGO_INSTALL_TOOLCHAIN',
             'RUSTUP_TOOLCHAIN',
             'CARGO_BUILD_TARGET',
+            'CARGO_BUILD_RUSTFLAGS',
             'RUSTFLAGS',
             'CARGO_ENCODED_RUSTFLAGS'
         )) {

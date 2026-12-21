@@ -674,6 +674,230 @@ fn inventory_supports_package_only_manifests() {
 }
 
 #[test]
+fn quoted_manifest_tables_remain_workspace_tools() {
+    let fixture = Fixture::new(
+        "[workspace]\nmembers = [\"tool\"]\n",
+        "import '.anvil/anvil.just'\n\
+         anvil-quoted-setup: (anvil-install-tool \"cargo-quoted\" \"1.0.0\")\n",
+    );
+    write(
+        &fixture.root.join("tool/Cargo.toml"),
+        "[\"package\"]\nname = \"cargo-quoted\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         autobins = false\n\
+         [[ \"bin\" ]]\nname = \"cargo-quoted\"\npath = \"src/main.rs\"\n",
+    );
+    write(&fixture.root.join("tool/src/main.rs"), "fn main() {}\n");
+    fixture.lock();
+
+    let inventory = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&inventory);
+    assert_eq!(
+        String::from_utf8(inventory.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|cargo-quoted|\nbin|cargo-quoted|cargo-quoted|\n"
+    );
+
+    let plan = fixture.plan("quoted");
+    assert_eq!(plan["tools"][0]["bin"], "cargo-quoted");
+    assert_eq!(plan["tools"][0]["package"], "cargo-quoted");
+    assert_success(&run(
+        "just",
+        &["anvil-install-tool", "cargo-quoted", "1.0.0"],
+        &fixture.root,
+        fixture.environment(),
+    ));
+    assert!(fixture.cargo_home.join("bin").join(executable_name("cargo-quoted")).is_file());
+}
+
+#[test]
+fn inventory_follows_legacy_dependency_tables_with_hyphenated_precedence() {
+    let fixture = Fixture::new(
+        "[workspace]\nmembers = [\"app\"]\n",
+        "import '.anvil/anvil.just'\n\
+         anvil-legacy-setup: (anvil-install-tool \"cargo-legacy\" \"1.0.0\")\n",
+    );
+    write(
+        &fixture.root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\
+         [build_dependencies]\ncargo-legacy = { path = \"../legacy\" }\n\
+         [target.'cfg(windows)'.dev_dependencies]\ntarget-legacy = { path = \"../target-legacy\" }\n\
+         [target.'cfg(unix)'.dev-dependencies]\nignored = { path = \"../missing\" }\n\
+         [target.'cfg(unix)'.dev_dependencies]\nshould-ignore = { path = \"../should-ignore\" }\n",
+    );
+    write(&fixture.root.join("app/src/lib.rs"), "");
+    write(
+        &fixture.root.join("legacy/Cargo.toml"),
+        "[package]\nname = \"cargo-legacy\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"cargo-legacy\"\npath = \"src/main.rs\"\n",
+    );
+    write(&fixture.root.join("legacy/src/main.rs"), "fn main() {}\n");
+    write(
+        &fixture.root.join("target-legacy/Cargo.toml"),
+        "[package]\nname = \"target-legacy\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&fixture.root.join("target-legacy/src/lib.rs"), "");
+    write(
+        &fixture.root.join("should-ignore/Cargo.toml"),
+        "[package]\nname = \"should-ignore\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&fixture.root.join("should-ignore/src/lib.rs"), "");
+
+    let inventory = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&inventory);
+    let inventory = String::from_utf8(inventory.stdout).unwrap().replace("\r\n", "\n");
+    assert!(inventory.contains("pkg|cargo-legacy|\n"));
+    assert!(inventory.contains("pkg|target-legacy|\n"));
+    assert!(!inventory.contains("should-ignore"));
+}
+
+#[test]
+fn inventory_excludes_descendants_of_literal_workspace_excludes() {
+    let fixture = Fixture::new(
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"vendor\"]\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    write(
+        &fixture.root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\nvendor-tool = { path = \"../vendor/tool\" }\n",
+    );
+    write(&fixture.root.join("app/src/lib.rs"), "");
+    write(
+        &fixture.root.join("vendor/tool/Cargo.toml"),
+        "[package]\nname = \"vendor-tool\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&fixture.root.join("vendor/tool/src/main.rs"), "fn main() {}\n");
+
+    let inventory = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&inventory);
+    assert_eq!(String::from_utf8(inventory.stdout).unwrap().replace("\r\n", "\n"), "pkg|app|\n");
+}
+
+#[test]
+fn inventory_preserves_explicit_members_inside_excluded_prefixes() {
+    let fixture = Fixture::new(
+        "[workspace]\nmembers = [\"app\", \"vendor/explicit\"]\nexclude = [\"vendor\"]\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    write(
+        &fixture.root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\nexplicit = { path = \"../vendor/explicit\" }\n\
+         implicit = { path = \"../vendor/implicit\" }\n",
+    );
+    for name in ["explicit", "implicit"] {
+        write(
+            &fixture.root.join(format!("vendor/{name}/Cargo.toml")),
+            &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n"),
+        );
+        write(&fixture.root.join(format!("vendor/{name}/src/lib.rs")), "");
+    }
+
+    let inventory = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&inventory);
+    assert_eq!(
+        String::from_utf8(inventory.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|app|\npkg|explicit|\n"
+    );
+}
+
+#[test]
+fn inventory_recognizes_only_exact_dependency_table_names() {
+    let fixture = Fixture::new("[workspace]\nmembers = [\"app\"]\n", "import '.anvil/anvil.just'\n");
+    write(
+        &fixture.root.join("app/Cargo.toml"),
+        "dev-dependencies = { inline = { path = \"../inline\" } }\n\
+         build-dependencies.dotted.path = \"../dotted\"\n\
+         [package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [package.metadata.dependencies]\nphantom = { path = \"../phantom\" }\n\
+         [dev_dependencies]\nignored = { path = \"../ignored\" }\n\
+         [build_dependencies]\nignored-build = { path = \"../ignored-build\" }\n\
+         [target.'cfg(windows)'.Dev-Dependencies]\nuppercase = { path = \"../uppercase\" }\n\
+         [target.'cfg(windows)'.dev_dependencies]\nlegacy = { path = \"../legacy\" }\n\
+         [target.'cfg(unix)']\n\
+         dev-dependencies = { target-inline = { path = \"../target-inline\" } }\n\
+         [target.'cfg(unix)'.dev_dependencies]\n\
+         ignored-target = { path = \"../ignored-target\" }\n",
+    );
+    for name in [
+        "inline",
+        "dotted",
+        "phantom",
+        "ignored",
+        "ignored-build",
+        "uppercase",
+        "legacy",
+        "target-inline",
+        "ignored-target",
+    ] {
+        write(
+            &fixture.root.join(format!("{name}/Cargo.toml")),
+            &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n"),
+        );
+    }
+
+    let inventory = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&inventory);
+    assert_eq!(
+        String::from_utf8(inventory.stdout).unwrap().replace("\r\n", "\n"),
+        concat!(
+            "pkg|app|\n",
+            "pkg|dotted|\n",
+            "pkg|inline|\n",
+            "pkg|legacy|\n",
+            "pkg|target-inline|\n"
+        )
+    );
+}
+
+#[test]
+fn inventory_follows_inline_dependency_table_entries() {
+    let fixture = Fixture::new(
+        "dev-dependencies = { dotted.path = \"dotted\", \
+         \"double-quoted\".\"path\" = \"double-quoted\", \
+         'literal-quoted'.'path' = \"literal-quoted\", \
+         nested-double = { \"path\" = \"nested-double\" }, \
+         nested-single = { 'path' = \"nested-single\" }, \
+         nested-bare = { path = \"nested-bare\" } }\n\
+         [package]\n\
+         name = \"app\"\n\
+         version = \"1.0.0\"\n\
+         edition = \"2024\"\n\
+         [dev_dependencies]\n\
+         ignored = { path = \"../ignored\" }\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    for name in [
+        "dotted",
+        "double-quoted",
+        "literal-quoted",
+        "nested-double",
+        "nested-single",
+        "nested-bare",
+        "ignored",
+    ] {
+        write(
+            &fixture.root.join(format!("{name}/Cargo.toml")),
+            &format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n"),
+        );
+    }
+
+    let inventory = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&inventory);
+    assert_eq!(
+        String::from_utf8(inventory.stdout).unwrap().replace("\r\n", "\n"),
+        concat!(
+            "pkg|app|\n",
+            "pkg|dotted|\n",
+            "pkg|double-quoted|\n",
+            "pkg|literal-quoted|\n",
+            "pkg|nested-bare|\n",
+            "pkg|nested-double|\n",
+            "pkg|nested-single|\n"
+        )
+    );
+}
+
+#[test]
 fn inventory_reads_workspace_globs_excludes_and_standard_binary_targets() {
     let fixture = Fixture::new(
         "[workspace]\nresolver = \"2\"\nmembers = [\n\
@@ -765,10 +989,10 @@ fn planning_avoids_locked_metadata_without_workspace_tools() {
 }
 
 #[test]
-fn inventory_preserves_workspace_glob_character_classes() {
-    for (members, excludes, member_name) in [("tools/[]-a]*", "tools/[!a]*", "alpha"), ("tools/[]-a]*", "tools/[^a]*", "alpha")] {
+fn inventory_preserves_member_glob_character_classes_and_literal_excludes() {
+    for excludes in ["tools/[!a]*", "tools/[^a]*"] {
         let fixture = Fixture::new(
-            &format!("[workspace]\nmembers = [\"{members}\"]\nexclude = [\"{excludes}\"]\n"),
+            &format!("[workspace]\nmembers = [\"tools/[]-a]*\"]\nexclude = [\"{excludes}\"]\n"),
             "import '.anvil/anvil.just'\n",
         );
         for (directory_name, package_name) in [("alpha", "alpha"), ("-alternate", "alternate"), ("]bracket", "bracket")] {
@@ -783,7 +1007,7 @@ fn inventory_preserves_workspace_glob_character_classes() {
         assert_success(&output);
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
-            format!("pkg|{member_name}|\nbin|{member_name}|{member_name}|\n")
+            "pkg|alpha|\npkg|bracket|\nbin|alpha|alpha|\nbin|bracket|bracket|\n"
         );
     }
 }
@@ -1292,6 +1516,46 @@ fn cargo_home_config_changes_workspace_tool_fingerprint_and_cache_entry() {
     let rebuilt = changed_active.join("bin").join(executable_name("cargo-foo"));
     assert!(rebuilt.is_file());
     assert_ne!(fs::read(rebuilt).unwrap(), stale);
+}
+
+#[test]
+fn cargo_build_rustflags_changes_fingerprint_and_rebuilds_cache() {
+    let fixture = create_tool_fixture("1.0.0", "cargo-foo", "cargo-foo", "");
+    let ws_root = fixture.temp.path().join("workspace-tools");
+    let original = fixture.ensure("custom", &ws_root);
+    let installed = original.join("bin").join(executable_name("cargo-foo"));
+    let stale = b"stale cached binary";
+    fs::write(&installed, stale).unwrap();
+
+    let mut environment = fixture.environment();
+    environment.insert("CARGO_BUILD_RUSTFLAGS".to_owned(), "--cfg anvil_rustflags_changed".to_owned());
+    let plan = fixture.helper_with_environment(
+        &["plan", "--repo-root", fixture.root.to_str().unwrap(), "--group", "custom"],
+        environment.clone(),
+    );
+    assert_success(&plan);
+    let changed_fingerprint = serde_json::from_slice::<Value>(&plan.stdout).unwrap()["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(changed_fingerprint, original.file_name().unwrap().to_string_lossy());
+
+    let changed = fixture.helper_with_environment(
+        &[
+            "ensure",
+            "--repo-root",
+            fixture.root.to_str().unwrap(),
+            "--root",
+            ws_root.to_str().unwrap(),
+            "--group",
+            "custom",
+        ],
+        environment,
+    );
+    assert_success(&changed);
+    let changed = PathBuf::from(String::from_utf8(changed.stdout).unwrap().trim());
+    assert_ne!(changed, original);
+    assert_ne!(fs::read(changed.join("bin").join(executable_name("cargo-foo"))).unwrap(), stale);
 }
 
 #[test]
