@@ -658,6 +658,139 @@ fn helper_uses_nested_cargo_workspace_under_repository_root() {
 }
 
 #[test]
+fn inventory_supports_package_only_manifests() {
+    let fixture = Fixture::new(
+        "[package]\nname = \"standalone-tool\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    write(&fixture.root.join("src/main.rs"), "fn main() {}\n");
+
+    let output = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|standalone-tool|\nbin|standalone-tool|standalone-tool|\n"
+    );
+}
+
+#[test]
+fn inventory_reads_workspace_globs_excludes_and_standard_binary_targets() {
+    let fixture = Fixture::new(
+        "[workspace]\nresolver = \"2\"\nmembers = [\n\
+             \"tools/**\",\n\
+             \"libs/*\",\n\
+         ]\nexclude = [\"tools/excluded\"]\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    write(
+        &fixture.root.join("tools/auto/Cargo.toml"),
+        "[package]\nname = \"auto-tool\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&fixture.root.join("tools/auto/src/main.rs"), "fn main() {}\n");
+    write(&fixture.root.join("tools/auto/src/bin/aux.rs"), "fn main() {}\n");
+    write(&fixture.root.join("tools/auto/src/bin/nested/main.rs"), "fn main() {}\n");
+    write(
+        &fixture.root.join("tools/manual/Cargo.toml"),
+        "[package]\nname = \"manual-tool\"\nversion = \"2.0.0\"\nedition = \"2024\"\nautobins = false\n\
+         [[bin]]\nname = \"manual-command\"\npath = \"src/main.rs\"\n",
+    );
+    write(&fixture.root.join("tools/manual/src/main.rs"), "fn main() {}\n");
+    write(
+        &fixture.root.join("tools/excluded/Cargo.toml"),
+        "[package]\nname = \"excluded-tool\"\nversion = \"3.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&fixture.root.join("tools/excluded/src/main.rs"), "fn main() {}\n");
+    write(
+        &fixture.root.join("libs/library/Cargo.toml"),
+        "[package]\nname = \"library\"\nversion = \"4.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&fixture.root.join("libs/library/src/lib.rs"), "");
+
+    let output = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        concat!(
+            "pkg|auto-tool|\n",
+            "pkg|manual-tool|\n",
+            "bin|auto-tool|auto-tool|\n",
+            "bin|aux|auto-tool|\n",
+            "bin|manual-command|manual-tool|\n",
+            "bin|nested|auto-tool|\n"
+        )
+    );
+}
+
+#[test]
+fn inventory_preserves_workspace_glob_character_classes() {
+    for (members, excludes, member_name) in [("tools/[]-a]*", "tools/[!a]*", "alpha"), ("tools/[]-a]*", "tools/[^a]*", "alpha")] {
+        let fixture = Fixture::new(
+            &format!("[workspace]\nmembers = [\"{members}\"]\nexclude = [\"{excludes}\"]\n"),
+            "import '.anvil/anvil.just'\n",
+        );
+        for (directory_name, package_name) in [("alpha", "alpha"), ("-alternate", "alternate"), ("]bracket", "bracket")] {
+            write(
+                &fixture.root.join(format!("tools/{directory_name}/Cargo.toml")),
+                &format!("[package]\nname = \"{package_name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n"),
+            );
+            write(&fixture.root.join(format!("tools/{directory_name}/src/main.rs")), "fn main() {}\n");
+        }
+
+        let output = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+        assert_success(&output);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+            format!("pkg|{member_name}|\nbin|{member_name}|{member_name}|\n")
+        );
+    }
+}
+
+#[test]
+fn inventory_does_not_auto_discover_paths_claimed_by_explicit_bins() {
+    let fixture = Fixture::new(
+        "[package]\nname = \"fixture\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"renamed-root\"\n\
+         [[bin]]\nname = \"renamed-flat\"\npath = \"src/bin/flat.rs\"\n\
+         [[bin]]\nname = \"renamed-nested\"\npath = \"./src/bin/nested/../nested/main.rs\"\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    for relative in ["src/main.rs", "src/bin/flat.rs", "src/bin/nested/main.rs"] {
+        write(&fixture.root.join(relative), "fn main() {}\n");
+    }
+
+    let output = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        concat!(
+            "pkg|fixture|\n",
+            "bin|fixture|fixture|\n",
+            "bin|renamed-flat|fixture|\n",
+            "bin|renamed-nested|fixture|\n",
+            "bin|renamed-root|fixture|\n"
+        )
+    );
+}
+
+#[test]
+fn inventory_keeps_package_binary_for_pathless_explicit_bin_name() {
+    let fixture = Fixture::new(
+        "[package]\nname = \"fixture\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"other\"\n",
+        "import '.anvil/anvil.just'\n",
+    );
+    write(&fixture.root.join("src/main.rs"), "fn main() {}\n");
+    write(&fixture.root.join("src/bin/other.rs"), "fn main() {}\n");
+
+    let output = fixture.helper(&["inventory", "--repo-root", fixture.root.to_str().unwrap()]);
+    assert_success(&output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        concat!("pkg|fixture|\n", "bin|fixture|fixture|\n", "bin|other|fixture|\n")
+    );
+}
+
+#[test]
 fn fix_a_handles_install_sources_and_binary_ownership() {
     let fixture = Fixture::new(
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -1116,6 +1249,99 @@ fn cargo_home_config_changes_workspace_tool_fingerprint_and_cache_entry() {
     let rebuilt = changed_active.join("bin").join(executable_name("cargo-foo"));
     assert!(rebuilt.is_file());
     assert_ne!(fs::read(rebuilt).unwrap(), stale);
+}
+
+#[test]
+fn repository_cargo_cache_does_not_change_workspace_tool_fingerprint() {
+    let fixture = Fixture::new(
+        "[package]\nname = \"cargo-root-cache\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"cargo-root-cache\"\npath = \"src/main.rs\"\n",
+        "import '.anvil/anvil.just'\n\
+         anvil-custom-setup: (anvil-install-tool \"cargo-root-cache\" \"\")\n",
+    );
+    write(&fixture.root.join("src/main.rs"), "fn main() {}\n");
+    fixture.lock();
+    assert_success(&git(&fixture.root, &["init", "-q"]));
+    assert_success(&git(&fixture.root, &["add", "."]));
+    let mut environment = fixture.environment();
+    environment.insert("CARGO_HOME".to_owned(), ".cargo".to_owned());
+    let plan = |environment: HashMap<String, String>| {
+        let output = fixture.helper_with_environment(
+            &["plan", "--repo-root", fixture.root.to_str().unwrap(), "--group", "custom"],
+            environment,
+        );
+        assert_success(&output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let before = plan(environment.clone());
+
+    write(&fixture.root.join(".cargo/anvil-workspace-tools/fingerprint/cache"), "cache output");
+    let ensured = fixture.helper_with_environment(
+        &[
+            "ensure",
+            "--repo-root",
+            fixture.root.to_str().unwrap(),
+            "--root",
+            fixture.temp.path().join("workspace-tools").to_str().unwrap(),
+            "--group",
+            "custom",
+        ],
+        environment.clone(),
+    );
+    assert_success(&ensured);
+
+    assert_eq!(plan(environment)["fingerprint"], before["fingerprint"]);
+}
+
+#[test]
+fn intermediate_tool_cargo_config_changes_fingerprint_and_rebuilds_cache() {
+    let fixture = Fixture::new(
+        "[workspace]\nresolver = \"2\"\nmembers = [\"tools/foo\"]\n",
+        "import '.anvil/anvil.just'\n\
+         anvil-custom-setup: (anvil-install-tool \"cargo-foo\" \"\")\n",
+    );
+    write(
+        &fixture.root.join("tools/foo/Cargo.toml"),
+        "[package]\nname = \"cargo-foo\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"cargo-foo\"\npath = \"src/main.rs\"\n",
+    );
+    write(&fixture.root.join("tools/foo/src/main.rs"), "fn main() {}\n");
+    write(&fixture.root.join("tools/.cargo/config.toml"), "[build]\nincremental = true\n");
+    fixture.lock();
+    let ws_root = fixture.temp.path().join("workspace-tools");
+    let original = fixture.ensure("custom", &ws_root);
+    let installed = original.join("bin").join(executable_name("cargo-foo"));
+    let stale = b"stale cached binary";
+    fs::write(&installed, stale).unwrap();
+
+    write(&fixture.root.join("tools/.cargo/config.toml"), "[build]\nincremental = false\n");
+
+    let changed = fixture.ensure("custom", &ws_root);
+    assert_ne!(changed, original);
+    assert_ne!(fs::read(changed.join("bin").join(executable_name("cargo-foo"))).unwrap(), stale);
+}
+
+#[test]
+fn install_tool_respects_cargo_install_root() {
+    let fixture = create_tool_fixture("1.0.0", "cargo-foo", "cargo-foo", "");
+    let install_root = fixture.temp.path().join("configured-install-root");
+    let mut environment = fixture.environment();
+    environment.insert("CARGO_INSTALL_ROOT".to_owned(), install_root.to_string_lossy().into_owned());
+    let output = fixture.helper_with_environment(
+        &[
+            "install-tool",
+            "--repo-root",
+            fixture.root.to_str().unwrap(),
+            "--name",
+            "cargo-foo",
+            "--minimum",
+            "",
+        ],
+        environment,
+    );
+    assert_success(&output);
+    assert!(install_root.join("bin").join(executable_name("cargo-foo")).is_file());
+    assert!(!fixture.cargo_home.join("bin").join(executable_name("cargo-foo")).exists());
 }
 
 #[test]

@@ -1140,6 +1140,36 @@ fn lock_only_version_update_is_detected_and_then_idempotent() {
     assert!(update(&changed, &UpdateOptions::default(), &mut io).unwrap().in_sync);
 }
 
+#[test]
+fn upgrade_adds_workspace_tools_script_without_replacing_justfile_entry_points() {
+    let predecessor = Catalog::anvil()
+        .into_builder()
+        .version("0.36.0")
+        .replace_artifact(justfile::setup::tools().with_body("# predecessor setup\n"))
+        .without_artifact(justfile::setup::workspace_tools())
+        .build()
+        .unwrap();
+    let mut io = repository();
+    io.insert(
+        "Justfile",
+        "default:\n    @echo existing-default\n\ncustom-entry:\n    @echo existing-custom\n",
+    );
+    update(&predecessor, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(!io.files.contains_key(".anvil/workspace-tools.ps1"));
+    assert!(!io.files[".anvil/manifest.toml"].contains(".anvil/workspace-tools.ps1"));
+    assert!(io.files[".anvil/setup.just"].contains("# predecessor setup"));
+    let justfile_before_upgrade = io.files["Justfile"].clone();
+
+    let result = update(&Catalog::anvil(), &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(result.refusals.is_empty(), "{}", result.summary);
+    assert!(io.files.contains_key(".anvil/workspace-tools.ps1"));
+    assert!(io.files[".anvil/manifest.toml"].contains(".anvil/workspace-tools.ps1"));
+    assert!(!io.files[".anvil/setup.just"].contains("# predecessor setup"));
+    assert!(io.files[".anvil/setup.just"].contains("anvil_workspace_tools_script"));
+    assert!(io.files["Justfile"].starts_with(&justfile_before_upgrade));
+}
+
 #[cfg_attr(
     miri,
     ignore = "full-catalog generation and hashing are expensive to interpret; safe orchestration is covered by native tests and smaller Miri engine cases"

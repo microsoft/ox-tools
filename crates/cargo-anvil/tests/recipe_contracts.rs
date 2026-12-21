@@ -241,6 +241,30 @@ fn write_empty_inventory_cargo(directory: &Path) -> PathBuf {
     }
 }
 
+/// Creates a Cargo stand-in that records any invocation and fails.
+fn write_failing_cargo(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("cargo.cmd");
+        write(
+            &path,
+            "@echo off\r\n\
+             echo invoked>\"%ANVIL_TEST_CARGO_MARKER%\"\r\n\
+             exit /b 97\r\n",
+        );
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("cargo");
+        write(&path, "#!/bin/sh\nprintf '%s\\n' invoked > \"$ANVIL_TEST_CARGO_MARKER\"\nexit 97\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
 /// Runs the binstall path with isolated Cargo registry configuration.
 fn run_binstall(root: &Path, cargo_home: &Path, environment: &[(&str, OsString)]) -> Output {
     let tools = TempDir::new().unwrap();
@@ -1906,6 +1930,126 @@ fn container_tag_ignores_workspace_tool_versions_but_tracks_tools() {
     assert_eq!(tag(alpha), tag(updated_alpha));
     assert_ne!(tag(alpha), tag(alpha_and_beta));
     assert_ne!(tag(alpha_and_beta), tag(alpha));
+}
+
+#[test]
+#[serial]
+fn container_tag_inventory_does_not_require_host_cargo() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    write(
+        &generated.temp.path().join("crate/Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         rust-version = \"1.95\"\n\
+         [[bin]]\nname = \"fixture-tool\"\npath = \"src/main.rs\"\n",
+    );
+    write(&generated.temp.path().join("crate/src/main.rs"), "fn main() {}\n");
+    let git_init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+    let tag = |path: Option<&std::ffi::OsStr>, marker: Option<&Path>| {
+        let mut command = Command::new("just");
+        command
+            .args(["--justfile", "Justfile", "--color", "never", "anvil-container-tag"])
+            .current_dir(generated.temp.path());
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        if let Some(marker) = marker {
+            command.env("ANVIL_TEST_CARGO_MARKER", marker);
+        }
+        command.output().unwrap()
+    };
+    let native = tag(None, None);
+    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
+
+    let tools = TempDir::new().unwrap();
+    let cargo = write_failing_cargo(tools.path());
+    let marker = generated.temp.path().join("cargo-invoked.txt");
+    let path = std::env::join_paths(
+        std::iter::once(cargo.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let without_cargo = tag(Some(&path), Some(&marker));
+    assert!(
+        without_cargo.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&without_cargo.stdout),
+        String::from_utf8_lossy(&without_cargo.stderr)
+    );
+    assert_eq!(native.stdout, without_cargo.stdout);
+    assert!(!marker.exists(), "inventory must not invoke host Cargo");
+}
+
+#[test]
+#[serial]
+fn container_build_forwards_workspace_tool_inventory() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    write(
+        &generated.temp.path().join("crate/Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         rust-version = \"1.95\"\n\
+         [[bin]]\nname = \"fixture-tool\"\npath = \"src/main.rs\"\n",
+    );
+    write(&generated.temp.path().join("crate/src/main.rs"), "fn main() {}\n");
+    let git_init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+    let tools = TempDir::new().unwrap();
+    let engine = write_recording_engine(tools.path());
+    let engine_log = generated.temp.path().join("container-build-arguments.txt");
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf())
+            .chain(native_tool_directory())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new("just")
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-image"])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_TEST_ENGINE_LOG", &engine_log)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .env("ANVIL_CONTAINER_NO_RESOLVE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let arguments = std::fs::read_to_string(&engine_log).unwrap().replace("\r\n", "\n");
+    let expected = concat!("ANVIL_WORKSPACE_TOOLS_INVENTORY=", "pkg|fixture|\n", "bin|fixture-tool|fixture|");
+    assert!(
+        arguments.contains(expected),
+        "missing workspace inventory build argument:\n{arguments}"
+    );
 }
 
 #[test]

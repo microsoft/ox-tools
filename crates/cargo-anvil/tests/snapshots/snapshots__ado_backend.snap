@@ -4450,6 +4450,393 @@ function Invoke-InWorkspace {
     }
 }
 
+# Reads a standard or array-of-tables TOML section without a TOML dependency.
+function Get-TomlTableBodies {
+    param(
+        [Parameter(Mandatory)][string]$Text,
+        [Parameter(Mandatory)][string]$Name,
+        [bool]$Array = $false
+    )
+
+    $escapedName = [regex]::Escape($Name)
+    $headerPattern = if ($Array) {
+        "(?m)^[ \t]*\[\[$escapedName\]\][ \t]*(?:#.*)?\r?$"
+    } else {
+        "(?m)^[ \t]*\[$escapedName\][ \t]*(?:#.*)?\r?$"
+    }
+    $headers = @([regex]::Matches($Text, $headerPattern))
+    $bodies = [System.Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $headers.Count; $index += 1) {
+        $start = $headers[$index].Index + $headers[$index].Length
+        $remaining = $Text.Substring($start)
+        $next = [regex]::Match($remaining, "(?m)^[ \t]*\[{1,2}")
+        $end = if ($next.Success) { $start + $next.Index } else { $Text.Length }
+        $bodies.Add($Text.Substring($start, $end - $start))
+    }
+    return @($bodies)
+}
+
+# Reads one basic or literal string assignment from a manifest section.
+function Get-TomlStringAssignment {
+    param(
+        [Parameter(Mandatory)][string]$Body,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $assignment = [regex]::Match(
+        $Body,
+        "(?m)^[ \t]*$([regex]::Escape($Name))[ \t]*=[ \t]*"
+    )
+    if (-not $assignment.Success) {
+        return $null
+    }
+
+    $index = $assignment.Index + $assignment.Length
+    if ($index -ge $Body.Length -or ($Body[$index] -ne '"' -and $Body[$index] -ne "'")) {
+        throw "Cargo manifest value '$Name' must be a string."
+    }
+    $quote = $Body[$index]
+    $start = $index
+    $index += 1
+    while ($index -lt $Body.Length) {
+        if ($quote -eq '"' -and $Body[$index] -eq '\') {
+            $index += 2
+            continue
+        }
+        if ($Body[$index] -eq $quote) {
+            $value = $Body.Substring($start, $index - $start + 1)
+            if ($quote -eq "'") {
+                return $value.Substring(1, $value.Length - 2)
+            }
+            return $value | ConvertFrom-Json
+        }
+        $index += 1
+    }
+    throw "Cargo manifest value '$Name' has an unterminated string."
+}
+
+# Reads an optional Boolean assignment from a manifest section.
+function Get-TomlBoolAssignment {
+    param(
+        [Parameter(Mandatory)][string]$Body,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $assignment = [regex]::Match(
+        $Body,
+        "(?m)^[ \t]*$([regex]::Escape($Name))[ \t]*=[ \t]*(?<value>true|false)[ \t]*(?:#.*)?\r?$"
+    )
+    if (-not $assignment.Success) {
+        return $null
+    }
+    return $assignment.Groups['value'].Value -ceq 'true'
+}
+
+# Reads the string entries from a multiline or single-line manifest array.
+function Get-TomlStringArrayAssignment {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Body,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $assignment = [regex]::Match(
+        $Body,
+        "(?m)^[ \t]*$([regex]::Escape($Name))[ \t]*=[ \t]*"
+    )
+    if (-not $assignment.Success) {
+        return [string[]]@()
+    }
+
+    $index = $assignment.Index + $assignment.Length
+    while ($index -lt $Body.Length -and [char]::IsWhiteSpace($Body[$index])) {
+        $index += 1
+    }
+    if ($index -ge $Body.Length -or $Body[$index] -ne '[') {
+        throw "Cargo manifest value '$Name' must be an array."
+    }
+    $index += 1
+    $values = [System.Collections.Generic.List[string]]::new()
+    while ($index -lt $Body.Length) {
+        $character = $Body[$index]
+        if ([char]::IsWhiteSpace($character) -or $character -eq ',') {
+            $index += 1
+            continue
+        }
+        if ($character -eq '#') {
+            $newline = $Body.IndexOf("`n", $index)
+            if ($newline -lt 0) {
+                break
+            }
+            $index = $newline + 1
+            continue
+        }
+        if ($character -eq ']') {
+            return @($values)
+        }
+        if ($character -ne '"' -and $character -ne "'") {
+            throw "Cargo manifest array '$Name' contains a non-string value."
+        }
+
+        $quote = $character
+        $start = $index
+        $index += 1
+        while ($index -lt $Body.Length) {
+            if ($quote -eq '"' -and $Body[$index] -eq '\') {
+                $index += 2
+                continue
+            }
+            if ($Body[$index] -eq $quote) {
+                $value = $Body.Substring($start, $index - $start + 1)
+                $values.Add($(if ($quote -eq "'") {
+                    $value.Substring(1, $value.Length - 2)
+                } else {
+                    $value | ConvertFrom-Json
+                }))
+                $index += 1
+                break
+            }
+            $index += 1
+        }
+        if ($index -ge $Body.Length -or ($index -gt 0 -and $Body[$index - 1] -ne $quote)) {
+            throw "Cargo manifest array '$Name' has an unterminated string."
+        }
+    }
+    throw "Cargo manifest array '$Name' is missing its closing bracket."
+}
+
+# Refuses member patterns that could name paths outside the selected workspace.
+function Assert-SafeWorkspaceGlob {
+    param([Parameter(Mandatory)][string]$Pattern)
+
+    $normalized = $Pattern.Replace('\', '/')
+    if ([System.IO.Path]::IsPathRooted($Pattern) -or $normalized -match '^[A-Za-z]:/' -or
+        @($normalized -split '/').Contains('..')) {
+        throw "Cargo workspace pattern '$Pattern' leaves the workspace directory."
+    }
+    while ($normalized.StartsWith('./')) {
+        $normalized = $normalized.Substring(2)
+    }
+    return $normalized.TrimEnd('/')
+}
+
+# Converts Cargo's workspace glob syntax into a path-relative regular expression.
+function ConvertFrom-CargoGlob {
+    param([Parameter(Mandatory)][string]$Pattern)
+
+    $pattern = Assert-SafeWorkspaceGlob -Pattern $Pattern
+    $builder = [System.Text.StringBuilder]::new()
+    [void]$builder.Append('^')
+    for ($index = 0; $index -lt $pattern.Length; $index += 1) {
+        $character = $pattern[$index]
+        if ($character -eq '*' -and $index + 2 -lt $pattern.Length -and
+            $pattern[$index + 1] -eq '*' -and $pattern[$index + 2] -eq '/') {
+            [void]$builder.Append('(?:.*/)?')
+            $index += 2
+        } elseif ($character -eq '*' -and $index + 1 -lt $pattern.Length -and $pattern[$index + 1] -eq '*') {
+            [void]$builder.Append('.*')
+            $index += 1
+        } elseif ($character -eq '*') {
+            [void]$builder.Append('[^/]*')
+        } elseif ($character -eq '?') {
+            [void]$builder.Append('[^/]')
+        } elseif ($character -eq '[') {
+            $classEnd = $index + 1
+            if ($classEnd -lt $pattern.Length -and
+                ($pattern[$classEnd] -eq '!' -or $pattern[$classEnd] -eq '^')) {
+                $classEnd += 1
+            }
+            if ($classEnd -lt $pattern.Length -and $pattern[$classEnd] -eq ']') {
+                $classEnd += 1
+            }
+            while ($classEnd -lt $pattern.Length -and $pattern[$classEnd] -ne ']') {
+                $classEnd += 1
+            }
+
+            if ($classEnd -ge $pattern.Length) {
+                [void]$builder.Append('\[')
+                continue
+            }
+
+            [void]$builder.Append('(?!/)[')
+            $classIndex = $index + 1
+            if ($classIndex -lt $classEnd -and
+                ($pattern[$classIndex] -eq '!' -or $pattern[$classIndex] -eq '^')) {
+                [void]$builder.Append('^')
+                $classIndex += 1
+            }
+            for (; $classIndex -lt $classEnd; $classIndex += 1) {
+                $classCharacter = $pattern[$classIndex]
+                if ($classCharacter -eq '\' -or $classCharacter -eq '[' -or $classCharacter -eq ']') {
+                    [void]$builder.Append('\')
+                }
+                [void]$builder.Append($classCharacter)
+            }
+            [void]$builder.Append(']')
+            $index = $classEnd
+        } else {
+            [void]$builder.Append([regex]::Escape([string]$character))
+        }
+    }
+    [void]$builder.Append('$')
+    return $builder.ToString()
+}
+
+# Matches a repository-relative member path against one or more Cargo patterns.
+function Test-CargoWorkspacePattern {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Patterns
+    )
+
+    foreach ($pattern in $Patterns) {
+        $options = if ($IsWindows) { [System.Text.RegularExpressions.RegexOptions]::IgnoreCase } else {
+            [System.Text.RegularExpressions.RegexOptions]::None
+        }
+        if ([regex]::IsMatch($Path, (ConvertFrom-CargoGlob -Pattern $pattern), $options)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Builds the version-free workspace binary inventory without invoking Cargo.
+function Get-WorkspaceManifestInventory {
+    param([Parameter(Mandatory)][string]$WorkspaceDir)
+
+    $manifestPath = [System.IO.Path]::GetFullPath((Join-Path $WorkspaceDir 'Cargo.toml'))
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        return [string[]]@()
+    }
+    $manifestText = [System.IO.File]::ReadAllText($manifestPath)
+    $workspaceBodies = @(Get-TomlTableBodies -Text $manifestText -Name 'workspace')
+    $workspaceBody = if ($workspaceBodies.Count -gt 0) { $workspaceBodies[0] } else { '' }
+    $members = @(Get-TomlStringArrayAssignment -Body $workspaceBody -Name 'members')
+    $excludes = @(Get-TomlStringArrayAssignment -Body $workspaceBody -Name 'exclude')
+    $comparison = if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
+    $memberDirectories = [System.Collections.Generic.HashSet[string]]::new($comparison)
+
+    if (@(Get-TomlTableBodies -Text $manifestText -Name 'package').Count -gt 0) {
+        [void]$memberDirectories.Add([System.IO.Path]::GetFullPath($WorkspaceDir))
+    }
+    if ($members.Count -gt 0) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $WorkspaceDir -Filter 'Cargo.toml' -File -Recurse -Force -ErrorAction Stop)) {
+            $directory = [System.IO.Path]::GetDirectoryName($file.FullName)
+            $relative = Get-RelativePath -Base $WorkspaceDir -Path $directory
+            if ($relative -eq '.') {
+                continue
+            }
+            if (-not (Test-PathWithin -Base $WorkspaceDir -Path $directory)) {
+                continue
+            }
+            if (-not (Test-CargoWorkspacePattern -Path $relative -Patterns $members) -or
+                (Test-CargoWorkspacePattern -Path $relative -Patterns $excludes)) {
+                continue
+            }
+            [void]$memberDirectories.Add([System.IO.Path]::GetFullPath($directory))
+        }
+    }
+
+    $packageRecords = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    $binaryRecords = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($directory in @($memberDirectories)) {
+        $memberManifest = Join-Path $directory 'Cargo.toml'
+        $memberText = [System.IO.File]::ReadAllText($memberManifest)
+        $packageBodies = @(Get-TomlTableBodies -Text $memberText -Name 'package')
+        if ($packageBodies.Count -eq 0) {
+            continue
+        }
+        $packageName = Get-TomlStringAssignment -Body $packageBodies[0] -Name 'name'
+        if ([string]::IsNullOrWhiteSpace($packageName)) {
+            throw "Cargo package manifest '$memberManifest' is missing [package].name."
+        }
+        $bins = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::Ordinal
+        )
+        $claimedBinPaths = [System.Collections.Generic.HashSet[string]]::new($comparison)
+        foreach ($binBody in @(Get-TomlTableBodies -Text $memberText -Name 'bin' -Array $true)) {
+            $binName = Get-TomlStringAssignment -Body $binBody -Name 'name'
+            if (-not [string]::IsNullOrWhiteSpace($binName)) {
+                [void]$bins.Add($binName)
+            }
+
+            $binPath = Get-TomlStringAssignment -Body $binBody -Name 'path'
+            if ([string]::IsNullOrWhiteSpace($binPath)) {
+                if (-not [string]::IsNullOrWhiteSpace($binName)) {
+                    foreach ($candidate in @(
+                        "src/bin/$binName.rs",
+                        "src/bin/$binName/main.rs"
+                    )) {
+                        if (Test-Path -LiteralPath (Join-Path $directory $candidate) -PathType Leaf) {
+                            $binPath = $candidate
+                            break
+                        }
+                    }
+                    if ([string]::IsNullOrWhiteSpace($binPath) -and
+                        $binName -ceq $packageName -and
+                        (Test-Path -LiteralPath (Join-Path $directory 'src/main.rs') -PathType Leaf)) {
+                        $binPath = 'src/main.rs'
+                    }
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($binPath)) {
+                $nativeBinPath = $binPath.Replace('/', [System.IO.Path]::DirectorySeparatorChar).Replace(
+                    '\', [System.IO.Path]::DirectorySeparatorChar
+                )
+                $absoluteBinPath = if ([System.IO.Path]::IsPathRooted($nativeBinPath)) {
+                    [System.IO.Path]::GetFullPath($nativeBinPath)
+                } else {
+                    [System.IO.Path]::GetFullPath((Join-Path $directory $nativeBinPath))
+                }
+                $normalizedBinPath = (Get-RelativePath -Base $directory -Path $absoluteBinPath).Replace('\', '/')
+                [void]$claimedBinPaths.Add($normalizedBinPath)
+            }
+        }
+        $autobins = Get-TomlBoolAssignment -Body $packageBodies[0] -Name 'autobins'
+        if ($null -eq $autobins -or $autobins) {
+            if (-not $claimedBinPaths.Contains('src/main.rs') -and
+                (Test-Path -LiteralPath (Join-Path $directory 'src/main.rs') -PathType Leaf)) {
+                [void]$bins.Add($packageName)
+            }
+            $binDirectory = Join-Path $directory 'src/bin'
+            if (Test-Path -LiteralPath $binDirectory -PathType Container) {
+                foreach ($file in @(Get-ChildItem -LiteralPath $binDirectory -Filter '*.rs' -File -Force -ErrorAction Stop)) {
+                    $relativePath = "src/bin/$($file.Name)"
+                    if (-not $claimedBinPaths.Contains($relativePath)) {
+                        [void]$bins.Add($file.BaseName)
+                    }
+                }
+                foreach ($child in @(Get-ChildItem -LiteralPath $binDirectory -Directory -Force -ErrorAction Stop)) {
+                    $relativePath = "src/bin/$($child.Name)/main.rs"
+                    if (-not $claimedBinPaths.Contains($relativePath) -and
+                        (Test-Path -LiteralPath (Join-Path $child.FullName 'main.rs') -PathType Leaf)) {
+                        [void]$bins.Add($child.Name)
+                    }
+                }
+            }
+        }
+        if ($bins.Count -eq 0) {
+            continue
+        }
+        [void]$packageRecords.Add("pkg|$packageName|")
+        foreach ($binName in @($bins)) {
+            [void]$binaryRecords.Add("bin|$binName|$packageName|")
+        }
+    }
+
+    $records = [System.Collections.Generic.List[string]]::new()
+    foreach ($record in @(Get-OrdinalSortedStrings -Values @($packageRecords))) {
+        $records.Add($record)
+    }
+    foreach ($record in @(Get-OrdinalSortedStrings -Values @($binaryRecords))) {
+        $records.Add($record)
+    }
+    return @($records)
+}
+
 function Get-OptionalProperty {
     param(
         [Parameter(Mandatory)]
@@ -5417,7 +5804,10 @@ function Get-RecursiveSourceFiles {
     $files = [System.Collections.Generic.List[string]]::new()
     foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force -ErrorAction Stop)) {
         $relative = Get-RelativePath -Base $Directory -Path $file.FullName
-        if ($relative -match '(^|/)target/' -or $relative -match '(^|/)\.git/') {
+        if ($relative -match '(^|/)target/' -or
+            $relative -match '(^|/)\.git/' -or
+            $relative -match '(^|/)\.cargo/' -or
+            $relative -match '(^|/)anvil-workspace-tools/') {
             continue
         }
         $files.Add($file.FullName)
@@ -5526,7 +5916,10 @@ function Get-SourceFiles {
     if ($insideWorkTree -and $inRepoDirectories.Count -gt 0) {
         foreach ($relative in @(Invoke-GitFiles -RepoRoot $RepoRoot -Directories @($inRepoDirectories))) {
             $normalized = $relative.Replace('\', '/')
-            if ($normalized -match '(^|/)target/' -or $normalized -match '(^|/)\.git/') {
+            if ($normalized -match '(^|/)target/' -or
+                $normalized -match '(^|/)\.git/' -or
+                $normalized -match '(^|/)\.cargo/' -or
+                $normalized -match '(^|/)anvil-workspace-tools/') {
                 continue
             }
             $fullPath = Join-Path $RepoRoot ($normalized.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
@@ -5627,7 +6020,6 @@ function Get-WorkspaceFingerprint {
         Write-HashRecord -Hash $hash -Tag 'toolchain' -Bytes $utf8.GetBytes($toolchainBuilder.ToString())
 
         $repoPath = [System.IO.Path]::GetFullPath($RepoRoot)
-        $current = [System.IO.Path]::GetFullPath($WorkspaceDir)
         $comparison = if ($IsWindows) {
             [System.StringComparison]::OrdinalIgnoreCase
         } else {
@@ -5636,24 +6028,40 @@ function Get-WorkspaceFingerprint {
         $hashedCargoConfigs = [System.Collections.Generic.HashSet[string]]::new(
             $(if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal })
         )
-        while ($true) {
-            $configDirectory = Get-RelativePath -Base $repoPath -Path $current
-            foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
-                $path = [System.IO.Path]::GetFullPath((Join-Path $current $name))
-                if (Test-Path -LiteralPath $path -PathType Leaf) {
-                    $tagPath = if ($configDirectory -eq '.') { $name } else { "$configDirectory/$name" }
-                    Write-HashRecord -Hash $hash -Tag "cargo-config:$tagPath" -Bytes ([System.IO.File]::ReadAllBytes($path))
-                    [void]$hashedCargoConfigs.Add($path)
+        $cargoConfigPaths = [System.Collections.Generic.Dictionary[string, string]]::new(
+            $(if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal })
+        )
+        $configOrigins = [System.Collections.Generic.List[string]]::new()
+        $configOrigins.Add($WorkspaceDir)
+        foreach ($tool in @($Tools)) {
+            $configOrigins.Add($tool.CrateDir)
+        }
+        foreach ($origin in @($configOrigins)) {
+            $current = [System.IO.Path]::GetFullPath($origin)
+            while ($true) {
+                foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
+                    $path = [System.IO.Path]::GetFullPath((Join-Path $current $name))
+                    if (Test-Path -LiteralPath $path -PathType Leaf) {
+                        $configDirectory = Get-RelativePath -Base $repoPath -Path $current
+                        $tagPath = if ($configDirectory -eq '.') { $name } else { "$configDirectory/$name" }
+                        $cargoConfigPaths[$path] = $tagPath
+                        [void]$hashedCargoConfigs.Add($path)
+                    }
                 }
+                if ($current.Equals($repoPath, $comparison)) {
+                    break
+                }
+                $parent = [System.IO.Path]::GetDirectoryName($current)
+                if ([string]::IsNullOrEmpty($parent) -or -not (Test-PathWithin -Base $repoPath -Path $parent)) {
+                    throw "Workspace tool directory '$origin' is outside repository root '$RepoRoot'."
+                }
+                $current = $parent
             }
-            if ($current.Equals($repoPath, $comparison)) {
-                break
-            }
-            $parent = [System.IO.Path]::GetDirectoryName($current)
-            if ([string]::IsNullOrEmpty($parent) -or -not (Test-PathWithin -Base $repoPath -Path $parent)) {
-                throw "Workspace directory '$WorkspaceDir' is outside repository root '$RepoRoot'."
-            }
-            $current = $parent
+        }
+        $cargoConfigOrder = @($cargoConfigPaths.Keys)
+        [Array]::Sort($cargoConfigOrder, [System.StringComparer]::Ordinal)
+        foreach ($path in $cargoConfigOrder) {
+            Write-HashRecord -Hash $hash -Tag "cargo-config:$($cargoConfigPaths[$path])" -Bytes ([System.IO.File]::ReadAllBytes($path))
         }
 
         # Cargo reads one file directly under CARGO_HOME. The legacy spelling
@@ -5718,7 +6126,7 @@ function Get-ExpectedExecutable {
 
 function Invoke-CargoInstallPath {
     param(
-        [Parameter(Mandatory)][string]$Root,
+        [AllowNull()][AllowEmptyString()][string]$Root = '',
         [Parameter(Mandatory)][object]$Tool
     )
 
@@ -5726,7 +6134,12 @@ function Invoke-CargoInstallPath {
         $previous = $PSNativeCommandUseErrorActionPreference
         try {
             $PSNativeCommandUseErrorActionPreference = $false
-            & cargo install --locked --root $Root --path $Tool.CrateDir --bin $Tool.Bin
+            $arguments = @('install', '--locked')
+            if (-not [string]::IsNullOrWhiteSpace($Root)) {
+                $arguments += @('--root', $Root)
+            }
+            $arguments += @('--path', $Tool.CrateDir, '--bin', $Tool.Bin)
+            & cargo @arguments
             $exitCode = $LASTEXITCODE
         } finally {
             $PSNativeCommandUseErrorActionPreference = $previous
@@ -5938,8 +6351,9 @@ function Invoke-Prune {
             Where-Object { $_.Name -match '^[0-9a-f]{32}$' -and $_.Name -cne $ActiveFingerprint } |
             Sort-Object -Property @{ Expression = {
                 $ready = Join-Path $_.FullName '.ready'
-                if (Test-Path -LiteralPath $ready -PathType Leaf) {
-                    (Get-Item -LiteralPath $ready -Force).LastWriteTimeUtc
+                $readyItem = Get-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+                if ($null -ne $readyItem) {
+                    $readyItem.LastWriteTimeUtc
                 } else {
                     $_.LastWriteTimeUtc
                 }
@@ -6103,19 +6517,8 @@ try {
             if (-not (Test-Path -LiteralPath (Join-Path $workspaceDir 'Cargo.toml') -PathType Leaf)) {
                 exit 0
             }
-            Invoke-InWorkspace -WorkspaceDir $workspaceDir -Action {
-                $metadata = Get-CargoMetadata -WorkspaceDir $workspaceDir
-                $index = Get-WorkspaceIndex -Metadata $metadata
-                foreach ($packageId in @($metadata.workspace_members)) {
-                    $package = $index.PackagesById[[string]$packageId]
-                    [Console]::Out.WriteLine("pkg|$($package.name)|$($package.version)|")
-                }
-                $binNames = Get-OrdinalSortedStrings -Values @($index.BinsByName.Keys)
-                foreach ($name in $binNames) {
-                    foreach ($candidate in @($index.BinsByName[$name])) {
-                        [Console]::Out.WriteLine("bin|$name|$($candidate.Package.name)|$($candidate.Package.version)|")
-                    }
-                }
+            foreach ($record in @(Get-WorkspaceManifestInventory -WorkspaceDir $workspaceDir)) {
+                [Console]::Out.WriteLine($record)
             }
         }
         'install-tool' {
@@ -6124,8 +6527,6 @@ try {
             $workspaceDir = Resolve-WorkspaceDirectory -RepoRoot $repoRoot -WorkspaceDir (Get-OptionValue -Arguments $options -Name '--workspace-dir')
             $name = Get-RequiredOptionValue -Arguments $options -Name '--name'
             $minimum = Get-OptionValue -Arguments $options -Name '--minimum'
-            $installRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-            $installRoot = Resolve-AbsolutePath -Path $installRoot -Base $callerDirectory
             Invoke-InWorkspace -WorkspaceDir $workspaceDir -Action {
                 $metadata = Get-CargoMetadata -WorkspaceDir $workspaceDir
                 if ($null -eq $metadata) {
@@ -6140,7 +6541,7 @@ try {
                 if ($null -eq $tool) {
                     throw "Tool '$name' is not a workspace binary; refusing to install it as a local workspace tool."
                 }
-                Invoke-CargoInstallPath -Root $installRoot -Tool $tool
+                Invoke-CargoInstallPath -Tool $tool
             }
         }
         'plan' {
