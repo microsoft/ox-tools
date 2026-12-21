@@ -4,6 +4,10 @@
 
 ## [0.36.0] - 2026-12-21
 
+- ⚠️ Breaking
+
+  - cargo-anvil: require PowerShell 7.6+ for binstall tool setup
+
 - ✨ Features
 
   - cargo-anvil: forward host Cargo config into anvil-container builds and runs
@@ -17,6 +21,10 @@
 
   - cargo-anvil: reference upstream cargo-binstall#3008 for source-redirection workaround
   - cargo-anvil: explain Cargo inventory and TOML regexes in tools.just
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.36.0 changelog from cargo-anvil-v0.35.4 boundary
 
 - ♻️ Code Refactoring
 
