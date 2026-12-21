@@ -83,6 +83,23 @@ fn generated() -> Generated {
     generated_with_catalog(&Catalog::anvil())
 }
 
+/// Removes terminal control sequences that obscure diagnostic text in assertions.
+fn strip_ansi_csi_sequences(input: &str) -> String {
+    let mut stripped = String::with_capacity(input.len());
+    let mut characters = input.chars().peekable();
+    let mut in_sequence = false;
+    while let Some(character) = characters.next() {
+        if in_sequence {
+            in_sequence = !('\x40'..='\x7e').contains(&character);
+        } else if character == '\x1b' && characters.next_if_eq(&'[').is_some() {
+            in_sequence = true;
+        } else {
+            stripped.push(character);
+        }
+    }
+    stripped
+}
+
 /// Runs an emitted recipe contract in the generated workspace.
 fn run_recipe(root: &Path, recipe: &str, environment: &[(&str, PathBuf)]) -> Output {
     let mut command = Command::new("just");
@@ -1558,13 +1575,15 @@ fn build_secrets_reject_reserved_host_cargo_config_id() {
         .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-image"])
         .current_dir(generated.temp.path())
         .env("PATH", path)
+        .env("NO_COLOR", "1")
         .env("ANVIL_CONTAINER_ENGINE", "docker")
         .env("ANVIL_CONTAINER_NO_CACHE", "1")
         .env("CARGO_HOME", cargo_home.path());
     let output = command.output().unwrap();
 
     assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr)
+    let stderr = strip_ansi_csi_sequences(&String::from_utf8_lossy(&output.stderr));
+    let stderr = stderr
         .lines()
         .map(|line| line.trim().strip_prefix('|').unwrap_or(line).trim())
         .collect::<Vec<_>>()
