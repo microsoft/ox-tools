@@ -542,6 +542,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
         "cargo install --locked --version =",
         r#"[script("pwsh", "-NoProfile")]"#,
         "_install-tool-binstall name minimum:",
+        r#"if os_family() == "windows" { "& '" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) }"#,
         r#"& cargo binstall @extraArgs '--no-confirm' '--locked' '--version' "=$minimum" $name"#,
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
@@ -776,12 +777,32 @@ fn binstall_ignores_quotes_in_trailing_comments() {
     let cargo_home = TempDir::new().unwrap();
     write(
         &cargo_home.path().join("config.toml"),
-        "[source.crates-io]\nreplace-with = \"mirror\" # use \"corp\"\n\n\
+        "[source.crates-io]\nreplace-with = \"mirror\" # replace-with = \"corp\"\n\n\
          [registries.mirror]\nindex = \"sparse+https://packages.example/index/\"\n",
     );
     let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
 
     assert_binstall_arguments(&output, "--registry mirror ");
+}
+
+#[test]
+#[serial]
+fn binstall_honors_inline_table_source_redirection() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[source]\n\
+         crates-io = { replace-with = \"corp\" } # replace-with = \"other\"\n\
+         corp = { registry = \"sparse+https://example.invalid/index/\" }\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://example.invalid/index/ ");
 }
 
 #[test]
@@ -960,6 +981,53 @@ fn binstall_ignores_registry_from_config_toml_when_legacy_config_selects_vendor(
     let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
 
     assert_binstall_arguments(&output, "");
+}
+
+#[test]
+#[serial]
+fn binstall_reads_registry_from_home_toml_with_legacy_source_config() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [source.corp]\nregistry = \"sparse+https://example.invalid/index/\"\n",
+    );
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[registries.corp]\nindex = \"sparse+https://example.invalid/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--registry corp ");
+}
+
+#[test]
+#[serial]
+fn binstall_uses_legacy_registry_url_when_home_toml_replaces_named_registry() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &cargo_home.path().join("config"),
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n\
+         [registries.corp]\nindex = \"sparse+https://legacy.example/index/\"\n",
+    );
+    write(
+        &cargo_home.path().join("config.toml"),
+        "[registries.corp]\nreplace-with = \"different\"\n\n\
+         [registries.different]\nindex = \"sparse+https://different.example/index/\"\n",
+    );
+    let output = run_binstall(generated.temp.path(), cargo_home.path(), &[]);
+
+    assert_binstall_arguments(&output, "--index sparse+https://legacy.example/index/ ");
 }
 
 #[test]
@@ -1371,7 +1439,7 @@ fn cargo_config_resolves_relative_cargo_home_to_an_absolute_path() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let actual = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     assert!(actual.is_absolute());
-    assert_eq!(actual, config);
+    assert_eq!(std::fs::canonicalize(&actual).unwrap(), std::fs::canonicalize(&config).unwrap());
 }
 
 #[test]
@@ -1496,9 +1564,13 @@ fn build_secrets_reject_reserved_host_cargo_config_id() {
     let output = command.output().unwrap();
 
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(|line| line.trim().strip_prefix('|').unwrap_or(line).trim())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"),
+        stderr.contains("anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"),
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

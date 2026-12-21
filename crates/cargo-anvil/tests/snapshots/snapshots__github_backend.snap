@@ -2636,8 +2636,74 @@ _install-tool-binstall name minimum:
         return $Segments -join [char]0
     }
 
-    # Reads quoted string assignments so Cargo source settings remain available
-    # without depending on a TOML library in this setup recipe.
+    # Removes TOML comments without treating comment markers inside quoted
+    # strings as delimiters.
+    function Remove-TomlComment {
+        param([string]$Text)
+
+        $quote = [char]0
+        $escaped = $false
+        for ($index = 0; $index -lt $Text.Length; $index++) {
+            $character = $Text[$index]
+            if ($quote -eq '"') {
+                if ($escaped) {
+                    $escaped = $false
+                } elseif ($character -eq '\') {
+                    $escaped = $true
+                } elseif ($character -eq '"') {
+                    $quote = [char]0
+                }
+            } elseif ($quote -eq "'") {
+                if ($character -eq "'") {
+                    $quote = [char]0
+                }
+            } elseif ($character -eq '#') {
+                return $Text.Substring(0, $index)
+            } elseif ($character -eq '"' -or $character -eq "'") {
+                $quote = $character
+            }
+        }
+
+        return $Text
+    }
+
+    # Separates flat inline-table entries while preserving commas inside keys
+    # and values.
+    function Split-TomlInlineTableEntries {
+        param([string]$Text)
+
+        $entries = @()
+        $start = 0
+        $quote = [char]0
+        $escaped = $false
+        for ($index = 0; $index -lt $Text.Length; $index++) {
+            $character = $Text[$index]
+            if ($quote -eq '"') {
+                if ($escaped) {
+                    $escaped = $false
+                } elseif ($character -eq '\') {
+                    $escaped = $true
+                } elseif ($character -eq '"') {
+                    $quote = [char]0
+                }
+            } elseif ($quote -eq "'") {
+                if ($character -eq "'") {
+                    $quote = [char]0
+                }
+            } elseif ($character -eq '"' -or $character -eq "'") {
+                $quote = $character
+            } elseif ($character -eq ',') {
+                $entries += $Text.Substring($start, $index - $start)
+                $start = $index + 1
+            }
+        }
+        $entries += $Text.Substring($start)
+
+        return ,$entries
+    }
+
+    # Reads quoted string assignments and flat inline tables so Cargo source
+    # settings remain available without depending on a TOML library.
     function Read-CargoConfig {
         param([string]$Path)
 
@@ -2645,21 +2711,59 @@ _install-tool-binstall name minimum:
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $values }
         $section = @()
         foreach ($line in Get-Content -LiteralPath $Path) {
-            $sectionMatch = [regex]::Match($line, '^\s*\[\s*(?<section>[^\]]+?)\s*\]\s*(?:#.*)?$')
+            $lineWithoutComment = Remove-TomlComment -Text $line
+            $sectionMatch = [regex]::Match($lineWithoutComment, '^\s*\[\s*(?<section>[^\]]+?)\s*\]\s*$')
             if ($sectionMatch.Success) {
                 $section = Split-TomlKeyPath -Text $sectionMatch.Groups['section'].Value
                 if ($null -eq $section) { $section = @() }
                 continue
             }
-            $assignmentMatch = [regex]::Match($line, '^\s*(?<key>.+?)\s*=\s*(?:"(?<double>(?:\\.|[^"\\])*)"|''(?<single>[^'']*)'')\s*(?:#.*)?$')
-            if ($assignmentMatch.Success) {
+
+            $assignmentMatch = [regex]::Match($lineWithoutComment, '^\s*(?<key>.+?)\s*=\s*(?<value>.*?)\s*$')
+            if (-not $assignmentMatch.Success) { continue }
+
+            $key = Split-TomlKeyPath -Text $assignmentMatch.Groups['key'].Value
+            if ($null -eq $key) { continue }
+
+            $rawValue = $assignmentMatch.Groups['value'].Value.Trim()
+            if ($rawValue.StartsWith('{')) {
+                $inlineTableMatch = [regex]::Match(
+                    $rawValue,
+                    '^\{\s*(?<entries>.*?)\s*\}\s*$'
+                )
+                if (-not $inlineTableMatch.Success) { continue }
+
+                $entries = Split-TomlInlineTableEntries -Text $inlineTableMatch.Groups['entries'].Value
+                foreach ($entry in $entries) {
+                    $entryMatch = [regex]::Match(
+                        $entry,
+                        '^\s*(?<key>.+?)\s*=\s*(?:"(?<double>(?:\\.|[^"\\])*)"|''(?<single>[^'']*)'')\s*$'
+                    )
+                    if (-not $entryMatch.Success) { continue }
+
+                    $inlineKey = Split-TomlKeyPath -Text $entryMatch.Groups['key'].Value
+                    if ($null -eq $inlineKey) { continue }
+
+                    $inlineValue = if ($entryMatch.Groups['double'].Success) {
+                        $entryMatch.Groups['double'].Value -replace '\\"', '"' -replace '\\\\', '\'
+                    } else {
+                        $entryMatch.Groups['single'].Value
+                    }
+                    $fullKey = Join-CargoConfigKey -Segments (@($section) + @($key) + @($inlineKey))
+                    $values[$fullKey] = $inlineValue
+                }
+            } else {
+                $assignmentMatch = [regex]::Match(
+                    $rawValue,
+                    '^(?:"(?<double>(?:\\.|[^"\\])*)"|''(?<single>[^'']*)'')$'
+                )
+                if (-not $assignmentMatch.Success) { continue }
+
                 $value = if ($assignmentMatch.Groups['double'].Success) {
                     $assignmentMatch.Groups['double'].Value -replace '\\"', '"' -replace '\\\\', '\'
                 } else {
                     $assignmentMatch.Groups['single'].Value
                 }
-                $key = Split-TomlKeyPath -Text $assignmentMatch.Groups['key'].Value
-                if ($null -eq $key) { continue }
 
                 $fullKey = Join-CargoConfigKey -Segments (@($section) + @($key))
                 $values[$fullKey] = $value
@@ -2698,10 +2802,13 @@ _install-tool-binstall name minimum:
             }
         }
         $homeTomlPath = Join-Path $cargoHome 'config.toml'
-        $homeUsesToml = $homeConfigPath -and ($homeConfigPath -eq $homeTomlPath)
         $repoConfig = if ($repoConfigPath) { Read-CargoConfig $repoConfigPath } else { @{} }
         $homeConfig = if ($homeConfigPath) { Read-CargoConfig $homeConfigPath } else { @{} }
-        $homeTomlConfig = if ($homeUsesToml) { $homeConfig } else { @{} }
+        $homeTomlConfig = if (Test-Path -LiteralPath $homeTomlPath -PathType Leaf) {
+            Read-CargoConfig $homeTomlPath
+        } else {
+            @{}
+        }
         $homeRegistryDefault = [string]$homeTomlConfig[(Join-CargoConfigKey -Segments @('registry', 'default'))]
 
         if ([string]::IsNullOrEmpty($homeRegistryDefault)) {
@@ -2744,6 +2851,7 @@ _install-tool-binstall name minimum:
                 $repoRegistriesIndex = [string]$repoConfig[$registryIndexKey]
                 $homeSourceRegistry = [string]$homeConfig[$sourceRegistryKey]
                 $homeRegistriesIndex = [string]$homeConfig[$registryIndexKey]
+                $homeTomlRegistriesIndex = [string]$homeTomlConfig[$registryIndexKey]
                 $sourceIsLocal = $repoConfig.ContainsKey($sourceDirectoryKey) -or
                     $repoConfig.ContainsKey($sourceLocalRegistryKey) -or
                     $homeConfig.ContainsKey($sourceDirectoryKey) -or
@@ -2756,21 +2864,20 @@ _install-tool-binstall name minimum:
                     $registriesIndexUrl = $registryIndexEnv
                     if (-not $registriesIndexUrl) { $registriesIndexUrl = $repoRegistriesIndex }
                     if (-not $registriesIndexUrl) { $registriesIndexUrl = $homeRegistriesIndex }
+                    if (-not $registriesIndexUrl) { $registriesIndexUrl = $homeTomlRegistriesIndex }
                     $resolvedRegistryUrl = $registryIndexEnv
-                    if (-not $resolvedRegistryUrl -and $homeUsesToml) {
+                    if (-not $resolvedRegistryUrl) {
                         $resolvedRegistryUrl = [string]$homeTomlConfig[$registryIndexKey]
                     }
                     $sourceUrl = if ($sourceRegistryUrl) { $sourceRegistryUrl } else { $registriesIndexUrl }
 
                     $registryReplaceWith = [string]$homeTomlConfig[$registryReplaceWithKey]
-                    $registryAvailable = $registryIndexEnv -or ($homeUsesToml -and
-                        ($resolvedRegistryUrl -or $registryReplaceWith))
-                    $registryReplaceSafe = $registryReplaceWith -and -not $sourceRegistryUrl -and
-                        -not $repoRegistriesIndex -and -not $registryIndexEnv -and $homeUsesToml
-                    if ($registryAvailable -and (
-                        $registryReplaceSafe -or
-                        (-not $registryReplaceWith -and $sourceUrl -and $sourceUrl -ceq $resolvedRegistryUrl)
-                    )) {
+                    $registryAvailable = $registryIndexEnv -or $resolvedRegistryUrl -or $registryReplaceWith
+                    # cargo-binstall reads config.toml, so a registry replacement can redirect
+                    # --registry even when Cargo selected a different URL from legacy config.
+                    $registryReplaceSafe = -not $homeTomlConfig.ContainsKey($registryReplaceWithKey) -and
+                        $sourceUrl -and $sourceUrl -ceq $resolvedRegistryUrl
+                    if ($registryAvailable -and $registryReplaceSafe) {
                         $extraArgs = @('--registry', $registryName)
                     } elseif ($sourceUrl) {
                         $extraArgs = @('--index', $sourceUrl)
@@ -2795,7 +2902,7 @@ _install-tool-binstall name minimum:
 [private]
 _install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { just_executable() + " _install-tool-binstall " + name + " " + minimum } }}
+    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { (if os_family() == "windows" { "& '" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) }) + " _install-tool-binstall " + name + " " + minimum } }}
 
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,
