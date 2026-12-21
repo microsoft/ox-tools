@@ -316,7 +316,7 @@ mod tests {
             github::pr_root_workflow(),
             github::scheduled_root_workflow(),
             github::code_review_skill(),
-            github::test_review_rules(),
+            github::writing_tests_skill(),
             ado::setup_step(),
             ado::impact_step(),
             ado::job_wrapper(),

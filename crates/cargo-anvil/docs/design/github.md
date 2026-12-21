@@ -56,19 +56,17 @@ names and line commands to stderr without adding script-body dumps. Keep
 secrets in the shell environment rather than interpolating them into Just
 command text. Local Just runs are unchanged.
 
-The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. The rules flag added or changed test-only
-Cargo crate build script steps while allowing standard production code-generation
-patterns, such as gRPC and protobuf generation, to be reused for tests. Unit
-tests do not modify thread-global or process-global state. When modifying global
-state is unavoidable and refactoring is impractical, tests run in a dedicated
-Cargo integration test binary under `tests/`; every same-process reader and
-writer of that shared state holds mutual exclusion from setup through cleanup,
-and modifying tests restore the original state before releasing the lock whether
-the test succeeds or fails.
-External shared mutable resources accessed across processes, such as under
-`cargo nextest`, require cross-process synchronization; `serial_test`'s
-`file_serial` can provide this when every process uses the same lock file.
+The GitHub backend emits the `code-review` skill
+(`.github/skills/code-review/SKILL.md`) and the `writing-tests` skill
+(`.github/skills/writing-tests/SKILL.md`). The code-review skill links to and
+enforces the test-writing expectations alongside findings from development and
+build tooling, including changes to test-only inputs or settings supplied by
+Cargo crate build scripts. The writing-tests skill prioritizes contractual,
+deterministic integration tests; controlled fakes and clocks; fast and isolated
+execution; private test helpers; production-equivalent code; focused assertions;
+and explicit handling of synchronization, Miri, mutation testing, and flaky
+tests. It rejects test-only build-script steps while allowing standard
+production code-generation patterns to supply test inputs.
 
 These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`

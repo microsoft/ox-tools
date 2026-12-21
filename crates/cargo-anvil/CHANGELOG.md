@@ -2,11 +2,18 @@
 
 ## [Unreleased]
 
-## [0.35.2] - 2026-12-16
+## [0.36.0] - 2026-12-21
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: add sleep marker to flaky test fixes in test-review template
+  - cargo-anvil: simplify temporary quarantine wording in test-review template
+  - cargo-anvil: sync test-review template with revised unit and global-state rules
   - cargo-anvil: align test-review template with contract-based testing guidelines
+
+- ✔️ Tasks
+
+  - cargo-anvil: release v0.35.2 and regenerate artifacts
 
 ## [0.35.1] - 2026-12-14
 

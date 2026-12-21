@@ -36,6 +36,7 @@ ALM
 Amdahl
 Ani
 another's
+antipattern
 api
 API's
 APIs
