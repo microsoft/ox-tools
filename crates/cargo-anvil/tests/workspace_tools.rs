@@ -712,6 +712,7 @@ fn inventory_reads_workspace_globs_excludes_and_standard_binary_targets() {
         String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
         concat!(
             "pkg|auto-tool|\n",
+            "pkg|library|\n",
             "pkg|manual-tool|\n",
             "bin|auto-tool|auto-tool|\n",
             "bin|aux|auto-tool|\n",
@@ -719,6 +720,48 @@ fn inventory_reads_workspace_globs_excludes_and_standard_binary_targets() {
             "bin|nested|auto-tool|\n"
         )
     );
+}
+
+#[test]
+fn planning_avoids_locked_metadata_without_workspace_tools() {
+    let library = Fixture::new(
+        "[package]\nname = \"library-only\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+        "import '.anvil/anvil.just'\n\
+         anvil-library-setup: (anvil-install-tool \"external-tool\" \"1.0.0\")\n",
+    );
+    let lock = library.root.join("Cargo.lock");
+    assert!(!lock.exists());
+    let plan = library.helper(&["plan", "--repo-root", library.root.to_str().unwrap(), "--group", "library"]);
+    assert_success(&plan);
+    let payload: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(payload["has_workspace_tools"], false);
+    assert_eq!(payload["tools"].as_array().unwrap().len(), 0);
+
+    let ensure = library.helper(&[
+        "ensure",
+        "--repo-root",
+        library.root.to_str().unwrap(),
+        "--root",
+        library.temp.path().join("workspace-tools").to_str().unwrap(),
+        "--group",
+        "library",
+    ]);
+    assert_success(&ensure);
+    assert_eq!(ensure.stdout, [] as [u8; 0]);
+
+    let tool = Fixture::new(
+        "[workspace]\nresolver = \"2\"\nmembers = [\"tool\"]\n",
+        "import '.anvil/anvil.just'\n\
+         anvil-local-setup: (anvil-install-tool \"cargo-foo\" \"1.0.0\")\n",
+    );
+    write(
+        &tool.root.join("tool/Cargo.toml"),
+        "[package]\nname = \"cargo-foo\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&tool.root.join("tool/src/main.rs"), "fn main() {}\n");
+    let missing_lock = tool.helper(&["plan", "--repo-root", tool.root.to_str().unwrap(), "--group", "local"]);
+    assert!(!missing_lock.status.success());
+    assert!(combined(&missing_lock).contains("cargo generate-lockfile"));
 }
 
 #[test]

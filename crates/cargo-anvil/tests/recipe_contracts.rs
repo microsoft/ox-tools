@@ -195,6 +195,18 @@ fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> 
         .unwrap()
 }
 
+/// Runs the generated workspace-tools helper in a recipe fixture.
+fn run_workspace_tools(root: &Path, arguments: &[&str]) -> Output {
+    Command::new("pwsh")
+        .arg("-NoProfile")
+        .arg("-File")
+        .arg(root.join(".anvil/workspace-tools.ps1"))
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
 /// Creates a cargo-binstall stand-in that prints the arguments it receives.
 fn write_recording_binstall(directory: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -260,6 +272,39 @@ fn write_failing_cargo(directory: &Path) -> PathBuf {
 
         let path = directory.join("cargo");
         write(&path, "#!/bin/sh\nprintf '%s\\n' invoked > \"$ANVIL_TEST_CARGO_MARKER\"\nexit 97\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Creates a Cargo stand-in whose metadata contains one library-only workspace package.
+fn write_library_only_cargo(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("cargo.cmd");
+        write(
+            &path,
+            "@echo off\r\n\
+             if \"%~1\"==\"metadata\" type \"%ANVIL_TEST_CARGO_METADATA%\" & exit /b 0\r\n\
+             if \"%~1\"==\"install\" if \"%~2\"==\"--list\" exit /b 0\r\n\
+             echo install>\"%ANVIL_TEST_CARGO_INSTALL_MARKER%\"\r\n\
+             exit /b 97\r\n",
+        );
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("cargo");
+        write(
+            &path,
+            "#!/bin/sh\n\
+             if [ \"$1\" = metadata ]; then cat \"$ANVIL_TEST_CARGO_METADATA\"; exit 0; fi\n\
+             if [ \"$1\" = install ] && [ \"$2\" = --list ]; then exit 0; fi\n\
+             printf '%s\\n' install > \"$ANVIL_TEST_CARGO_INSTALL_MARKER\"\n\
+             exit 97\n",
+        );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -727,6 +772,358 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
         "anvil-tool-cargo-spellotron-install installer=\"install\": (anvil-install-tool \"cargo-spellotron\" cargo_spellotron_version installer)"
     ));
 }
+
+#[test]
+fn workspace_inventory_accepts_whitespace_inside_toml_headers() {
+    let generated = generated();
+    write(
+        &generated.temp.path().join("Cargo.toml"),
+        "[ package ]\nname = \"spaced-tool\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[ bin ]]\nname = \"cargo-spaced\"\npath = \"src/main.rs\"\n",
+    );
+    write(&generated.temp.path().join("src/main.rs"), "fn main() {}\n");
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|spaced-tool|\nbin|cargo-spaced|spaced-tool|\n"
+    );
+}
+
+#[test]
+fn workspace_inventory_follows_implicit_local_path_members() {
+    let generated = generated();
+    write(
+        &generated.temp.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\nexclude = [\"excluded\"]\n",
+    );
+    write(
+        &generated.temp.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\nhelper = { path = \"../helper\" }\nexcluded = { path = \"../excluded\" }\n\
+         [build-dependencies.separate]\npath = \"../separate\"\n",
+    );
+    write(
+        &generated.temp.path().join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [[bin]]\nname = \"cargo-foo\"\npath = \"src/main.rs\"\n\
+         [dev-dependencies]\nleaf = { path = \"../leaf\" }\n",
+    );
+    write(&generated.temp.path().join("helper/src/main.rs"), "fn main() {}\n");
+    write(
+        &generated.temp.path().join("leaf/Cargo.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&generated.temp.path().join("leaf/src/lib.rs"), "");
+    write(
+        &generated.temp.path().join("excluded/Cargo.toml"),
+        "[package]\nname = \"excluded\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &generated.temp.path().join("separate/Cargo.toml"),
+        "[workspace]\nmembers = []\n\
+         [package]\nname = \"separate\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        concat!("pkg|app|\n", "pkg|helper|\n", "pkg|leaf|\n", "bin|cargo-foo|helper|\n")
+    );
+}
+
+#[test]
+fn workspace_inventory_ignores_commented_and_empty_path_dependencies() {
+    let generated = generated();
+    write(&generated.temp.path().join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n");
+    write(
+        &generated.temp.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\n\
+         # disabled = { path = \"../unused\" }\n\
+         blank = { path = \"   \" }\n\
+         active = { path = \"../hash#dependency\" } # retained path contains a comment marker\n",
+    );
+    write(
+        &generated.temp.path().join("unused/Cargo.toml"),
+        "[package]\nname = \"unused\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &generated.temp.path().join("hash#dependency/Cargo.toml"),
+        "[package]\nname = \"active\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|active|\npkg|app|\n"
+    );
+}
+
+#[test]
+fn workspace_inventory_follows_dotted_path_dependencies() {
+    let generated = generated();
+    write(&generated.temp.path().join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n");
+    write(
+        &generated.temp.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\n\"quoted-helper\".path = \"../quoted-helper\"\n\
+         plain-helper.path = '../plain-helper'\n",
+    );
+    for (directory, package, binary) in [
+        ("quoted-helper", "quoted-helper", "cargo-quoted"),
+        ("plain-helper", "plain-helper", "cargo-plain"),
+    ] {
+        write(
+            &generated.temp.path().join(format!("{directory}/Cargo.toml")),
+            &format!(
+                "[package]\nname = \"{package}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+                 [[bin]]\nname = \"{binary}\"\npath = \"src/main.rs\"\n"
+            ),
+        );
+        write(&generated.temp.path().join(format!("{directory}/src/main.rs")), "fn main() {}\n");
+    }
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        concat!(
+            "pkg|app|\n",
+            "pkg|plain-helper|\n",
+            "pkg|quoted-helper|\n",
+            "bin|cargo-plain|plain-helper|\n",
+            "bin|cargo-quoted|quoted-helper|\n"
+        )
+    );
+}
+
+#[test]
+fn workspace_inventory_follows_inherited_workspace_path_dependencies() {
+    let generated = generated();
+    write(
+        &generated.temp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\
+         [workspace.dependencies]\nalpha = { path = \"alpha\" }\n\
+         beta.path = \"beta\"\n\
+         gamma = { path = \"gamma\" }\n",
+    );
+    write(
+        &generated.temp.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\nalpha = { workspace = true }\n\
+         beta.workspace = true\n\
+         [dependencies.gamma]\nworkspace = true\n",
+    );
+    for name in ["alpha", "beta", "gamma"] {
+        write(
+            &generated.temp.path().join(format!("{name}/Cargo.toml")),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+                 [[bin]]\nname = \"cargo-{name}\"\npath = \"src/main.rs\"\n"
+            ),
+        );
+        write(&generated.temp.path().join(format!("{name}/src/main.rs")), "fn main() {}\n");
+    }
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        concat!(
+            "pkg|alpha|\n",
+            "pkg|app|\n",
+            "pkg|beta|\n",
+            "pkg|gamma|\n",
+            "bin|cargo-alpha|alpha|\n",
+            "bin|cargo-beta|beta|\n",
+            "bin|cargo-gamma|gamma|\n"
+        )
+    );
+}
+
+#[test]
+fn workspace_inventory_stops_at_ancestor_workspace_boundaries() {
+    let generated = generated();
+    write(&generated.temp.path().join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n");
+    write(
+        &generated.temp.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
+         [dependencies]\nchild = { path = \"../nested/child\" }\n",
+    );
+    write(
+        &generated.temp.path().join("nested/Cargo.toml"),
+        "[workspace]\nmembers = [\"child\"]\n",
+    );
+    write(
+        &generated.temp.path().join("nested/child/Cargo.toml"),
+        "[package]\nname = \"child\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&generated.temp.path().join("nested/child/src/main.rs"), "fn main() {}\n");
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"), "pkg|app|\n");
+}
+
+#[test]
+fn versioned_library_only_workspace_package_refuses_remote_install() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    write(
+        &generated.temp.path().join("Cargo.toml"),
+        "[package]\nname = \"library-only\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(&generated.temp.path().join("src/lib.rs"), "");
+    let metadata = serde_json::json!({
+        "packages": [{
+            "id": "path+file:///fixture#library-only@0.1.0",
+            "name": "library-only",
+            "version": "0.1.0",
+            "manifest_path": generated.temp.path().join("Cargo.toml"),
+            "targets": [{
+                "name": "library_only",
+                "kind": ["lib"],
+                "crate_types": ["lib"],
+                "required-features": []
+            }]
+        }],
+        "workspace_members": ["path+file:///fixture#library-only@0.1.0"]
+    });
+    let tools = TempDir::new().unwrap();
+    let cargo = write_library_only_cargo(tools.path());
+    let metadata_path = tools.path().join("metadata.json");
+    let marker = tools.path().join("install-invoked.txt");
+    write(&metadata_path, &metadata.to_string());
+    let path = std::env::join_paths(
+        std::iter::once(cargo.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let mut command = Command::new("just");
+    command
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "anvil-install-tool",
+            "library-only",
+            "0.1.0",
+        ])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_TEST_CARGO_METADATA", &metadata_path)
+        .env("ANVIL_TEST_CARGO_INSTALL_MARKER", &marker)
+        .env_remove("ANVIL_WORKSPACE_TOOLS_ACTIVE_ROOT");
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "Workspace package 'library-only' is library-only and has no matching binary target; refusing to fall back to crates.io."
+        ),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists(), "the remote Cargo installation path was invoked");
+}
+
+#[test]
+fn workspace_inventory_retains_library_only_packages() {
+    let generated = generated();
+    write(
+        &generated.temp.path().join("Cargo.toml"),
+        "[package]\nname = \"library-only\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&generated.temp.path().join("src/lib.rs"), "");
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &["inventory", "--repo-root", generated.temp.path().to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|library-only|\n"
+    );
+}
+
+#[test]
+fn workspace_inventory_supports_sibling_member_patterns() {
+    let generated = generated();
+    write(
+        &generated.temp.path().join("rust/Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"../shared\"]\n",
+    );
+    write(
+        &generated.temp.path().join("shared/Cargo.toml"),
+        "[package]\nname = \"shared-tool\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&generated.temp.path().join("shared/src/main.rs"), "fn main() {}\n");
+
+    let output = run_workspace_tools(
+        generated.temp.path(),
+        &[
+            "inventory",
+            "--repo-root",
+            generated.temp.path().to_str().unwrap(),
+            "--workspace-dir",
+            "rust",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        "pkg|shared-tool|\nbin|shared-tool|shared-tool|\n"
+    );
+}
+
 #[test]
 fn setup_uses_lazy_inventory_and_exact_install_policy() {
     let generated = generated();

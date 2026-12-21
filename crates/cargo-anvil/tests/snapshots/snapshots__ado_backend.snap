@@ -4460,9 +4460,9 @@ function Get-TomlTableBodies {
 
     $escapedName = [regex]::Escape($Name)
     $headerPattern = if ($Array) {
-        "(?m)^[ \t]*\[\[$escapedName\]\][ \t]*(?:#.*)?\r?$"
+        "(?m)^[ \t]*\[\[[ \t]*$escapedName[ \t]*\]\][ \t]*(?:#.*)?\r?$"
     } else {
-        "(?m)^[ \t]*\[$escapedName\][ \t]*(?:#.*)?\r?$"
+        "(?m)^[ \t]*\[[ \t]*$escapedName[ \t]*\][ \t]*(?:#.*)?\r?$"
     }
     $headers = @([regex]::Matches($Text, $headerPattern))
     $bodies = [System.Collections.Generic.List[string]]::new()
@@ -4604,13 +4604,12 @@ function Get-TomlStringArrayAssignment {
     throw "Cargo manifest array '$Name' is missing its closing bracket."
 }
 
-# Refuses member patterns that could name paths outside the selected workspace.
+# Normalizes a member pattern for matching repository-contained candidate paths.
 function Assert-SafeWorkspaceGlob {
     param([Parameter(Mandatory)][string]$Pattern)
 
     $normalized = $Pattern.Replace('\', '/')
-    if ([System.IO.Path]::IsPathRooted($Pattern) -or $normalized -match '^[A-Za-z]:/' -or
-        @($normalized -split '/').Contains('..')) {
+    if ([System.IO.Path]::IsPathRooted($Pattern) -or $normalized -match '^[A-Za-z]:/') {
         throw "Cargo workspace pattern '$Pattern' leaves the workspace directory."
     }
     while ($normalized.StartsWith('./')) {
@@ -4689,19 +4688,315 @@ function Test-CargoWorkspacePattern {
     )
 
     foreach ($pattern in $Patterns) {
+        $normalizedPath = $Path.Replace('\', '/')
+        while ($normalizedPath.StartsWith('./')) {
+            $normalizedPath = $normalizedPath.Substring(2)
+        }
+        $normalizedPath = $normalizedPath.TrimEnd('/')
         $options = if ($IsWindows) { [System.Text.RegularExpressions.RegexOptions]::IgnoreCase } else {
             [System.Text.RegularExpressions.RegexOptions]::None
         }
-        if ([regex]::IsMatch($Path, (ConvertFrom-CargoGlob -Pattern $pattern), $options)) {
+        if ([regex]::IsMatch($normalizedPath, (ConvertFrom-CargoGlob -Pattern $pattern), $options)) {
             return $true
         }
     }
     return $false
 }
 
+# Lists Cargo manifests below the repository without descending into generated or VCS trees.
+function Get-CargoManifestFilesUnderRepo {
+    param([Parameter(Mandatory)][string]$RepoRoot)
+
+    $ignoredDirectories = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+    )
+    foreach ($name in @('.git', 'target', '.cargo', 'anvil-workspace-tools')) {
+        [void]$ignoredDirectories.Add($name)
+    }
+
+    $directories = [System.Collections.Generic.Queue[string]]::new()
+    $directories.Enqueue($RepoRoot)
+    while ($directories.Count -gt 0) {
+        $directory = $directories.Dequeue()
+        $manifest = Join-Path $directory 'Cargo.toml'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            Write-Output ([System.IO.FileInfo]::new($manifest))
+        }
+        foreach ($child in @([System.IO.Directory]::GetDirectories($directory))) {
+            if (-not $ignoredDirectories.Contains([System.IO.Path]::GetFileName($child))) {
+                $directories.Enqueue($child)
+            }
+        }
+    }
+}
+
+# Removes TOML comments while preserving comment markers inside quoted strings.
+function Remove-TomlComments {
+    param([Parameter(Mandatory)][string]$Text)
+
+    $result = [System.Text.StringBuilder]::new($Text.Length)
+    $quote = $null
+    $multiline = $false
+    $index = 0
+    while ($index -lt $Text.Length) {
+        $character = $Text[$index]
+        if ($null -ne $quote) {
+            [void]$result.Append($character)
+            if ($quote -eq '"' -and $character -eq '\') {
+                if ($index + 1 -lt $Text.Length) {
+                    [void]$result.Append($Text[$index + 1])
+                    $index += 1
+                }
+            } elseif ($character -eq $quote) {
+                if ($multiline) {
+                    if ($index + 2 -lt $Text.Length -and $Text[$index + 1] -eq $quote -and
+                        $Text[$index + 2] -eq $quote) {
+                        [void]$result.Append($quote, 2)
+                        $index += 2
+                        $quote = $null
+                        $multiline = $false
+                    }
+                } else {
+                    $quote = $null
+                }
+            }
+            $index += 1
+            continue
+        }
+
+        if ($character -eq '#' ) {
+            while ($index -lt $Text.Length -and $Text[$index] -ne "`r" -and $Text[$index] -ne "`n") {
+                $index += 1
+            }
+            continue
+        }
+        if (($character -eq '"' -or $character -eq "'") -and $index + 2 -lt $Text.Length -and
+            $Text[$index + 1] -eq $character -and $Text[$index + 2] -eq $character) {
+            $quote = $character
+            $multiline = $true
+            [void]$result.Append($character, 3)
+            $index += 3
+            continue
+        }
+        if ($character -eq '"' -or $character -eq "'") {
+            $quote = $character
+            $multiline = $false
+        }
+        [void]$result.Append($character)
+        $index += 1
+    }
+    return $result.ToString()
+}
+
+# Parses dotted TOML keys so quoted segments retain embedded dots and comments.
+function Get-TomlDottedKeySegments {
+    param([Parameter(Mandatory)][string]$Text)
+
+    $segments = [System.Collections.Generic.List[string]]::new()
+    foreach ($match in @([regex]::Matches(
+        $Text,
+        '"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+'
+    ))) {
+        $value = $match.Value
+        if ($value[0] -eq "'") {
+            $segments.Add($value.Substring(1, $value.Length - 2))
+        } elseif ($value[0] -eq '"') {
+            $segments.Add(($value | ConvertFrom-Json))
+        } else {
+            $segments.Add($value)
+        }
+    }
+    return @($segments)
+}
+
+# Reads a basic or literal string at the beginning of a TOML value.
+function Get-TomlStringValuePrefix {
+    param([Parameter(Mandatory)][string]$Text)
+
+    $value = $Text.TrimStart()
+    if ($value.Length -eq 0 -or ($value[0] -ne '"' -and $value[0] -ne "'")) {
+        return $null
+    }
+    $quote = $value[0]
+    $index = 1
+    while ($index -lt $value.Length) {
+        if ($quote -eq '"' -and $value[$index] -eq '\') {
+            $index += 2
+            continue
+        }
+        if ($value[$index] -eq $quote) {
+            $quoted = $value.Substring(0, $index + 1)
+            if ($quote -eq "'") {
+                return $quoted.Substring(1, $quoted.Length - 2)
+            }
+            return $quoted | ConvertFrom-Json
+        }
+        $index += 1
+    }
+    return $null
+}
+
+# Lists dependency path and inheritance assignments from Cargo TOML tables.
+function Get-TomlDependencyAssignments {
+    param([Parameter(Mandatory)][string]$Text)
+
+    $textWithoutComments = Remove-TomlComments -Text $Text
+    $headers = @([regex]::Matches(
+        $textWithoutComments,
+        '(?m)^[ \t]*(?:\[\[(?<name>[^\]\r\n]+)\]\]|\[(?<name>[^\]\r\n]+)\])[ \t]*\r?$'
+    ))
+    $assignments = [System.Collections.Generic.List[object]]::new()
+    for ($index = 0; $index -lt $headers.Count; $index += 1) {
+        $tableSegments = @(Get-TomlDottedKeySegments -Text $headers[$index].Groups['name'].Value)
+        $scope = $null
+        $tablePackage = $null
+        if ($tableSegments.Count -ge 2 -and $tableSegments[0] -ceq 'workspace' -and
+            $tableSegments[1] -ceq 'dependencies') {
+            $scope = 'workspace'
+            if ($tableSegments.Count -eq 3) {
+                $tablePackage = $tableSegments[2]
+            }
+        } else {
+            for ($segmentIndex = 0; $segmentIndex -lt $tableSegments.Count; $segmentIndex += 1) {
+                if ($tableSegments[$segmentIndex] -in @('dependencies', 'dev-dependencies', 'build-dependencies')) {
+                    $scope = 'member'
+                    if ($tableSegments.Count -eq $segmentIndex + 2) {
+                        $tablePackage = $tableSegments[$segmentIndex + 1]
+                    }
+                    break
+                }
+            }
+        }
+        if ($null -eq $scope) {
+            continue
+        }
+
+        $start = $headers[$index].Index + $headers[$index].Length
+        $end = if ($index + 1 -lt $headers.Count) { $headers[$index + 1].Index } else {
+            $textWithoutComments.Length
+        }
+        $body = $textWithoutComments.Substring($start, $end - $start)
+        foreach ($assignment in @([regex]::Matches(
+            $body,
+            '(?m)^[ \t]*(?<key>(?:"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+)(?:[ \t]*\.[ \t]*(?:"(?:\\.|[^"])*"|''[^'']*''|[A-Za-z0-9_-]+))*)[ \t]*=[ \t]*(?<value>[^\r\n]*)\r?$'
+        ))) {
+            $keySegments = @(Get-TomlDottedKeySegments -Text $assignment.Groups['key'].Value)
+            $value = $assignment.Groups['value'].Value
+            $name = $tablePackage
+            $path = $null
+            $inheritsWorkspace = $false
+
+            if ($null -ne $name) {
+                if ($keySegments.Count -eq 1 -and $keySegments[0] -ceq 'path') {
+                    $path = Get-TomlStringValuePrefix -Text $value
+                } elseif ($keySegments.Count -eq 1 -and $keySegments[0] -ceq 'workspace') {
+                    $inheritsWorkspace = $value.Trim() -match '^true(?:\s|$)'
+                }
+            } elseif ($keySegments.Count -ge 2 -and $keySegments[-1] -ceq 'path') {
+                $name = $keySegments[-2]
+                $path = Get-TomlStringValuePrefix -Text $value
+            } elseif ($keySegments.Count -ge 2 -and $keySegments[-1] -ceq 'workspace') {
+                $name = $keySegments[-2]
+                $inheritsWorkspace = $value.Trim() -match '^true(?:\s|$)'
+            } elseif ($keySegments.Count -eq 1 -and $value.Trim().StartsWith('{')) {
+                $name = $keySegments[0]
+                $inline = [regex]::Match($value, '^\s*\{(?<body>.*)\}\s*$')
+                if ($inline.Success) {
+                    $inlineBody = $inline.Groups['body'].Value
+                    $pathMatch = [regex]::Match(
+                        $inlineBody,
+                        '(?:^|,)[ \t]*path[ \t]*=[ \t]*(?<value>"(?:\\.|[^"])*"|''[^'']*'')'
+                    )
+                    if ($pathMatch.Success) {
+                        $path = Get-TomlStringValuePrefix -Text $pathMatch.Groups['value'].Value
+                    }
+                    $inheritsWorkspace = [regex]::IsMatch(
+                        $inlineBody,
+                        '(?:^|,)[ \t]*workspace[ \t]*=[ \t]*true(?:[ \t]*(?:,|$))'
+                    )
+                }
+            }
+
+            if ($null -ne $name) {
+                $assignments.Add([pscustomobject]@{
+                    Scope = $scope
+                    Name = $name
+                    Path = $path
+                    InheritsWorkspace = $inheritsWorkspace
+                })
+            }
+        }
+    }
+    return @($assignments)
+}
+
+# Reads member path dependencies and resolves workspace-inherited path declarations.
+function Get-TomlLocalPathDependencies {
+    param(
+        [Parameter(Mandatory)][string]$Text,
+        [Parameter(Mandatory)]
+        [System.Collections.Generic.IDictionary[string, string]]$WorkspaceDependencyPaths
+    )
+
+    $paths = [System.Collections.Generic.List[string]]::new()
+    foreach ($assignment in @(Get-TomlDependencyAssignments -Text $Text)) {
+        if ($assignment.Scope -cne 'member') {
+            continue
+        }
+        $path = $assignment.Path
+        if ($assignment.InheritsWorkspace -and $WorkspaceDependencyPaths.ContainsKey([string]$assignment.Name)) {
+            $path = $WorkspaceDependencyPaths[[string]$assignment.Name]
+        }
+        if (-not [string]::IsNullOrWhiteSpace($path)) {
+            $paths.Add($path)
+        }
+    }
+    return @($paths)
+}
+
+# Tests whether any manifest between a dependency and the selected workspace is another workspace root.
+function Test-DependencyBelongsToSeparateWorkspace {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$WorkspaceDir,
+        [Parameter(Mandatory)][string]$DependencyDir
+    )
+
+    $dependencyDirectory = [System.IO.Path]::GetFullPath($DependencyDir)
+    $workspaceDirectory = [System.IO.Path]::GetFullPath($WorkspaceDir)
+    $comparison = if ($IsWindows) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        [System.StringComparison]::Ordinal
+    }
+    $insideWorkspace = Test-PathWithin -Base $workspaceDirectory -Path $dependencyDirectory
+    $current = $dependencyDirectory
+    while (Test-PathWithin -Base $RepoRoot -Path $current) {
+        if ($insideWorkspace -and $current.Equals($workspaceDirectory, $comparison)) {
+            break
+        }
+        $manifest = Join-Path $current 'Cargo.toml'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            $manifestText = [System.IO.File]::ReadAllText($manifest)
+            if (@(Get-TomlTableBodies -Text $manifestText -Name 'workspace').Count -gt 0) {
+                return $true
+            }
+        }
+        $parent = [System.IO.Directory]::GetParent($current)
+        if ($null -eq $parent) {
+            break
+        }
+        $current = $parent.FullName
+    }
+    return $false
+}
+
 # Builds the version-free workspace binary inventory without invoking Cargo.
 function Get-WorkspaceManifestInventory {
-    param([Parameter(Mandatory)][string]$WorkspaceDir)
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$WorkspaceDir
+    )
 
     $manifestPath = [System.IO.Path]::GetFullPath((Join-Path $WorkspaceDir 'Cargo.toml'))
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
@@ -4712,6 +5007,17 @@ function Get-WorkspaceManifestInventory {
     $workspaceBody = if ($workspaceBodies.Count -gt 0) { $workspaceBodies[0] } else { '' }
     $members = @(Get-TomlStringArrayAssignment -Body $workspaceBody -Name 'members')
     $excludes = @(Get-TomlStringArrayAssignment -Body $workspaceBody -Name 'exclude')
+    $workspaceDependencyPaths = [System.Collections.Generic.Dictionary[string, string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($assignment in @(Get-TomlDependencyAssignments -Text $manifestText)) {
+        if ($assignment.Scope -ceq 'workspace' -and
+            -not [string]::IsNullOrWhiteSpace($assignment.Path)) {
+            $workspaceDependencyPaths[[string]$assignment.Name] = Resolve-AbsolutePath `
+                -Base $WorkspaceDir `
+                -Path ([string]$assignment.Path)
+        }
+    }
     $comparison = if ($IsWindows) { [System.StringComparer]::OrdinalIgnoreCase } else { [System.StringComparer]::Ordinal }
     $memberDirectories = [System.Collections.Generic.HashSet[string]]::new($comparison)
 
@@ -4719,13 +5025,13 @@ function Get-WorkspaceManifestInventory {
         [void]$memberDirectories.Add([System.IO.Path]::GetFullPath($WorkspaceDir))
     }
     if ($members.Count -gt 0) {
-        foreach ($file in @(Get-ChildItem -LiteralPath $WorkspaceDir -Filter 'Cargo.toml' -File -Recurse -Force -ErrorAction Stop)) {
+        foreach ($file in @(Get-CargoManifestFilesUnderRepo -RepoRoot $RepoRoot)) {
             $directory = [System.IO.Path]::GetDirectoryName($file.FullName)
             $relative = Get-RelativePath -Base $WorkspaceDir -Path $directory
             if ($relative -eq '.') {
                 continue
             }
-            if (-not (Test-PathWithin -Base $WorkspaceDir -Path $directory)) {
+            if (-not (Test-PathWithin -Base $RepoRoot -Path $directory)) {
                 continue
             }
             if (-not (Test-CargoWorkspacePattern -Path $relative -Patterns $members) -or
@@ -4733,6 +5039,43 @@ function Get-WorkspaceManifestInventory {
                 continue
             }
             [void]$memberDirectories.Add([System.IO.Path]::GetFullPath($directory))
+        }
+    }
+
+    $pendingDirectories = [System.Collections.Generic.Queue[string]]::new()
+    foreach ($directory in @($memberDirectories)) {
+        $pendingDirectories.Enqueue($directory)
+    }
+    while ($pendingDirectories.Count -gt 0) {
+        $directory = $pendingDirectories.Dequeue()
+        $memberManifest = Join-Path $directory 'Cargo.toml'
+        $memberText = [System.IO.File]::ReadAllText($memberManifest)
+        foreach ($path in @(Get-TomlLocalPathDependencies `
+            -Text $memberText `
+            -WorkspaceDependencyPaths $workspaceDependencyPaths
+        )) {
+            if ([string]::IsNullOrWhiteSpace($path)) {
+                continue
+            }
+            $dependencyDirectory = Resolve-AbsolutePath -Path $path -Base $directory
+            if (-not (Test-PathWithin -Base $RepoRoot -Path $dependencyDirectory) -or
+                -not (Test-Path -LiteralPath (Join-Path $dependencyDirectory 'Cargo.toml') -PathType Leaf)) {
+                continue
+            }
+            $relative = Get-RelativePath -Base $WorkspaceDir -Path $dependencyDirectory
+            if (Test-CargoWorkspacePattern -Path $relative -Patterns $excludes) {
+                continue
+            }
+            if (Test-DependencyBelongsToSeparateWorkspace `
+                -RepoRoot $RepoRoot `
+                -WorkspaceDir $WorkspaceDir `
+                -DependencyDir $dependencyDirectory
+            ) {
+                continue
+            }
+            if ($memberDirectories.Add($dependencyDirectory)) {
+                $pendingDirectories.Enqueue($dependencyDirectory)
+            }
         }
     }
 
@@ -4817,9 +5160,6 @@ function Get-WorkspaceManifestInventory {
                     }
                 }
             }
-        }
-        if ($bins.Count -eq 0) {
-            continue
         }
         [void]$packageRecords.Add("pkg|$packageName|")
         foreach ($binName in @($bins)) {
@@ -5114,7 +5454,7 @@ function Resolve-WorkspaceTool {
                 [void]$distinctMinimums.Add($minimum)
             }
         }
-        $sortedMinimums = Get-OrdinalSortedStrings -Values @($distinctMinimums)
+        $sortedMinimums = @(Get-OrdinalSortedStrings -Values @($distinctMinimums))
 
         return [pscustomobject]@{
             Bin = $Name
@@ -5614,12 +5954,45 @@ function Get-WorkspacePlan {
         [Parameter(Mandatory)][AllowEmptyString()][string]$ImageId
     )
 
+    $manifest = Join-Path $WorkspaceDir 'Cargo.toml'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        return $null
+    }
+
+    $discovered = Get-DiscoveredTools -RepoRoot $RepoRoot -Group $Group
+    if ($discovered.Count -eq 0) {
+        return [pscustomobject]@{
+            Metadata = $null
+            Index = $null
+            Tools = @()
+            Fingerprint = ''
+        }
+    }
+
+    $inventory = @(Get-WorkspaceManifestInventory -RepoRoot $RepoRoot -WorkspaceDir $WorkspaceDir)
+    $hasWorkspaceTool = $false
+    foreach ($name in @($discovered.Keys)) {
+        if (@($inventory | Where-Object {
+            $_ -ceq "pkg|$name|" -or $_.StartsWith("bin|$name|", [System.StringComparison]::Ordinal)
+        }).Count -gt 0) {
+            $hasWorkspaceTool = $true
+            break
+        }
+    }
+    if (-not $hasWorkspaceTool) {
+        return [pscustomobject]@{
+            Metadata = $null
+            Index = $null
+            Tools = @()
+            Fingerprint = ''
+        }
+    }
+
     $metadata = Get-CargoMetadata -WorkspaceDir $WorkspaceDir
     if ($null -eq $metadata) {
         return $null
     }
     $index = Get-WorkspaceIndex -Metadata $metadata
-    $discovered = Get-DiscoveredTools -RepoRoot $RepoRoot -Group $Group
     $resolved = [System.Collections.Generic.List[object]]::new()
     $discoveredNames = @($discovered.Keys)
     [Array]::Sort($discoveredNames, [System.StringComparer]::Ordinal)
@@ -5654,7 +6027,7 @@ function Get-OrdinalSortedStrings {
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Values)
 
     if ($Values.Count -eq 0) {
-        return ,([string[]]@())
+        return
     }
 
     $sorted = [string[]]@($Values)
@@ -6517,7 +6890,7 @@ try {
             if (-not (Test-Path -LiteralPath (Join-Path $workspaceDir 'Cargo.toml') -PathType Leaf)) {
                 exit 0
             }
-            foreach ($record in @(Get-WorkspaceManifestInventory -WorkspaceDir $workspaceDir)) {
+            foreach ($record in @(Get-WorkspaceManifestInventory -RepoRoot $repoRoot -WorkspaceDir $workspaceDir)) {
                 [Console]::Out.WriteLine($record)
             }
         }
