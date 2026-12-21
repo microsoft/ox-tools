@@ -4,6 +4,10 @@
 
 ## [0.36.0] - 2026-12-21
 
+- ⚠️ Breaking
+
+  - cargo-anvil: consolidate test review rules into writing-tests skill
+
 - 🐛 Bug Fixes
 
   - cargo-anvil: add sleep marker to flaky test fixes in test-review template
