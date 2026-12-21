@@ -1,15 +1,15 @@
 version = 2
 tool = "anvil"
-tool_version = "0.35.5"
-catalog_checksum = "sha256:450e932287df5729524d50e9f9dac24950b79c547f0b3135e01052f1ae378d70"
+tool_version = "0.35.6"
+catalog_checksum = "sha256:a1a0db929a26c81f25bd188267670b3166be9e151d4e39fbd4040e97379343f2"
 
 [[file]]
 path = ".anvil/anvil.just"
-checksum = "sha256:607eeaa37d75a2feade07c55370b277333c2fa66997f0b643c937c7a5a9eed52"
+checksum = "sha256:78133f8d80a6f6ec7206ddf432fdc933085cc6659455dd92825f2f668c38e53f"
 
 [[file]]
 path = ".anvil/checks.just"
-checksum = "sha256:3093d9f3fe5271e56f204555b81fdeb3a120307e6b47d467d74e9dbd84af55b9"
+checksum = "sha256:f93c64cf0c3d3560efc77b5ea6a262d20210c9ca4918774f4343d9f78e03093e"
 
 [[file]]
 path = ".anvil/container.just"
@@ -33,7 +33,7 @@ checksum = "sha256:02d0a45fa88225ede0a7cd00a4002aa7e6f8ef95339dc1d80d13592c4af3f
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
-checksum = "sha256:192034f00108c0c14f8ca0a61cdaf32859cd48749f946026dbea1c2de56b270b"
+checksum = "sha256:e13e9c12e805edfe5b8344e6fb13c948805f4c90faa083253ec3fb2ddccd0a72"
 
 [[file]]
 path = ".anvil/github/actions/setup/just-problem-matcher.json"
@@ -41,15 +41,15 @@ checksum = "sha256:957b1ccebc39b2111cb0efe8eeeab442ec515869d5505dcc13b8898df8994
 
 [[file]]
 path = ".anvil/groups.just"
-checksum = "sha256:d0cddcf2839396a5224d2b014a936af1150213e8c9de10af65658b5013b5f8d8"
+checksum = "sha256:6950fe9a9cb98d7c0d7e0c8ab0cb4ca3e20085661164db8923aa6b9388cd06ed"
 
 [[file]]
 path = ".anvil/helpers.just"
-checksum = "sha256:03a4f7a6cf47dc0476b3a89e44cdb1769f0446864b762f02685044f4ea07d122"
+checksum = "sha256:d3ba8fb74427465e5e4e236a6bfc71b95d7b3b533993baa9fbfa601bd4d67a77"
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:c67880cc41c40c97eb7eaf596b69e3fbf260a59fcc50e90657bc76639162c0aa"
+checksum = "sha256:08fa7fa24c314683f930acb8383cc85bc29d558ec1a9569105ae113c1e9818fd"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"
@@ -123,7 +123,7 @@ checksum = "sha256:251e51f5ab62cd1c414e1854aafe881ed154b09b153adef60444db2dfa6cf
 [[region]]
 host = ".delta.toml"
 id = "anvil-delta"
-checksum = "sha256:fa4291e213899e4e51fbde8fa29e3deada13774c3c0f87f6f6b8044804f2ab23"
+checksum = "sha256:aef9fccbd7ad3482e923c64f151067d57c5ae68586c7d92767d4843c06932a32"
 
 [[region]]
 host = ".gitattributes"

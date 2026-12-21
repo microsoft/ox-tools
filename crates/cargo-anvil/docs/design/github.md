@@ -169,10 +169,12 @@ silently degrades later checks.
 ## Caching
 
 Cargo binaries, install ledgers, and registry downloads are cached by OS,
-architecture, Cargo configuration, repository toolchain files, catalog
-versions, and job. Jobs can restore other jobs' installs within the same cache
-generation. `Cargo.lock` changes do not invalidate installed tools. Build
-outputs and impact artifacts are not part of this cache.
+architecture, Cargo configuration and toolchain files at both the repository
+and selected workspace roots, catalog versions, and job. Both legacy and TOML
+configuration filenames participate when present. Jobs can restore other jobs'
+installs within the same cache generation. `Cargo.lock` changes do not
+invalidate installed tools. Build outputs and impact artifacts are not part
+of this cache.
 
 The test and MSRV jobs enable disk cleanup on GitHub-hosted runners, removing
 unused preinstalled non-Rust toolchains. Cleanup is disabled by default in the

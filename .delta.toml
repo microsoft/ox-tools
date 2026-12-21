@@ -20,6 +20,7 @@ trip_wire_patterns = [
     "codecov.yml",
     "deny.toml",
     "justfile",
+    "rust-toolchain",
     "rust-toolchain.toml",
     "rustfmt.toml",
     "scripts/**",

@@ -6,6 +6,10 @@
 
 export RUSTUP_AUTO_INSTALL := "0"
 
+@ANVIL_WORKSPACE_DIR_JUST_SETTING@anvil_workspace_directory := justfile_directory() / @ANVIL_WORKSPACE_DIR_JSON@
+anvil_target_directory := justfile_directory() / "target"
+anvil_just_command := if os() == "windows" { "& '" + replace(just_executable(), "'", "''") + "'" } else { quote(just_executable()) }
+
 import 'setup.just'
 import 'helpers.just'
 import 'checks.just'

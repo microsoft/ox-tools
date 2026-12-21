@@ -223,8 +223,10 @@ cargo-binstall.
 
 ## Caching
 
-Cache identity includes OS, architecture, Cargo configuration, repository
-toolchain files, and catalog versions. Manifest and lockfile changes do not
+Cache identity includes OS, architecture, optional Cargo configuration and
+toolchain files at both the repository and selected workspace roots, and catalog
+versions. Absent Cargo configuration files do not prevent cache lookup.
+Manifest and lockfile changes do not
 invalidate installed tools. Build outputs, rustup toolchains, and impact
 artifacts are not cached. Check steps disable incremental compilation.
 The setup template exposes no cache-namespace override.

@@ -20,8 +20,68 @@ credentials, runner pools, and additional checks.
   `just anvil-setup` installs catalog tools and pinned public toolchains; it
   does not provision private toolchains, credentials,
   compliance infrastructure, or arbitrary native libraries.
-- The generated recipes target one Cargo workspace or single-crate package at
-  the repository root. They do not orchestrate multiple independent workspaces.
+- Generation is anchored at the Git repository root, including when invoked
+  inside a nested Cargo workspace. Cargo lint regions target the discovered
+  workspace manifest and its members, not a synthesized root manifest.
+  A root `Cargo.toml` takes precedence. Otherwise discovery uses Git's tracked
+  and non-ignored untracked manifest inventory and requires one workspace
+  or standalone package.
+  Workspace and member manifest paths must fit the portable ownership format:
+  repository-relative UTF-8 paths, without literal backslashes or drive prefixes.
+  Incompatible paths are rejected before generation writes any files, including
+  literal backslash components that Unix permits.
+  Multiple independent workspaces, including standalone packages outside the
+  selected workspace's members, are rejected rather than selected arbitrarily.
+  Member discovery respects workspace exclusions and follows local path
+  dependencies, including inherited and target-specific dependencies and
+  edition-2021 `build_dependencies`/`dev_dependencies` aliases. Hyphenated
+  dependency tables take precedence over their legacy aliases.
+  A workspace's root package is a member even without an explicit `"."` entry
+  or a `members` key. Virtual workspaces still require a nonempty member selection.
+  Exclusions are literal directory prefixes, not glob patterns. Excluded
+  directories also keep their descendant path dependencies out of
+  automatic membership and lint edits, unless an explicitly listed member
+  prefix selects them.
+  Explicit members may be siblings of a nested workspace when their paths
+  stay inside the repository. This layout currently cannot run mutation checks:
+  the pinned Gamma release refuses source files outside the Cargo workspace root
+  because they cannot be placed safely inside its scratch copy. Other nested
+  layouts with members beneath the workspace root do not have this limitation.
+  The root Justfile runs recipes from the selected workspace. GitHub and Azure
+  DevOps bootstrap install that workspace's toolchain before Cargo inventory
+  or tool installation; recursive Anvil recipes keep selecting
+  the generated root Justfile even if the workspace has its own Justfile.
+  Impact analysis treats Cargo configuration, toolchain, Clippy, and formatting
+  inputs at the selected workspace and each in-repository ancestor as trip wires.
+  Cargo-home caches include configuration and toolchain files along the same
+  ancestry. Azure cache fingerprints distinguish each file's checkout-relative
+  location as well as its contents. An ancestor toolchain file prevents recipes from overriding the
+  workspace-aware bootstrap with an explicit MSRV toolchain.
+  Both `rust-toolchain` and `rust-toolchain.toml` trigger full impact selection.
+  License-header checks apply a repository-root `.cargo-heather.toml` and its
+  repository-relative exclusions across the checkout; without that policy,
+  Heather retains its workspace Cargo-license fallback.
+  Explicit check reports stay under the repository's `target/` directory for CI publication;
+  Cargo's build target directory remains controlled by Cargo configuration.
+  The pinned Gamma release still emits workspace-relative source locations in
+  SARIF and workflow annotations. For nested workspaces these locations omit
+  the workspace directory prefix and do not point to the correct checkout files.
+  Root-level report placement does not correct this known reporting limitation.
+  Repository-wide Git diffs for unsafe-change detection and mutation selection
+  include member files outside the workspace directory. Mutation diffs contain
+  only Rust files, so changes without Rust files produce an empty mutation
+  selection. A diff containing a standalone Rust file outside a nested workspace
+  can still fail as an unmatched path in the pinned Gamma release. This is a
+  known limitation; Anvil does not discard outside-workspace Rust paths because
+  they can also belong to workspace members or modules.
+  For a nested workspace, Anvil owns the global Just `working-directory`
+  setting. Remove any repository-owned declaration before running Just:
+  duplicate settings fail to parse even when their values match. Mark
+  repository-owned recipes needing the repository root with
+  `[working-directory: justfile_directory()]`; a relative `"."` still resolves
+  under the global workspace directory. Root workspaces need no generated
+  setting and retain any repository-owned declaration.
+  Container image bootstrap still requires a root workspace manifest.
 - Supported CI backends are GitHub Actions and Azure DevOps Pipelines.
   macOS is not part of the default CI matrix. See the backend documents for
   runner and group restrictions.
@@ -88,8 +148,8 @@ Local and cloud runs use the same check recipes. CI adds matrices, artifacts,
 permissions, and reporting; it does not reproduce the checks in workflow code.
 The [check catalog](checks.md) defines each group's scope and verdict.
 
-Ordinary checks select the caller's `RUSTUP_TOOLCHAIN`, then either root
-toolchain-file spelling, then the root manifest's `rust-version`. Without any
+Ordinary checks select the caller's `RUSTUP_TOOLCHAIN`, then a workspace or root
+toolchain file, then the workspace manifest's `rust-version`. Without any
 selection they use Cargo's default toolchain. Nightly checks use catalog pins;
 the MSRV group separately tests the declared minimum.
 

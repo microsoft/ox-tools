@@ -102,8 +102,18 @@ published only after artifact operations succeed.
 
 ## Provenance
 
+Public built-in artifact bodies contain usable root-workspace content, including
+parseable TOML. Unmodified built-ins adapt to the selected workspace during
+generation. Caller-provided and replaced bodies remain literal, including text
+that resembles internal workspace markers. A fork replacing a built-in body
+supplies the complete content it wants emitted; it is responsible for any paths
+in that replacement. Artifact paths and ownership identities stay
+repository-relative.
+
 The fully composed catalog determines the catalog checksum, including
-artifact identities and bodies. CLI identity determines `tool` and
+artifact identities, bodies, and internal templates for unchanged built-ins.
+Workspace-specific rendered content is used for planning and per-artifact
+checksums, not the reusable catalog's identity. CLI identity determines `tool` and
 `tool_version`. `--version` reports both the version and checksum so builds
 with different catalogs can be distinguished.
 

@@ -5,6 +5,6 @@
 # Regenerate with cargo-anvil to update this file.
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
-anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + just_pid() + ".diff")
+anvil_mutants_diff_file := absolute_path(join(justfile_directory(), anvil_mutants_diff_dir)) / ("anvil-mutants-diff-" + just_pid() + ".diff")
 anvil_mutants_diff_base_arg := if os() == "windows" { "'" + replace(anvil_base_ref, "'", "''") + "'" } else { quote(anvil_base_ref) }
 anvil_mutants_diff_file_arg := if os() == "windows" { "'" + replace(anvil_mutants_diff_file, "'", "''") + "'" } else { quote(anvil_mutants_diff_file) }

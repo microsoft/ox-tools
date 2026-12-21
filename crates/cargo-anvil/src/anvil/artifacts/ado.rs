@@ -131,6 +131,10 @@ fn group_step_path(group: &str) -> String {
 /// `.anvil/ado/steps/setup.yml`.
 #[must_use]
 pub fn setup_step() -> Artifact {
+    super::root_artifact(setup_step_template())
+}
+
+pub(super) fn setup_step_template() -> Artifact {
     Artifact::backend_file(Backend::Ado, ".anvil/ado/steps/setup.yml", SETUP_STEP)
 }
 

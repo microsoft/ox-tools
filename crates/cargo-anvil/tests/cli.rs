@@ -72,6 +72,51 @@ fn git_init_with_origin(dir: &Path, origin: &str) {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn nested_workspace_member_case_alias_is_not_an_independent_package() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write(&root.join("rust/Cargo.toml"), "[workspace]\nmembers = ['alpha']\n");
+    write(
+        &root.join("rust/Alpha/Cargo.toml"),
+        "[package]\nname = 'alpha'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    write(&root.join("rust/Alpha/src/lib.rs"), "");
+    git_init_with_origin(root, "https://example.invalid/repository");
+    anvil(root, &["--no-backends"]).assert().success();
+    assert!(
+        std::fs::read_to_string(root.join("rust/Alpha/Cargo.toml"))
+            .unwrap()
+            .contains("[lints]\nworkspace = true")
+    );
+    assert!(!root.join("Cargo.toml").exists());
+    anvil(root, &["--no-backends", "--dry-run"]).assert().success();
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_workspace_rejects_literal_backslashes_before_mutation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let directory = root.join("rust\\literal");
+    write(&directory.join("Cargo.toml"), "[workspace]\nmembers = ['app']\n");
+    write(
+        &directory.join("app/Cargo.toml"),
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    write(&directory.join("app/src/lib.rs"), "");
+    git_init_with_origin(root, "https://example.invalid/repository");
+    let before = snapshot_tree(root);
+    for args in [vec!["--no-backends"], vec!["--no-backends", "--dry-run"]] {
+        anvil(root, &args)
+            .assert()
+            .failure()
+            .stderr(contains("workspace manifest").and(contains("must be a relative path inside the repository")));
+        assert_eq!(snapshot_tree(root), before);
+    }
+}
+
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     walkdir::WalkDir::new(root)
         .into_iter()

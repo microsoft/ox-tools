@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.35.5] - 2026-12-18
+## [0.35.6] - 2026-12-21
 
 - ✨ Features
 
@@ -11,6 +11,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: harden updater discovery
   - cargo-anvil: preserve derived backend artifacts
   - cargo-anvil: include retired files in update patches
   - cargo-anvil: preserve updater failure semantics
@@ -26,6 +27,49 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: simplify update automation
+
+## [0.35.5] - 2026-12-18
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve literal extension bodies and portable paths
+  - cargo-anvil: preserve native workspace manifest identities
+  - cargo-anvil: preserve literal workspace cache inputs
+  - cargo-anvil: retain nested Spellotron word-list references
+  - cargo-anvil: quote recursive Just invocations and reject rooted globs
+  - cargo-anvil: render workspace tokens only from original templates
+  - cargo-anvil: remove obsolete dependency and redundant fallback
+  - cargo-anvil: honor Cargo membership and ancestor inputs
+  - cargo-anvil: preserve adopter Just directory settings at root
+  - cargo-anvil: preserve implicit workspace members and cache inputs
+  - cargo-anvil: preserve nested workspace shared inputs
+  - cargo-anvil: bootstrap nested ADO workspace toolchains
+  - cargo-anvil: preserve nested impact and explicit members
+  - cargo-anvil: preserve excluded workspace subtrees
+  - cargo-anvil: exclude non-Rust changes from mutation diffs
+  - cargo-anvil: preserve nested setup roots and cover workspace discovery
+  - cargo-anvil: anchor shared mutation diff paths
+  - cargo-anvil: preserve repository diffs and root package members
+  - cargo-anvil: resolve effective nested workspace members
+  - cargo-anvil: refuse duplicate nested predecessor installations
+  - cargo-anvil: preserve repository scope in nested workspace checks
+  - cargo-anvil: anchor downstream pipeline execution to the checkout
+  - cargo-anvil: run generated checks in the discovered workspace
+  - cargo-anvil: discover nested workspaces from the repository root
+
+- 📚 Documentation
+
+  - cargo-anvil: complete nested workspace recovery guidance
+  - cargo-anvil: disclose nested Gamma report locations
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: reuse validated member prefix discovery
+
+- Merge
+
+  - preserve nested workspace behavior with current main
+  - reconcile nested workspace support with current main
 
 ## [0.35.4] - 2026-12-18
 
