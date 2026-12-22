@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-22
+
+- ⚠️ Breaking
+
+  - cargo-anvil: consolidate test review rules into writing-tests skill
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: add sleep marker to flaky test fixes in test-review template
+  - cargo-anvil: simplify temporary quarantine wording in test-review template
+  - cargo-anvil: sync test-review template with revised unit and global-state rules
+  - cargo-anvil: align test-review template with contract-based testing guidelines
+
+- 📚 Documentation
+
+  - cargo-anvil: document required-features matching for integration tests
+  - cargo-anvil: clarify cross-process locking in writing-tests skill
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh v0.36.0 changelog
+  - cargo-anvil: release v0.35.2 and regenerate artifacts
+
 ## [0.35.5] - 2026-12-18
 
 - 🐛 Bug Fixes
