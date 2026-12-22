@@ -271,6 +271,7 @@ ARG CARGO_BINSTALL_SHA256=9e0e064f189a9abb9f8df5fb93c3c810ef5cc19e7212d998c7a64c
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
+    CARGO_INSTALL_ROOT=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_NO_UPDATE_CHECK=1 \
     PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -336,6 +337,8 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 # secret never lands in a layer, but anything the install *writes* with it is
 # ordinary content, and the `chmod` below would publish it world-readable. A
 # later `RUN` cannot undo that, because the earlier layer keeps them.
+# Cargo install metadata can retain registry URL userinfo; strip it before the
+# chmod makes the metadata world-readable.
 #
 # `HOME` is not set by this image and `docker build` does not set it either, so
 # `${HOME}/.netrc` would expand to `/.netrc` and leave the file root actually
@@ -354,7 +357,11 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 WORKDIR /opt/anvil
 COPY . ./
 ARG ANVIL_ROOT_MSRV
-RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+# The host Cargo configuration stays outside CARGO_HOME so recursive chmod
+# cannot hit its read-only EROFS mount. Its temporary copy is restored or
+# removed before chmod and the layer commit, keeping it out of the image.
+RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
+    : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
     && rustup toolchain install stable --profile minimal \
     && setup_toolchain="${ANVIL_ROOT_MSRV}" \
     && if [ "${setup_toolchain}" = "none" ] \
@@ -367,10 +374,31 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
         && rustup default "${setup_toolchain}"; \
     fi \
     && printf "import '.anvil/anvil.just'\n" > Justfile \
+    && had_cargo_config=0 \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ -f "${CARGO_HOME}/config.toml" ]; then \
+            cp "${CARGO_HOME}/config.toml" /tmp/anvil-prior-cargo-config.toml \
+            && had_cargo_config=1; \
+        fi \
+        && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
+    fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
         ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
-    && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ "${had_cargo_config}" -eq 1 ]; then \
+            cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
+            && rm -f /tmp/anvil-prior-cargo-config.toml; \
+        else \
+            rm -f "${CARGO_HOME}/config.toml"; \
+        fi; \
+    fi \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" "${CARGO_HOME}/.global-cache" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
+    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
+        if [ -f "${f}" ]; then \
+            sed -i -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@?#[:space:]"\\]+@#\1#g' "${f}" || exit 1; \
+        fi; \
+    done \
     && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
     && chmod -R a+rwX "${CARGO_HOME}" "${RUSTUP_HOME}"
 # <<< anvil-managed: anvil-container-setup
@@ -502,26 +530,47 @@ _anvil-container-engine:
 # inside the container.
 [private]
 [script("pwsh", "-NoProfile")]
-_anvil-container-path host_path:
+_anvil-container-path $host_path:
     $ErrorActionPreference = 'Stop'
     $engine = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-engine
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $engine = "$engine".Trim()
+    $hostPath = $env:host_path
     if (-not $engine.StartsWith('wsl.exe|')) {
-        Write-Output '{{ replace(host_path, "'", "''") }}'
+        Write-Output $hostPath
         exit 0
     }
     # --exec for the reason given above. It matters most here: through a shell,
     # a path holding `$` loses it, and `wslpath -a` then makes the *truncated*
     # path absolute and exits 0, so the guard below never fires and the wrong
     # directory is bind-mounted.
-    $hostPath = '{{ replace(host_path, "'", "''") }}'
     $translated = & wsl.exe --exec wslpath -a -u $hostPath
     if ($LASTEXITCODE -ne 0) {
         Write-Error "anvil: could not translate '$hostPath' for the engine running in WSL"
         exit 1
     }
     Write-Output $translated.Trim()
+
+# Find the host Cargo configuration using the same filename precedence as
+# Cargo. Build and run paths share this helper so they never forward different
+# files when both spellings exist.
+[private]
+[script("pwsh", "-NoProfile")]
+_anvil-cargo-config:
+    $ErrorActionPreference = 'Stop'
+    $cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+        $env:CARGO_HOME
+    } else {
+        Join-Path $HOME '.cargo'
+    }
+    foreach ($name in @('config', 'config.toml')) {
+        $candidate = Join-Path $cargoHome $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Write-Output (Resolve-Path -LiteralPath $candidate).Path
+            exit 0
+        }
+    }
+    exit 0
 
 # Require the exact Dockerfile name because BuildKit derives
 # `Dockerfile.dockerignore` from it. A case variant would silently widen the
@@ -1022,6 +1071,10 @@ _anvil-container-image:
                 exit 1
             }
             foreach ($id in $secrets.Keys) {
+                if ($id -ieq 'anvil_cargo_config') {
+                    Write-Error "anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"
+                    exit 1
+                }
                 if ([string]::IsNullOrWhiteSpace($secrets[$id])) {
                     Write-Error "anvil: Anvil-BuildSecrets returned an empty value for secret '$id'"
                     exit 1
@@ -1035,7 +1088,41 @@ _anvil-container-image:
         }
     }
 
+    $hookSecretCount = $secretArgs.Count
+    $stagedCargoConfig = $null
     try {
+        $hostCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-cargo-config
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $hostCargoConfig = "$hostCargoConfig".Trim()
+        if (-not [string]::IsNullOrWhiteSpace($hostCargoConfig)) {
+            if ($IsWindows -and $engineCmd[-1] -eq 'podman' -and -not $engine.StartsWith('wsl.exe|')) {
+                [Console]::Error.WriteLine(
+                    "anvil: native Windows Podman does not support build secrets, so build-time host Cargo config forwarding is skipped; run-time bind-mounting still applies")
+            } else {
+                $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $hostCargoConfig
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                $engineCargoConfig = "$engineCargoConfig".Trim()
+                if ($engineCargoConfig.Contains(',')) {
+                    $stagedCargoConfig = Join-Path ([System.IO.Path]::GetTempPath()) "anvil-cargo-config-$([System.Guid]::NewGuid().ToString('N')).toml"
+                    if ($IsWindows) {
+                        Copy-Item -LiteralPath $hostCargoConfig -Destination $stagedCargoConfig
+                    } else {
+                        & sh -c 'set -eC; umask 077; cat -- "$1" > "$2"' _ $hostCargoConfig $stagedCargoConfig
+                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    }
+                    $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $stagedCargoConfig
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    $engineCargoConfig = "$engineCargoConfig".Trim()
+                    if ($engineCargoConfig.Contains(',')) {
+                        Write-Error "anvil: the container engine cannot forward a Cargo config path containing a comma, including the temporary path '$engineCargoConfig'; change the system temporary directory to a path without commas"
+                        exit 1
+                    }
+                }
+                $secretArgs += "id=anvil_cargo_config,src=$engineCargoConfig"
+                [Console]::Error.WriteLine("anvil: forwarding host Cargo config for build: $hostCargoConfig")
+            }
+        }
+
         # Progress goes to stderr: callers capture this recipe's stdout to learn
         # the image reference, so anything else written there becomes part of it.
         [Console]::Error.WriteLine("anvil: building $image (inputs changed or first run)")
@@ -1079,9 +1166,9 @@ _anvil-container-image:
             # consistently -- podman on Windows cannot mount one at all, and
             # fails with a path error that names neither the secret nor the
             # engine. Say so once, rather than leaving that to be rediscovered.
-            if ($secretArgs.Count -gt 0) {
+            if ($hookSecretCount -gt 0) {
                 [Console]::Error.WriteLine(
-                    "anvil: the build passed $($secretArgs.Count) secret(s) from $hookRel. " +
+                    "anvil: the build passed $hookSecretCount secret(s) from $hookRel. " +
                     "If the failure above is about a temp file or path, the engine may not support " +
                     "build secrets on this host.")
             }
@@ -1089,6 +1176,9 @@ _anvil-container-image:
         }
     } finally {
         foreach ($name in $secretEnv) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        if ($stagedCargoConfig) {
+            Remove-Item -LiteralPath $stagedCargoConfig -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Write-Output $image
@@ -1176,6 +1266,16 @@ anvil-container *command:
     $runArgs = @('run', '--rm', '--platform', 'linux/amd64')
     $runArgs += $interactive ? '-it' : '-i'
     $runArgs += @('-v', "${engineRoot}:{{anvil_container_workdir}}")
+
+    $hostCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-cargo-config
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $hostCargoConfig = "$hostCargoConfig".Trim()
+    if (-not [string]::IsNullOrWhiteSpace($hostCargoConfig)) {
+        $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $hostCargoConfig
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $engineCargoConfig = "$engineCargoConfig".Trim()
+        $runArgs += @('-v', "${engineCargoConfig}:/usr/local/cargo/config.toml:ro")
+    }
 
     # A checkout whose `.git` is a file keeps its real git directory elsewhere:
     # a linked worktree points into the main clone, `--separate-git-dir` and a
@@ -1917,9 +2017,14 @@ set lazy
 # Cargo's inventory is captured once, and only when a setup or validation
 # recipe actually references it.
 installed_cargo_tools := `cargo install --list`
-cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^:\r\n]+):\r?$.*\z', '$1')
+# Cargo prints a tool header as "<name> v<version>:" for a default crates.io
+# install. Redirected or alternative registries, git URLs, and local paths can
+# add a parenthesized source annotation containing spaces or colons. Capture
+# only the version token and ignore that annotation; if no cargo-binstall header
+# matches, keep the full inventory unchanged so callers can detect that the
+# tool is not installed.
+cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z', '$1')
 cargo_binstall_path := env("ANVIL_CARGO_BINSTALL", "")
-cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& '" + replace(cargo_binstall_path, "'", "''") + "'" } else { quote(cargo_binstall_path) }
 cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
     "true"
 } else if cargo_binstall_path == "" {
@@ -1929,6 +2034,7 @@ cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
 } else {
     "false"
 }
+cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& $env:ANVIL_CARGO_BINSTALL" } else { quote(cargo_binstall_path) }
 anvil_cargo_install_toolchain := env("ANVIL_CARGO_INSTALL_TOOLCHAIN", env("RUSTUP_TOOLCHAIN", ""))
 bolero_command_prefix := if os() == "linux" { "" } else { "# " }
 anvil_nightly_sysroot := shell("rustup run " + rust_nightly + " rustc --print sysroot")
@@ -1936,6 +2042,10 @@ anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-
 anvil_nightly_rust_src_dir := anvil_nightly_sysroot / "lib/rustlib/src/rust/library"
 anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nightly_host / "bin" / (if os() == "windows" { "llvm-profdata.exe" } else { "llvm-profdata" })
 
+# cargo-binstall does not currently honor Cargo's [source.crates-io] replace-with redirection,
+# so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
+# fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
+# updates its pinned cargo-binstall version to that release.
 # Install exactly the catalog version when the installed version is too old.
 # A newer local version is accepted. `binstall` prefers a prebuilt binary and
 # lets cargo-binstall compile when no binary strategy succeeds; installer mode
@@ -1943,13 +2053,15 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
-_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
+_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
-
+    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command + " || " + source_command } }}
 # Fail before a check starts when a required Cargo tool is missing or too old.
+# The version extraction follows the cargo_binstall_version header convention,
+# so source annotations are ignored and an unchanged inventory means that the
+# tool is not installed.
 [private]
-_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
+_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
     {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
 
 # Install cargo-each with the Cargo available to the setup caller.
