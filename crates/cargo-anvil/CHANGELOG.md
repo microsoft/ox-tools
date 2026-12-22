@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.35.6] - 2026-12-21
+## [0.36.1] - 2026-12-22
 
 - ✨ Features
 
@@ -11,6 +11,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: support Cargo workspaces in non-root repo directories (#493)
   - cargo-anvil: harden updater discovery
   - cargo-anvil: preserve derived backend artifacts
   - cargo-anvil: include retired files in update patches
@@ -27,6 +28,16 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: simplify update automation
+
+## [0.36.0] - 2026-12-22
+
+- ✨ Features
+
+  - cargo-anvil: forward host Cargo config and fall back to cargo install on binstall failure
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
 
 ## [0.35.5] - 2026-12-18
 
