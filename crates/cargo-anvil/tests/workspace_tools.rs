@@ -2273,41 +2273,12 @@ fn generated_ci_workspace_tool_snippets_execute_and_fail_closed() {
     assert_success(&output);
     assert!(fs::read_to_string(output_file).unwrap().contains("has_workspace_tools=false"));
 
-    let real_pwsh = find_executable("pwsh", &std::env::var("PATH").unwrap());
     let (script, mut environment) = make_plan_script(&fixture, "github", "ci");
-    let failure_shim = fixture.temp.path().join("failing-pwsh");
-    fs::create_dir_all(&failure_shim).unwrap();
-    #[cfg(windows)]
-    {
-        let source = failure_shim.join("pwsh.rs");
-        write(&source, "fn main() { std::process::exit(23); }\n");
-        run_success(
-            "rustc",
-            &[source.to_str().unwrap(), "-o", failure_shim.join("pwsh.exe").to_str().unwrap()],
-            &failure_shim,
-            [],
-        );
-    }
-    #[cfg(not(windows))]
-    write_executable(&failure_shim.join("pwsh"), "#!/bin/sh\nexit 23\n");
-    prepend_path(&mut environment, &failure_shim);
-    #[cfg(windows)]
-    {
-        // PowerShell resolves its own executable before PATH. Select the first
-        // other executable so the injected failure shim remains authoritative.
-        let body = fs::read_to_string(&script).unwrap().replace(
-            "$planJson = & pwsh @planArgs",
-            "$pathPwsh = @(Get-Command pwsh -CommandType Application -All).Source |
-                Where-Object { $_ -ne (Join-Path $PSHOME 'pwsh.exe') } |
-                Select-Object -First 1
-            $planJson = & $pathPwsh @planArgs",
-        );
-        write(&script, &body);
-    }
+    write(&fixture.root.join(".anvil/workspace-tools.ps1"), "exit 23\n");
     let output_file = fixture.temp.path().join("failure-output.txt");
     environment.insert("GITHUB_OUTPUT".to_owned(), output_file.to_string_lossy().into_owned());
     let failure = run(
-        &real_pwsh,
+        "pwsh",
         &["-NoProfile", "-File", script.to_str().unwrap()],
         &fixture.root,
         environment,

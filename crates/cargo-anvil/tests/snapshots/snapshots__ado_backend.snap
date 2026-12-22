@@ -2532,6 +2532,9 @@ anvil-container *command:
         if ($engineExe -eq 'wsl.exe' -and $forwardedEnv.Count -gt 0) {
             $env:WSLENV = (@($env:WSLENV) + ($forwardedEnv | ForEach-Object { "$_/u" }) | Where-Object { $_ }) -join ':'
         }
+        # ProcessStartInfo does not apply PowerShell command discovery, so pass
+        # it the first application Get-Command resolves from PATH.
+        $engineExe = (Get-Command $engineExe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $engineExe
         $psi.UseShellExecute = $false
