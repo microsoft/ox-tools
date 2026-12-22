@@ -64,12 +64,12 @@ anvil-pr-mutants: anvil-pr-mutants-validate-prereqs anvil-mutants-diff
 
 # Run pull-request Miri checks when changed Rust files contain `unsafe`.
 [group("anvil")]
-anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact _anvil-pr-miri-run
+anvil-pr-miri: anvil-pr-miri-validate-prereqs anvil-impact && _anvil-pr-miri-run
 
 # Observe release checks without failing pull-request validation.
 [group("anvil")]
 anvil-pr-release:
-    -just anvil-release-dependencies
+    -{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-release-dependencies
 
 # Run full-workspace tests, coverage, doctests, and examples.
 [group("anvil")]

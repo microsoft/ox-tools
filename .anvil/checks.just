@@ -10,7 +10,7 @@
 [env("RUSTUP_TOOLCHAIN", anvil_impact_toolchain)]
 [env("GIT_LFS_SKIP_SMUDGE", "1")]
 anvil-impact: (_check-tool "cargo-delta" cargo_delta_version if anvil_impact_mode == "" { "true" } else { "false" }) (_anvil-impact-consume-file "modified") (_anvil-impact-consume-file "affected") (_anvil-impact-consume-file "required") (_anvil-impact-consume-flag "unsafe-rs-touched") && _anvil-impact-detect-unsafe
-    @{{ anvil_impact_skip_prefix }}{{ if path_exists(".delta.toml") == "true" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
+    @{{ anvil_impact_skip_prefix }}{{ if anvil_impact_config_arg != "" { "# repository impact configuration available" } else { "echo " + quote("anvil-impact: warning: no .delta.toml found; cargo-delta defaults may under-scope checks. Restore the repository's impact configuration for conservative scoping.") } }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --modified --format packages --output {{ quote(anvil_impact_input_dir + "/modified.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --affected --format packages --output {{ quote(anvil_impact_input_dir + "/affected.packages") }}
     {{ anvil_impact_skip_prefix }}cargo delta {{ anvil_impact_config_arg }} impact --base-ref {{ quote(anvil_base_ref) }} --required --format packages --output {{ quote(anvil_impact_input_dir + "/required.packages") }}
@@ -41,8 +41,17 @@ anvil-bolero campaign="pr": anvil-bolero-validate-prereqs _ensure-target-dir
     {{ bolero_command_prefix }}rm {{ quote(anvil_bolero_targets_file) }}
 
 # Run affected tests with cargo-careful runtime checks.
-anvil-careful: anvil-careful-validate-prereqs anvil-impact
-    {{ anvil_careful_prefix }}cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- cargo +{{ rust_nightly }} careful test '{cargo-specs}' --all-features --locked --target-dir {{ quote(anvil_careful_target_dir) }}
+anvil-careful: anvil-careful-validate-prereqs anvil-impact && _anvil-careful-run
+
+# Just evaluates parameter defaults before a recipe's prerequisites.
+# The && lets anvil-impact finish before skip_prefix reads affected.packages.
+
+# Run cargo-careful unless the affected package selection is empty.
+[private]
+_anvil-careful-run \
+    skip_prefix=(if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }) \
+    target_dir=(if skip_prefix == "" { anvil_careful_target_root / sha256(shell("rustup run " + rust_nightly + " rustc -vV") + "\n" + sha256_file(require("cargo-careful"))) } else { "" }):
+    {{ skip_prefix }}cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- cargo +{{ rust_nightly }} careful test '{cargo-specs}' --all-features --locked --target-dir {{ quote(target_dir) }}
 
 # Check required packages across bounded feature combinations.
 anvil-cargo-hack: anvil-cargo-hack-validate-prereqs anvil-impact
@@ -64,14 +73,14 @@ anvil-clippy: anvil-clippy-validate-prereqs anvil-impact
 # Validate dependency licenses, bans, sources, and advisories.
 [arg("advisories", long, pattern='(?:true|false)')]
 anvil-deny advisories="true": anvil-deny-validate-prereqs
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} deny check {{ if advisories == "true" { "all" } else { "bans licenses sources" } }}
+    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} deny --config {{ quote(justfile_directory() / "deny.toml") }} check {{ if advisories == "true" { "all" } else { "bans licenses sources" } }}
 
 anvil_test_feature_policy := justfile_directory() + "/.anvil/deny-test-features.json"
 
 # Reject test-only features in dependencies and defaults of publishable packages.
 [group("anvil")]
 anvil-deny-test-features: anvil-deny-test-features-validate-prereqs
-    cargo ensure-no-test-features --manifest-path {{ quote(justfile_directory() + "/Cargo.toml") }} {{ if path_exists(anvil_test_feature_policy) == "true" { "--policy " + quote(anvil_test_feature_policy) } else { "" } }}
+    cargo ensure-no-test-features --manifest-path {{ quote(anvil_workspace_directory + "/Cargo.toml") }} {{ if path_exists(anvil_test_feature_policy) == "true" { "--policy " + quote(anvil_test_feature_policy) } else { "" } }}
 
 # Build required-package documentation with rustdoc warnings denied.
 [arg("open", long, value="true")]
@@ -112,13 +121,14 @@ anvil-fmt fix="false": anvil-fmt-validate-prereqs
     # https://github.com/rust-lang/rustfmt/issues/6934.
     cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}
 
-# Verify source files carry the required license header.
+# Root policy and exclusions apply to the repository; without one, Heather
+# retains its workspace Cargo-license fallback.
 anvil-license-headers: anvil-license-headers-validate-prereqs
-    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather
+    cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / ".cargo-heather.toml") == "true" { "--project-dir " + quote(justfile_directory()) } else { "" } }}
 
 # Run affected tests and enforce coverage policy in supported feature modes.
 anvil-llvm-cov: anvil-llvm-cov-validate-prereqs anvil-impact
-    cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- {{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run --configuration all-features --configuration no-default-features --coverage-dir target/coverage --no-coverage-target aarch64-pc-windows-msvc
+    cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once -- {{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run --configuration all-features --configuration no-default-features --coverage-dir {{ quote(anvil_target_directory / "coverage") }} --no-coverage-target aarch64-pc-windows-msvc
 
 # Run affected Loom test targets with the Loom configuration.
 anvil-loom: anvil-loom-validate-prereqs anvil-impact
@@ -146,14 +156,22 @@ anvil-msrv-test: anvil-msrv-test-validate-prereqs anvil-impact
     cargo each {{ anvil_msrv_selection }} --once -- cargo '+{workspace-rust-version}' test '{cargo-specs}' --tests --locked
 
 # Mutation-test code changed from the selected base branch.
-anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact
-    {{ anvil_mutants_diff_skip_prefix }}git diff --src-prefix=a/ --dst-prefix=b/ {{ quote(anvil_base_ref) }} --output={{ quote(anvil_mutants_diff_file) }} -- . ":(exclude)scripts/publish-gh-release.rs"
-    {{ anvil_mutants_diff_skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ quote(anvil_mutants_diff_file) }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
-    {{ anvil_mutants_diff_skip_prefix }}rm {{ quote(anvil_mutants_diff_file) }}
+anvil-mutants-diff: anvil-mutants-diff-validate-prereqs anvil-impact && _anvil-mutants-diff-run
+
+# Just evaluates parameter defaults before a recipe's prerequisites.
+# The && lets anvil-impact finish before skip_prefix reads affected.packages.
+
+# Run cargo-gamma on changed lines unless the affected package selection is empty.
+[private]
+_anvil-mutants-diff-run \
+    skip_prefix=(if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }):
+    {{ skip_prefix }}git -C {{ quote(justfile_directory()) }} diff --src-prefix=a/ --dst-prefix=b/ {{ anvil_mutants_diff_base_arg }} --output={{ anvil_mutants_diff_file_arg }} -- '*.rs' ":(exclude)scripts/publish-gh-release.rs"
+    {{ skip_prefix }}cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --in-diff {{ anvil_mutants_diff_file_arg }} --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}
+    {{ skip_prefix }}rm {{ anvil_mutants_diff_file_arg }}
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
-    cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}
 
 # Validate the current pull request title against repository policy.
 anvil-pr-title: anvil-pr-title-validate-prereqs
@@ -165,7 +183,7 @@ anvil-readme fix="false": (_anvil-readme if fix == "true" { "generate" } else { 
 # Verify generated crate READMEs are current.
 anvil-readme-check: (_anvil-readme "check")
 
-anvil_release_candidates_file := "target/anvil/release-candidates-" + just_pid() + ".json"
+anvil_release_candidates_file := anvil_target_directory / ("anvil/release-candidates-" + just_pid() + ".json")
 
 # Print the publishable new or version-changed workspace packages as JSON.
 [group("anvil")]
@@ -175,16 +193,16 @@ anvil-release-candidates:
 # All release checks in this Just process share one complete candidate report.
 [private]
 _anvil-release-candidates-file:
-    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates --output {{ anvil_release_candidates_file }}
+    cargo {{ anvil_stable_toolchain_arg }} ark release-candidates --output {{ quote(anvil_release_candidates_file) }}
 
 # Build and test the packaged release candidates for crates.io.
 [group("anvil")]
 anvil-release-dependencies: _anvil-release-candidates-file
-    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ anvil_release_candidates_file }} --registry crates-io
+    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ quote(anvil_release_candidates_file) }} --registry crates-io
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
-    cargo spellotron --no-user-config check .
+    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}
 
 # Check required packages for unused normal and development dependencies.
 anvil-udeps: anvil-udeps-validate-prereqs anvil-impact

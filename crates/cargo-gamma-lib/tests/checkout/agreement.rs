@@ -114,6 +114,21 @@ fn the_proc_macro_limits_match_the_library() {
 }
 
 #[test]
+fn ordinary_validation_conditions_do_not_accumulate_closed_call_delimiters() {
+    for count in [32, 40] {
+        let condition = std::iter::repeat_n("!sheet.values.is_empty()", count)
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let text = format!("fn check(sheet: &Sheet) -> bool {{ if {condition} {{ return false; }} true }}");
+        assert!(!engine_exceeds_nesting_limit(&text), "{count} conditions");
+        assert!(
+            !attrs_exceeds_nesting_limit(&text.parse().unwrap(), NESTING_LIMIT),
+            "{count} conditions"
+        );
+    }
+}
+
+#[test]
 fn sibling_attributes_do_not_accumulate_expression_nesting() {
     for attribute in [
         "#![cfg_attr(all(), allow(unused))]\n",

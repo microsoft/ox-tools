@@ -95,6 +95,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
     let mut peak: Vec<usize> = vec![0];
     let mut ladders: Vec<usize> = vec![0];
     let mut awaiting_else: Vec<bool> = vec![false];
+    let mut postfix_groups: Vec<bool> = vec![false];
     let mut previous = Previous::Other;
     let mut at = 0;
     let mut next = 0;
@@ -231,6 +232,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 set(&mut peak, depth, inherited);
                 set(&mut ladders, depth, 0);
                 set_bool(&mut awaiting_else, depth, false);
+                set_bool(&mut postfix_groups, depth, is_postfix);
                 previous = Previous::Other;
             }
 
@@ -252,6 +254,8 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 set(&mut peak, depth, inherited);
                 set(&mut ladders, depth, 0);
                 set_bool(&mut awaiting_else, depth, false);
+                // #[gamma::skip(call.replace_with_default, stmt.delete_call, literal.bool_flip, expr.increment, tag = "equivalent", reason = "Matching braces never read this flag. Each parenthesis or index frame initializes its own flag, so clearing an unused child entry also has no effect.")]
+                set_bool(&mut postfix_groups, depth, false);
                 previous = Previous::Other;
             }
 
@@ -259,7 +263,14 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
             // than a depth counter could. Saturating keeps the count from wrapping around into a
             // depth that would reject every delimiter after it.
             b')' | b']' => {
-                let nested = peak.get(depth).copied().unwrap_or_default();
+                // Calls and indexes already spent a link. Their closed argument delimiters do
+                // not add another recursive node to each subsequent receiver link.
+                let transient = if postfix_groups.get(depth).copied().unwrap_or_default() {
+                    CHAIN_FACTOR
+                } else {
+                    0
+                };
+                let nested = peak.get(depth).copied().unwrap_or_default().saturating_sub(transient);
                 depth = depth.saturating_sub(1);
                 raise(&mut path, depth, nested);
                 raise(&mut peak, depth, nested);
@@ -418,6 +429,26 @@ mod tests {
     use super::super::comment::scan_comments;
     use super::super::source_file::line_starts;
     use super::*;
+
+    #[test]
+    fn ordinary_validation_conditions_do_not_accumulate_closed_call_delimiters() {
+        for count in [32, 40] {
+            let condition = std::iter::repeat_n("!sheet.values.is_empty()", count)
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let text = format!("fn check(sheet: &Sheet) -> bool {{ if {condition} {{ return false; }} true }}");
+            assert_eq!(beyond_limit(&text, NESTING_LIMIT), None, "{count} conditions");
+        }
+    }
+
+    #[test]
+    fn postfix_arguments_keep_the_exact_budget_after_calls_and_nested_blocks() {
+        for expression in ["f().g().h()", "f({}).g()"] {
+            let text = format!("macro_rules! sink {{ ($($t:tt)*) => {{}} }} sink!({expression});");
+            syn::parse_file(&text).unwrap();
+            assert_eq!(beyond_limit(&text, 4), None, "{expression}");
+        }
+    }
 
     #[test]
     fn raw_identifiers_preserve_byte_offsets_and_reject_incomplete_inputs() {

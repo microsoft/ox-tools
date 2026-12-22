@@ -8,6 +8,35 @@ use syn::{ExprBlock, ExprGroup, ExprTuple, File, Item, LitStr, parse_file, parse
 use super::*;
 
 #[test]
+fn owned_string_appends_require_a_closed_method_and_supported_receiver_place() {
+    for (source, accepted) in [
+        ("text.push_str(\"suffix\")", true),
+        ("text.push_str()", false),
+        ("text.push_str(\"a\", \"b\")", false),
+        ("text.push_str::<u8>(\"suffix\")", false),
+        ("#[custom] text.push_str(\"suffix\")", false),
+        ("text.unknown(\"suffix\")", false),
+        ("(text,).push_str(\"suffix\")", false),
+        ("(rows,).push('x')", false),
+    ] {
+        let mut evaluator = machine();
+        evaluator
+            .values
+            .insert("text".into(), Value::Symbol("text".into(), Binding::String));
+        evaluator.values.insert("rows".into(), Value::Symbol("rows".into(), Binding::Vec));
+        let before = evaluator.values.clone();
+        assert_eq!(evaluator.effect(&parse_str(source).unwrap()), accepted.then_some(()), "{source}");
+        if accepted {
+            assert_ne!(evaluator.values["text"], before["text"]);
+            assert_eq!(evaluator.writes, HashSet::from_iter(["text".into()]));
+        } else {
+            assert_eq!(evaluator.values, before, "{source}");
+            assert!(evaluator.writes.is_empty(), "{source}");
+        }
+    }
+}
+
+#[test]
 fn scalar_local_loop_baseline_is_retained_by_the_quick_proof_but_detected_by_fixed_analysis() {
     let source = "while true { let local = true; }";
     let expression: Expr = parse_str(source).unwrap();
@@ -500,6 +529,14 @@ fn bounded_symbol_identities_preserve_the_last_representable_byte() {
         ),
         None
     );
+    let empty_bytes = Value::Symbol(String::new(), Binding::Bytes);
+    evaluator.values.insert(
+        "boundary_bytes".into(),
+        Value::Symbol("x".repeat(8192 - format!("{empty_bytes:?}").len()), Binding::Bytes),
+    );
+    assert!(evaluator.eval(&parse_quote!(boundary_bytes), None).is_some());
+    assert_eq!(evaluator.eval(&parse_quote!(boundary_bytes[0]), None), None);
+    assert_eq!(evaluator.eval(&parse_quote!(boundary_bytes.get(0)), None), None);
 }
 
 #[test]
@@ -543,8 +580,8 @@ fn derived_string_vector_and_call_identities_withhold_oversized_results() {
         ("value[0]", Binding::VecChar, 8170),
         ("value[0]", Binding::VecChar, 8140),
         ("value[0]", Binding::VecString, 8170),
-        ("value[0..]", Binding::StrReference, 8165),
-        ("&value", Binding::StrReference, 8168),
+        ("value[1..]", Binding::StrReference, 8165),
+        ("&value", Binding::String, 8168),
         ("helper(value)", Binding::Bool, 8170),
         ("value.push('x')", Binding::Vec, 8175),
     ] {
@@ -815,6 +852,60 @@ fn helper_evaluation_propagates_work_spending_back_to_the_calling_machine() {
 }
 
 #[test]
+fn mutable_helper_updates_share_the_callers_work_budget() {
+    let helpers = HashMap::from_iter([(
+        "helper".into(),
+        parse_quote!(
+            fn helper(count: &mut usize) {
+                *count += 1;
+            }
+        ),
+    )]);
+    let mut evaluator = Machine {
+        helpers: Some(&helpers),
+        budget: 2,
+        ..machine()
+    };
+    evaluator.values.insert("count".into(), Value::integer(7).unwrap());
+    assert_eq!(evaluator.effect(&parse_quote!(helper(&mut count))), Some(()));
+    assert_eq!(evaluator.values["count"], Value::integer(8).unwrap());
+    assert_eq!(evaluator.writes, HashSet::from_iter(["count".into()]));
+    assert_eq!(evaluator.eval(&parse_quote!(true), None), None);
+}
+
+#[test]
+fn mutable_helper_effects_reject_attributed_or_non_dereference_assignments() {
+    for fault in 0..3 {
+        let mut function: syn::ItemFn = parse_quote!(
+            fn helper(count: &mut usize) {
+                *count += 1;
+            }
+        );
+        let Stmt::Expr(Expr::Binary(assignment), _) = &mut function.block.stmts[0] else {
+            unreachable!()
+        };
+        let Expr::Unary(pointer) = &mut *assignment.left else {
+            unreachable!()
+        };
+        match fault {
+            0 => assignment.attrs.push(parse_quote!(#[custom])),
+            1 => pointer.attrs.push(parse_quote!(#[custom])),
+            2 => pointer.op = parse_quote!(!),
+            _ => unreachable!(),
+        }
+        let helpers = HashMap::from_iter([("helper".into(), function)]);
+        let mut evaluator = Machine {
+            helpers: Some(&helpers),
+            ..machine()
+        };
+        evaluator.values.insert("count".into(), Value::integer(7).unwrap());
+        assert_eq!(evaluator.effect(&parse_quote!(helper(&mut count))), None, "fault {fault}");
+        assert_eq!(evaluator.values["count"], Value::integer(7).unwrap());
+        assert!(evaluator.writes.is_empty());
+    }
+}
+
+#[test]
 fn symbolic_boolean_predicates_remain_typed_repeatable_and_operand_sensitive() {
     let left = Value::Symbol("left".into(), Binding::Bool);
     let right = Value::Symbol("right".into(), Binding::Bool);
@@ -1029,20 +1120,31 @@ fn helper_scalar_execution_requires_exact_signature_arguments_and_tail_evidence(
 }
 
 #[test]
-fn directly_attributed_binary_cast_and_range_nodes_are_not_silently_accepted() {
+fn directly_attributed_scalar_and_view_nodes_are_not_silently_accepted() {
     parse_str::<Expr>("\"value\"[0..=]").unwrap_err();
-    for source in ["7_u8 + 0_u8", "7_u8 as u16", "\"value\"[0..]"] {
+    for source in ["7_u8 + 0_u8", "7_u8 as u16", "\"value\"[0..]", "b'a'", "*byte", "bytes[0]"] {
         let mut expression: Expr = parse_str(source).unwrap();
+        let mut evaluator = machine();
+        evaluator.values = HashMap::from_iter([
+            ("byte".into(), Value::Reference(Box::new(Value::Int(97, Primitive::Unsigned(8))))),
+            ("bytes".into(), Value::Symbol("bytes".into(), Binding::Bytes)),
+        ]);
+        assert!(evaluator.eval(&expression, None).is_some(), "{source}");
         match &mut expression {
+            Expr::Lit(node) => node.attrs.push(parse_quote!(#[custom])),
+            Expr::Unary(node) => node.attrs.push(parse_quote!(#[custom])),
             Expr::Binary(node) => node.attrs.push(parse_quote!(#[custom])),
             Expr::Cast(node) => node.attrs.push(parse_quote!(#[custom])),
             Expr::Index(node) => {
-                let Expr::Range(range) = &mut *node.index else { unreachable!() };
-                range.attrs.push(parse_quote!(#[custom]));
+                if let Expr::Range(range) = &mut *node.index {
+                    range.attrs.push(parse_quote!(#[custom]));
+                } else {
+                    node.attrs.push(parse_quote!(#[custom]));
+                }
             }
             _ => unreachable!(),
         }
-        assert_eq!(machine().eval(&expression, None), None, "{source}");
+        assert_eq!(evaluator.eval(&expression, None), None, "{source}");
     }
 }
 
@@ -1068,6 +1170,20 @@ fn syntactically_valid_extreme_float_exponents_remain_values_not_parse_failures(
     ] {
         assert_eq!(machine().eval(&parse_str(source).unwrap(), None), expected, "{source}");
     }
+}
+
+#[test]
+fn string_slice_views_preserve_finite_endpoints_and_reject_unknown_bounds() {
+    let mut evaluator = machine();
+    evaluator
+        .values
+        .insert("text".into(), Value::Symbol("text".into(), Binding::StrReference));
+    let whole = evaluator.eval(&parse_quote!(text[..]), None).unwrap();
+    let prefix = evaluator.eval(&parse_quote!(text[..3]), None).unwrap();
+    assert_ne!(prefix, whole);
+    assert_eq!(evaluator.eval(&parse_quote!(text[0..3]), None), Some(prefix));
+    assert_eq!(evaluator.eval(&parse_quote!(text[0..]), None), Some(whole));
+    assert_eq!(evaluator.eval(&parse_quote!(text[0..unknown]), None), None);
 }
 
 #[test]
@@ -1287,7 +1403,7 @@ fn symbolic_condition_branches_must_agree_on_values_writes_and_control_flow() {
     for (source, expected) in [
         ("1.0_f64 + 2.0_f64", float(3.0, Primitive::Float(64))),
         ("1.0_f64 < 2.0_f64", Some(Value::Bool(true))),
-        ("b'x'", None),
+        ("b'x'", Some(Value::Int(120, Primitive::Unsigned(8)))),
     ] {
         assert_eq!(machine().eval(&parse_str(source).unwrap(), None), expected, "{source}");
     }
@@ -1674,6 +1790,7 @@ fn symbolic_string_and_character_operations_preserve_identity_without_inventing_
     evaluator
         .values
         .insert("other".into(), Value::Symbol("other".into(), Binding::StrReference));
+    assert_eq!(evaluator.eval(&parse_quote!(text[..]), None), evaluator.values.get("text").cloned());
     let first = evaluator.eval(&parse_quote!(text.chars().next().expect("nonempty")), None).unwrap();
     assert_eq!(first.kind(), Binding::Char);
     assert_eq!(
@@ -1691,9 +1808,6 @@ fn symbolic_string_and_character_operations_preserve_identity_without_inventing_
         "text.bytes().next().expect(\"nonempty\")",
         "text.chars().last().expect(\"nonempty\")",
         "text.chars().next().expect()",
-        "text[..]",
-        "text[0..1]",
-        "text[0..=1]",
     ] {
         assert_eq!(evaluator.eval(&parse_str(expression).unwrap(), None), None, "{expression}");
     }
@@ -1876,6 +1990,15 @@ fn helper_evaluation_checks_parameter_and_result_types_and_rejects_effects() {
             Some(Value::Int(7, Primitive::Unsigned(16))),
         ),
         ("fn helper(x: bool) -> bool { !x }", "helper(false)", Some(Value::Bool(true))),
+        (
+            "fn helper(x: &str) -> &str { x }",
+            "helper(text)",
+            Some(Value::Symbol("text".into(), Binding::StrReference)),
+        ),
+        ("fn helper(x: &mut str) -> bool { true }", "helper(text)", None),
+        ("fn helper(x: &usize) -> bool { true }", "helper(text)", None),
+        ("fn helper(x: &str) -> &mut str { x }", "helper(text)", None),
+        ("fn helper(x: &str) -> &usize { x }", "helper(text)", None),
         ("fn helper() -> u8 { 9 }", "helper()", Some(Value::Int(9, Primitive::Unsigned(8)))),
         ("fn helper(x: u8) -> u8 { x }", "helper()", None),
         ("fn helper(ref x: u8) -> u8 { x }", "helper(7)", None),
@@ -1887,12 +2010,19 @@ fn helper_evaluation_checks_parameter_and_result_types_and_rejects_effects() {
         ("fn helper() -> bool { let x = false; x }", "helper()", None),
         ("fn helper() -> bool { 7_u8 }", "helper()", None),
     ] {
-        let helpers = HashMap::from_iter([("helper".into(), parse_str(source).unwrap())]);
-        let mut evaluator = Machine {
-            helpers: Some(&helpers),
-            ..machine()
-        };
-        assert_eq!(evaluator.eval(&parse_str(call).unwrap(), None), expected, "{source}");
+        for path in ["helper", "module::helper"] {
+            let expression: Expr = parse_str(&call.replacen("helper", path, 1)).unwrap();
+            let Expr::Call(call) = &expression else { unreachable!() };
+            let helpers = HashMap::from_iter([(call.func.to_token_stream().to_string(), parse_str(source).unwrap())]);
+            let mut evaluator = Machine {
+                helpers: Some(&helpers),
+                ..machine()
+            };
+            evaluator
+                .values
+                .insert("text".into(), Value::Symbol("text".into(), Binding::StrReference));
+            assert_eq!(evaluator.eval(&expression, None), expected, "{source} via {path}");
+        }
     }
     let helpers = HashMap::from_iter([(
         "helper".into(),
@@ -1908,6 +2038,41 @@ fn helper_evaluation_checks_parameter_and_result_types_and_rejects_effects() {
     };
     evaluator.values.insert("helper".into(), Value::Bool(false));
     assert_eq!(evaluator.eval(&parse_quote!(helper()), None), None);
+}
+
+#[test]
+fn helper_declarations_with_multiple_statements_do_not_enter_the_call_index() {
+    let function = parse_quote!(
+        fn helper() -> bool {
+            false;
+            true
+        }
+    );
+    assert!(!helpers::eligible(&function));
+}
+
+#[test]
+fn helper_parameter_type_attributes_withhold_scalar_evidence() {
+    let Item::Fn(mut function) = parse_quote!(
+        fn helper(value: &str) -> bool {
+            true
+        }
+    ) else {
+        unreachable!()
+    };
+    let Some(syn::FnArg::Typed(parameter)) = function.sig.inputs.first_mut() else {
+        unreachable!()
+    };
+    let Type::Reference(reference) = parameter.ty.as_mut() else {
+        unreachable!()
+    };
+    reference.attrs.push(parse_quote!(#[unknown]));
+    let helpers = HashMap::from_iter([("helper".into(), function)]);
+    let mut evaluator = Machine {
+        helpers: Some(&helpers),
+        ..machine()
+    };
+    assert_eq!(helpers::eval(&mut evaluator, &parse_quote!(helper("value"))), None);
 }
 
 #[test]
@@ -2070,13 +2235,18 @@ fn symbol_sources_require_matching_owned_receivers_and_known_character_facts() {
         ("strings".into(), Value::Symbol("strings".into(), Binding::VecString)),
         ("chars".into(), Value::Symbol("chars".into(), Binding::VecChar)),
     ]);
-    for expression in ["text[0..]", "strings[0]", "&strings[0]", "text.chars().next().expect(\"nonempty\")"] {
-        assert!(evaluator.eval(&parse_str(expression).unwrap(), None).is_some(), "{expression}");
-    }
     for expression in [
+        "text[0..]",
         "text[0..1]",
         "text[..]",
         "text[0..=1]",
+        "strings[0]",
+        "&strings[0]",
+        "text.chars().next().expect(\"nonempty\")",
+    ] {
+        assert!(evaluator.eval(&parse_str(expression).unwrap(), None).is_some(), "{expression}");
+    }
+    for expression in [
         "text.chars().next().expect(0)",
         "text.len().expect(\"x\")",
         "text.chars().len().expect(\"x\")",

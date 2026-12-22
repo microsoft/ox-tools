@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.36.0] - 2026-12-21
+## [0.36.0] - 2026-12-22
 
 - ⚠️ Breaking
 
@@ -15,9 +15,76 @@
   - cargo-anvil: sync test-review template with revised unit and global-state rules
   - cargo-anvil: align test-review template with contract-based testing guidelines
 
+- 📚 Documentation
+
+  - cargo-anvil: document required-features matching for integration tests
+  - cargo-anvil: clarify cross-process locking in writing-tests skill
+
 - ✔️ Tasks
 
+  - cargo-anvil: refresh v0.36.0 changelog
   - cargo-anvil: release v0.35.2 and regenerate artifacts
+
+## [0.35.5] - 2026-12-18
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: preserve literal extension bodies and portable paths
+  - cargo-anvil: preserve native workspace manifest identities
+  - cargo-anvil: preserve literal workspace cache inputs
+  - cargo-anvil: retain nested Spellotron word-list references
+  - cargo-anvil: quote recursive Just invocations and reject rooted globs
+  - cargo-anvil: render workspace tokens only from original templates
+  - cargo-anvil: remove obsolete dependency and redundant fallback
+  - cargo-anvil: honor Cargo membership and ancestor inputs
+  - cargo-anvil: preserve adopter Just directory settings at root
+  - cargo-anvil: preserve implicit workspace members and cache inputs
+  - cargo-anvil: preserve nested workspace shared inputs
+  - cargo-anvil: bootstrap nested ADO workspace toolchains
+  - cargo-anvil: preserve nested impact and explicit members
+  - cargo-anvil: preserve excluded workspace subtrees
+  - cargo-anvil: exclude non-Rust changes from mutation diffs
+  - cargo-anvil: preserve nested setup roots and cover workspace discovery
+  - cargo-anvil: anchor shared mutation diff paths
+  - cargo-anvil: preserve repository diffs and root package members
+  - cargo-anvil: resolve effective nested workspace members
+  - cargo-anvil: refuse duplicate nested predecessor installations
+  - cargo-anvil: preserve repository scope in nested workspace checks
+  - cargo-anvil: anchor downstream pipeline execution to the checkout
+  - cargo-anvil: run generated checks in the discovered workspace
+  - cargo-anvil: discover nested workspaces from the repository root
+
+- 📚 Documentation
+
+  - cargo-anvil: complete nested workspace recovery guidance
+  - cargo-anvil: disclose nested Gamma report locations
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: reuse validated member prefix discovery
+
+- Merge
+
+  - preserve nested workspace behavior with current main
+  - reconcile nested workspace support with current main
+
+## [0.35.4] - 2026-12-18
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pin cargo-gamma 0.9.3
+
+## [0.35.3] - 2026-12-16
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: wait for impact files before scoped checks read them
+
+## [0.35.2] - 2026-12-15
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: quote mutation diff arguments correctly on Windows
 
 ## [0.35.1] - 2026-12-14
 

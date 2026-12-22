@@ -160,11 +160,11 @@ anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-install installer="install":
-    {{ bolero_command_prefix }}{{ just_executable() }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
-    {{ bolero_command_prefix }}{{ just_executable() }} _check-tool cargo-bolero {{ cargo_bolero_version }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _check-tool cargo-bolero {{ cargo_bolero_version }}
 
 [group("anvil-setup")]
 [private]
@@ -319,7 +319,7 @@ cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
 cargo_hack_version := "0.6.45"
 cargo_heather_version := "0.3.0"
-cargo_gamma_version := "0.9.2"
+cargo_gamma_version := "0.9.3"
 cargo_llvm_cov_version := "0.9.1"
 cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
@@ -815,12 +815,12 @@ anvil-pr-test-validate-prereqs: \
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
 anvil-pr-fuzzing-setup installer="install":
-    {{ bolero_command_prefix }}{{ just_executable() }} anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup {{ installer }}
 
 # Validate prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
 anvil-pr-fuzzing-validate-prereqs:
-    {{ bolero_command_prefix }}{{ just_executable() }} anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-mutants` recipe.
 [private]

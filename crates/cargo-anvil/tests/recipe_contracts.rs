@@ -96,6 +96,10 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(generated.checks.contains("anvil-build package="));
     assert!(generated.checks.contains("anvil-readme fix="));
     assert!(generated.checks.contains("anvil-impact:"));
+    for recipe in ["_anvil-careful-run", "_anvil-mutants-diff-run"] {
+        assert!(generated.checks.contains(&format!("\n{recipe} ")));
+        assert!(!generated.helpers.contains(&format!("\n{recipe} ")));
+    }
     assert!(!generated.checks.contains("anvil-pr-fast:"));
     assert!(!generated.checks.lines().any(|line| line.starts_with("_anvil-readme ")));
     assert!(generated.groups.contains("anvil-pr-fast:"));
@@ -111,6 +115,74 @@ fn generated_recipes_are_split_by_responsibility() {
     assert!(!generated.container.contains("anvil-clippy:"));
     assert!(!generated.groups.contains("anvil-clippy:"));
     assert!(!generated.helpers.contains("anvil-clippy:"));
+}
+
+#[test]
+fn scoped_checks_dispatch_after_impact() {
+    use cargo_anvil::Artifact;
+    use cargo_anvil::artifacts::justfile::{checks, groups, helpers};
+
+    const IMPACT_READ: &str = "read(anvil_impact_input_dir";
+    let cases = [
+        (
+            "anvil-mutants-diff",
+            checks::mutants_diff(),
+            checks::mutants_diff(),
+            "skip_prefix",
+            "",
+        ),
+        ("anvil-careful", checks::careful(), checks::careful(), "skip_prefix", ""),
+        ("anvil-pr-miri", groups::pr_miri(), helpers::groups::pr_miri(), "touched", "true"),
+    ];
+    let expected_reads = cases.len();
+    for (recipe, artifact, runner_artifact, parameter, unscoped_value) in cases {
+        let header = format!("{recipe}:");
+        let dependencies = artifact
+            .body()
+            .lines()
+            .find_map(|line| line.strip_prefix(&header))
+            .unwrap_or_else(|| panic!("{recipe} must have a parameterless recipe header"));
+        let (prior, subsequent) = dependencies
+            .split_once("&&")
+            .unwrap_or_else(|| panic!("{recipe} must dispatch its runner as a subsequent dependency: {dependencies}"));
+        assert!(
+            prior.split_ascii_whitespace().any(|dependency| dependency == "anvil-impact"),
+            "{recipe} must run anvil-impact before dispatch: {dependencies}"
+        );
+        let runner = format!("_{recipe}-run");
+        assert_eq!(subsequent.trim(), runner, "{recipe} must defer its runner");
+
+        let source = runner_artifact.body().replace("\\\r\n", " ").replace("\\\n", " ");
+        let runner_header = source
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{runner} ")))
+            .unwrap_or_else(|| panic!("missing deferred runner {runner}"));
+        let guard = format!(r#"{parameter}=(if anvil_impact_mode == "off" {{ "{unscoped_value}" }} else "#);
+        let scoped = runner_header
+            .split_once(&guard)
+            .and_then(|(_, scoped)| scoped.strip_prefix("if ").or_else(|| scoped.strip_prefix("{ ")));
+        assert!(
+            scoped.is_some_and(|expression| expression.starts_with(&format!("trim({IMPACT_READ}"))),
+            "{runner} must read impact input only in the scoped branch: {runner_header}"
+        );
+    }
+
+    let impact_reads = Catalog::anvil()
+        .artifacts()
+        .iter()
+        .filter_map(|artifact| {
+            let path = match artifact {
+                Artifact::OwnedFile(spec) => spec.path,
+                Artifact::OwnedFileSection(spec) => spec.path,
+                Artifact::Region(_) => return None,
+            };
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("just"))
+                .then(|| artifact.body().matches(IMPACT_READ).count())
+        })
+        .sum::<usize>();
+    assert_eq!(impact_reads, expected_reads, "impact-input reads must stay in deferred runners");
 }
 
 #[test]
@@ -221,7 +293,7 @@ fn lightweight_workspace_checks_do_not_require_impact() {
         ),
         (
             include_str!("../templates/justfiles/anvil/checks/license-headers.just"),
-            "cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather",
+            r#"cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / ".cargo-heather.toml") == "true" { "--project-dir " + quote(justfile_directory()) } else { "" } }}"#,
         ),
     ] {
         assert!(recipe.lines().any(|line| line.trim() == command));
@@ -249,7 +321,7 @@ fn coverage_is_one_domain_tool_invocation() {
     assert!(recipes.contains("cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once --"));
     assert!(recipes.contains("{{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run"));
     assert!(recipes.contains("--configuration all-features --configuration no-default-features"));
-    assert!(recipes.contains("--coverage-dir target/coverage"));
+    assert!(recipes.contains(r#"--coverage-dir {{ quote(anvil_target_directory / "coverage") }}"#));
     assert!(recipes.contains("--no-coverage-target aarch64-pc-windows-msvc"));
     assert!(!recipes.contains("Invoke-AnvilLcovReport"));
     assert!(!recipes.contains("llvm-cov.rsp"));
@@ -260,7 +332,9 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     let spellcheck = include_str!("../templates/justfiles/anvil/checks/spellcheck.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/spellcheck.just");
     let tools = include_str!("../templates/justfiles/anvil/setup/tools.just");
-    assert!(spellcheck.contains("anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check .\n"));
+    assert!(spellcheck.contains(
+        "anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}\n"
+    ));
     assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
     assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(
@@ -299,7 +373,7 @@ fn released_domain_tool_versions_are_pinned() {
         "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.1\"",
         "cargo_each_version := \"0.9.0\"",
-        "cargo_gamma_version := \"0.9.2\"",
+        "cargo_gamma_version := \"0.9.3\"",
         "cargo_unused_deps_version := \"0.3.4\"",
     ] {
         assert!(recipes.contains(pin), "missing released tool pin: {pin}");
@@ -378,7 +452,7 @@ fn impact_delegates_snapshot_management_to_delta_without_a_shell_script() {
     assert!(check.contains(r#"[env("GIT_LFS_SKIP_SMUDGE", "1")]"#));
     assert!(helper.contains(r#"shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot")"#));
     assert!(helper.contains("cloud impact computation requires a clean working tree"));
-    assert!(helper.contains(r#""target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID"#));
+    assert!(helper.contains(r#"anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID"#));
     assert!(helper.contains(r#"if read(file) == """#));
     assert!(helper.contains("download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR"));
     for recipes in [check, helper] {

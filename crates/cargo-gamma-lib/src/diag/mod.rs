@@ -20,6 +20,7 @@
 mod bundle;
 mod render;
 
+pub(crate) use bundle::bundle_with_environment;
 #[doc(inline)]
 pub use bundle::{Bundle, Context, Redaction, bundle, to_json};
 #[doc(inline)]

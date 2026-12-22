@@ -117,6 +117,11 @@ impl Sources {
         identities.default_for(&path)
     }
 
+    pub(super) fn method_absent(&self, source: &str, inline: &[String], path: &[String], name: &str) -> bool {
+        self.resolve(source, inline, path)
+            .is_some_and(|(identities, path)| identities.method_absent(&path, name))
+    }
+
     pub(super) fn is_enum(&self, source: &str, inline: &[String], path: &[String]) -> bool {
         self.resolve(source, inline, path)
             .is_some_and(|(identities, path)| identities.is_enum(&path))

@@ -13,6 +13,7 @@ use crate::ops::collect::collector::indexes::{
     ABSOLUTE_IMPORT_PREFIX, ABSOLUTE_ROOT, EXTERN_ROOT_PREFIX, EXTERNAL_ROOT, Indexes, ROOT_EXTERN_PREFIX, ScopePath, block_id, module_id,
 };
 use crate::ops::collect::collector::predicates::{expr_attrs, stmt_attrs};
+use crate::ops::collect::default_identity::{nominal_attributes, nominal_expansion};
 use crate::ops::collect::defaults::{Declarations, Defaults, impl_item_attrs, item_attrs, trait_item_attrs};
 use crate::{HashMap, HashSet};
 
@@ -164,8 +165,12 @@ impl Calls {
         self.named_methods.contains(name)
     }
 
+    pub(super) fn method_name_absent(&self, name: &str) -> bool {
+        self.closed && !self.open_methods && !self.has_method_named(name)
+    }
+
     pub(super) fn method_absent(&self, ty: &Type, name: &str, scope: &ScopePath, imports: &HashMap<String, Option<Vec<String>>>) -> bool {
-        if !self.closed || self.open_methods || self.named_methods.contains(name) {
+        if !self.method_name_absent(name) {
             return false;
         }
         let ty = match super::values::strip(ty) {
@@ -1139,26 +1144,32 @@ impl<'ast> Visit<'ast> for Walk<'_> {
             if let Some(name) = type_only {
                 let _inserted = self.calls.type_only.insert((self.scope.clone(), name.to_string()));
             }
-            // #[gamma::skip(assign.or_to_and, stmt.delete_assign, tag = "equivalent", reason = "Only derive/cfg_attr can set open_methods here. Both are rejected by the immediately following nontransforming_attributes check, permanently clearing closed. method_absent is the only reader of open_methods and already rejects every !closed inventory. The separate trait-impl assignment is not covered.")]
+            // #[gamma::skip(assign.or_to_and, stmt.delete_assign, tag = "equivalent", reason = "Only derive/cfg_attr can set open_methods here. Both are rejected by the immediately following nontransforming_attributes check, permanently clearing closed. method_name_absent is the only reader of open_methods and already rejects every !closed inventory. The separate trait-impl assignment is not covered.")]
             self.calls.open_methods |= item_attrs(node).iter().any(|attribute|
-                    // #[gamma::skip(logical.or_remove_left, logical.or_remove_right, logical.or_to_and, tag = "equivalent", reason = "Either recognized attribute independently clears closed in the following nontransforming_attributes check. Narrowing only this open_methods predicate cannot change method_absent, which rejects !closed first.")]
+                    // #[gamma::skip(logical.or_remove_left, logical.or_remove_right, logical.or_to_and, tag = "equivalent", reason = "Either recognized attribute independently clears closed in the following nontransforming_attributes check. Narrowing only this open_methods predicate cannot change method_name_absent, which rejects !closed first.")]
                     attribute.path().is_ident(
-                        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "Removing this derive recognition only narrows open_methods; the original derive attribute still permanently clears closed in the following nontransforming_attributes check, so method_absent rejects the inventory regardless.")]
+                        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "Removing this derive recognition only narrows open_methods; the original derive attribute still permanently clears closed in the following nontransforming_attributes check, so method_name_absent rejects the inventory regardless.")]
                         "derive")
                         || attribute.path().is_ident(
-                            // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "Removing this cfg_attr recognition only narrows open_methods; the original cfg_attr attribute still permanently clears closed in the following nontransforming_attributes check, so method_absent rejects the inventory regardless.")]
+                            // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "Removing this cfg_attr recognition only narrows open_methods; the original cfg_attr attribute still permanently clears closed in the following nontransforming_attributes check, so method_name_absent rejects the inventory regardless.")]
                             "cfg_attr"));
             self.calls.closed &= super::noop::LocalCalls::nontransforming_attributes(item_attrs(node));
             let outer = self.structural_trusted;
-            self.structural_trusted &= super::super::default_identity::nominal_attributes(item_attrs(node));
+            self.structural_trusted &= nominal_attributes(item_attrs(node));
             visit::visit_item(self, node);
             self.structural_trusted = outer;
+        } else if self.cfg.test_gated(item_attrs(node)) {
+            self.calls.open_methods = true;
         }
     }
     fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
-        if !self.cfg.skip_gate(impl_item_attrs(node)) {
-            self.calls.open_methods |= matches!(node, syn::ImplItem::Macro(_));
+        let attrs = impl_item_attrs(node);
+        if !self.cfg.skip_gate(attrs) {
+            self.calls.open_methods |= matches!(node, syn::ImplItem::Macro(_))
+                || nominal_expansion(attrs, self.cfg).is_none_or(|attrs| !nominal_attributes(&attrs));
             visit::visit_impl_item(self, node);
+        } else if self.cfg.test_gated(attrs) {
+            self.calls.open_methods = true;
         }
     }
     fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
@@ -1169,6 +1180,8 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         if !self.cfg.skip_gate(stmt_attrs(node)) {
             visit::visit_stmt(self, node);
+        } else if self.cfg.test_gated(stmt_attrs(node)) {
+            self.calls.open_methods = true;
         }
     }
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
@@ -1360,6 +1373,23 @@ mod tests {
                 let expected = type_only.then(|| parse_quote!(::core::primitive::bool));
                 let found = calls.value_type("VALUE", &vec![block_id(&function.block)], None);
                 assert!(found.is_some_and(|(ty, _)| ty == expected.as_ref()), "{declaration}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_code_preserves_negative_method_evidence_but_test_code_does_not() {
+        for (gate, absent) in [("any()", true), ("test", false)] {
+            for body in [
+                format!("#[cfg({gate})] impl Local {{ fn missing(&self) {{}} }}"),
+                format!("impl Local {{ #[cfg({gate})] fn missing(&self) {{}} }}"),
+                format!("fn f() {{ #[cfg({gate})] let unused = 0; }}"),
+            ] {
+                let file = parse_file(&format!("struct Local; {body}")).unwrap();
+                let cfg = CfgSet::parse("");
+                let indexes = indexes_in(&file, &Selection::everything(), &cfg);
+                let calls = Calls::of(&file, &cfg, &indexes);
+                assert_eq!(calls.method_name_absent("missing"), absent, "{body}");
             }
         }
     }

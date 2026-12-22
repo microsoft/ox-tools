@@ -45,10 +45,11 @@ pub const NONE: u32 = 0;
 /// ```
 pub const ACTIVE_VAR: &str = "GAMMA_ACTIVE";
 
-/// The environment variable naming the active-mutant reach observation file.
+/// The environment variable naming the reach observation file.
 ///
 /// Alongside a positive [`ACTIVE_VAR`], this records whether that active guard was reached without
 /// changing mutant selection. With no active mutant, guards record nothing.
+/// Function entry markers instead record baseline function coverage through [`f`].
 ///
 /// The path is fetched and opened through the platform's native encoding — `getenv` and `fopen` on
 /// Unix, the wide Win32 and CRT entry points on Windows — so a scratch tree whose path lies outside
@@ -123,6 +124,22 @@ pub const OVERFLOW: u32 = u32::MAX;
 /// `parse` refuses this value and all larger values, so it cannot collide with an active ordinal.
 /// The reader shares this marker to keep the protocol's definition in one place.
 pub const SEAL: u32 = u32::MAX - 2;
+
+/// Starts a baseline's function-entry records, terminated by [`SEAL`].
+pub const FUNCTIONS: u32 = u32::MAX - 1;
+
+/// Exclusive upper bound of a function group identifier supported by the coverage bitmap.
+pub const FUNCTION_LIMIT: u32 = 1 << 20;
+
+#[cfg(any(unix, windows))]
+static FUNCTION_ENTRIES: [AtomicUsize; FUNCTION_LIMIT as usize / usize::BITS as usize] =
+    [const { AtomicUsize::new(0) }; FUNCTION_LIMIT as usize / usize::BITS as usize];
+
+#[cfg(any(unix, windows))]
+static FUNCTION_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(unix, windows))]
+static FUNCTION_RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// The longest observation path this will retain, in native code units.
 ///
@@ -918,7 +935,7 @@ fn environment_error() -> ! {
     terminate_with_marker(ENVIRONMENT_ERROR_MARKER)
 }
 
-/// Writes a fixed startup diagnostic and terminates without unwinding or running exit handlers.
+/// Writes a fixed runtime diagnostic and terminates without unwinding or running exit handlers.
 ///
 /// Excluded from coverage because immediate process termination cannot flush coverage counters.
 #[cfg(any(unix, windows))]
@@ -1232,6 +1249,53 @@ unsafe extern "C" {
     /// what leaves an unsealed file for the reader to reject.
     fn atexit(handler: extern "C" fn()) -> c_int;
 
+    #[cfg(unix)]
+    fn pthread_atfork(prepare: Option<extern "C" fn()>, parent: Option<extern "C" fn()>, child: Option<extern "C" fn()>) -> c_int;
+}
+
+#[cfg(unix)]
+// Native callbacks adapt process-global state; owned recorder transitions are tested separately.
+#[cfg_attr(coverage_nightly, coverage(off))]
+extern "C" fn invalidate_function_coverage_before_fork() {
+    prepare_function_fork(&FUNCTION_RECORDING, || {
+        #[cfg(not(all(loom, feature = "loom")))]
+        REACH_RECORDERS.invalidate(&FUNCTION_OVERFLOW, invalidate_function_observation);
+        #[cfg(all(loom, feature = "loom"))]
+        FUNCTION_OVERFLOW.store(true, Ordering::Relaxed);
+    });
+}
+
+#[cfg(unix)]
+fn prepare_function_fork(recording: &AtomicBool, invalidate: impl FnOnce()) {
+    if recording.load(Ordering::Acquire) {
+        invalidate();
+        // Concurrent forks must observe completed invalidation before disabled recording.
+        recording.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(unix, not(all(loom, feature = "loom"))))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+extern "C" fn abandon_recording_after_fork() {
+    REACH_RECORDERS.abandon_after_fork(&FUNCTION_RECORDING);
+}
+
+#[cfg(any(unix, windows))]
+fn protect_function_coverage() -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(all(loom, feature = "loom"))]
+        let child = None;
+        #[cfg(not(all(loom, feature = "loom")))]
+        let child = Some(abandon_recording_after_fork as extern "C" fn());
+        // SAFETY: callbacks have the required C signature; the child callback only updates native atomics.
+        // The Loom recorder cannot be accessed from a post-fork child callback.
+        unsafe { pthread_atfork(Some(invalidate_function_coverage_before_fork), None, child) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
 }
 
 /// Records that the active guard was reached, if it has not been recorded already.
@@ -1328,6 +1392,22 @@ impl RecorderState {
     fn end_recording(&self) {
         let previous = self.value.fetch_sub(1, Ordering::Release);
         debug_assert!(previous & RECORDER_MASK != 0, "a recording lease must exist before it is released");
+    }
+
+    #[cfg(all(unix, any(test, not(all(loom, feature = "loom")))))]
+    fn abandon_after_fork(&self, recording: &AtomicBool) {
+        recording.store(false, Ordering::Release);
+        let _previous = self.value.fetch_or(SEALING, Ordering::Release);
+    }
+
+    fn invalidate(&self, overflow: &AtomicBool, invalidate_sealed: impl FnOnce()) {
+        let recording = self.begin_recording();
+        overflow.store(true, Ordering::Relaxed);
+        if recording {
+            self.end_recording();
+        } else {
+            invalidate_sealed();
+        }
     }
 
     fn begin_seal(&self) -> bool {
@@ -1482,6 +1562,72 @@ fn write_reached(stream: *mut c_void) -> bool {
     !already_noted() || write_record(active(), stream)
 }
 
+#[cfg(any(unix, windows))]
+// This exit-time adapter supplies process-global state and a native stream to the owned writer.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn write_functions(stream: *mut c_void) -> bool {
+    write_function_records(
+        active(),
+        &FUNCTION_ENTRIES,
+        FUNCTION_OVERFLOW.load(Ordering::Relaxed),
+        FUNCTION_RECORDING.load(Ordering::Acquire),
+        |id| write_record(id, stream),
+    )
+}
+
+#[cfg(any(unix, windows))]
+#[cold]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn invalidate_function_observation() {
+    let stream = sink();
+    let invalidated = !stream.is_null()
+        && write_function_invalidation(
+            |record| write_record(record, stream),
+            || {
+                // SAFETY: sink returns an open stream that remains live for the process lifetime.
+                unsafe { fflush(stream) == 0 }
+            },
+        );
+    if !invalidated {
+        terminate_with_marker(b"cargo-gamma: could not invalidate late function coverage\n");
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn write_function_invalidation(mut write: impl FnMut(u32) -> bool, flush: impl FnOnce() -> bool) -> bool {
+    write(OVERFLOW) && flush()
+}
+
+#[cfg(any(unix, windows))]
+fn write_function_records(
+    selection: u32,
+    entries: &[AtomicUsize],
+    overflow: bool,
+    recording: bool,
+    mut write: impl FnMut(u32) -> bool,
+) -> bool {
+    if selection != NONE {
+        return true;
+    }
+    if overflow {
+        return write(OVERFLOW);
+    }
+    if !recording {
+        return false;
+    }
+    for (index, word) in entries.iter().enumerate() {
+        let mut bits = word.load(Ordering::Relaxed);
+        while bits != 0 {
+            let id = index * usize::BITS as usize + bits.trailing_zeros() as usize;
+            if !write(u32::try_from(id).expect("bitmap indices are bounded by FUNCTION_LIMIT")) {
+                return false;
+            }
+            bits &= bits - 1;
+        }
+    }
+    true
+}
+
 /// Returns the observation stream, opening it once, or null if it could not be opened.
 ///
 /// Opening is serialized rather than left to race the way [`active`]'s read does, because two
@@ -1621,7 +1767,7 @@ extern "C" fn seal() {
         return;
     }
 
-    if !write_reached(stream) {
+    if !write_reached(stream) || !write_functions(stream) {
         return;
     }
 
@@ -1648,12 +1794,31 @@ fn selection_after_registration(selection: u32, recording: bool, mut register: i
     selection
 }
 
+#[cfg(any(unix, windows))]
+fn install_selection(
+    active: &AtomicU32,
+    function_recording: &AtomicBool,
+    selection: u32,
+    recording: bool,
+    protect: impl FnOnce() -> bool,
+    header: impl FnOnce() -> bool,
+) -> bool {
+    let enabled = selection == NONE && recording && protect() && header();
+    if enabled {
+        function_recording.store(true, Ordering::Release);
+    }
+    active.store(selection, Ordering::Release);
+    enabled
+}
+
 /// Registers [`seal`] to run at exit only when an observation path was captured.
 ///
 /// Placed in the platform's constructor table so selection and the observation path are captured before
 /// `main`. It also lets the seal cover a test that touches no instrumented site: there is no first
 /// guard to hang registration off.
 #[cfg(any(unix, windows))]
+// Loader startup and native stream operations cannot use owned test state.
+#[cfg_attr(coverage_nightly, coverage(off))]
 extern "C" fn install() {
     let selection = capture_selection();
     let recording = REACH_PATH_LENGTH.load(Ordering::Acquire) != 0;
@@ -1663,7 +1828,21 @@ extern "C" fn install() {
         unsafe { atexit(handler) }
     });
 
-    ACTIVE.store(protected, Ordering::Release);
+    install_selection(
+        &ACTIVE,
+        &FUNCTION_RECORDING,
+        protected,
+        recording,
+        protect_function_coverage,
+        || {
+            let stream = sink();
+            if stream.is_null() || !write_record(FUNCTIONS, stream) {
+                return false;
+            }
+            // SAFETY: sink returned an open stream that remains owned by the runtime.
+            unsafe { fflush(stream) == 0 }
+        },
+    );
 }
 
 /// Puts [`install`] in the ELF constructor array, which the loader walks before `main`.
@@ -1982,6 +2161,59 @@ pub fn a(id: u32) -> bool {
     id != NONE && active == id
 }
 
+/// Records entry into a supported mutation-bearing function during a baseline.
+///
+/// The function does not change mutation selection. Entries before sealing perform no file writes.
+/// An identifier outside [`FUNCTION_LIMIT`] invalidates coverage instead of losing an entry.
+#[inline]
+// The injected entry point bridges process-global startup state to the owned recorder.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn f(id: u32) {
+    #[cfg(any(unix, windows))]
+    record_function(
+        id,
+        selected(),
+        FUNCTION_RECORDING.load(Ordering::Acquire),
+        &FUNCTION_ENTRIES,
+        &FUNCTION_OVERFLOW,
+        || &REACH_RECORDERS,
+        invalidate_function_observation,
+    );
+    #[cfg(not(any(unix, windows)))]
+    let _ = id;
+}
+
+#[cfg(any(unix, windows))]
+#[inline]
+fn record_function<'a>(
+    id: u32,
+    selection: u32,
+    recording: bool,
+    entries: &[AtomicUsize],
+    overflow: &AtomicBool,
+    state: impl FnOnce() -> &'a RecorderState,
+    invalidate_sealed: impl FnOnce(),
+) {
+    if selection == NONE && recording {
+        let word = entries.get(id as usize / usize::BITS as usize);
+        let mask = 1usize << (id % usize::BITS);
+        if word.is_some_and(|word| word.load(Ordering::Relaxed) & mask != 0) {
+            return;
+        }
+        let state = state();
+        if state.begin_recording() {
+            if let Some(word) = word.filter(|_| id != NONE) {
+                word.fetch_or(mask, Ordering::Relaxed);
+            } else {
+                overflow.store(true, Ordering::Relaxed);
+            }
+            state.end_recording();
+        } else {
+            state.invalidate(overflow, invalidate_sealed);
+        }
+    }
+}
+
 /// Returns `true` when any mutant is active in this process.
 ///
 /// Nothing in the instrumented source calls this; it is for diagnostics, and for code that wants
@@ -2009,7 +2241,7 @@ mod tests {
     use std::prelude::v1::*;
     #[cfg(not(miri))]
     use std::{format, println};
-    use std::{thread_local, vec};
+    use std::{panic, thread_local, vec};
 
     use super::*;
 
@@ -2880,6 +3112,49 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn function_recording_requires_a_protected_baseline_and_a_flushed_header() {
+        for selection in [NONE, 7] {
+            for recording in [false, true] {
+                for protected in [false, true] {
+                    for written in [false, true] {
+                        let active = AtomicU32::new(UNINSTALLED);
+                        let function_recording = AtomicBool::new(false);
+                        let protection_calls = Cell::new(0);
+                        let header_calls = Cell::new(0);
+                        let admitted = selection == NONE && recording;
+                        assert_eq!(
+                            install_selection(
+                                &active,
+                                &function_recording,
+                                selection,
+                                recording,
+                                || {
+                                    assert!(admitted);
+                                    assert_eq!(active.load(Ordering::Acquire), UNINSTALLED);
+                                    protection_calls.set(protection_calls.get() + 1);
+                                    protected
+                                },
+                                || {
+                                    assert!(admitted && protected);
+                                    assert_eq!(active.load(Ordering::Acquire), UNINSTALLED);
+                                    header_calls.set(header_calls.get() + 1);
+                                    written
+                                },
+                            ),
+                            admitted && protected && written,
+                        );
+                        assert_eq!(protection_calls.get(), usize::from(admitted));
+                        assert_eq!(header_calls.get(), usize::from(admitted && protected));
+                        assert_eq!(active.load(Ordering::Acquire), selection);
+                        assert_eq!(function_recording.load(Ordering::Acquire), admitted && protected && written);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn a_failed_exit_registration_preserves_the_baseline() {
         let registrations = Cell::new(0);
         let selected = selection_after_registration(NONE, true, |_handler| {
@@ -2916,6 +3191,239 @@ mod tests {
         state.note(&unseen, || core::panic!("a sealed recorder must not admit another observation"));
         assert!(!unseen.load(Ordering::Relaxed));
         assert_eq!(state.value.load(Ordering::Acquire), SEALING);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_children_abandon_inherited_recorders_without_waiting_for_other_threads() {
+        let state = RecorderState::new();
+        let recording = AtomicBool::new(true);
+        assert!(state.begin_recording());
+        assert!(state.begin_recording());
+        assert_eq!(state.try_begin_seal(), None);
+        state.abandon_after_fork(&recording);
+        assert!(!recording.load(Ordering::Acquire));
+        assert_eq!(state.try_begin_seal(), Some(false));
+        assert!(!state.begin_recording());
+        state.end_recording();
+        assert_eq!(state.try_begin_seal(), Some(false));
+        state.end_recording();
+        assert_eq!(state.try_begin_seal(), Some(false));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn function_entries_are_deduplicated_and_serialized_only_for_baselines() {
+        let state = RecorderState::new();
+        let entries = [const { AtomicUsize::new(0) }; 2];
+        let overflow = AtomicBool::new(false);
+        let last = 2 * usize::BITS - 1;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let _worker = scope.spawn(|| {
+                    for id in [17, 4, last, 17, 4] {
+                        record_function(id, NONE, true, &entries, &overflow, || &state, || panic!("recording remains open"));
+                    }
+                });
+            }
+        });
+        record_function(
+            5,
+            5,
+            true,
+            &entries,
+            &overflow,
+            || panic!("mutant entries must not access the recorder backend"),
+            || panic!("mutant entries are ignored"),
+        );
+        record_function(
+            6,
+            NONE,
+            false,
+            &entries,
+            &overflow,
+            || panic!("disabled entries must not access the recorder backend"),
+            || panic!("disabled entries are ignored"),
+        );
+        assert_eq!(state.try_begin_seal(), Some(true));
+        record_function(
+            17,
+            NONE,
+            true,
+            &entries,
+            &overflow,
+            || &state,
+            || panic!("duplicate entries add no coverage"),
+        );
+        let mut bytes = Vec::new();
+        assert!(write_function_records(
+            NONE,
+            &entries,
+            overflow.load(Ordering::Relaxed),
+            true,
+            |id| {
+                assert!(
+                    bytes.len() < 3 * size_of::<u32>(),
+                    "only the three observed functions can be serialized"
+                );
+                bytes.extend_from_slice(&id.to_le_bytes());
+                true
+            }
+        ));
+        assert_eq!(bytes, [4, 17, last].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+        assert!(write_function_records(4, &entries, true, false, |_| {
+            panic!("mutant observations must not serialize function coverage")
+        }));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn new_function_entries_after_sealing_invalidate_coverage() {
+        let state = RecorderState::new();
+        let entries = [AtomicUsize::new(0)];
+        let overflow = AtomicBool::new(false);
+        record_function(3, NONE, true, &entries, &overflow, || &state, || panic!("recording remains open"));
+        assert!(state.begin_seal());
+        let mut records = vec![FUNCTIONS];
+        assert!(write_function_records(
+            NONE,
+            &entries,
+            overflow.load(Ordering::Relaxed),
+            true,
+            |id| {
+                records.push(id);
+                true
+            }
+        ));
+        records.push(SEAL);
+        record_function(
+            3,
+            NONE,
+            true,
+            &entries,
+            &overflow,
+            || &state,
+            || panic!("duplicate entries add no coverage"),
+        );
+        assert!(!overflow.load(Ordering::Relaxed), "a repeated entry adds no coverage");
+        assert_eq!(records, [FUNCTIONS, 3, SEAL]);
+        record_function(
+            7,
+            NONE,
+            true,
+            &entries,
+            &overflow,
+            || &state,
+            || {
+                assert!(write_function_invalidation(
+                    |record| {
+                        records.push(record);
+                        true
+                    },
+                    || true,
+                ));
+            },
+        );
+        assert!(
+            overflow.load(Ordering::Relaxed),
+            "a new entry cannot leave sealed coverage complete"
+        );
+        assert_eq!(records, [FUNCTIONS, 3, SEAL, OVERFLOW]);
+        assert!(!write_function_invalidation(
+            |_| false,
+            || panic!("failed writes cannot be flushed")
+        ));
+        assert!(!write_function_invalidation(|_| true, || false));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn explicit_function_invalidation_is_serialized_or_invalidates_the_sealed_stream() {
+        for sealed in [false, true] {
+            let state = RecorderState::new();
+            let overflow = AtomicBool::new(false);
+            let invalidated = Cell::new(false);
+            if sealed {
+                assert!(state.begin_seal());
+            }
+            state.invalidate(&overflow, || invalidated.set(true));
+            assert!(overflow.load(Ordering::Relaxed));
+            assert_eq!(invalidated.get(), sealed);
+            if !sealed {
+                assert!(state.begin_seal(), "invalidation must release its recording lease");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_preparation_disables_recording_after_invalidating_the_observation() {
+        for sealed in [false, true] {
+            let state = RecorderState::new();
+            let recording = AtomicBool::new(true);
+            let overflow = AtomicBool::new(false);
+            let invalidated = Cell::new(false);
+            if sealed {
+                assert!(state.begin_seal());
+            }
+            prepare_function_fork(&recording, || {
+                state.invalidate(&overflow, || {
+                    assert!(
+                        recording.load(Ordering::Acquire),
+                        "the stream must be invalidated before disabling recording"
+                    );
+                    invalidated.set(true);
+                });
+            });
+            assert!(overflow.load(Ordering::Relaxed));
+            assert_eq!(invalidated.get(), sealed);
+            assert!(
+                !recording.load(Ordering::Acquire),
+                "earlier child callbacks must inherit disabled recording"
+            );
+            let entries = [AtomicUsize::new(0)];
+            record_function(
+                7,
+                NONE,
+                recording.load(Ordering::Acquire),
+                &entries,
+                &overflow,
+                || panic!("an earlier child callback must not access the recorder backend"),
+                || panic!("an earlier child callback must not perform stream writes"),
+            );
+            assert_eq!(entries[0].load(Ordering::Relaxed), 0);
+            prepare_function_fork(&recording, || panic!("disabled recording already has an invalid observation"));
+            assert!(!recording.load(Ordering::Acquire), "the parent must not enable recording again");
+            if !sealed {
+                assert!(state.begin_seal(), "invalidation must release its recording lease");
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn incomplete_function_coverage_cannot_serialize_a_complete_observation() {
+        let state = RecorderState::new();
+        let entries = [AtomicUsize::new(0)];
+        let overflow = AtomicBool::new(false);
+        for id in [NONE, usize::BITS, FUNCTION_LIMIT] {
+            record_function(id, NONE, true, &entries, &overflow, || &state, || panic!("recording remains open"));
+            assert!(overflow.load(Ordering::Relaxed));
+            let mut records = Vec::new();
+            assert!(write_function_records(NONE, &entries, true, true, |id| {
+                assert!(records.is_empty(), "incomplete coverage must serialize exactly one overflow record");
+                records.push(id);
+                true
+            }));
+            assert_eq!(records, [OVERFLOW]);
+            assert!(!write_function_records(NONE, &entries, true, true, |_| false));
+            overflow.store(false, Ordering::Relaxed);
+        }
+        assert!(!write_function_records(NONE, &entries, false, false, |_| {
+            panic!("inactive recording must not write records")
+        }));
+        record_function(4, NONE, true, &entries, &overflow, || &state, || panic!("recording remains open"));
+        assert!(!write_function_records(NONE, &entries, false, true, |_| false));
     }
 
     #[cfg(any(unix, windows))]
@@ -3400,7 +3908,7 @@ mod tests {
         fn baseline_guards_never_record_sites() {
             assert_eq!(
                 reach_of("runtime::tests::process_tests::the_child_walks_a_few_sites", NONE),
-                Vec::<u32>::new()
+                vec![FUNCTIONS]
             );
         }
 
@@ -3592,10 +4100,103 @@ mod tests {
 
 #[cfg(all(loom, feature = "loom", any(unix, windows)))]
 mod loom_models {
+    extern crate std;
+
     use loom::sync::Arc;
     use loom::sync::atomic::{AtomicBool, Ordering};
 
-    use super::RecorderState;
+    use super::{NONE, OVERFLOW, RecorderState, record_function, write_function_records};
+
+    #[cfg(unix)]
+    pub(super) fn fork_preparation_and_disabled_entries_do_not_enter_loom() {
+        let recording = super::AtomicBool::new(true);
+        let overflow = super::AtomicBool::new(false);
+        super::prepare_function_fork(&recording, || overflow.store(true, Ordering::Relaxed));
+        assert!(overflow.load(Ordering::Relaxed));
+        assert!(!recording.load(Ordering::Acquire));
+        record_function(
+            3,
+            NONE,
+            recording.load(Ordering::Acquire),
+            &[],
+            &overflow,
+            || &super::REACH_RECORDERS,
+            || panic!("disabled entries cannot invalidate the stream"),
+        );
+    }
+
+    pub(super) fn function_entry_versus_seal_is_recorded_or_invalidated() {
+        fn snapshot(entries: &[super::AtomicUsize], overflow: &super::AtomicBool) -> bool {
+            let mut observed = false;
+            assert!(write_function_records(
+                NONE,
+                entries,
+                overflow.load(Ordering::Relaxed),
+                true,
+                |id| {
+                    assert!(matches!(id, 3 | OVERFLOW));
+                    observed = true;
+                    true
+                }
+            ));
+            observed
+        }
+
+        let witnessed = std::sync::Arc::new(super::AtomicUsize::new(0));
+        let schedules = std::sync::Arc::clone(&witnessed);
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(move || {
+            let state = Arc::new(RecorderState::new());
+            let entries = Arc::new([super::AtomicUsize::new(0)]);
+            let overflow = Arc::new(super::AtomicBool::new(false));
+            let invalidated = Arc::new(AtomicBool::new(false));
+            let writer = {
+                let state = Arc::clone(&state);
+                let entries = Arc::clone(&entries);
+                let overflow = Arc::clone(&overflow);
+                let invalidated = Arc::clone(&invalidated);
+                loom::thread::spawn(move || {
+                    record_function(
+                        3,
+                        NONE,
+                        true,
+                        &entries[..],
+                        &overflow,
+                        || &state,
+                        || {
+                            assert!(overflow.load(Ordering::Relaxed));
+                            invalidated.store(true, Ordering::Relaxed);
+                        },
+                    );
+                })
+            };
+            let sealer = {
+                let state = Arc::clone(&state);
+                let entries = Arc::clone(&entries);
+                let overflow = Arc::clone(&overflow);
+                loom::thread::spawn(move || (state.try_begin_seal() == Some(true)).then(|| snapshot(&entries[..], &overflow)))
+            };
+            writer
+                .join()
+                .expect("a modeled writer panic means an invalidation invariant failed");
+            let observed = sealer
+                .join()
+                .expect("a modeled sealer panic means an observation invariant failed")
+                .unwrap_or_else(|| {
+                    assert!(state.begin_seal(), "a refused seal must succeed after the writer drains");
+                    snapshot(&entries[..], &overflow)
+                });
+            let invalidated = invalidated.load(Ordering::Relaxed);
+            assert!(observed || invalidated, "a racing entry must not leave accepted empty coverage");
+            let _previous = schedules.fetch_or(if invalidated { 2 } else { 1 }, Ordering::Relaxed);
+        });
+        assert_eq!(
+            witnessed.load(Ordering::Relaxed),
+            3,
+            "the model must exercise both recorded and late-invalidated observations"
+        );
+    }
 
     pub(super) fn record_versus_seal_never_seals_over_an_admitted_record() {
         loom::model(|| {
@@ -3631,9 +4232,9 @@ mod loom_models {
             };
 
             writer.join().expect("writer thread");
-            let sealed = sealer.join().expect("sealer thread");
+            let outcome = sealer.join().expect("sealer thread");
 
-            if sealed != Some(true) {
+            if outcome != Some(true) {
                 assert!(state.begin_seal(), "the retry must seal after the writer drains");
             }
 
@@ -3645,11 +4246,14 @@ mod loom_models {
     }
 }
 
-/// Runs the deterministic concurrency model selected by the dedicated Loom test target.
+/// Runs the deterministic concurrency models selected by the dedicated Loom test target.
 #[cfg(all(loom, feature = "loom", any(unix, windows)))]
 #[doc(hidden)]
 pub fn run_loom_models() {
+    #[cfg(unix)]
+    loom_models::fork_preparation_and_disabled_entries_do_not_enter_loom();
     loom_models::record_versus_seal_never_seals_over_an_admitted_record();
+    loom_models::function_entry_versus_seal_is_recorded_or_invalidated();
 }
 
 /// Runs no models on targets without a supported synchronization backend.

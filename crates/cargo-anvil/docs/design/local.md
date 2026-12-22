@@ -158,8 +158,10 @@ execution if its schema is incompatible with that pin.
 ## 4. Impact scoping via the `anvil-impact` recipe
 
 `just anvil-impact` computes package impact against the merge base of `HEAD`
-and the selected base ref. Scoped checks invoke it automatically. CI publishes
-its results for group jobs to consume.
+and the selected base ref. Scoped checks invoke it automatically and wait for
+the package lists and unsafe-code flag before reading them, so no preexisting
+impact files are needed in local compute mode. CI publishes the results for
+group jobs to consume.
 [Check buckets](./checks.md#5-impact-scoping-check--include-mapping)
 determine which package set each check uses.
 

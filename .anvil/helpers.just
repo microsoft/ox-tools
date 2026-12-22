@@ -33,20 +33,20 @@ anvil_impact_mode := if anvil_impact_override != "" {
 export ANVIL_IMPACT_INVOCATION_ID := env("ANVIL_IMPACT_INVOCATION_ID", just_pid())
 anvil_impact_cloud := if env("GITHUB_ACTIONS", "") == "true" { "true" } else if env("TF_BUILD", "") == "True" { "true" } else { "false" }
 anvil_impact_input_dir := if anvil_impact_mode == "consume" {
-    env("ANVIL_IMPACT_INPUT_DIR", "target/anvil/impact")
+    env("ANVIL_IMPACT_INPUT_DIR", anvil_target_directory / "anvil/impact")
 } else if anvil_impact_mode == "off" {
-    "target/anvil/impact"
+    anvil_target_directory / "anvil/impact"
 } else if anvil_impact_cloud == "true" {
-    "target/anvil/impact"
+    anvil_target_directory / "anvil/impact"
 } else if ANVIL_IMPACT_INVOCATION_ID =~ '^\d+$' {
-    "target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID
+    anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID
 } else {
     error("ANVIL_IMPACT_INVOCATION_ID must be a numeric Just process id")
 }
 anvil_impact_skip_prefix := if anvil_impact_mode != "" {
     "# "
 } else if anvil_impact_cloud == "true" {
-    if trim(shell("git status --porcelain -- . " + quote(":(exclude)target/"))) == "" {
+    if trim(shell("git -C " + quote(justfile_directory()) + " status --porcelain -- . " + quote(":(exclude)target/"))) == "" {
         ""
     } else {
         error("anvil-impact: cloud impact computation requires a clean working tree; restore or commit checkout changes before running the impact job")
@@ -54,7 +54,7 @@ anvil_impact_skip_prefix := if anvil_impact_mode != "" {
 } else {
     ""
 }
-anvil_impact_config_arg := if path_exists(".delta.toml") == "true" { "--config " + quote(absolute_path(".delta.toml")) } else { "" }
+anvil_impact_config_arg := if path_exists(justfile_directory() / ".delta.toml") == "true" { "--config " + quote(justfile_directory() / ".delta.toml") } else { "" }
 anvil_impact_toolchain := if anvil_impact_mode == "" {
     trim(shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot"))
 } else {
@@ -103,9 +103,9 @@ workspace_rust_version_line := if anvil_root_msrv == "" {
 workspace_rust_version := replace(workspace_rust_version_line, "workspace-rust-version=", "")
 
 anvil_stable_toolchain_arg := if env("RUSTUP_TOOLCHAIN", "") == "" {
-    if path_exists(justfile_directory() + "/rust-toolchain.toml") == "true" {
+    if path_exists(justfile_directory() / "rust-toolchain.toml") == "true" {
         ""
-    } else if path_exists(justfile_directory() + "/rust-toolchain") == "true" {
+    } else if path_exists(justfile_directory() / "rust-toolchain") == "true" {
         ""
     } else if workspace_rust_version == "" {
         ""
@@ -135,7 +135,7 @@ _anvil-impact-consume-flag name file=(anvil_impact_input_dir + "/" + name):
 # are intentionally ignored. Scheduled runtime analysis remains the full-workspace
 # backstop.
 [private]
-_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
+_anvil-impact-detect-unsafe diff=(if anvil_impact_mode == "" { shell("git -C " + quote(justfile_directory()) + " diff --find-renames=100% -U99999 " + quote(trim(shell("git merge-base " + quote(anvil_base_ref) + " HEAD"))) + " -- " + quote("*.rs")) } else { "" }) stripped=(replace_regex(replace_regex(diff, '(?m)^(\+\+\+|---) [^\r\n]*\r?$', ''), '//[^\r\n]*', '')) touched=(if stripped =~ '(?m)^[ +-][^\r\n]*\bunsafe\b' { "true" } else { "false" }):
     {{ anvil_impact_skip_prefix }}echo {{ touched }} > {{ quote(anvil_impact_input_dir + "/unsafe-rs-touched") }}
 
 # Used by anvil-scheduled and _anvil-full to fan out all scheduled groups.
@@ -158,22 +158,7 @@ anvil_bolero_host_target := shell("rustc +" + rust_nightly + " --print host-tupl
 _ensure-target-dir: anvil-impact
     {{ if path_exists("target") == "true" { "# target directory already exists" } else { "mkdir target" } }}
 
-anvil_careful_prefix := if anvil_impact_mode == "off" {
-    ""
-} else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" {
-    "# "
-} else {
-    ""
-}
-anvil_careful_target_dir := if anvil_careful_prefix == "" {
-    "target" / "anvil" / "careful" / sha256(
-        shell("rustup run " + rust_nightly + " rustc -vV")
-        + "\n"
-        + sha256_file(require("cargo-careful"))
-    )
-} else {
-    ""
-}
+anvil_careful_target_root := "target" / "anvil" / "careful"
 
 anvil_coverage_gate_host_target := shell("rustc +" + rust_nightly + " --print host-tuple")
 anvil_coverage_gate_local_command := shell(
@@ -241,9 +226,9 @@ _anvil-miri-test-run profile package="" test_filter="" example="" selection=(if 
     {{ if example != "" { "# " } else { "" } }}rm {{ quote(anvil_miri_artifacts_file) }}
 
 anvil_mutants_diff_dir := env("RUNNER_TEMP", env("AGENT_TEMPDIRECTORY", env("TEMP", env("TMPDIR", "."))))
-anvil_mutants_diff_file := anvil_mutants_diff_dir / ("anvil-mutants-diff-" + just_pid() + ".diff")
-# Comment out campaign commands when impact selected no packages.
-anvil_mutants_diff_skip_prefix := if anvil_impact_mode == "off" { "" } else if trim(read(anvil_impact_input_dir + "/affected.packages")) == "" { "# " } else { "" }
+anvil_mutants_diff_file := absolute_path(join(justfile_directory(), anvil_mutants_diff_dir)) / ("anvil-mutants-diff-" + just_pid() + ".diff")
+anvil_mutants_diff_base_arg := if os() == "windows" { "'" + replace(anvil_base_ref, "'", "''") + "'" } else { quote(anvil_base_ref) }
+anvil_mutants_diff_file_arg := if os() == "windows" { "'" + replace(anvil_mutants_diff_file, "'", "''") + "'" } else { quote(anvil_mutants_diff_file) }
 
 anvil_pr_title := env("PR_TITLE", "")
 anvil_pr_title_pattern := '^(?i:feat|fix|chore|docs|refactor|test|build|ci|perf|revert)(?:\([^)]+\))?!?: .+$'

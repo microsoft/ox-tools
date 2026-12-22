@@ -159,6 +159,16 @@ impl Collector<'_> {
     }
 
     pub(super) fn unsupported_range_unit(&self, expression: &Expr, operator: &str) -> bool {
+        if self.expression_is_unbounded_generic(expression) {
+            return true;
+        }
+        if self.inferred_expression_type(expression).is_some_and(|ty| {
+            let imports = HashMap::default();
+            let types = self.frozen_types(&imports);
+            types.supports_primitive_kind(&ty, Kind::Bool) || types.supports_primitive_type(&ty, "char")
+        }) {
+            return true;
+        }
         if matches!(
             self.operator_operand(expression),
             Some(

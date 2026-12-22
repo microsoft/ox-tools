@@ -57,8 +57,11 @@ the repository’s declared MSRV. Building this release of cargo-anvil from
 source requires **Rust 1.97 or newer**. Generated recipes require
 **Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is needed
 for container commands and as the recipe interpreter on Windows.
-They target one Cargo workspace or single-crate package at the repository root.
+They target one Cargo workspace or single-crate package, at the repository
+root or in a nested directory. Generated files stay at the Git root.
 Older adopter toolchains and multi-workspace orchestration are unsupported.
+Container bootstrap requires a repository-root `Cargo.toml`; nested
+workspaces use the native generated checks.
 
 Install the generator:
 
@@ -113,6 +116,13 @@ The generated command interface uses
 [`just`][__link0], a cross-platform command runner.
 A repository’s `Justfile` imports the `.anvil/anvil.just` hub, which loads
 generated checks, groups, helpers, setup, and container recipe files.
+
+For a nested workspace, Anvil sets Just’s global working directory to that
+workspace. Remove any repository-owned `set working-directory` declaration:
+Just rejects duplicate settings even when their values match. Recipes that
+need the repository root can use `[working-directory: justfile_directory()]`.
+A relative `"."` still resolves under the global workspace directory.
+Root workspaces do not add a global setting.
 
 Run the complete pull-request tier locally:
 
@@ -181,8 +191,9 @@ checks.
 Ordinary checks select Rust deterministically, in this order:
 
 1. a caller-provided `RUSTUP_TOOLCHAIN`;
-1. a root `rust-toolchain` or `rust-toolchain.toml`;
-1. the root package or workspace `rust-version`.
+1. a `rust-toolchain` or `rust-toolchain.toml` discovered from the Cargo
+   workspace directory through its ancestors;
+1. the selected package or workspace `rust-version`.
 
 Repositories with none of these fail instead of silently using a runner’s
 ambient compiler. Nightly-only checks use catalog pins. The MSRV group
@@ -522,7 +533,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbuthhQ5a4_6kbqoBFFBx35o0bpwrTQSZG8IobaJ6gbPk1IzZhZIGDa2NhcmdvLWFudmlsZjAuMzYuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbsylc0v5Kd4sbZCNkKx8x9xcbnyxCmeq3tfYbVUfz3PYa8GBhZIGDa2NhcmdvLWFudmlsZjAuMzYuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/

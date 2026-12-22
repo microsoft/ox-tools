@@ -36,6 +36,7 @@
 use core::fmt::Write as _;
 use core::num::{NonZeroU8, NonZeroU32};
 use core::ops::Range;
+use std::collections::hash_map::Entry;
 
 use syn::spanned::Spanned as _;
 use syn::visit::{self, Visit};
@@ -44,9 +45,8 @@ use crate::error::Error;
 #[cfg(test)]
 use crate::model::MutantDefinition;
 use crate::ops::collect::Shape;
+use crate::schema::promotion::Promotion;
 use crate::{HashMap, Result};
-
-mod syntax;
 
 /// The crate path of the guard predicate, as it appears in instrumented source.
 pub const GUARD_PATH: &str = "::gamma_rt::a";
@@ -307,6 +307,7 @@ fn positions(text: &str, spans: &HashMap<u32, (Range<usize>, Range<usize>)>) -> 
 struct Node<'a> {
     span: Range<usize>,
     shape: Shape,
+    function: Option<u32>,
 
     /// Every mutant sharing exactly this span, in ordinal order.
     mutants: Vec<(u32, &'a str)>,
@@ -338,6 +339,33 @@ pub fn instrument(text: &str, mutants: &[AssignedMutant<'_>]) -> Result<String> 
 ///
 /// Returns an error if two mutants have spans that overlap without nesting.
 pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Result<(String, HashMap<u32, Guard>)> {
+    instrument_schema(text, mutants, false).map(|(text, guards, _functions)| (text, guards))
+}
+
+/// Rewrites a campaign schema with function entry markers and run-local group membership.
+///
+/// Unsupported functions retain their mutation guards without a coverage group.
+///
+/// # Errors
+///
+/// Returns an error if mutation spans overlap without nesting.
+#[expect(
+    clippy::type_complexity,
+    reason = "text, diagnostic guards, and function membership describe one rendered schema"
+)]
+pub fn instrument_with_function_guards(
+    text: &str,
+    mutants: &[AssignedMutant<'_>],
+) -> Result<(String, HashMap<u32, Guard>, HashMap<u32, u32>)> {
+    instrument_schema(text, mutants, true)
+}
+
+#[expect(clippy::type_complexity, reason = "shared rendering retains the existing guard-only API")]
+fn instrument_schema(
+    text: &str,
+    mutants: &[AssignedMutant<'_>],
+    record_functions: bool,
+) -> Result<(String, HashMap<u32, Guard>, HashMap<u32, u32>)> {
     let mut sites: Vec<&AssignedMutant<'_>> = mutants.iter().filter(|mutant| spliceable(text, mutant.span)).collect();
 
     // Outermost first, and within one span the lowest ordinal first, so that the tree builds by a
@@ -350,8 +378,57 @@ pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Res
             .then_with(|| left.ordinal.cmp(&right.ordinal))
     });
 
-    let roots = build_tree(&sites)?;
+    let original_roots = build_tree(&sites)?;
     let syntax = syntax::Syntax::of(text);
+    let mut prefix = None;
+    let mut promotions = HashMap::default();
+    let lifted = sites
+        .iter()
+        .map(|site| {
+            let borrow = (site.shape == Shape::Expr)
+                .then(|| syntax.returned_borrow(site.span))
+                .flatten()
+                .filter(|borrow| **borrow != *site.span)?;
+            let promotion = match promotions.entry(borrow) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Promotion::new(
+                    text,
+                    borrow,
+                    &sites,
+                    prefix.get_or_insert_with(|| promotion::fresh_prefix(text)),
+                )),
+            };
+            Some((borrow, promotion.replacement(site.span, site.replacement)))
+        })
+        .collect::<Vec<_>>();
+    let relocated = sites
+        .iter()
+        .zip(&lifted)
+        .map(|(site, lifted)| {
+            lifted.as_ref().map_or(**site, |(span, replacement)| {
+                AssignedMutant::from_parts(site.ordinal, span, replacement, Shape::Expr)
+            })
+        })
+        .collect::<Vec<_>>();
+    // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "Without lifted sites, relocated contains identical sites and the repeated sort and tree construction produce original_roots unchanged.")]
+    let mut roots = if lifted.iter().any(Option::is_some) {
+        let mut sites = relocated.iter().collect::<Vec<_>>();
+        sites.sort_by(|left, right| {
+            left.span
+                .start
+                .cmp(&right.span.start)
+                .then_with(|| right.span.end.cmp(&left.span.end))
+                .then_with(|| left.ordinal.cmp(&right.ordinal))
+        });
+        build_tree(&sites)?
+    } else {
+        original_roots
+    };
+    let functions = if record_functions {
+        functions::group(text, &sites, &mut roots)
+    } else {
+        HashMap::default()
+    };
     let text = syntax.without_forced_inlining(&sites);
     // #[gamma::skip(all, tag = "equivalent", reason = "Only the output buffer's initial capacity changes; every emitted byte is appended independently of capacity.")]
     let mut out = String::with_capacity(text.len() + text.len() / 4);
@@ -360,7 +437,7 @@ pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Res
 
     for root in &roots {
         out.push_str(copy(&text, cursor..root.span.start));
-        render(&text, root, &mut out, &mut spans, None, &syntax);
+        render(&text, root, &mut out, &mut spans, None, &syntax, &promotions);
         cursor = root.span.end;
     }
 
@@ -368,7 +445,7 @@ pub fn instrument_with_guards(text: &str, mutants: &[AssignedMutant<'_>]) -> Res
 
     let guards = positions(&out, &spans);
 
-    Ok((out, guards))
+    Ok((out, guards, functions))
 }
 
 /// Whether a span names a region of `text` that can be replaced.
@@ -442,6 +519,7 @@ fn build_tree<'a>(sites: &[&'a AssignedMutant<'a>]) -> Result<Vec<Node<'a>>> {
         stack.push(Node {
             span: (*mutant.span).clone(),
             shape: mutant.shape,
+            function: None,
             mutants: vec![(mutant.ordinal.get(), mutant.replacement)],
             children: Vec::new(),
         });
@@ -479,7 +557,16 @@ fn render(
     spans: &mut HashMap<u32, (Range<usize>, Range<usize>)>,
     returns: Option<&Returns>,
     syntax: &syntax::Syntax<'_>,
+    promotions: &HashMap<&Range<usize>, Promotion>,
 ) {
+    if let Some(function) = node.function {
+        let _ = write!(out, "{{ ::gamma_rt::f({function}u32); ");
+    }
+    let promotion = promotions.get(&node.span);
+    if let Some(promotion) = promotion {
+        out.push_str("({ ");
+        out.push_str(&promotion.definition);
+    }
     let own_returns = iterator_returns(node, syntax);
     let returns = own_returns.as_ref().or(returns);
     let group_original = node.shape == Shape::Expr && syntax.block_leading(&node.span);
@@ -556,7 +643,7 @@ fn render(
 
     for child in &node.children {
         write_return_text(text, cursor..child.span.start, out, returns.map(Returns::view));
-        render(text, child, out, spans, returns, syntax);
+        render(text, child, out, spans, returns, syntax, promotions);
         cursor = child.span.end;
     }
 
@@ -585,6 +672,12 @@ fn render(
 
     for (ordinal, region) in mutated {
         let _ = spans.insert(ordinal, (start..end, region));
+    }
+    if promotion.is_some() {
+        out.push_str(" })");
+    }
+    if node.function.is_some() {
+        out.push_str(" }");
     }
 }
 
@@ -727,6 +820,10 @@ fn write_return_text(text: &str, range: Range<usize>, out: &mut String, returns:
     out.push_str(copy(text, cursor..range.end));
 }
 
+mod functions;
+mod promotion;
+mod syntax;
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -744,6 +841,7 @@ mod tests {
         let node = Node {
             span: 10..20,
             shape: Shape::Expr,
+            function: None,
             mutants: vec![(1, "unused")],
             children: Vec::new(),
         };
@@ -782,6 +880,7 @@ mod tests {
         let mut node = Node {
             span: 7..text.len(),
             shape: Shape::IterBlock,
+            function: None,
             mutants: vec![(19, "unused")],
             children: Vec::new(),
         };
@@ -1364,6 +1463,85 @@ fn unchanged() -> u8 { 22 }
             out,
             "fn f(a: i32, b: i32) -> bool { (if ::gamma_rt::a(7u32) { (a) <= (b) } else { a < b }) }"
         );
+    }
+
+    #[test]
+    fn returned_borrow_guards_preserve_branches_and_explicit_returns() {
+        for body in [
+            "&[Entry { id: 1 }]",
+            "&[Entry { id: 1 }] as &[Entry]",
+            "return &[Entry { id: 1 }];",
+            "if flag { &[Entry { id: 1 }] } else { &[] }",
+            "match flag { true => &[Entry { id: 1 }], false => &[] }",
+        ] {
+            let text = format!("fn f(flag: bool) -> &'static [Entry] {{ {body} }}");
+            let mutation = mutant(span_of(&text, "1"), 7, "2", Shape::Expr);
+            let (out, guards) = instrument_with_guards(&text, &[&mutation]).unwrap();
+            parse_file(&out).unwrap();
+            assert!(out.contains("$_original:expr) => { (2) }"), "{out}");
+            assert!(out.contains("} else { &[Entry { id: 1 }] })"), "{out}");
+            assert!(guards[&7].mutated.is_some());
+            if body.starts_with("return") {
+                assert!(out.contains("return ({ macro_rules!"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn returned_borrow_relocation_preserves_mixed_sites_and_orders_shared_guards_by_ordinal() {
+        let text = "fn f(flag: bool)->&'static [u8]{if flag { &[1,2] } else { &[] }}";
+        let mutations = [
+            mutant(span_of(text, "1"), 9, "3", Shape::Expr),
+            mutant(span_of(text, "2"), 7, "4", Shape::Expr),
+            mutant(
+                span_of(text, "if flag").start + 3..span_of(text, "if flag").end,
+                11,
+                "false",
+                Shape::Expr,
+            ),
+        ];
+        let (out, guards) = instrument_with_guards(text, &mutations.iter().collect::<Vec<_>>()).unwrap();
+        parse_file(&out).unwrap();
+        assert!(out.contains("if (if ::gamma_rt::a(11u32) { false } else { flag })"), "{out}");
+        assert!(
+            out.find("::gamma_rt::a(7u32)").unwrap() < out.find("::gamma_rt::a(9u32)").unwrap(),
+            "{out}"
+        );
+        assert!(out.contains("$_original:expr) => { (3) }"), "{out}");
+        assert!(out.contains("$_original:expr) => { (4) }"), "{out}");
+        assert!(out.contains("} else { &[1,2] }) })"), "{out}");
+        assert_eq!(guards.len(), 3);
+    }
+
+    #[test]
+    fn returned_borrow_relocation_reports_new_partial_overlaps_as_errors() {
+        let text = "fn f()->&'static [u8]{&[1,2]}";
+        let inside = mutant(span_of(text, "1"), 7, "3", Shape::Expr);
+        let crossing = mutant(span_of(text, "2]}"), 9, "4", Shape::Expr);
+        let error = instrument_with_guards(text, &[&inside, &crossing]).unwrap_err();
+        assert!(error.to_string().contains("overlap without nesting"), "{error}");
+    }
+
+    #[test]
+    fn local_borrows_keep_temporary_lifetime_extension_and_runtime_operand_guards() {
+        for body in [
+            "let value = &[Entry { id: 1 }]; consume(value);",
+            "let value = &mut [Entry { id: 1 }]; consume(value);",
+            "consume(&[Entry { id: 1 }]);",
+        ] {
+            let text = format!("fn f() {{ {body} }}");
+            let out = apply(&text, &[mutant(span_of(&text, "1"), 7, "2", Shape::Expr)]);
+            parse_file(&out).unwrap();
+            assert!(out.contains("Entry { id: (if ::gamma_rt::a(7u32) { 2 } else { 1 }) }"), "{out}");
+        }
+    }
+
+    #[test]
+    fn borrowed_opaque_closures_do_not_duplicate_their_anonymous_types() {
+        let text = "fn f() -> &'static [impl Fn() -> u8] { &[|| 1] }";
+        let out = apply(text, &[mutant(span_of(text, "1"), 7, "2", Shape::Expr)]);
+        parse_file(&out).unwrap();
+        assert!(out.contains("&[|| (if ::gamma_rt::a(7u32) { 2 } else { 1 })]"), "{out}");
     }
 
     #[test]

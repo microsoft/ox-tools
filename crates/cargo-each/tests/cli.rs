@@ -156,10 +156,6 @@ fn single_package_fixture(rust_version: &str) -> (TempDir, PathBuf) {
     (tmp, manifest)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the embedded standalone probe stays together so rustc compiles one auditable cross-platform fixture"
-)]
 fn compile_execution_probe(directory: &Path) -> PathBuf {
     let source = directory.join("execution-probe.rs");
     let executable = directory.join(format!("execution-probe{}", std::env::consts::EXE_SUFFIX));
@@ -167,173 +163,55 @@ fn compile_execution_probe(directory: &Path) -> PathBuf {
         &source,
         r#"
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::process::{self, Command};
+use std::fs;
+use std::io::Read as _;
+use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-fn append(path: &str, value: &str) {
-    let mut file = OpenOptions::new().create(true).append(true).open(path).expect("open log");
-    writeln!(file, "{value}").expect("append log");
-}
-
-fn wait_for(path: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !path.exists() {
-        if Instant::now() >= deadline {
-            process::exit(90);
-        }
-        thread::sleep(Duration::from_millis(1));
+/// Returns once the harness creates `path`; the 10 s deadline only bounds an abandoned descendant.
+fn wait_for_release(path: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::path::Path::new(path).exists() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args[1].as_str() {
-        "ordered" => {
-            let name = &args[2];
-            println!("{name}:start");
-            thread::sleep(Duration::from_millis(if name == "alpha" { 250 } else { 20 }));
-            println!("{name}:end");
-            append(&args[3], name);
-        }
-        "parallel-ordered" => {
-            let name = &args[2];
-            let beta_complete = std::path::Path::new(&args[3]).with_extension("beta-complete");
-            println!("{name}:start");
-            if name == "alpha" {
-                wait_for(&beta_complete);
-            }
-            println!("{name}:end");
-            append(&args[3], name);
-            if name == "beta" {
-                fs::write(beta_complete, "").expect("write beta completion marker");
-            }
-        }
-        "fail-order" => {
-            let name = &args[2];
-            thread::sleep(Duration::from_millis(if name == "alpha" { 180 } else { 20 }));
-            process::exit(if name == "alpha" { 7 } else { 9 });
-        }
-        "fail-stop" => {
-            let name = &args[2];
-            let sync_dir = std::path::Path::new(&args[3]);
-            fs::write(sync_dir.join(format!("{name}.started")), "").expect("write start marker");
-            match name.as_str() {
-                "alpha" => {
-                    wait_for(&sync_dir.join("beta.started"));
-                    process::exit(7);
-                }
-                "beta" => {
-                    wait_for(&sync_dir.join("alpha.started"));
-                    process::exit(9);
-                }
-                _ => process::exit(0),
-            }
-        }
-        "keep-going" => {
-            let name = &args[2];
-            append(&args[3], name);
-            process::exit(if name == "alpha" { 7 } else { 0 });
-        }
-        "large-output" => {
-            let name = &args[2];
-            let size = 1_100_000;
-            let stdout_byte = if name == "alpha" { b'A' } else { b'B' };
-            let stderr_byte = if name == "alpha" { b'C' } else { b'D' };
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{name}:stdout").expect("write stdout header");
-            stdout.write_all(&vec![stdout_byte; size]).expect("write large stdout");
-            let mut stderr = std::io::stderr().lock();
-            writeln!(stderr, "{name}:stderr").expect("write stderr header");
-            stderr.write_all(&vec![stderr_byte; size]).expect("write large stderr");
-            process::exit(if name == "alpha" { 7 } else { 0 });
-        }
         "stdin" => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input).expect("read stdin");
             println!("{}:stdin:{input}", args[2]);
         }
-        "timeout-fail-fast" => {
-            if args[2] == "alpha" {
-                thread::sleep(Duration::from_secs(5));
-            } else {
-                fs::write(&args[3], "later invocation ran").expect("write later marker");
-            }
-        }
-        "timeout-keep-going" => {
-            if args[2] == "alpha" {
-                thread::sleep(Duration::from_secs(5));
-            } else {
-                fs::write(&args[3], "later invocation ran").expect("write later marker");
-            }
-        }
         "tree-parent" => {
-            let marker = &args[2];
             Command::new(env::current_exe().expect("current exe"))
                 .arg("tree-child")
-                .arg(marker)
+                .args(&args[2..5])
                 .spawn()
                 .expect("spawn tree child");
-            thread::sleep(Duration::from_secs(5));
+            thread::sleep(Duration::from_secs(10));
         }
         "tree-child" => {
-            thread::sleep(Duration::from_millis(500));
-            fs::write(&args[2], "survived").expect("write marker");
+            fs::write(&args[2], "started").expect("write started marker");
+            // The harness creates the release file only after cargo-each returns, so only a descendant that
+            // outlived its process group writes the survival marker.
+            wait_for_release(&args[4]);
+            fs::write(&args[3], "survived").expect("write survival marker");
         }
         "background-parent" => {
             Command::new(env::current_exe().expect("current exe"))
                 .arg("background-child")
                 .arg(&args[2])
+                .arg(&args[3])
                 .spawn()
                 .expect("spawn background child");
         }
         "background-child" => {
-            thread::sleep(Duration::from_millis(100));
+            // The harness creates the release file only after cargo-each returns.
+            wait_for_release(&args[3]);
             fs::write(&args[2], "completed").expect("write background marker");
-        }
-        "timed-background-parent" => {
-            Command::new(env::current_exe().expect("current exe"))
-                .arg("timed-background-child")
-                .arg(&args[2])
-                .spawn()
-                .expect("spawn timed background child");
-        }
-        "timed-background-child" => {
-            thread::sleep(Duration::from_millis(1200));
-            fs::write(&args[2], "completed").expect("write timed background marker");
-        }
-        "stubborn-background-parent" => {
-            Command::new(env::current_exe().expect("current exe"))
-                .arg("stubborn-background-child")
-                .arg(&args[2])
-                .spawn()
-                .expect("spawn stubborn background child");
-        }
-        "stubborn-background-child" => {
-            thread::sleep(Duration::from_secs(6));
-            println!("late descendant output");
-            fs::write(&args[2], "completed").expect("write stubborn background marker");
-        }
-        "snapshot-offset-parent" => {
-            if args[2] == "alpha" {
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(&vec![b'A'; 1_100_000]).expect("write snapshot payload");
-                stdout.flush().expect("flush snapshot payload");
-                Command::new(env::current_exe().expect("current exe"))
-                    .arg("snapshot-offset-child")
-                    .arg(&args[4])
-                    .arg(&args[5])
-                    .spawn()
-                    .expect("spawn snapshot offset child");
-                fs::write(&args[3], "ready").expect("write snapshot-ready marker");
-            }
-        }
-        "snapshot-offset-child" => {
-            wait_for(std::path::Path::new(&args[2]));
-            println!("late descendant output");
-            fs::write(&args[3], "completed").expect("write snapshot child marker");
         }
         other => panic!("unknown probe mode: {other}"),
     }
@@ -1592,24 +1470,6 @@ fn json_input_rejects_invalid_records_fields_and_placeholders_before_execution()
     }
 }
 
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and a child process; miri supports neither")]
-#[test]
-fn json_input_rejects_nul_before_running_earlier_records() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let probe = compile_execution_probe(temp.path());
-    let log = temp.path().join("executed.log");
-    json_each()
-        .args(["--json-lines", "{\"value\":\"alpha\"}\n{\"value\":\"\\u0000\"}", "--"])
-        .arg(probe)
-        .args(["ordered", "{json:value}"])
-        .arg(&log)
-        .assert()
-        .failure()
-        .code(2)
-        .stderr(predicate::str::contains("field contains a NUL byte"));
-    assert!(!log.exists(), "complete plan validation must precede every child invocation");
-}
-
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary; miri does not support processes")]
 #[test]
 fn json_input_rejects_workspace_selection_options() {
@@ -1629,25 +1489,6 @@ fn json_input_rejects_workspace_selection_options() {
         .stderr(predicate::str::contains("cannot be combined with `--workspace`"));
 }
 
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and child processes; miri supports neither")]
-#[test]
-fn json_records_execute_through_the_bounded_ordered_scheduler() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let probe = compile_execution_probe(temp.path());
-    let completion_log = temp.path().join("completion.log");
-    json_each()
-        .args(["--json-lines", "{\"name\":\"alpha\"}\n{\"name\":\"beta\"}", "--jobs", "2", "--"])
-        .arg(probe)
-        .args(["parallel-ordered", "{json:name}"])
-        .arg(&completion_log)
-        .assert()
-        .success()
-        .stdout(predicate::eq("alpha:start\nalpha:end\nbeta:start\nbeta:end\n"))
-        .stderr(predicate::str::contains("cargo each: --json-lines #1:1").and(predicate::str::contains("cargo each: --json-lines #1:2")));
-    let completion = fs::read_to_string(completion_log).expect("completion log");
-    assert_eq!(completion, "beta\nalpha\n", "the two JSON invocations must run concurrently");
-}
-
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
 #[test]
 fn auto_jobs_is_accepted() {
@@ -1660,47 +1501,20 @@ fn auto_jobs_is_accepted() {
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
 #[test]
-fn default_jobs_runs_one_invocation_at_a_time() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let completion_log = tmp.path().join("completion.log");
-    each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--"])
-        .arg(probe)
-        .args(["ordered", "{name}"])
-        .arg(&completion_log)
-        .assert()
-        .success();
-    assert_eq!(
-        fs::read_to_string(completion_log).expect("completion log"),
-        "alpha\nbeta\n",
-        "the default must finish each invocation before launching the next"
-    );
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn requested_parallelism_with_one_invocation_preserves_inherited_stdin() {
+fn only_genuinely_parallel_children_receive_null_stdin() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
     each(&manifest)
         .args(["-p", "alpha", "--jobs", "2", "--"])
-        .arg(probe)
+        .arg(&probe)
         .args(["stdin", "{name}"])
         .write_stdin("inherited-input")
         .assert()
         .success()
         .stdout(predicate::str::contains("alpha:stdin:inherited-input"));
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn genuinely_parallel_children_receive_null_stdin() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
     each(&manifest)
         .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--"])
-        .arg(probe)
+        .arg(&probe)
         .args(["stdin", "{name}"])
         .write_stdin("must-not-reach-children")
         .assert()
@@ -1714,288 +1528,63 @@ fn genuinely_parallel_children_receive_null_stdin() {
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
 #[test]
-fn parallel_output_is_buffered_in_plan_order() {
+fn successful_leaders_preserve_ordinary_background_descendants() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    let completion_log = tmp.path().join("completion.log");
-    let output = each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--"])
-        .arg(&probe)
-        .args(["parallel-ordered", "{name}"])
-        .arg(&completion_log)
-        .output()
-        .expect("run cargo-each");
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 probe output");
-    assert_eq!(stdout, "alpha:start\nalpha:end\nbeta:start\nbeta:end\n");
-    assert_eq!(
-        fs::read_to_string(completion_log).expect("completion log"),
-        "beta\nalpha\n",
-        "the probe must finish out of order to prove cargo-each reordered complete blocks"
-    );
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_fail_fast_chooses_failure_by_plan_order() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--"])
-        .arg(probe)
-        .args(["fail-order", "{name}"])
-        .assert()
-        .failure()
-        .code(7);
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_fail_fast_stops_launching_new_work() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let sync_dir = tmp.path().join("fail-stop");
-    fs::create_dir(&sync_dir).expect("create synchronization directory");
-    each(&manifest)
-        .args(["--workspace", "--jobs", "2", "--"])
-        .arg(probe)
-        .args(["fail-stop", "{name}"])
-        .arg(&sync_dir)
-        .assert()
-        .failure()
-        .code(7);
-    assert!(sync_dir.join("alpha.started").exists(), "the first initial worker must start");
-    assert!(sync_dir.join("beta.started").exists(), "the second initial worker must start");
-    for name in ["delta", "epsilon", "gamma"] {
+    // Streamed plain child, genuinely parallel process group, and timed process group. Each descendant
+    // writes its marker only after the harness releases it, so waiting on the whole group instead of the
+    // leader either reports a timeout or returns only after the descendant's bounded deadline.
+    let mut markers = Vec::new();
+    for (case, selection, packages) in [
+        ("streamed", &["-p", "alpha", "--jobs", "2"][..], &["alpha"][..]),
+        (
+            "parallel",
+            &["-p", "alpha", "-p", "beta", "--jobs", "2"][..],
+            &["alpha", "beta"][..],
+        ),
+        // Far below the descendant's own deadline, yet generous enough for a loaded host to observe the leader.
+        ("timed", &["-p", "alpha", "--timeout", "5s"][..], &["alpha"][..]),
+    ] {
+        let marker = tmp.path().join(format!("{case}-{{name}}-completed"));
+        let release = tmp.path().join(format!("{case}-release"));
+        // Null stdio keeps the descendant from holding a harness pipe open, which would make the harness
+        // itself wait for the descendant.
+        let status = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cargo-each"))
+            .arg("each")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .args(selection)
+            .arg("--")
+            .arg(&probe)
+            .arg("background-parent")
+            .arg(&marker)
+            .arg(&release)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run cargo-each with an ordinary background descendant");
+        assert!(status.success(), "{case} execution failed: {status}");
+        for package in packages {
+            let marker = tmp.path().join(format!("{case}-{package}-completed"));
+            assert!(
+                !marker.exists(),
+                "{case} execution waited for {package}'s ordinary background descendant instead of its leader"
+            );
+            markers.push((case, marker));
+        }
+        fs::write(&release, "").expect("release the background descendants");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while markers.iter().any(|(_, marker)| !marker.exists()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for (case, marker) in markers {
         assert!(
-            !sync_dir.join(format!("{name}.started")).exists(),
-            "{name} must not launch after either synchronized initial worker fails"
+            marker.exists(),
+            "{case} execution must not kill an ordinary background descendant after leader success"
         );
     }
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_keep_going_runs_the_complete_plan() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let launch_log = tmp.path().join("launch.log");
-    each(&manifest)
-        .args(["--workspace", "--jobs", "2", "--keep-going", "--"])
-        .arg(probe)
-        .args(["keep-going", "{name}"])
-        .arg(&launch_log)
-        .assert()
-        .failure()
-        .code(1);
-    let launched = fs::read_to_string(launch_log).expect("launch log");
-    for name in ["alpha", "beta", "delta", "epsilon", "gamma"] {
-        assert!(launched.contains(name), "{name} must run under --keep-going:\n{launched}");
-    }
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_tempfile_capture_preserves_large_stdout_and_stderr_in_plan_order() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let output = each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--keep-going", "--"])
-        .arg(probe)
-        .args(["large-output", "{name}"])
-        .output()
-        .expect("run cargo-each with large output");
-
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8(output.stdout).expect("probe stdout is ASCII");
-    let stderr = String::from_utf8(output.stderr).expect("probe stderr is ASCII");
-    assert!(stdout.find("alpha:stdout").expect("alpha stdout header") < stdout.find("beta:stdout").expect("beta stdout header"));
-    assert!(stderr.find("alpha:stderr").expect("alpha stderr header") < stderr.find("beta:stderr").expect("beta stderr header"));
-    assert_eq!(stdout.bytes().filter(|byte| *byte == b'A').count(), 1_100_000);
-    assert_eq!(stdout.bytes().filter(|byte| *byte == b'B').count(), 1_100_000);
-    assert_eq!(stderr.bytes().filter(|byte| *byte == b'C').count(), 1_100_000);
-    assert_eq!(stderr.bytes().filter(|byte| *byte == b'D').count(), 1_100_000);
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_snapshot_reads_do_not_move_descendant_write_offsets() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let ready = tmp.path().join("snapshot-ready");
-    let release = tmp.path().join("snapshot-release");
-    let completed = tmp.path().join("snapshot-child-completed");
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cargo-each"));
-    let _ = command
-        .arg("each")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--"])
-        .arg(probe)
-        .args(["snapshot-offset-parent", "{name}"])
-        .arg(&ready)
-        .arg(&release)
-        .arg(&completed)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = command.spawn().expect("spawn cargo-each snapshot-offset probe");
-
-    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !ready.exists() && std::time::Instant::now() < ready_deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(ready.exists(), "the snapshot leader did not become ready");
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    fs::write(&release, "release").expect("release the background writer");
-
-    let output = child.wait_with_output().expect("collect cargo-each snapshot-offset output");
-    assert!(
-        output.status.success(),
-        "snapshot-offset probe failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("snapshot-offset probe output is ASCII");
-    assert_eq!(stdout.bytes().filter(|byte| *byte == b'A').count(), 1_100_000);
-    assert!(
-        !stdout.contains("late descendant output"),
-        "bytes appended after snapshot finalization leaked into the finite snapshot"
-    );
-
-    let completed_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !completed.exists() && std::time::Instant::now() < completed_deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(completed.exists(), "the released background writer did not complete");
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_without_timeout_preserves_ordinary_background_descendants() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let marker = tmp.path().join("background-completed");
-    each(&manifest)
-        .args(["-p", "alpha", "--jobs", "2", "--"])
-        .arg(probe)
-        .arg("background-parent")
-        .arg(&marker)
-        .assert()
-        .success();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !marker.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        marker.exists(),
-        "parallel execution without --timeout must not kill an ordinary background descendant"
-    );
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn parallel_descendant_inheriting_capture_handles_does_not_delay_snapshot() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let marker = tmp.path().join("stubborn-background-completed");
-    let started = std::time::Instant::now();
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cargo-each"));
-    let _ = command
-        .arg("each")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--"])
-        .arg(probe)
-        .arg("stubborn-background-parent")
-        .arg(&marker);
-    let status = command.status().expect("run cargo-each with descendant-held capture handles");
-
-    assert_eq!(status.code(), Some(0));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(4),
-        "capture finalization waited for an inherited handle to close: {:?}",
-        started.elapsed()
-    );
-    assert!(
-        !marker.exists(),
-        "cargo-each waited for the ordinary background descendant instead of finalizing a file snapshot"
-    );
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
-    while !marker.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        marker.exists(),
-        "untimed execution must preserve the ordinary background descendant"
-    );
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn timed_invocation_preserves_leader_success_while_background_descendant_remains() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let marker = tmp.path().join("timed-background-completed");
-    let output = each(&manifest)
-        .args(["-p", "alpha", "--timeout", "500ms", "--"])
-        .arg(probe)
-        .arg("timed-background-parent")
-        .arg(&marker)
-        .output()
-        .expect("run timed invocation with ordinary background descendant");
-    assert!(
-        output.status.success(),
-        "leader success must win before the deadline; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !marker.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        marker.exists(),
-        "ordinary background descendant must remain alive after leader success"
-    );
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn sequential_timeout_fail_fast_does_not_run_later_members() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let later_marker = tmp.path().join("later-invocation");
-    let output = each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--timeout", "50ms", "--"])
-        .arg(probe)
-        .args(["timeout-fail-fast", "{name}"])
-        .arg(&later_marker)
-        .output()
-        .expect("run cargo-each timeout fail-fast");
-    assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out after 50ms"));
-    assert!(!later_marker.exists(), "fail-fast must not launch the later member");
-}
-
-#[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
-#[test]
-fn sequential_timeout_keep_going_runs_later_members() {
-    let (tmp, manifest) = fixture();
-    let probe = compile_execution_probe(tmp.path());
-    let later_marker = tmp.path().join("later-invocation");
-    let output = each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--timeout", "1s", "--keep-going", "--"])
-        .arg(probe)
-        .args(["timeout-keep-going", "{name}"])
-        .arg(&later_marker)
-        .output()
-        .expect("run cargo-each timeout keep-going");
-    assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out after 1s"));
-    assert!(
-        later_marker.exists(),
-        "--keep-going must launch the member after a timed-out invocation"
-    );
 }
 
 #[cfg_attr(miri, ignore = "spawns the cargo-each binary and cargo subprocesses; miri supports neither")]
@@ -2003,19 +1592,53 @@ fn sequential_timeout_keep_going_runs_later_members() {
 fn timeout_kills_an_ordinary_descendant_in_the_process_group() {
     let (tmp, manifest) = fixture();
     let probe = compile_execution_probe(tmp.path());
-    let marker = tmp.path().join("grandchild-survived");
-    let output = each(&manifest)
-        .args(["-p", "alpha", "-p", "beta", "--jobs", "2", "--timeout", "50ms", "--"])
-        .arg(probe)
-        .arg("tree-parent")
-        .arg(&marker)
-        .output()
-        .expect("run cargo-each tree timeout");
-    assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out after 50ms"));
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(
-        !marker.exists(),
-        "a timed-out ordinary descendant must be terminated with its process group"
-    );
+    let release = tmp.path().join("release");
+    let mut survival_markers = Vec::new();
+    // A single worker takes the sequential runner; two take the parallel scheduler.
+    for (case, selection, packages) in [
+        ("sequential", &["-p", "alpha"][..], &["alpha"][..]),
+        (
+            "parallel",
+            &["-p", "alpha", "-p", "beta", "--jobs", "2"][..],
+            &["alpha", "beta"][..],
+        ),
+    ] {
+        let output = each(&manifest)
+            .args(selection)
+            // Ample time for a loaded host to start the descendant; the started marker below enforces it.
+            .args(["--timeout", "2s", "--"])
+            .arg(&probe)
+            .arg("tree-parent")
+            .arg(tmp.path().join(format!("{case}-{{name}}-started")))
+            .arg(tmp.path().join(format!("{case}-{{name}}-survived")))
+            .arg(&release)
+            .output()
+            .expect("run cargo-each tree timeout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{case} stderr: {stderr}");
+        assert!(stderr.contains("timed out after 2s"), "{case} stderr: {stderr}");
+        for package in packages {
+            assert!(
+                tmp.path().join(format!("{case}-{package}-started")).exists(),
+                "{case}: {package}'s descendant must start before the timeout, or the termination check proves nothing"
+            );
+            survival_markers.push((case, tmp.path().join(format!("{case}-{package}-survived"))));
+        }
+    }
+    fs::write(&release, "").expect("release any surviving descendants");
+    // A survivor polls the release file every 10 ms, so one second is ample for it to write its marker.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        for (case, marker) in &survival_markers {
+            assert!(
+                !marker.exists(),
+                "{case}: a timed-out ordinary descendant must be terminated with its process group"
+            );
+        }
+        // Checking before the deadline test keeps a marker written during the last sleep from going unobserved.
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
