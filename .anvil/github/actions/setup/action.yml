@@ -152,15 +152,15 @@ runs:
         }
         if ($null -eq $installed -or $installed -lt $minimum) {
           Write-Host "Installing just >= $minimum (installed: $(if ($installed) { $installed } else { 'not found' }))"
-          & cargo binstall --no-confirm --locked --version ">=$minimum" just
+          & cargo binstall --no-confirm --locked "just@^$minimum"
           if ($LASTEXITCODE -ne 0) {
-            & cargo install --locked --version ">=$minimum" just
+            & cargo install --locked "just@^$minimum"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         }
         $installed = [version]((& just --version) -replace '^just\s+', '')
         if ($installed -lt $minimum) {
-          Write-Error "cargo-anvil requires just >= $minimum; found '$installed'. Install with: cargo install --locked --version '>=$minimum' just"
+          Write-Error "cargo-anvil requires just >= $minimum; found '$installed'. Install with: cargo install --locked `"just@^$minimum`""
           exit 1
         }
 

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-22
+
+- ✨ Features
+
+  - cargo-anvil: forward host Cargo config and fall back to cargo install on binstall failure
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: pass host_path via env in _anvil-container-path and restore PowerShell 7 requirement
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
+
 ## [0.36.0] - 2026-12-22
 
 - ✨ Features

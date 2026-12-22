@@ -44,7 +44,7 @@ credentials, runner pools, and additional checks.
   prefix selects them.
   Explicit members may be siblings of a nested workspace when their paths
   stay inside the repository. This layout currently cannot run mutation checks:
-  the pinned Gamma release refuses source files outside the Cargo workspace root
+  the minimum supported Gamma release refuses source files outside the Cargo workspace root
   because they cannot be placed safely inside its scratch copy. Other nested
   layouts with members beneath the workspace root do not have this limitation.
   The root Justfile runs recipes from the selected workspace. GitHub and Azure
@@ -63,7 +63,7 @@ credentials, runner pools, and additional checks.
   Heather retains its workspace Cargo-license fallback.
   Explicit check reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
-  The pinned Gamma release still emits workspace-relative source locations in
+  The minimum supported Gamma release still emits workspace-relative source locations in
   SARIF and workflow annotations. For nested workspaces these locations omit
   the workspace directory prefix and do not point to the correct checkout files.
   Root-level report placement does not correct this known reporting limitation.
@@ -71,7 +71,7 @@ credentials, runner pools, and additional checks.
   include member files outside the workspace directory. Mutation diffs contain
   only Rust files, so changes without Rust files produce an empty mutation
   selection. A diff containing a standalone Rust file outside a nested workspace
-  can still fail as an unmatched path in the pinned Gamma release. This is a
+  can still fail as an unmatched path in the minimum supported Gamma release. This is a
   known limitation; Anvil does not discard outside-workspace Rust paths because
   they can also belong to workspace members or modules.
   For a nested workspace, Anvil owns the global Just `working-directory`

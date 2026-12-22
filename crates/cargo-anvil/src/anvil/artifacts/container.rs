@@ -183,7 +183,8 @@ pub fn dockerfile_tools() -> Artifact {
 }
 
 /// The catalog install: copies the generated recipe tree and runs
-/// `just anvil-setup`, so the image installs exactly what the checks pin.
+/// `just anvil-setup`, so the image installs the catalog tool minimums and
+/// pinned toolchains.
 ///
 /// Rarely replaced. Installing by running the same recipe the checks use is
 /// what makes "the image has the right tools" true by construction; a

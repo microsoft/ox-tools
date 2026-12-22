@@ -440,6 +440,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         let body = body.split("\n    - name:").next().unwrap();
         assert!(body.contains("working-directory: \"sources/Rust workspace\""), "{body}");
     }
+    assert_setup_installs_just_with_semver_requirements(setup, true);
     let setup = &io.files[".anvil/ado/steps/setup.yml"];
     assert_eq!(
         setup.lines().find(|line| line.trim_start().starts_with("key:")),
@@ -485,7 +486,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
             "{step}"
         );
     }
-    assert!(just.contains("cargo install --locked"), "{just}");
+    assert_setup_installs_just_with_semver_requirements(just, false);
     assert!(tools.contains("pwsh: just anvil-setup"), "{tools}");
     let setup = &io.files[".anvil/setup.just"];
     for target in [
@@ -503,6 +504,16 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     assert_eq!(
         io.files["sources/Rust workspace/Justfile"],
         "repository-owned:\n    echo own recipe\n"
+    );
+}
+
+/// Verifies both backend setup paths request a caret-semver Just install.
+fn assert_setup_installs_just_with_semver_requirements(setup: &str, expect_binstall: bool) {
+    assert!(setup.contains(r#"& cargo install --locked "just@^$minimum""#), "{setup}");
+    assert_eq!(
+        setup.contains(r#"& cargo binstall --no-confirm --locked "just@^$minimum""#),
+        expect_binstall,
+        "{setup}"
     );
 }
 

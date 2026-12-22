@@ -12,7 +12,7 @@ as the source of truth for local verification.
 - The generated recipes require `just` 1.53.0 or newer. If parsing fails,
   run `just --version` in the same environment. If the active version is
   too old, ask before upgrading it with
-  `cargo install --locked --version ">=1.53.0" just`.
+  `cargo install --locked "just@^1.53.0"`.
 - Run `just anvil-pr` to execute the complete local pull-request tier.
 - If a recipe reports missing tools or toolchains, run `just anvil-setup`, then
   retry the failed command.

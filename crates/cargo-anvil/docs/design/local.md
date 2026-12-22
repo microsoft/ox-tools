@@ -26,7 +26,7 @@ prerequisites needed by the selected recipes before invoking them.
 When adopting Anvil 0.34.0, check `just --version` in the same environment
 that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before
 running the regenerated recipes. For a Cargo installation, use
-`cargo install --locked --version ">=1.53.0" just`.
+`cargo install --locked "just@^1.53.0"`.
 
 ## 1. File layout
 
@@ -37,7 +37,7 @@ running the regenerated recipes. For a Cargo installation, use
 | `.anvil/checks.just` | Individual checks, impact analysis, and developer commands. |
 | `.anvil/groups.just` | Check groups and PR/scheduled/full tiers. |
 | `.anvil/helpers.just` | Private recipes and shared definitions. |
-| `.anvil/setup.just` | Tool pins, setup recipes, and prerequisite validation. |
+| `.anvil/setup.just` | Tool minimums, nightly pins, setup recipes, and prerequisite validation. |
 | `.anvil/container.just` | Container commands and helpers; optional when a derived catalog removes container support. |
 | `.anvil/container/` | Container image definition. |
 
@@ -100,10 +100,11 @@ Setup can target a check, group, tier, or the whole catalog. The default
 and falls back to source builds. Setup bootstraps cargo-binstall if needed.
 GitHub setup uses `binstall`; ADO uses source installation.
 
-Cargo tools are installed at their exact catalog versions. Already-installed
-versions at or above the catalog minimum are accepted and are not downgraded.
-Pins are recorded in `.anvil/setup.just`. Bootstrap utilities such as cargo-binstall
-are not covered by the catalog's exact-version guarantee. Setup recognizes
+Cargo tools install using caret semver requirements (`<tool>@^<minimum>`), which
+allow semver-compatible upgrades above the catalog minimum. Setup accepts
+already-installed versions at or above the minimum and does not downgrade them.
+Minimums are recorded in `.anvil/setup.just`. Bootstrap utilities such as
+cargo-binstall are not version-constrained by the catalog. Setup recognizes
 cargo-binstall either from Cargo's install inventory or from an explicitly
 supplied prebuilt executable path. The generated container uses the latter for
 its pinned binary, and setup invokes that exact path rather than relying on
@@ -122,7 +123,7 @@ MSRV group still installs and tests the declared minimum separately.
 
 ### System prerequisites
 
-Spellcheck setup installs the pinned cargo-spellotron. A source build needs a
+Spellcheck setup installs cargo-spellotron. A source build needs a
 C compiler, the same one ordinary Rust linking uses.
 
 Repository-specific native libraries and services must be provisioned by the

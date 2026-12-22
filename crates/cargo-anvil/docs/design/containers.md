@@ -321,7 +321,7 @@ an old image and require an explicit no-cache rebuild.
 
 - Build and run target `linux/amd64` only. ARM64 hosts require emulation and
   can be substantially slower; this does not validate native ARM behavior.
-- A cold build installs the pinned tool catalog and can take several minutes.
+- A cold build installs the tool catalog and can take several minutes.
   Recipe edits can require rebuilding.
 - Command arguments containing whitespace are unsupported.
 - Native Windows Podman cannot use build secrets. Anvil skips build-time host

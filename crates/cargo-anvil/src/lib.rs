@@ -33,7 +33,7 @@
 //!
 //! - commands for individual checks, groups of related checks, and complete
 //!   pull-request or scheduled validation tiers;
-//! - pinned Rust nightly and Cargo tool versions;
+//! - pinned Rust nightly toolchains and minimum Cargo tool versions;
 //! - impact analysis that limits pull-request work to affected crates while
 //!   retaining full-workspace scheduled validation;
 //! - GitHub Actions workflows, Azure DevOps pipelines, or both;
