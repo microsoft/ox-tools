@@ -120,10 +120,12 @@ Use `anvil-container-tag` to obtain the reference rather than duplicating the
 hashing algorithm.
 
 **The tag identifies build inputs, not verified image contents or a
-bit-for-bit reproducible build.** System packages are not version-pinned, so
-clean builds can differ as distribution archives change. Keep base overrides
-digest-pinned. Fetched images require a trusted publisher; use immutable
-registry tags and restricted push access.
+bit-for-bit reproducible build.** System packages and minimum-versioned Cargo
+catalog tools are not exact-pinned, so clean builds with the same tag can
+differ as distribution archives or crates.io releases change. Set
+`ANVIL_CONTAINER_NO_CACHE=1` to force a fresh build when refreshing tools or
+packages. Keep base overrides digest-pinned. Fetched images require a trusted
+publisher; use immutable registry tags and restricted push access.
 
 ## 5. Runtime, mounts, and environment
 
@@ -315,5 +317,6 @@ an old image and require an explicit no-cache rebuild.
   may not map to the host user.
 - The repository bind mount shares build output with native runs. The image
   does not isolate those artifacts or reproduce every CI-agent condition.
-- Input-derived tags do not guarantee reproducible system packages or
-  authenticate registry images.
+- Input-derived tags do not guarantee reproducible system packages or Cargo
+  catalog tool versions, or authenticate registry images; use
+  `ANVIL_CONTAINER_NO_CACHE=1` to force a fresh build.
