@@ -100,10 +100,15 @@ Setup can target a check, group, tier, or the whole catalog. The default
 and falls back to source builds. Setup bootstraps cargo-binstall if needed.
 GitHub setup uses `binstall`; ADO uses source installation.
 
-Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup installs
-the latest version at or above the minimum when a tool is missing or too old.
-Already-installed versions at or above the minimum are accepted and are not
-downgraded. Minimum versions are recorded in `.anvil/setup.just`. Bootstrap
+Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup follows
+the same minimum-version principle as runtime prerequisite validation instead
+of pinning exact Cargo tool versions. It installs the latest version at or above
+the minimum when a tool is missing or too old. Already-installed versions at or
+above the minimum are accepted and are not downgraded. This policy avoids
+forcing users onto older versions across different repositories on the same
+machine, assumes catalog Cargo tools remain backward-compatible, and lets
+users upgrade Anvil-delivered tools without installing a new `cargo-anvil`
+release. Minimum versions are recorded in `.anvil/setup.just`. Bootstrap
 utilities such as cargo-binstall are not covered by that catalog policy. Setup
 recognizes cargo-binstall either from Cargo's install inventory or from an
 explicitly supplied prebuilt executable path. The generated container uses the

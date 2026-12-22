@@ -2952,10 +2952,12 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 # so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
 # fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
 # updates its pinned cargo-binstall version to that release.
-# Install the latest version at or above the catalog minimum when the tool is
-# missing or too old. `binstall` prefers a prebuilt binary and lets
-# cargo-binstall compile when no binary strategy succeeds; installer mode is
-# caller policy.
+# Follow `versions.just`'s minimum-version principle at setup time by
+# installing `>= minimum` rather than an exact pin. This avoids needless
+# downgrades across repositories on the same machine and lets users upgrade
+# catalog tools without upgrading cargo-anvil. `binstall` prefers a prebuilt
+# binary and lets cargo-binstall compile when no binary strategy succeeds;
+# installer mode is caller policy.
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
@@ -3220,8 +3222,8 @@ anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
 
 # Catalog values are inclusive minimum versions for setup and validation.
-# Change pins in cargo-anvil's catalog and regenerate rather than editing this
-# generated file.
+# Change catalog minimums and nightly pins in cargo-anvil's catalog and
+# regenerate rather than editing this generated file.
 
 # General nightly for formatting, coverage, udeps, Miri, Careful, and Bolero.
 rust_nightly := "nightly-2026-10-31"

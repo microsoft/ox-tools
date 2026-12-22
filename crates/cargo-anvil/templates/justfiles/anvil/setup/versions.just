@@ -4,8 +4,8 @@
 # Update cargo-anvil and regenerate; repository-specific edits stop automatic updates.
 # Regenerate with cargo-anvil to update this file.
 # Catalog values are inclusive minimum versions for setup and validation.
-# Change pins in cargo-anvil's catalog and regenerate rather than editing this
-# generated file.
+# Change catalog minimums and nightly pins in cargo-anvil's catalog and
+# regenerate rather than editing this generated file.
 
 # General nightly for formatting, coverage, udeps, Miri, Careful, and Bolero.
 rust_nightly := "nightly-2026-10-31"
