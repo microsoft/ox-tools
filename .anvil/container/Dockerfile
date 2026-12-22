@@ -28,6 +28,7 @@ ARG CARGO_BINSTALL_SHA256=9e0e064f189a9abb9f8df5fb93c3c810ef5cc19e7212d998c7a64c
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
+    CARGO_INSTALL_ROOT=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_NO_UPDATE_CHECK=1 \
     PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -93,6 +94,8 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 # secret never lands in a layer, but anything the install *writes* with it is
 # ordinary content, and the `chmod` below would publish it world-readable. A
 # later `RUN` cannot undo that, because the earlier layer keeps them.
+# Cargo install metadata can retain registry URL userinfo; strip it before the
+# chmod makes the metadata world-readable.
 #
 # `HOME` is not set by this image and `docker build` does not set it either, so
 # `${HOME}/.netrc` would expand to `/.netrc` and leave the file root actually
@@ -111,7 +114,11 @@ RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-bi
 WORKDIR /opt/anvil
 COPY . ./
 ARG ANVIL_ROOT_MSRV
-RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+# The host Cargo configuration stays outside CARGO_HOME so recursive chmod
+# cannot hit its read-only EROFS mount. Its temporary copy is restored or
+# removed before chmod and the layer commit, keeping it out of the image.
+RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
+    : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
     && rustup toolchain install stable --profile minimal \
     && setup_toolchain="${ANVIL_ROOT_MSRV}" \
     && if [ "${setup_toolchain}" = "none" ] \
@@ -124,10 +131,31 @@ RUN : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-versio
         && rustup default "${setup_toolchain}"; \
     fi \
     && printf "import '.anvil/anvil.just'\n" > Justfile \
+    && had_cargo_config=0 \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ -f "${CARGO_HOME}/config.toml" ]; then \
+            cp "${CARGO_HOME}/config.toml" /tmp/anvil-prior-cargo-config.toml \
+            && had_cargo_config=1; \
+        fi \
+        && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
+    fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
         ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ "${had_cargo_config}" -eq 1 ]; then \
+            cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
+            && rm -f /tmp/anvil-prior-cargo-config.toml; \
+        else \
+            rm -f "${CARGO_HOME}/config.toml"; \
+        fi; \
+    fi \
     && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
+    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
+        if [ -f "${f}" ]; then \
+            sed -i -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@?#[:space:]"\\]+@#\1#g' "${f}" || exit 1; \
+        fi; \
+    done \
     && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
     && chmod -R a+rwX "${CARGO_HOME}" "${RUSTUP_HOME}"
 # <<< anvil-managed: anvil-container-setup

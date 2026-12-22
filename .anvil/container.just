@@ -111,6 +111,27 @@ _anvil-container-path host_path:
     }
     Write-Output $translated.Trim()
 
+# Find the host Cargo configuration using the same filename precedence as
+# Cargo. Build and run paths share this helper so they never forward different
+# files when both spellings exist.
+[private]
+[script("pwsh", "-NoProfile")]
+_anvil-cargo-config:
+    $ErrorActionPreference = 'Stop'
+    $cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+        $env:CARGO_HOME
+    } else {
+        Join-Path $HOME '.cargo'
+    }
+    foreach ($name in @('config', 'config.toml')) {
+        $candidate = Join-Path $cargoHome $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Write-Output (Resolve-Path -LiteralPath $candidate).Path
+            exit 0
+        }
+    }
+    exit 0
+
 # Require the exact Dockerfile name because BuildKit derives
 # `Dockerfile.dockerignore` from it. A case variant would silently widen the
 # build context beyond the inputs covered by the image tag.
@@ -610,6 +631,10 @@ _anvil-container-image:
                 exit 1
             }
             foreach ($id in $secrets.Keys) {
+                if ($id -ieq 'anvil_cargo_config') {
+                    Write-Error "anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"
+                    exit 1
+                }
                 if ([string]::IsNullOrWhiteSpace($secrets[$id])) {
                     Write-Error "anvil: Anvil-BuildSecrets returned an empty value for secret '$id'"
                     exit 1
@@ -623,7 +648,36 @@ _anvil-container-image:
         }
     }
 
+    $hookSecretCount = $secretArgs.Count
+    $stagedCargoConfig = $null
     try {
+        $hostCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-cargo-config
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $hostCargoConfig = "$hostCargoConfig".Trim()
+        if (-not [string]::IsNullOrWhiteSpace($hostCargoConfig)) {
+            if ($IsWindows -and $engineCmd[-1] -eq 'podman' -and -not $engine.StartsWith('wsl.exe|')) {
+                [Console]::Error.WriteLine(
+                    "anvil: native Windows Podman does not support build secrets, so build-time host Cargo config forwarding is skipped; run-time bind-mounting still applies")
+            } else {
+                $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $hostCargoConfig
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                $engineCargoConfig = "$engineCargoConfig".Trim()
+                if ($engineCargoConfig.Contains(',')) {
+                    $stagedCargoConfig = Join-Path ([System.IO.Path]::GetTempPath()) "anvil-cargo-config-$([System.Guid]::NewGuid().ToString('N')).toml"
+                    Copy-Item -LiteralPath $hostCargoConfig -Destination $stagedCargoConfig
+                    $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $stagedCargoConfig
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    $engineCargoConfig = "$engineCargoConfig".Trim()
+                    if ($engineCargoConfig.Contains(',')) {
+                        Write-Error "anvil: the container engine cannot forward a Cargo config path containing a comma, including the temporary path '$engineCargoConfig'; change the system temporary directory to a path without commas"
+                        exit 1
+                    }
+                }
+                $secretArgs += "id=anvil_cargo_config,src=$engineCargoConfig"
+                [Console]::Error.WriteLine("anvil: forwarding host Cargo config for build: $hostCargoConfig")
+            }
+        }
+
         # Progress goes to stderr: callers capture this recipe's stdout to learn
         # the image reference, so anything else written there becomes part of it.
         [Console]::Error.WriteLine("anvil: building $image (inputs changed or first run)")
@@ -667,9 +721,9 @@ _anvil-container-image:
             # consistently -- podman on Windows cannot mount one at all, and
             # fails with a path error that names neither the secret nor the
             # engine. Say so once, rather than leaving that to be rediscovered.
-            if ($secretArgs.Count -gt 0) {
+            if ($hookSecretCount -gt 0) {
                 [Console]::Error.WriteLine(
-                    "anvil: the build passed $($secretArgs.Count) secret(s) from $hookRel. " +
+                    "anvil: the build passed $hookSecretCount secret(s) from $hookRel. " +
                     "If the failure above is about a temp file or path, the engine may not support " +
                     "build secrets on this host.")
             }
@@ -677,6 +731,9 @@ _anvil-container-image:
         }
     } finally {
         foreach ($name in $secretEnv) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        if ($stagedCargoConfig) {
+            Remove-Item -LiteralPath $stagedCargoConfig -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Write-Output $image
@@ -764,6 +821,16 @@ anvil-container *command:
     $runArgs = @('run', '--rm', '--platform', 'linux/amd64')
     $runArgs += $interactive ? '-it' : '-i'
     $runArgs += @('-v', "${engineRoot}:{{anvil_container_workdir}}")
+
+    $hostCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-cargo-config
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $hostCargoConfig = "$hostCargoConfig".Trim()
+    if (-not [string]::IsNullOrWhiteSpace($hostCargoConfig)) {
+        $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $hostCargoConfig
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $engineCargoConfig = "$engineCargoConfig".Trim()
+        $runArgs += @('-v', "${engineCargoConfig}:/usr/local/cargo/config.toml:ro")
+    }
 
     # A checkout whose `.git` is a file keeps its real git directory elsewhere:
     # a linked worktree points into the main clone, `--separate-git-dir` and a
