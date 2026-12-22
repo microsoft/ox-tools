@@ -550,6 +550,7 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
 }
 
 #[test]
+#[serial]
 fn check_tool_accepts_registry_annotated_inventory() {
     if !recipe_tools_available() {
         return;
@@ -574,6 +575,7 @@ fn check_tool_accepts_registry_annotated_inventory() {
 }
 
 #[test]
+#[serial]
 fn install_tool_skips_registry_annotated_satisfied_version() {
     if !recipe_tools_available() {
         return;
@@ -598,6 +600,7 @@ fn install_tool_skips_registry_annotated_satisfied_version() {
 }
 
 #[test]
+#[serial]
 fn cargo_binstall_found_accepts_registry_annotated_inventory() {
     if !recipe_tools_available() {
         return;
@@ -1014,6 +1017,7 @@ fn build_secret_stages_cargo_config_paths_containing_commas() {
         .env("ANVIL_TEST_ENGINE_LOG", &engine_log)
         .env("ANVIL_CONTAINER_ENGINE", "docker")
         .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env_remove("ANVIL_CONTAINER_NO_REBUILD")
         .env("CARGO_HOME", &cargo_home)
         .output()
         .unwrap();
@@ -1076,6 +1080,7 @@ fn build_secrets_reject_reserved_host_cargo_config_id() {
         .env("NO_COLOR", "1")
         .env("ANVIL_CONTAINER_ENGINE", "docker")
         .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env_remove("ANVIL_CONTAINER_NO_REBUILD")
         .env("CARGO_HOME", cargo_home.path());
     let output = command.output().unwrap();
 

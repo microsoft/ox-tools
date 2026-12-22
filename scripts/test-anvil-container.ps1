@@ -163,8 +163,7 @@ function Resolve-Engine {
         return [pscustomobject]@{ Exe = $Engine; Prefix = @(); ViaWsl = $false }
     }
     if ($IsWindows -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
-        & wsl.exe --exec $Engine --version *> $null
-        if ($LASTEXITCODE -eq 0) {
+        if ((Invoke-Native -Command 'wsl.exe' -Arguments @('--exec', $Engine, '--version') -AllowFailure).ExitCode -eq 0) {
             return [pscustomobject]@{ Exe = 'wsl.exe'; Prefix = @('--exec', $Engine); ViaWsl = $true }
         }
     }
@@ -395,8 +394,7 @@ $justList = Invoke-Just -Repo $repo -Arguments @('--list')
 Assert-That 'anvil-container is discoverable in just --list' ($justList.StdOut -match 'anvil-container')
 
 $buildSecretsSupported = -not ($IsWindows -and $Engine -eq 'podman' -and -not $script:EngineViaWsl)
-$cargoHome = Join-Path $workRoot 'cargo-home'
-New-Item -ItemType Directory -Path $cargoHome -Force | Out-Null
+$cargoHome = [System.IO.Directory]::CreateTempSubdirectory('anvil-e2e-cargo-home-').FullName
 $sourceCargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
     $env:CARGO_HOME
 } else {
@@ -421,16 +419,23 @@ Assert-Equal 'host Cargo config contents do not change the image tag' `
 if ($buildSecretsSupported) {
     $originalDockerfileBody = Get-Content -LiteralPath $dockerfile -Raw
     # Split the sentinel string across shell quotes so the copied Dockerfile
-    # under /opt/anvil/.anvil/container/Dockerfile does not itself match the
-    # post-build leak check.
+    # does not itself match the post-build leak check.
     $dockerfileBodyWithCargoProbe = $originalDockerfileBody.Replace(
         '    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \',
         @'
     && if [ -f /run/secrets/anvil_cargo_config ] \
-        && grep -Fq "# anvil-e2e-cargo-config-"'sentinel' /run/secrets/anvil_cargo_config; then \
-        echo "e2e: host Cargo config reached the image setup" >&2; \
+        && grep -Fq "# anvil-e2e-cargo-config-"'sentinel' "${CARGO_HOME}/config.toml"; then \
+        echo "e2e: host Cargo config "'reached the image setup' >&2; \
     fi \
     && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
+'@)
+    $dockerfileBodyWithCargoProbe = $dockerfileBodyWithCargoProbe.Replace(
+        '    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \',
+        @'
+    && mkdir -p "${CARGO_HOME}/binstall" \
+    && printf '%s\n' '{"url":"sparse+https://e2e-user:e2e-secret@example.invalid/index/"}' \
+        > "${CARGO_HOME}/binstall/crates-v1.json" \
+    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
 '@)
     Assert-That 'the Dockerfile probe is installed in the secret-mounted setup' `
         ($dockerfileBodyWithCargoProbe -ne $originalDockerfileBody)
@@ -467,6 +472,16 @@ if ($buildSecretsSupported) {
         'grep', '-rsq', 'anvil-e2e-cargo-config-sentinel', '/opt/anvil', '/usr/local/cargo', '/tmp', '/run'
     ) -AllowFailure
     Assert-Equal 'the build-time Cargo config sentinel is absent from the image' 1 $imageConfigLeak.ExitCode
+    $imageCredentialLeak = Invoke-Engine -Arguments @(
+        'run', '--rm', '--pull=never', $reference,
+        'grep', '-Fq', 'e2e-secret', '/usr/local/cargo/binstall/crates-v1.json'
+    ) -AllowFailure
+    Assert-Equal 'the synthetic Cargo registry credential is absent from the image' 1 $imageCredentialLeak.ExitCode
+    $imageRegistryUrl = Invoke-Engine -Arguments @(
+        'run', '--rm', '--pull=never', $reference,
+        'grep', '-Fq', 'sparse+https://example.invalid/index/', '/usr/local/cargo/binstall/crates-v1.json'
+    ) -AllowFailure
+    Assert-Equal 'the credential-free Cargo registry URL remains in the image' 0 $imageRegistryUrl.ExitCode
 }
 
 $checkoutCompiler = Invoke-Just -Repo $repo -Arguments @(
@@ -496,6 +511,9 @@ $unscopedImpact = Invoke-Just -Repo $repo `
 Assert-Equal 'the unscoped wrapper runs its probe' 0 $unscopedImpact.ExitCode
 Assert-That 'the unscoped wrapper exports impact off to the child' `
     ($unscopedImpact.StdOut -match 'E2E-IMPACT:off') $unscopedImpact.StdOut
+
+Remove-Item -LiteralPath $cargoHome -Recurse -Force -ErrorAction Stop
+$cargoHome = $null
 
 # ------------------------------------------------------------ 3. second run --
 

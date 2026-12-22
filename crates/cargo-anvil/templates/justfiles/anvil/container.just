@@ -663,7 +663,12 @@ _anvil-container-image:
                 $engineCargoConfig = "$engineCargoConfig".Trim()
                 if ($engineCargoConfig.Contains(',')) {
                     $stagedCargoConfig = Join-Path ([System.IO.Path]::GetTempPath()) "anvil-cargo-config-$([System.Guid]::NewGuid().ToString('N')).toml"
-                    Copy-Item -LiteralPath $hostCargoConfig -Destination $stagedCargoConfig
+                    if ($IsWindows) {
+                        Copy-Item -LiteralPath $hostCargoConfig -Destination $stagedCargoConfig
+                    } else {
+                        & sh -c 'set -eC; umask 077; cat -- "$1" > "$2"' _ $hostCargoConfig $stagedCargoConfig
+                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    }
                     $engineCargoConfig = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-path $stagedCargoConfig
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                     $engineCargoConfig = "$engineCargoConfig".Trim()

@@ -149,7 +149,7 @@ RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_co
             rm -f "${CARGO_HOME}/config.toml"; \
         fi; \
     fi \
-    && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" "${CARGO_HOME}/.global-cache" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
     && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
         if [ -f "${f}" ]; then \
