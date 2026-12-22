@@ -36,7 +36,7 @@ running the regenerated recipes. For a Cargo installation, use
 | `.anvil/checks.just` | Individual checks, impact analysis, and developer commands. |
 | `.anvil/groups.just` | Check groups and PR/scheduled/full tiers. |
 | `.anvil/helpers.just` | Private recipes and shared definitions. |
-| `.anvil/setup.just` | Tool pins, setup recipes, and prerequisite validation. |
+| `.anvil/setup.just` | Cargo tool minimums, nightly pins, setup recipes, and prerequisite validation. |
 | `.anvil/container.just` | Container commands and helpers; optional when a derived catalog removes container support. |
 | `.anvil/container/` | Container image definition. |
 
@@ -78,7 +78,7 @@ Required groups and tiers validate their prerequisites up front. Validation
 is read-only and reports how to install missing tools; it does not run setup
 automatically. Release observation prerequisites are not part of that gate.
 
-Tiers execute natively. To use the pinned Linux container explicitly:
+Tiers execute natively. To use the generated Linux container explicitly:
 
 ```console
 just anvil-container just anvil-pr
@@ -99,14 +99,15 @@ Setup can target a check, group, tier, or the whole catalog. The default
 and falls back to source builds. Setup bootstraps cargo-binstall if needed.
 GitHub setup uses `binstall`; ADO uses source installation.
 
-Cargo tools are installed at their exact catalog versions. Already-installed
-versions at or above the catalog minimum are accepted and are not downgraded.
-Pins are recorded in `.anvil/setup.just`. Bootstrap utilities such as cargo-binstall
-are not covered by the catalog's exact-version guarantee. Setup recognizes
-cargo-binstall either from Cargo's install inventory or from an explicitly
-supplied prebuilt executable path. The generated container uses the latter for
-its pinned binary, and setup invokes that exact path rather than relying on
-Cargo subcommand discovery through `PATH`.
+Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup installs
+the latest version at or above the minimum when a tool is missing or too old.
+Already-installed versions at or above the minimum are accepted and are not
+downgraded. Minimum versions are recorded in `.anvil/setup.just`. Bootstrap
+utilities such as cargo-binstall are not covered by that catalog policy. Setup
+recognizes cargo-binstall either from Cargo's install inventory or from an
+explicitly supplied prebuilt executable path. The generated container uses the
+latter for its pinned binary, and setup invokes that exact path rather than
+relying on Cargo subcommand discovery through `PATH`.
 
 Generated recipes use no unstable Just features. Variadic container commands
 retain their whitespace-delimited string contract, and repositories do not need
@@ -117,8 +118,9 @@ MSRV group still installs and tests the declared minimum separately.
 
 ### System prerequisites
 
-Spellcheck setup installs the pinned cargo-spellotron. A source build needs a
-C compiler, the same one ordinary Rust linking uses.
+Spellcheck setup installs cargo-spellotron when the installed version is below
+the catalog minimum. A source build needs a C compiler, the same one ordinary
+Rust linking uses.
 
 Repository-specific native libraries and services must be provisioned by the
 repository's own setup; local and self-hosted environments remain responsible
@@ -153,7 +155,7 @@ Nightly checks use catalog pins from `.anvil/setup.just`. The general nightly
 supports formatting, coverage, unused-dependency checks, Miri, careful, and
 Bolero. External-types has a separate nightly matched to its rustdoc JSON schema.
 A newer installed external-types tool can pass version validation yet fail
-execution if its schema is incompatible with that pin.
+execution if its schema is incompatible with that nightly pin.
 
 ## 4. Impact scoping via the `anvil-impact` recipe
 
@@ -447,18 +449,16 @@ managed import regions have different update behavior; see
 
 ## 9. Mutation testing with cargo-gamma
 
-`anvil-mutants-diff` and `anvil-mutants-full` use cargo-gamma 0.7.0+ with a
-100% assertion-killed score requirement and zero unresolved flaky outcomes.
-Timeouts and out-of-memory outcomes do not count as assertion kills.
+`anvil-mutants-diff` and `anvil-mutants-full` use minimum-versioned cargo-gamma
+with a 100% assertion-killed score requirement and zero unresolved flaky
+outcomes. Timeouts and out-of-memory outcomes do not count as assertion kills.
 
 The PR recipe selects mutation sites from changed lines against the resolved
 base, including uncommitted changes. The full recipe covers the workspace.
-An empty impact set skips the PR campaign. Gamma 0.7.0 accepts an empty diff
-selection, but an empty full campaign fails its score gate. The Gamma changes
-in this source tree also accept empty full campaigns; that behavior requires
-a release containing those changes and is not guaranteed by Anvil's 0.7.0 pin.
-Wholly ungradeable nonempty populations fail their gates. Infrastructure and
-baseline failures still fail.
+A campaign that selects no mutants succeeds, including an empty full campaign.
+An empty impact set skips the PR campaign without invoking Gamma. Wholly
+ungradeable nonempty populations fail their gates. Infrastructure and baseline
+failures still fail.
 
 Gamma reads native `gamma.toml` configuration. Mutators, Cargo features, build
 profile, tests, concurrency, and memory policy follow Gamma's settings and

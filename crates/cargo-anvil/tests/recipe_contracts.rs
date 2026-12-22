@@ -342,18 +342,20 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     ));
 }
 #[test]
-fn setup_uses_lazy_inventory_and_exact_install_policy() {
+fn setup_uses_lazy_inventory_and_minimum_install_policy() {
     let generated = generated();
     let recipes = &generated.setup;
     for contract in [
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
-        "cargo install --locked --version =",
-        "cargo_binstall_command + \" --no-confirm --locked --version =",
+        r#"source_command=("cargo install --locked --version \">=" + minimum + "\" " + name)"#,
+        r#"binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name)"#,
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
     }
+    assert!(!recipes.contains("cargo install --locked --version ="));
+    assert!(!recipes.contains("--no-confirm --locked --version ="));
     assert!(!recipes.contains("_install-bootstrap-tool"));
     assert!(!recipes.contains(r#"anvil-tool-cargo-delta-install installer="install": (anvil-toolchain-stable-install installer)"#));
     assert!(!recipes.contains(r#"source_command=(if name == "cargo-each""#));

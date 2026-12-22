@@ -1,7 +1,8 @@
 # Containerized execution
 
-Run commands in a Linux image built from the repository's toolchain and tool
-pins:
+Run commands in a Linux image built from the repository's selected toolchain,
+pinned Rust nightlies, minimum-versioned Cargo catalog tools, and pinned
+bootstrap binaries:
 
 ```console
 just anvil-container just anvil-pr
@@ -304,8 +305,9 @@ an old image and require an explicit no-cache rebuild.
 
 - Build and run target `linux/amd64` only. ARM64 hosts require emulation and
   can be substantially slower; this does not validate native ARM behavior.
-- A cold build installs the pinned tool catalog and can take several minutes.
-  Recipe edits can require rebuilding.
+- A cold build installs minimum-versioned Cargo catalog tools and pinned
+  bootstrap binaries and can take several minutes. Recipe edits can require
+  rebuilding.
 - Command arguments containing whitespace are unsupported.
 - Podman build secrets on Windows are unsupported; use Docker when build-time
   credentials are required.

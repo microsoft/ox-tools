@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-22
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
+
 ## [0.35.5] - 2026-12-18
 
 - 🐛 Bug Fixes

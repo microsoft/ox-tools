@@ -28,14 +28,14 @@ anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-
 anvil_nightly_rust_src_dir := anvil_nightly_sysroot / "lib/rustlib/src/rust/library"
 anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nightly_host / "bin" / (if os() == "windows" { "llvm-profdata.exe" } else { "llvm-profdata" })
 
-# Install exactly the catalog version when the installed version is too old.
-# A newer local version is accepted. `binstall` prefers a prebuilt binary and
-# lets cargo-binstall compile when no binary strategy succeeds; installer mode
-# is caller policy.
+# Install the latest version at or above the catalog minimum when the tool is
+# missing or too old. `binstall` prefers a prebuilt binary and lets
+# cargo-binstall compile when no binary strategy succeeds; installer mode is
+# caller policy.
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
-_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
+_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version \">=" + minimum + "\" " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
     {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
 
@@ -293,7 +293,7 @@ anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-
 [private]
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
 
-# Setup installs exact catalog pins; validation accepts equal or newer tools.
+# Catalog values are inclusive minimum versions for setup and validation.
 # Change pins in cargo-anvil's catalog and regenerate rather than editing this
 # generated file.
 

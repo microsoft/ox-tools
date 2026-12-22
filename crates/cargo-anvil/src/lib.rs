@@ -33,7 +33,7 @@
 //!
 //! - commands for individual checks, groups of related checks, and complete
 //!   pull-request or scheduled validation tiers;
-//! - pinned Rust nightly and Cargo tool versions;
+//! - pinned Rust nightly toolchains and minimum-versioned Cargo tools;
 //! - impact analysis that limits pull-request work to affected crates while
 //!   retaining full-workspace scheduled validation;
 //! - GitHub Actions workflows, Azure DevOps pipelines, or both;
@@ -199,6 +199,9 @@
 //! ambient compiler. Nightly-only checks use catalog pins. The MSRV group
 //! separately installs and tests the minimum version declared by the
 //! repository.
+//! Cargo catalog tools use inclusive minimum versions: setup installs the
+//! latest available release at or above each minimum, while validation accepts
+//! any installed version at or above it.
 //!
 //! Tool installation is explicit:
 //!
