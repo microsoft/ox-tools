@@ -55,7 +55,7 @@ repository must assemble differently.
 Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
 the repository’s declared MSRV. Building this release of cargo-anvil from
 source requires **Rust 1.97 or newer**. Generated recipes require
-**Just 1.53.0 or newer**, Git, and rustup. PowerShell 7.6+ (`pwsh`) is
+**Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is
 needed for container commands and as the recipe interpreter on Windows.
 They target one Cargo workspace or single-crate package, at the repository
 root or in a nested directory. Generated files stay at the Git root.
@@ -533,7 +533,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbhh2lyTQVDGQbQZAWwIdWYEUbJaYKK2zgC7kbdHKbSc9OlZFhZIGDa2NhcmdvLWFudmlsZjAuMzYuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb40OxRHRE-HIbwiG4xbW6JJ8baMVqXg8SNzAbfu_aOxQWeR5hZIGDa2NhcmdvLWFudmlsZjAuMzYuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/

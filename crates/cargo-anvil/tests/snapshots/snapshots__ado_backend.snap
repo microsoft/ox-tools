@@ -1436,20 +1436,20 @@ _anvil-container-engine:
 # inside the container.
 [private]
 [script("pwsh", "-NoProfile")]
-_anvil-container-path host_path:
+_anvil-container-path $host_path:
     $ErrorActionPreference = 'Stop'
     $engine = & '{{ replace(just_executable(), "'", "''") }}' _anvil-container-engine
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $engine = "$engine".Trim()
+    $hostPath = $env:host_path
     if (-not $engine.StartsWith('wsl.exe|')) {
-        Write-Output '{{ replace(host_path, "'", "''") }}'
+        Write-Output $hostPath
         exit 0
     }
     # --exec for the reason given above. It matters most here: through a shell,
     # a path holding `$` loses it, and `wslpath -a` then makes the *truncated*
     # path absolute and exits 0, so the guard below never fires and the wrong
     # directory is bind-mounted.
-    $hostPath = '{{ replace(host_path, "'", "''") }}'
     $translated = & wsl.exe --exec wslpath -a -u $hostPath
     if ($LASTEXITCODE -ne 0) {
         Write-Error "anvil: could not translate '$hostPath' for the engine running in WSL"

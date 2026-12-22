@@ -854,6 +854,38 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
 
 #[test]
 #[serial]
+fn container_path_preserves_punctuation_and_spaces() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let tools = TempDir::new().unwrap();
+    let engine = write_recording_engine(tools.path());
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let host_path = "/home/Dev’s 'tools'/.cargo";
+    let output = Command::new("just")
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-path", host_path])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), host_path);
+}
+
+#[test]
+#[serial]
 fn cargo_config_prefers_legacy_spelling_over_toml() {
     if !recipe_tools_available() {
         return;
