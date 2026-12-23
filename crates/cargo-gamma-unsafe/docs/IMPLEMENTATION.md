@@ -49,6 +49,21 @@ The signal registry and its models compile only on Unix. The unsafe crate's
 Windows Loom entry point is intentionally empty, so a successful Windows Loom
 run does not validate this protocol.
 
+Cleanup-owner unit tests borrow their own stack registries. They suppress the
+native guard destructor while testing its shared finalization with recording
+callbacks; neither the registry nor its storage is leaked. Production still
+borrows the process-global registry and uses the native finalization effects.
+
+## Linux process observations
+
+The private `process::tests` queue scripts directory reads, enumeration and
+signals while exercising the real stat parser and ownership/observation policy.
+Unexpected or unconsumed effects fail the scenario. The fixed `Signal` API does
+not expose an injection hook to production callers. These tests do not establish
+real descriptor lifetime; the bounded private probe described in
+[PR #495 validation](https://github.com/microsoft/ox-tools/pull/495)
+records revision-specific native lifetime evidence, not a maintained test target.
+
 ## Linux cgroups
 
 Creation opens `cgroup.kill` before launch and installs a `pre_exec` write to

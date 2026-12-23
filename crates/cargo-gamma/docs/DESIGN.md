@@ -777,8 +777,24 @@ On macOS, sampling provides only a soft bound.
 
 An unsupported inherited default can fall back with an explicit diagnostic.
 An unavailable guarantee that the user explicitly requests fails.
-Without a sealed process-tree boundary, process groups provide only best-effort cleanup.
-Escaping descendants can outlive that cleanup.
+
+Without a Linux cgroup, normal cleanup stops the owned process group, confirms
+all threads are stopped, and discovers descendants through retained procfs
+parentage. It stops each descendant before looking below it, kills descendants
+outside the original group individually, and confirms thread exit before releasing
+capacity. This reaches nextest's separate test groups without signalling unrelated
+members of a group a descendant joined. Identity-bound signals require Linux 5.1+
+`pidfd_send_signal` and readable procfs; discovery, stop, signal or exit-confirmation
+failures report cleanup errors and still attempt known cleanup and resume.
+Sealed Linux launches clean up through their cgroup. Without a sealed boundary,
+cleanup is still best effort: ancestry lost before or during discovery can hide
+an unseen branch even after cleanup begins. Success covers the discovered,
+retained identities; it cannot establish that an unavailable branch was empty.
+The terminal-signal handler retains group-only cleanup.
+A separate cleanup owner defers terminal termination while retained workers may
+be suspended. Cancellation stops new discovery, suspension and exit polling;
+known kill/resume effects finish before fatal ownership is released. This
+cooperative drain cannot impose a hard deadline on an in-flight kernel operation.
 
 Gamma is not a sandbox for hostile projects.
 Build scripts and tests execute user code.

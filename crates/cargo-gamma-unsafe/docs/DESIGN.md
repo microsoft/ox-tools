@@ -31,6 +31,16 @@ crate's dependency graph and must remain dependency-free.
   running leader still reports `EPERM`;
   group containment remains best-effort
   where descendants can change credentials or leave the group.
+- Linux process handles retain an open procfs process directory and use
+  `pidfd_send_signal` for identity-bound stop, resume, and kill operations.
+  This requires readable procfs and Linux 5.1+; there is no numeric-PID signal
+  fallback. Callers establish process ownership before using these operations.
+  Discovery returns partial identities alongside a scan error. Child identities
+  are returned only after the retained parent's identity is revalidated.
+  The cleanup caller can script its process-operation seam; the native signal
+  API does not expose a test bypass. Maintained unit tests use private scripted
+  I/O and handles. The bounded private system probe used for this repair checks
+  actual descriptor lifetime and is not a permanent repository test target.
 - Linux cgroups and Windows job objects provide process-tree memory limits.
   macOS has no such boundary. This crate exposes only the readings a
   supervisor needs to sample one: the members of a process group and the
@@ -50,6 +60,12 @@ crate's dependency graph and must remain dependency-free.
 - Spawn windows and interrupt sweeps share cleanup ownership. Only the final owner
   may accept fatal responsibility, after all group and cgroup effects finish.
   A handler never waits for another owner: that owner may be the thread it interrupted.
+- A distinct Linux `Cleanup` owner protects already-owned suspended processes,
+  without extending the spawn-only `Spawning` contract. Callers acquire before any
+  stop, check interruption between discovery/observation operations, and complete
+  retained kill/resume effects before release, including unwinding. The unchanged
+  registry preserves the latest terminal signal for its final owner. Cancellation
+  does not add a kernel-call deadline; handlers still allocate nothing and never wait.
 - Cgroup registration is owned by the `Cgroup` it watches and discharged by that
   cgroup's own `Drop`, wherever it has been moved to; the release waits for any
   signal-handler sweep still using the kill descriptor before the owning file

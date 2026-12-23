@@ -664,6 +664,7 @@ nonnegatively
 nonordinary
 nonoverflowing
 nonpanicking
+nonpositive
 nonprimitive
 nonrecurrence
 nonrecursive
@@ -794,6 +795,7 @@ prereq
 prereqs
 println
 proc
+procfs
 profdata
 profiler
 profraw
@@ -978,6 +980,7 @@ sharded
 sharding
 shareable
 shortlog
+siginfo
 SIGKILL
 signalled
 signalling
