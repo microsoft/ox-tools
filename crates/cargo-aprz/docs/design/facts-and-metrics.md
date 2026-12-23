@@ -2,7 +2,7 @@
 
 Facts represent independently collected observations about a crate, its
 published version, and its public repository. Metric extraction converts those
-facts into one typed map that CEL and every report generator consume.
+facts into one typed map that checks and every report generator consume.
 
 ## Terminology
 
@@ -71,8 +71,8 @@ Metric values use stable domains:
 | list | categories, keywords, features, and owners |
 
 Unavailable data produces an absent or `null` metric. It does not become a
-fabricated zero. This distinction lets CEL report an inconclusive expression
-when information is missing.
+fabricated zero. This distinction lets policy report an inconclusive check
+outcome when information is missing.
 
 Metric families retain their established names:
 
@@ -100,24 +100,24 @@ The system represents instants as timestamps and interprets date-only values as
 UTC civil dates. Crates.io download tables encode days from the Unix epoch.
 Out-of-range day counts are malformed and ignored.
 
-The CEL `now` value comes from the local system clock and retains the local
-offset. HTML report headers and diagnostics also use local time. At the CEL
-boundary, timestamp conversion preserves the represented instant. CEL cannot
-represent UTC offsets of 24 hours or more, so such an offset produces an
-evaluation error.
+The `now` value used by checks comes from the local system clock and retains
+the local offset. HTML report headers and diagnostics also use local time. At
+the check-evaluation boundary, timestamp conversion preserves the represented
+instant. Check evaluation cannot represent UTC offsets of 24 hours or more,
+so such an offset produces an inconclusive outcome.
 
 ```text
-source instant ---- timestamps -----> metrics -----> CEL now comparisons
+source instant ---- timestamps -----> metrics -----> check now comparisons
        |
        +-- date-only data -- UTC civil day --> rolling 90/180/365 day counts
 
-local offset < 24h: valid CEL timestamp
+local offset < 24h: valid check timestamp
 local offset >= 24h: inconclusive evaluation
 ```
 
-## CEL collection sizing
+## Check collection sizing
 
-CEL `size(value)` and `value.size()` use the same rules.
+Check functions `size(value)` and `value.size()` use the same rules.
 
 String size counts Unicode scalar values, not UTF-8 bytes, UTF-16 code units,
 or grapheme clusters:
@@ -131,7 +131,7 @@ or grapheme clusters:
 | `e` followed by `U+0301` | 2 |
 
 List size counts elements. For example, a list with duplicate textual owner
-entries counts each entry independently.
+elements count each item independently.
 
 ## Issue and bug classification
 
@@ -140,7 +140,7 @@ Every bug is also an issue. The `issue` family counts all issue records; the
 bounded by its corresponding issue count.
 
 `bug_labels` contains case-insensitive regular expressions. Matching is
-unanchored unless the expression supplies `^` or `$`. A pattern such as `bug`
+unanchored unless the pattern supplies `^` or `$`. A pattern such as `bug`
 matches `C-bug`, `type: bug`, and `kind/bug`. The client compiles valid
 patterns once per run into a regular-expression set and applies them to labels
 from the raw hosting payload. Invalid patterns fail configuration loading.

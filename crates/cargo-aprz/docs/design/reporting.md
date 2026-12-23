@@ -11,7 +11,7 @@ regardless of output format.
 - **Formula Neutralization** changes formula-like spreadsheet text so spreadsheet
   applications treat it as a string.
 - A **Structured Appraisal Object** is the machine-readable state, score, and
-  outcome representation in JSON.
+  check-outcome representation in JSON.
 
 ## Shared report model
 
@@ -20,7 +20,7 @@ For each crate, the report model contains:
 - package name and exact version;
 - typed metrics that are present;
 - an optional appraisal with one valid state;
-- ordered expression outcomes.
+- ordered check outcomes.
 
 The report omits the appraisal when both `high_risk` and `eval` are empty and no
 risk-rejection flag is active. A risk-rejection flag still runs evaluation.
@@ -86,7 +86,6 @@ The appraisal contract is:
   "result": "HIGH RISK (...)",
   "risk": "low | medium | high",
   "required_check_failure": false,
-  "weighted_evaluation_failure": false,
   "score": 75.0,
   "awarded_points": 3,
   "available_points": 4,
@@ -104,16 +103,21 @@ The appraisal contract is:
 
 State invariants are visible in the JSON:
 
-- a scored appraisal sets both failure flags to `false` and uses numeric score
-  and point fields;
-- required-gate failure sets only `required_check_failure`;
-- total weighted-evaluation failure sets only
-  `weighted_evaluation_failure`;
-- both unscored states use `null` for score and point fields;
+- a scored appraisal sets `required_check_failure` to `false` and uses numeric
+  score and point fields;
+- required-gate failure sets `required_check_failure` to `true`;
+- required-gate failure uses `null` for score and point fields;
 - `evaluation_error` is non-null only when `disposition` is `inconclusive`.
 
 `result` and `reasons` provide compact display text. Machine consumers should
-use `risk`, the state flags, score fields, and `outcomes` for decisions.
+use `risk`, the required-gate state, score fields, and check outcomes for
+decisions.
+
+An inconclusive required check appears in `outcomes` but does not set
+`required_check_failure`. An inconclusive weighted check appears in `outcomes`
+and contributes to neither `awarded_points` nor `available_points`. If no
+positive-weight check produces a boolean result, the scored appraisal has low
+risk and the neutral score `100`.
 
 ## HTML report
 

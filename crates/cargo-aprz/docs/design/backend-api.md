@@ -18,6 +18,13 @@ primarily handles cache misses and freshness transitions.
   URLs, storage keys, and cross-resource references.
 - A **Component Outcome** is `found`, `unavailable`, or `error` and describes
   one independent fact provider inside a ready resource.
+- An **Artifact** is a cached backend analysis result that contributes to one
+  public API resource.
+- A **Repository Specification (`RepoSpec`)** is the canonical host, owner,
+  and repository identifier used to authorize and retrieve repository facts.
+- A **CDN** is the public cache layer in front of the service's origin.
+- The **Origin** is the Appraisal Service endpoint that reads stored artifacts,
+  starts analysis, and supplies responses to the CDN.
 
 ## Static-resource model
 
@@ -179,7 +186,7 @@ stateDiagram-v2
     [*] --> NotFound: identifier absent from catalog
 ```
 
-Independent resources and CDN entries can have slight freshness skew. A new
+Independent resources and CDN objects can have slight freshness skew. A new
 catalog generation can become visible at the edge before related version or
 advisory data. Callers wait only for `pending`; they do not reinterpret a
 ready resource because another resource has a later timestamp.

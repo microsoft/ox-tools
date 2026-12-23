@@ -1,182 +1,160 @@
 # cargo-aprz design
 
-`cargo-aprz` appraises public crates.io dependencies. It combines a small
-command-line frontend with a shared, anonymous Appraisal Service. The service
-collects caller-independent facts; the client applies local policy and creates
-reports.
+`cargo-aprz` gives developers and CI pipelines fast appraisals of public
+crates.io dependencies. It reuses shared maturity metrics, applies each
+caller's policy locally, and renders the resulting evidence in useful reports.
+Callers do not clone or analyze public repositories locally, and they do not
+consume upstream rate limits.
 
 ## Terminology
 
-- An **Appraisal** is the policy result for one exact crate version, including
-  risk, point totals, score, and expression outcomes.
-- A **Fact** is a typed observation collected about a crate, version, or
+- A **Fact** is a raw, typed observation collected about a crate, version, or
   repository.
-- A **Metric** is a stable named value derived from facts for CEL expressions
-  and reports.
-- A **Policy** is the required checks, weighted checks, thresholds, bug-label
-  patterns, and allow-list configured by the caller.
-- The **Appraisal Service** is the public backend origin behind the CDN.
-- The **Catalog** is the daily bulk snapshot of crates.io and RustSec data.
-- A **Repository Specification** (`RepoSpec`) is a canonical host, owner, and
-  repository identifier.
-- An **Artifact** is a cached backend analysis result that contributes to one
-  public API resource.
+- A **Metric** is a named value derived from facts and exposed to checks and
+  reports.
+- A **Check** is a named boolean test in `aprz.toml`, written in Common
+  Expression Language (CEL). It has two kinds:
+  - A **Required check** (`high_risk`) marks a crate high-risk when it
+    evaluates to `false`.
+  - A **Weighted check** (`eval`) awards configured points toward a crate's
+    score when it evaluates to `true`.
+- A **Policy** is the caller's local `aprz.toml` configuration: checks, risk
+  thresholds, `bug_labels`, and an allow-list.
+- An **Appraisal** is the policy result for one crate version, including its
+  risk level, score, point totals, and check outcomes.
+- A **Report** is a rendered output in console, JSON, HTML, CSV, or Excel form
+  that presents metrics and appraisals for selected crates.
+- The **Appraisal Service** is the shared public service that collects and
+  caches caller-independent facts.
+- The **Catalog** is the daily snapshot of public crates.io packages and
+  RustSec advisories.
 
-## Goals
+## Core design goals
 
-The system provides a shared view of package metadata, advisories, source
-quality, documentation, repository health, and maintenance activity. It then
-lets each caller choose what those facts mean.
+### Cheap and efficient at great scale
 
-The core goals are:
+Collect each public crate's facts once and reuse them globally across all
+users. The Appraisal Service therefore exposes caller-independent static
+resources: many `cargo-aprz` runs share the expensive public analysis instead
+of repeating it.
 
-- evaluate only public crates.io packages while traversing a wider Cargo graph;
-- keep private, local, workspace, git, and private-registry crate identities on
-  the client;
-- let users share expensive upstream collection without sharing policy or
-  request-specific analysis;
-- distinguish missing information from legitimate zero values;
-- fail policy evaluation closed when required or positive-weight evidence is
-  missing;
-- serve reports and rejection decisions from the same typed appraisal model.
+### Hands-off, low-maintenance operation
 
-## Guiding design tenets
+Keep moving parts to a minimum. Automated daily catalog refreshes and
+asynchronous analysis let the service maintain itself, while rich
+observability shows operators where time and cost go. Upgrades require no
+caller migration beyond the normal `cargo-aprz` release process.
 
-### Public anonymous shared cache
+### Honest, accepted latency
 
-Every backend request is a caller-independent `GET` resource. The response does
-not depend on credentials, policy, repository checkout state, local clock, or
-user-specific labels. The CDN can therefore cache one result for all callers.
+Use daily catalog snapshots and refresh shared facts asynchronously. The
+system accepts and communicates the resulting latency instead of adding
+complex live fallback paths. A newly published crate or advisory can take up
+to about a day to appear.
 
-### Honest latency
+### Best-effort, fail-open appraisal
 
-The service loads a daily crates.io database dump and daily RustSec
-advisory catalog. It does not query a sparse index or another live fallback when
-the catalog lacks an item. A newly published crate or advisory can take up to
-about 24 hours to appear, and the CLI reports `not_found` rather than guessing.
+Missing or temporarily unavailable metrics never falsely block a build.
+Only an explicit `false` result from a required check triggers a required-gate
+failure. An inconclusive check remains visible in reports, and scoring
+excludes inconclusive weighted checks from both point totals.
 
-### Public crates.io scope
+### Local privacy and local policy
 
-The `deps` command follows Cargo's complete dependency graph, including
-workspace, path, git, and private-registry packages. That traversal discovers
-public dependencies. Only crates.io packages enter the evaluation set; no
-private package identity or local source crosses the client boundary.
+Keep private, workspace, path, git, and private-registry crate identities on
+the client. Every caller applies its own `aprz.toml` locally, including bug
+classification, allow-list matching, thresholds, and rejection choices.
 
-### Client-side policy and caller settings
+## User experience
 
-The backend returns facts. The client loads `aprz.toml`, computes issue and bug
-metrics with the caller's `bug_labels`, uses its local `now`, evaluates CEL,
-and renders reports. A configuration change takes effect without a new backend
-artifact.
+A developer can appraise explicit crate versions or select dependencies from a
+Cargo workspace. A CI pipeline can use the same policy and request a non-zero
+exit status for selected risk levels. Both paths receive the same metrics and
+appraisal model in every report format.
 
-### Fresh data with bounded waiting
+The Client traverses the complete Cargo dependency graph to discover public
+crates.io dependencies. It sends only canonical public crate and version
+identifiers to the Appraisal Service. It evaluates policy and renders reports
+on the caller's machine.
 
-The service serves last-known-good artifacts while refreshing them
-asynchronously. Terminal `unavailable` and `error` outcomes expire and trigger
-fresh analysis instead of becoming stale successful-looking data. The client
-always waits for `pending` resources, with `--wait-timeout` providing one
-overall deadline.
-
-### Typed, fail-closed evaluation
-
-Each fact component reports its own outcome. Missing facts remain absent
-metrics rather than becoming zero. Required checks and positive-weight weighted
-checks therefore fail closed when data cannot be evaluated.
+The Appraisal Service gathers package metadata, advisories, source quality,
+documentation, repository health, and maintenance activity. Independent
+providers can be unavailable without discarding facts from other providers.
 
 ## End-to-end pipeline
 
 ```text
-selection
-   |
-   v
 Cargo graph or explicit target
-   |
-   v
-catalog + version GET wave ---------------------+
-   |                                            |
-   +-- repo identifiers --> repository GET wave-+
-                                                v
-                         backend facts and raw hosting records
-                                                |
-                                                v
-                         local aggregation + typed metrics
-                                                |
-                                                v
-                             local CEL policy evaluation
-                                                |
-                                                v
-                          reports + optional process rejection
+           |
+           v
+      select public crates
+           |
+           v
+  Appraisal Service facts
+           |
+           v
+ local metrics and checks
+           |
+           v
+ appraisals and reports
 ```
-
-The client and service own different parts of this pipeline:
 
 ```mermaid
 flowchart LR
-    subgraph Client["cargo-aprz client"]
-        A[Select targets] --> B[Resolve two GET waves]
-        B --> C[Wait within one deadline]
-        C --> D[Aggregate HostingData locally]
-        D --> E[Normalize Metrics]
-        E --> F[Evaluate CEL Policy]
-        F --> G[Render reports and choose exit status]
+    subgraph Client["Client"]
+        A[Select public targets] --> B[Retrieve shared facts]
+        B --> C[Normalize metrics]
+        C --> D[Apply local policy]
+        D --> E[Render reports]
+        D --> F[Choose process exit status]
     end
 
-    subgraph Shared["CDN and Appraisal Service"]
-        H[Daily Catalog] --> I[Static crate resources]
-        J[Version analysis] --> K[Static version resources]
-        L[Repository analysis] --> M[Static repository resources]
-        I --> N[Caller-independent JSON artifacts]
-        K --> N
-        M --> N
+    subgraph Service["Appraisal Service"]
+        G[Refresh daily catalog] --> H[Collect crate facts]
+        H --> I[Analyze versions asynchronously]
+        H --> J[Analyze repositories asynchronously]
+        I --> K[Expose caller-independent facts]
+        J --> K
     end
 
-    N --> B
+    K --> B
 ```
 
 ## System boundary
 
-The client owns:
+The Client owns:
 
 - argument parsing, command routing, and Cargo metadata traversal;
-- crates.io package filtering;
-- bounded polling for pending resources;
-- local `HostingData` aggregation with configured `bug_labels` and local
-  `now`;
-- metric normalization, CEL evaluation, allow-list matching, reports, and exit
-  status.
+- public crates.io package filtering;
+- bounded waiting for shared facts;
+- local bug classification with configured `bug_labels` and local `now`;
+- metric normalization, check evaluation, allow-list matching, reports, and
+  exit status.
 
 The Appraisal Service owns:
 
 - daily crates.io and RustSec catalog ingestion;
 - version-level `.crate` tarball and documentation analysis;
-- repository-level git, CI, coverage, and raw hosting collection;
-- component outcomes, refresh, and failure expiry;
-- canonical URL and artifact composition.
+- repository-level git, CI, coverage, and public hosting collection;
+- independent fact availability, asynchronous refresh, and failure expiry;
+- shared, caller-independent public facts.
 
-The public API never receives manifests, private package names, local source,
-policy expressions, or caller-specific issue classifications.
-
-## API shape
-
-The service exposes cacheable `GET` resources:
-
-| Resource | Main facts |
-| --- | --- |
-| `/v1/crates/{name}` | crate catalog, overall advisories, latest version, catalog freshness |
-| `/v1/crates/{name}/{version}` | version data, version advisories, docs, immutable tarball metrics, optional `RepoSpec` |
-| `/v1/repos/{host}/{owner}/{repo}` | raw hosting, coverage, repository git and CI metrics |
-
-Each returns `200 OK` with a JSON status envelope whose state is `ready`,
-`pending`, or `not_found`. The response's edge lifetime depends on its state
-and resource tier. JSON supports `br` and `gzip` compression and additive
-schema evolution.
+The Client never sends manifests, private package names, local source, policy
+checks, or caller-specific issue classifications to the Appraisal Service.
 
 ## Design chapters
+
+The primary chapters define user-visible contracts:
 
 | Chapter | Contract |
 | --- | --- |
 | [CLI and selection](design/cli-and-selection.md) | Commands, package selection, public crates.io scope, configuration, waiting, and exit status. |
-| [Backend API](design/backend-api.md) | Public resources, status envelopes, caching, freshness, and compact hosting payloads. |
-| [Facts and metrics](design/facts-and-metrics.md) | Fact ownership, typed metrics, timestamps, CEL sizes, issue and bug classification. |
+| [Facts and metrics](design/facts-and-metrics.md) | Fact ownership, typed metrics, timestamps, collection sizes, issue and bug classification. |
 | [Policy and evaluation](design/policy-and-evaluation.md) | Required and weighted checks, inconclusive behavior, appraisal states, and rejection. |
 | [Reporting](design/reporting.md) | Console, JSON, HTML, CSV, and Excel output contracts. |
+
+The secondary chapter defines the service protocol:
+
+| Chapter | Contract |
+| --- | --- |
+| [Backend API](design/backend-api.md) | Service protocol, resources, caching, freshness, and compact hosting payloads. |

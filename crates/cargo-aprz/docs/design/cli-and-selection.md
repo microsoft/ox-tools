@@ -13,7 +13,7 @@ their public dependencies.
   workspace, path, git, and registry packages.
 - The **Wait Deadline** is the single deadline controlled by
   `--wait-timeout`.
-- An **Allow-list** entry matches a crate name and semantic-version requirement
+- An **Allow-list Item** matches a crate name and semantic-version requirement
   and suppresses a policy-based process failure.
 
 ## Commands and process boundary
@@ -30,7 +30,7 @@ The command surface provides:
 | `cargo aprz crates [CRATE ...]` | Appraises explicit `name` or `name@version` targets. |
 | `cargo aprz deps` | Resolves and appraises selected public dependencies from Cargo metadata. |
 | `cargo aprz init [PATH]` | Writes a default `aprz.toml`, using the workspace root when `PATH` is absent. |
-| `cargo aprz validate [PATH]` | Loads and validates policy configuration, including CEL expressions. |
+| `cargo aprz validate [PATH]` | Loads and validates policy configuration, including check syntax. |
 
 Common report choices are `--console[=SECTIONS]`, `--html`, `--json`, `--csv`,
 and `--excel`. Console output appears by default when no file report is
@@ -47,15 +47,15 @@ causing a policy rejection.
 `cargo aprz crates` accepts crate names and exact `name@version` identifiers.
 The backend never searches private identities or offers typo suggestions.
 An unknown name, missing version, or unindexed repository produces a terminal
-`not_found` response and is not polled. The command diagnoses missing or
-otherwise unanalyzable targets to standard error and continues to report every
-remaining analyzable target. A mixed request exits with status `0` unless
-another command or rejection condition fails; a request with only missing
-targets also exits with status `0` after its diagnostics.
+`not_found` result and is not polled. The command diagnoses missing or
+otherwise unanalyzable targets to standard error and reports every remaining
+analyzable target. A mixed request exits with status `0` unless another
+command or rejection condition fails. A request where every target is missing
+exits with a non-zero status after its diagnostics.
 
-A recently published catalog entry can still have a stale negative response at
-the edge or origin. The cached `not_found` expires before later requests can
-claim and analyze the newly indexed target.
+A recently published crate can remain absent until the next daily catalog
+snapshot. The Appraisal Service then recognizes the crate during a later
+analysis request.
 
 For a name without a version, the client obtains `latest_version` from the crate
 resource. The catalog selects the highest non-yanked stable version. If the
@@ -97,7 +97,8 @@ falls back to the embedded default policy. An explicitly passed `--config` path
 must exist, and a missing path fails configuration loading. `cargo aprz
 validate` targets a file: it fails when that explicit or workspace-default file
 is missing instead of falling back to embedded defaults. Unknown configuration
-fields and invalid CEL or regular expressions fail configuration loading.
+fields, invalid checks, or invalid regular expressions fail configuration
+loading.
 
 The configuration controls:
 
@@ -151,24 +152,21 @@ does not evaluate or reject an incomplete target set.
 ```mermaid
 sequenceDiagram
     participant C as cargo-aprz
-    participant E as CDN edge
-    participant O as Appraisal Service
+    participant S as Appraisal Service
     C->>C: Start one wait deadline
-    C->>E: Wave 1: GET crate and version resources
+    C->>S: Wave 1: retrieve crate and version facts
     alt ready
-        E-->>C: 200 status=ready
+        S-->>C: Ready facts
     else pending
-        E-->>C: 200 status=pending
+        S-->>C: Analysis pending
         loop until ready or deadline
-            C->>E: GET pending resource
-            E-->>C: ready or pending
+            C->>S: Retrieve pending resource
+            S-->>C: Ready or pending
         end
     end
     C->>C: Deduplicate repository identifiers
-    C->>E: Wave 2: GET repository resources
-    E->>O: Cache miss or revalidation
-    O-->>E: Static status envelope
-    E-->>C: Repository result
+    C->>S: Wave 2: retrieve repository facts
+    S-->>C: Repository facts
     C->>C: Aggregate, evaluate, and report
 ```
 
@@ -181,5 +179,7 @@ are bold cyan. Plain mode emits no ANSI styling.
 | --- | --- |
 | Retrieval, configuration, report, or command failure | `1` |
 | `pending` data reaches the overall wait deadline | `1` |
+| Every requested target returns `not_found` | `1` |
+| Some targets return `not_found` while others remain reportable | `0`, with warnings to standard error, unless another failure applies |
 | Requested high- or medium-risk rejection | `1` unless the target is allow-listed |
 | Otherwise successful completion | `0` |
