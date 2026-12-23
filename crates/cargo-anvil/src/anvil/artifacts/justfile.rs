@@ -30,7 +30,7 @@ const CHECKS_JUST_PATH: &str = ".anvil/checks.just";
 const GROUPS_JUST_PATH: &str = ".anvil/groups.just";
 /// Repo-root-relative path of private recipes and shared definitions.
 const HELPERS_JUST_PATH: &str = ".anvil/helpers.just";
-/// Repo-root-relative path of tool pins and setup/validation recipes.
+/// Repo-root-relative path of tool minimums, toolchain pins, and setup/validation recipes.
 const SETUP_JUST_PATH: &str = ".anvil/setup.just";
 
 /// Contents of `justfiles/anvil/setup/versions.just` baked into the binary.
@@ -454,7 +454,7 @@ pub(crate) const fn scaffold() -> &'static str {
 pub mod setup {
     use super::{Artifact, SETUP_JUST_PATH, TOOLS_JUST, VERSIONS_JUST, template_section};
 
-    /// Pinned toolchain and cargo-subcommand version declarations.
+    /// Pinned toolchain and minimum cargo-subcommand version declarations.
     #[must_use]
     pub fn versions() -> Artifact {
         template_section(SETUP_JUST_PATH, "justfiles/anvil/setup/versions.just", VERSIONS_JUST)

@@ -457,7 +457,8 @@
 //! Only use credentials with reviewed, trusted code: recipes and hooks run on
 //! the host, and opt-in prevents accidental exposure, not malicious code.
 //!
-//! The image contains the same tool versions used by the generated checks.
+//! The image installs pinned Rust toolchains and minimum-versioned Cargo catalog
+//! tools through `just anvil-setup binstall`.
 //! Its tag is derived from the Dockerfile and its ignore file, the generated
 //! recipe tree, the declared root MSRV, and a root `rust-toolchain` file where
 //! the repository owns one, so changes to those inputs select a different

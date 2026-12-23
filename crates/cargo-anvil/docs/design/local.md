@@ -100,20 +100,26 @@ Setup can target a check, group, tier, or the whole catalog. The default
 and falls back to source builds. Setup bootstraps cargo-binstall if needed.
 GitHub setup uses `binstall`; ADO uses source installation.
 
-Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup follows
-the same minimum-version principle as runtime prerequisite validation instead
-of pinning exact Cargo tool versions. It installs the latest version at or above
-the minimum when a tool is missing or too old. Already-installed versions at or
-above the minimum are accepted and are not downgraded. This policy avoids
-forcing users onto older versions across different repositories on the same
-machine, assumes catalog Cargo tools remain backward-compatible, and lets
-users upgrade Anvil-delivered tools without installing a new `cargo-anvil`
-release. Minimum versions are recorded in `.anvil/setup.just`. Bootstrap
-utilities such as cargo-binstall are not covered by that catalog policy. Setup
-recognizes cargo-binstall either from Cargo's install inventory or from an
-explicitly supplied prebuilt executable path. The generated container uses the
-latter for its pinned binary, and setup invokes that exact path rather than
-relying on Cargo subcommand discovery through `PATH`.
+Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup accepts
+an already-installed version at or above the minimum as a no-op: it neither
+downgrades nor automatically upgrades that tool. When a tool is missing or
+below the minimum, setup installs the latest release matching `>=X.Y.Z`, so
+fresh or outdated environments can adopt newer tools without waiting for a
+`cargo-anvil` release. This policy assumes catalog Cargo tools generally remain
+backward-compatible, except where a tool is coupled to a pinned nightly's
+unstable schema (see [Nightly pinning](#nightly-pinning)). `cargo install` does
+not filter candidates by `rust-version`, so a source install using an older
+workspace toolchain can fail if a newer tool release raises its MSRV.
+
+Minimum versions are recorded in `.anvil/setup.just`. Unlike SHA-pinned actions
+and bootstrap binaries and date-pinned nightlies, `>=` resolution installs the
+latest matching crates.io release on cold or outdated setups; `--locked` locks
+that resolved release's `Cargo.lock`. Bootstrap utilities such as cargo-binstall
+are not covered by that catalog policy. Setup recognizes cargo-binstall either
+from Cargo's install inventory or from an explicitly supplied prebuilt
+executable path. The generated container uses the latter for its pinned binary,
+and setup invokes that exact path rather than relying on Cargo subcommand
+discovery through `PATH`.
 
 When `binstall` fails, including under Cargo `[source.crates-io] replace-with`
 redirection, setup falls back to `cargo install` so Cargo's native source

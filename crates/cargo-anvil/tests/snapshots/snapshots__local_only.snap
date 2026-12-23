@@ -2046,12 +2046,13 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 # so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
 # fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
 # updates its pinned cargo-binstall version to that release.
-# Follow `versions.just`'s minimum-version principle at setup time by
-# installing `>= minimum` rather than an exact pin. This avoids needless
-# downgrades across repositories on the same machine and lets users upgrade
-# catalog tools without upgrading cargo-anvil. `binstall` prefers a prebuilt
-# binary and lets cargo-binstall compile when no binary strategy succeeds;
-# installer mode is caller policy.
+# Skip installation when the installed version already satisfies `>= minimum`,
+# preserving newer local tools across repositories. When a tool is missing or
+# below the minimum, install `>= minimum` so fresh or outdated environments pick
+# up the latest matching release without a cargo-anvil update. Already-satisfied
+# local tools can be upgraded directly with Cargo, or CI/container caches can be
+# reset. `binstall` prefers a prebuilt binary and lets cargo-binstall compile
+# when no binary strategy succeeds; installer mode is caller policy.
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]

@@ -457,7 +457,8 @@ for an authenticated shell). A missing token fails before engine resolution.
 Only use credentials with reviewed, trusted code: recipes and hooks run on
 the host, and opt-in prevents accidental exposure, not malicious code.
 
-The image contains the same tool versions used by the generated checks.
+The image installs pinned Rust toolchains and minimum-versioned Cargo catalog
+tools through `just anvil-setup binstall`.
 Its tag is derived from the Dockerfile and its ignore file, the generated
 recipe tree, the declared root MSRV, and a root `rust-toolchain` file where
 the repository owns one, so changes to those inputs select a different
@@ -536,7 +537,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbyIfins5lKq4bxUmQplmLkqEbWtgk5bpkgwMbYOhZc9Oy1IxhZIGDa2NhcmdvLWFudmlsZjAuMzcuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbPkLQpfXUdQYbxpAN-vPLxWYbF-mAHBrLYvEb_WHrvOEozZlhZIGDa2NhcmdvLWFudmlsZjAuMzcuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
