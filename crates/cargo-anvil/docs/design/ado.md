@@ -224,12 +224,16 @@ cargo-binstall.
 ## Caching
 
 Cache identity includes OS, architecture, optional Cargo configuration and
-toolchain files at both the repository and selected workspace roots, and catalog
-versions. Absent Cargo configuration files do not prevent cache lookup.
-Manifest and lockfile changes do not
-invalidate installed tools. Build outputs, rustup toolchains, and impact
-artifacts are not cached. Check steps disable incremental compilation.
-The setup template exposes no cache-namespace override.
+toolchain files at both the repository and selected workspace roots, and the
+catalog minimums hashed from `.anvil/setup.just`. The key does not include
+resolved tool versions, so warm caches preserve earlier-installed binaries.
+Cold or expired caches, and separate OS or architecture matrix legs on the same
+commit, can resolve newer releases matching the `>=` minimum. Absent Cargo
+configuration files do not prevent cache lookup. Manifest and lockfile changes
+do not invalidate installed tools. Build outputs, rustup toolchains, and
+impact artifacts are not cached. Check steps disable incremental compilation.
+The setup template exposes no cache-namespace override, so cached binaries
+persist until the cache expires or `.anvil/setup.just` changes.
 
 The root pipeline controls service connections, variable groups, and approval
 gates. Keep scheduled-only credentials out of PR pipelines; compliance

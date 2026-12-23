@@ -170,11 +170,15 @@ silently degrades later checks.
 
 Cargo binaries, install ledgers, and registry downloads are cached by OS,
 architecture, Cargo configuration and toolchain files at both the repository
-and selected workspace roots, catalog versions, and job. Both legacy and TOML
-configuration filenames participate when present. Jobs can restore other jobs'
-installs within the same cache generation. `Cargo.lock` changes do not
-invalidate installed tools. Build outputs and impact artifacts are not part
-of this cache.
+and selected workspace roots, the catalog minimums hashed from
+`.anvil/setup.just`, and job. The key does not include resolved tool versions,
+so warm caches preserve earlier-installed binaries. Cold or evicted caches,
+and separate OS or architecture matrix legs on the same commit, can resolve
+newer releases matching the `>=` minimum. Deleting the Actions cache forces
+fresh resolution. Both legacy and TOML configuration filenames participate
+when present. Jobs can restore other jobs' installs within the same cache
+generation. `Cargo.lock` changes do not invalidate installed tools. Build
+outputs and impact artifacts are not part of this cache.
 
 The test and MSRV jobs enable disk cleanup on GitHub-hosted runners, removing
 unused preinstalled non-Rust toolchains. Cleanup is disabled by default in the

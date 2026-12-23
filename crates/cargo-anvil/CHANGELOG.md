@@ -2,10 +2,11 @@
 
 ## [Unreleased]
 
-## [0.36.1] - 2026-12-22
+## [0.37.1] - 2026-12-23
 
 - ✨ Features
 
+  - cargo-anvil: honor Cargo source redirection in binstall and containers (#526)
   - cargo-anvil: add optional update agent hooks
   - cargo-anvil: add standalone extensible update automation
 
@@ -28,6 +29,20 @@
 - ♻️ Code Refactoring
 
   - cargo-anvil: simplify update automation
+
+## [0.37.0] - 2026-12-22
+
+- ✨ Features
+
+  - cargo-anvil: install catalog tools with inclusive >= minimum versions
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
+
+- 📚 Documentation
+
+  - cargo-anvil: note minimum-versioned Cargo tools in container docs
 
 ## [0.36.0] - 2026-12-22
 

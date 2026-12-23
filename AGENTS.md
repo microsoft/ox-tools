@@ -38,7 +38,7 @@ may be missing. Keep the crate version, `Cargo.lock`, and generated manifest
 metadata synchronized; do not hand-edit `.anvil/manifest.toml` to fix this.
 
 When publishing a new version of an `ox-tools` tool that `cargo-anvil` uses,
-update its pin in
+update its minimum version in
 `crates/cargo-anvil/templates/justfiles/anvil/setup/versions.just`, bump
 `cargo-anvil` with
 `.\scripts\release-crate.ps1 cargo-anvil -Version <new-version>`, and

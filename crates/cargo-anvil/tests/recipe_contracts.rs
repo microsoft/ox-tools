@@ -129,25 +129,33 @@ fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> 
         .unwrap()
 }
 
-/// Runs binstall installation with executable stand-ins and returns Cargo's invocations.
-fn run_binstall_install(root: &Path, binstall_succeeds: bool) -> (Output, String) {
+/// Runs binstall installation with executable stand-ins and returns installer invocations.
+fn run_binstall_install(root: &Path, binstall_succeeds: bool) -> (Output, String, String) {
     let tools = TempDir::new().unwrap();
     // The typographic apostrophe catches accidental interpolation into
     // PowerShell source, where the character can delimit a string.
     let tools_dir = tools.path().join("binstall’s tools");
     std::fs::create_dir(&tools_dir).unwrap();
+    let binstall_log = tools_dir.join("binstall-install.log");
     let cargo_log = tools_dir.join("cargo-install.log");
 
     #[cfg(windows)]
     let (binstall, cargo) = {
-        let binstall = tools_dir.join("cargo-binstall-test.cmd");
-        let exit_code = i32::from(!binstall_succeeds);
-        write(&binstall, &format!("@echo off\r\nexit /b {exit_code}\r\n"));
+        let binstall = tools_dir.join("cargo-binstall-test.ps1");
+        let failure = if binstall_succeeds {
+            String::new()
+        } else {
+            "exit 1\r\n".to_owned()
+        };
+        write(
+            &binstall,
+            &format!("Add-Content -LiteralPath $env:ANVIL_TEST_BINSTALL_LOG -Value ($args -join ' ')\r\n{failure}"),
+        );
 
-        let cargo = tools_dir.join("cargo.cmd");
+        let cargo = tools_dir.join("cargo.ps1");
         write(
             &cargo,
-            "@echo off\r\nif \"%~1\"==\"install\" echo %*>>\"%ANVIL_TEST_CARGO_LOG%\"\r\nexit /b 0\r\n",
+            "if ($args[0] -eq 'install') { Add-Content -LiteralPath $env:ANVIL_TEST_CARGO_LOG -Value ($args -join ' ') }\r\n",
         );
         (binstall, cargo)
     };
@@ -158,7 +166,10 @@ fn run_binstall_install(root: &Path, binstall_succeeds: bool) -> (Output, String
 
         let binstall = tools_dir.join("cargo-binstall-test");
         let exit_code = i32::from(!binstall_succeeds);
-        write(&binstall, &format!("#!/bin/sh\nexit {exit_code}\n"));
+        write(
+            &binstall,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ANVIL_TEST_BINSTALL_LOG\"\nexit {exit_code}\n"),
+        );
         std::fs::set_permissions(&binstall, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let cargo = tools_dir.join("cargo");
@@ -190,12 +201,14 @@ fn run_binstall_install(root: &Path, binstall_succeeds: bool) -> (Output, String
         ])
         .current_dir(root)
         .env("ANVIL_CARGO_BINSTALL", binstall)
+        .env("ANVIL_TEST_BINSTALL_LOG", &binstall_log)
         .env("ANVIL_TEST_CARGO_LOG", &cargo_log)
         .env("PATH", path)
         .output()
         .unwrap();
+    let binstall_invocations = std::fs::read_to_string(binstall_log).unwrap_or_default();
     let cargo_invocations = std::fs::read_to_string(cargo_log).unwrap_or_default();
-    (output, cargo_invocations)
+    (output, binstall_invocations, cargo_invocations)
 }
 
 /// Reports whether the external interpreters needed by recipe contract tests exist.
@@ -524,19 +537,21 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     ));
 }
 #[test]
-fn setup_uses_lazy_inventory_and_exact_install_policy() {
+fn setup_uses_lazy_inventory_and_minimum_install_policy() {
     let generated = generated();
     let recipes = &generated.setup;
     for contract in [
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
-        r#"source_command=("cargo install --locked --version =" + minimum + " " + name)"#,
-        r#"binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name)"#,
+        r#"source_command=("cargo install --locked --version \">=" + minimum + "\" " + name)"#,
+        r#"binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name)"#,
         r#"binary_command + " || " + source_command"#,
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
     }
+    assert!(!recipes.contains("cargo install --locked --version ="));
+    assert!(!recipes.contains("--no-confirm --locked --version ="));
     assert!(!recipes.contains("_install-tool-binstall"));
     assert!(!recipes.contains("Read-CargoConfig"));
     assert!(!recipes.contains("_install-bootstrap-tool"));
@@ -642,7 +657,7 @@ fn binstall_failure_falls_back_to_cargo_install() {
     }
 
     let generated = generated();
-    let (output, cargo_invocations) = run_binstall_install(generated.temp.path(), false);
+    let (output, binstall_invocations, cargo_invocations) = run_binstall_install(generated.temp.path(), false);
 
     assert!(
         output.status.success(),
@@ -651,8 +666,12 @@ fn binstall_failure_falls_back_to_cargo_install() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
+        binstall_invocations.trim(),
+        "--no-confirm --locked --version >=9.8.7 anvil-fallback-contract"
+    );
+    assert_eq!(
         cargo_invocations.trim(),
-        "install --locked --version =9.8.7 anvil-fallback-contract"
+        "install --locked --version >=9.8.7 anvil-fallback-contract"
     );
 }
 
@@ -664,13 +683,17 @@ fn binstall_success_does_not_invoke_cargo_install() {
     }
 
     let generated = generated();
-    let (output, cargo_invocations) = run_binstall_install(generated.temp.path(), true);
+    let (output, binstall_invocations, cargo_invocations) = run_binstall_install(generated.temp.path(), true);
 
     assert!(
         output.status.success(),
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        binstall_invocations.trim(),
+        "--no-confirm --locked --version >=9.8.7 anvil-fallback-contract"
     );
     assert!(cargo_invocations.is_empty(), "unexpected cargo invocations: {cargo_invocations}");
 }
