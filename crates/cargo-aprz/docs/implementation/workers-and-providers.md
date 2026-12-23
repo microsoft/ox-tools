@@ -70,7 +70,7 @@ The docs provider fetches the matching rustdoc JSON from docs.rs. A docs failure
 
 ## Repository analysis
 
-The Worker uses `git clone --filter=blob:none --single-branch --no-tags` to create a blobless partial clone in ephemeral scratch storage. The clone retains the full commit history needed for lifetime commit counts, the first commit, contributors, and rolling windows while avoiding unnecessary blob downloads. The process environment sets `GIT_TERMINAL_PROMPT=0`, disables submodule recursion, and sets `core.hooksPath=/dev/null`. Network policy restricts outbound destinations to the upstream hosts required by the canonical repository specification.
+The Worker uses `git clone --filter=blob:none --single-branch --no-tags` to create a blobless partial clone in ephemeral scratch storage. The clone retains the full commit history needed for lifetime commit counts, the first commit, contributors, and rolling windows while avoiding unnecessary blob downloads. Workflow detection inspects `.github/workflows` via `git ls-tree` and targeted blob reads or sparse fetch rather than a full working-tree checkout so the clone does not fetch unrelated repository blobs. The process environment sets `GIT_TERMINAL_PROMPT=0`, disables submodule recursion, and sets `core.hooksPath=/dev/null`. Network policy restricts outbound destinations to the upstream hosts required by the canonical repository specification.
 
 Repository analysis derives:
 

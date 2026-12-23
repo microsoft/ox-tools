@@ -107,7 +107,3 @@ The deployment sequence performs these operations:
 `pre01` restarts App Service containers directly and has no deployment slots. Azure Front Door shields cached `200 OK` responses during the short restart. Interrupted Worker jobs remain on their Queue leases until visibility expiry, and `offspring` termination handles active child process trees before cleanup.
 
 The environment uses default Azure DNS names. Front Door remains public while origin access stays limited to the `AzureFrontDoor.Backend` service tag and the environment's Front Door identifier.
-
-## Deferred operational work
-
-Deferred operational automation is tracked in [`../../TODO.md`](../../TODO.md).
