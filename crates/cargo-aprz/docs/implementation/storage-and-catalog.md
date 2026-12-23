@@ -2,15 +2,7 @@
 
 ## Purpose
 
-The backend uses Blob, Table, and Queue services from one Azure Storage account. This arrangement matches the workloads: immutable point-read artifacts, small mutable tracking records, and tiny at-least-once jobs.
-
-## Terminology
-
-- **Catalog Generation Snapshot**: a complete, immutable catalog publication produced by one ingest run.
-- **Atomic Manifest Switch**: the single manifest replacement that makes a validated generation visible.
-- **Target Key**: the canonical identity of a version or repository.
-- **Expiring Claim**: a short-lived Table record that limits duplicate enqueue operations.
-- **Debounced Activity Write**: an activity timestamp update skipped when a recent timestamp already records equivalent use.
+The backend uses Blob, Table, and Queue services from one Azure Storage account. This arrangement matches the workloads: immutable catalog generations, conditionally updated worker artifacts, small mutable tracking records, and tiny at-least-once jobs.
 
 ## Blob layout
 
@@ -29,7 +21,7 @@ worker-artifacts/
   repo/<encoded-host>/<encoded-owner>/<encoded-repo>.json
 ```
 
-The daily ingest job builds a generation in a new path, validates it, and then replaces `catalog-manifest.json`. Readers resolve the manifest once and use that generation consistently. The catalog therefore changes with one compact atomic pointer rather than millions of per-record Blob writes.
+The daily ingest job builds a catalog generation in a new path, validates it, and then atomically replaces `catalog-manifest.json` after all generation files are durable. Readers resolve the manifest once and use that generation consistently, so they observe either the complete previous generation or the complete next generation.
 
 The generation remains immutable after publication. That property enables safe concurrent reads during ingest and supports validation or diagnosis without changing the active response. Old generations remain available according to the configured retention policy. Each generation includes a canonical `RepoSpec` index published by bulk ingest.
 
@@ -41,7 +33,9 @@ Worker artifacts remain independent per target. A version artifact contains `sch
 | `unavailable` | The upstream confirms that this component is not available. |
 | `error` | A bounded collection attempt failed. |
 
-The service permanently caches a `found` version artifact, including its `.crate` tarball analysis and documentation result. For an active repository target, a `found` artifact remains available and refreshes every 7 days. `unavailable` and `error` carry an expiry. The origin stops serving an expired failure, requests new work, and returns `pending`.
+A successful version component remains cached permanently and independently. A docs `unavailable` or `error` result expires and retries without discarding a successful `.crate` result, and the same rule applies in reverse. The origin serves successful components while an expired failed sibling produces asynchronous retry work.
+
+Repository components refresh independently. A successful component remains available as stale data when a refresh fails, while a failed sibling expires and retries. `unavailable` and `error` results remain available only until their component expiry; the origin then treats that component as pending and requests new work.
 
 ## Catalog publication
 
@@ -60,7 +54,7 @@ sequenceDiagram
     API->>Stage: perform catalog point lookup
 ```
 
-The manifest switch happens only after all generation files are durable. Readers either resolve the complete old generation or the complete new generation; they never observe a partially published catalog.
+Workers publish version and repository artifacts independently with conditional Blob writes.
 
 ## Table layout
 
@@ -88,7 +82,7 @@ Table stores timestamps as `Int64` Unix seconds. This avoids serializer-specific
 
 The origin writes `last_requested_at` with a 24-hour debounce, updating it only when the stored value is older than that interval. A fresh edge hit does not reach origin at all, so the value intentionally represents observed origin activity rather than every client request. Its purpose is only to stop automatic refresh of inactive targets.
 
-The Refresh Sweep Job paginates the tracking table and selects:
+The refresh sweep job paginates the tracking table and selects:
 
 ```text
 last_requested_at >= now - 30 days
@@ -123,7 +117,7 @@ sequenceDiagram
     W->>Q: delete message
 ```
 
-Creating a Table claim and enqueuing a Queue message are not atomic across services. A caller reconciles this gap by:
+Creating a Table claim and enqueuing a Queue message are not atomic across services. The origin reconciles this gap by:
 
 1. Reading the artifact and claim.
 2. Creating an expiring claim only when absent or expired.
@@ -132,7 +126,7 @@ Creating a Table claim and enqueuing a Queue message are not atomic across servi
 
 Workers also handle duplicate or replayed messages. They verify current artifact state, use conditional Blob writes, and delete Queue messages only after the durable artifact and claim transitions succeed. A later duplicate then observes the completed output and exits without replacing it with older data.
 
-The initial visibility timeout exceeds the hard job deadline, or the Worker renews it while processing. If a message repeatedly returns, the Worker copies its diagnostic identity to the poison collection and deletes the Queue message. Poison processing remains idempotent because copy and delete are themselves at-least-once operations.
+The initial queue visibility timeout exceeds the hard job deadline, or the Worker renews it while processing. If a message repeatedly returns, the Worker copies its diagnostic identity to the poison collection and deletes the Queue message. Poison processing remains idempotent because copy and delete are themselves at-least-once operations.
 
 The Worker reserves execution slots for `jobs-ondemand`. Refresh work uses the remaining slots and pauses GitHub-dependent jobs when the shared quota row falls below the 20% reserve used to protect interactive requests.
 
@@ -140,7 +134,7 @@ The Worker reserves execution slots for `jobs-ondemand`. Refresh work uses the r
 
 The `serve-api` role composes the active catalog generation with independent worker artifacts. It never performs upstream collection while a request waits.
 
-For `GET /v1/repos/{host}/{owner}/{repo}`, the API verifies that the canonical repository belongs to the active generation's `RepoSpec` index before reading an artifact, claiming a target, or enqueuing work. The API returns `not_found` for a repository that the index does not contain.
+For `GET /v1/repos/{host}/{owner}/{repo}`, the origin verifies that the canonical repository belongs to the active generation's `RepoSpec` index before reading an artifact, creating a claim, or enqueuing work. An unindexed repository returns `not_found` and never enters `pending`.
 
 ```text
 AFD request
@@ -149,13 +143,18 @@ AFD request
     |
     +-- version tier --------> catalog version + version artifact
     |
-    +-- repository tier -----> repository artifact
+    +-- repository tier -----> active catalog RepoSpec entry
              |
-             +-- missing/cold -> claim + Queue + "pending"
-             +-- found --------> "ready"; refresh async when stale
-             +-- terminal -----> "ready"; preserve failure until expiry
+             +-- unavailable -> "not_found"
+             |
+             +-- available ---> repository artifact
+                                  |
+                                  +-- missing/cold -> claim + Queue + "pending"
+                                  +-- found --------> "ready"; refresh async when stale
+                                  +-- expired failure -> claim + Queue + "pending"
+                                  +-- current failure -> "ready"; preserve until expiry
 ```
 
 The origin sets the edge lifetime by envelope state and resource tier: `pending` uses 30 seconds, `not_found` uses 300 seconds, ready crate and version responses use 3,600 seconds, and ready repository responses use 86,400 seconds. When a `ready` response contains any `error` or `unavailable` component, the API clamps `Cache-Control: public, max-age=...` to `min(tier_edge_ttl, remaining_origin_expiry_seconds)`. It sets `Last-Modified` to the latest timestamp contributing to the composed body. Front Door need not perform conditional revalidation on that header.
 
-Independent resources can temporarily age at different edge moments. A repository artifact can therefore become ready before a crate response cached at the edge points at it. The client treats each resource independently and continues polling only resources in `pending`; this makes edge skew recover naturally without a cross-resource transaction.
+Independent resources can temporarily expire at different times. A repository artifact can therefore become ready before a version response cached at the edge supplies the `repo_spec` needed for the second request wave. The client treats each resource independently and continues polling only resources in `pending`; this lets edge skew recover without a cross-resource transaction.

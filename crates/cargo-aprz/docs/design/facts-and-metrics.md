@@ -4,22 +4,7 @@ Facts represent independently collected observations about a crate, its
 published version, and its public repository. Metric extraction converts those
 facts into one typed map that checks and every report generator consume.
 
-## Terminology
-
-- A **Fact Provider Outcome** states whether a provider found data, found none,
-  or failed.
-- A **Normalized Metric** is a stable name and typed value derived from one or
-  more facts.
-- An **Immutable Version Fact** belongs to one published crates.io artifact and
-  does not describe mutable repository state.
-- An **Evolving Repository Fact** describes the public repository at analysis
-  time.
-- A **Bug Label Pattern** is a case-insensitive regular expression used to
-  select the bug subset of issues.
-
 ## Fact domains and immutability
-
-The system assembles the following domains:
 
 | Domain | Ownership and contents |
 | --- | --- |
@@ -46,16 +31,6 @@ while allowing repository activity to evolve.
 Component outcomes remain independent. A missing docs result does not discard
 catalog facts, and an unavailable hosting result does not discard version code
 metrics.
-
-```text
-daily catalog + RustSec ----+
-                            |
-version `.crate` + docs -----+--> CrateFacts --> typed Metrics map
-                            |
-repository + coverage ------+
-
-failure of one fact component affects its own metrics, not its siblings
-```
 
 ## Metric representation and missing data
 
@@ -103,16 +78,16 @@ Out-of-range day counts are malformed and ignored.
 The `now` value used by checks comes from the local system clock and retains
 the local offset. HTML report headers and diagnostics also use local time. At
 the check-evaluation boundary, timestamp conversion preserves the represented
-instant. Check evaluation cannot represent UTC offsets of 24 hours or more,
-so such an offset produces an inconclusive outcome.
+instant. Check evaluation cannot represent an absolute UTC offset of 24 hours
+or more, so such an offset produces an inconclusive outcome.
 
 ```text
 source instant ---- timestamps -----> metrics -----> check now comparisons
        |
        +-- date-only data -- UTC civil day --> rolling 90/180/365 day counts
 
-local offset < 24h: valid check timestamp
-local offset >= 24h: inconclusive evaluation
+absolute local UTC offset < 24h: valid check timestamp
+absolute local UTC offset >= 24h: inconclusive evaluation
 ```
 
 ## Check collection sizing
@@ -130,8 +105,7 @@ or grapheme clusters:
 | `U+1F980` | 1 |
 | `e` followed by `U+0301` | 2 |
 
-List size counts elements. For example, a list with duplicate textual owner
-elements count each item independently.
+List size counts elements. Duplicate owners count separately.
 
 ## Issue and bug classification
 
@@ -147,8 +121,10 @@ from the raw hosting payload. Invalid patterns fail configuration loading.
 
 Issues without labels are not bugs. The `activity.labeled_issue_ratio` metric
 exposes labeling coverage so policy can distinguish a small bug population
-from a repository that does not label issues. An empty `bug_labels` list
-disables bug classification and leaves bug metrics at zero.
+from a repository that does not label issues. When hosting data is available,
+an empty `bug_labels` list disables bug classification and leaves bug counts
+at zero. When hosting data is unavailable, the corresponding metrics remain
+absent rather than becoming zero.
 
 Pull requests never participate in bug matching. Reopened issues retain both
 their `closed_at` timestamp and open state, so the client can include the

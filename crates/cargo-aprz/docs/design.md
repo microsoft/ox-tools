@@ -54,10 +54,11 @@ to about a day to appear.
 
 ### Best-effort, fail-open appraisal
 
-Missing or temporarily unavailable metrics never falsely block a build.
-Only an explicit `false` result from a required check triggers a required-gate
-failure. An inconclusive check remains visible in reports, and scoring
-excludes inconclusive weighted checks from both point totals.
+Missing or temporarily unavailable metrics never make policy evaluation
+falsely block a build. Only an explicit `false` result from a required check
+triggers a required-gate failure. An inconclusive check remains visible in
+reports, and scoring excludes inconclusive weighted checks from both point
+totals. Fail-open policy evaluation does not mask retrieval failures.
 
 ### Local privacy and local policy
 
@@ -72,10 +73,11 @@ Cargo workspace. A CI pipeline can use the same policy and request a non-zero
 exit status for selected risk levels. Both paths receive the same metrics and
 appraisal model in every report format.
 
-The Client traverses the complete Cargo dependency graph to discover public
-crates.io dependencies. It sends only canonical public crate and version
-identifiers to the Appraisal Service. It evaluates policy and renders reports
-on the caller's machine.
+For `cargo aprz deps`, the client traverses the complete Cargo dependency graph
+to discover public crates.io dependencies. Commands with explicit crate
+targets do not traverse a Cargo graph. The client sends only canonical public
+crate and version identifiers to the Appraisal Service. It evaluates policy and
+renders reports on the caller's machine.
 
 The Appraisal Service gathers package metadata, advisories, source quality,
 documentation, repository health, and maintenance activity. Independent
@@ -83,25 +85,9 @@ providers can be unavailable without discarding facts from other providers.
 
 ## End-to-end pipeline
 
-```text
-Cargo graph or explicit target
-           |
-           v
-      select public crates
-           |
-           v
-  Appraisal Service facts
-           |
-           v
- local metrics and checks
-           |
-           v
- appraisals and reports
-```
-
 ```mermaid
 flowchart LR
-    subgraph Client["Client"]
+    subgraph client["client"]
         A[Select public targets] --> B[Retrieve shared facts]
         B --> C[Normalize metrics]
         C --> D[Apply local policy]
@@ -122,7 +108,7 @@ flowchart LR
 
 ## System boundary
 
-The Client owns:
+The client owns:
 
 - argument parsing, command routing, and Cargo metadata traversal;
 - public crates.io package filtering;
@@ -139,12 +125,10 @@ The Appraisal Service owns:
 - independent fact availability, asynchronous refresh, and failure expiry;
 - shared, caller-independent public facts.
 
-The Client never sends manifests, private package names, local source, policy
+The client never sends manifests, private package names, local source, policy
 checks, or caller-specific issue classifications to the Appraisal Service.
 
 ## Design chapters
-
-The primary chapters define user-visible contracts:
 
 | Chapter | Contract |
 | --- | --- |
@@ -152,9 +136,4 @@ The primary chapters define user-visible contracts:
 | [Facts and metrics](design/facts-and-metrics.md) | Fact ownership, typed metrics, timestamps, collection sizes, issue and bug classification. |
 | [Policy and evaluation](design/policy-and-evaluation.md) | Required and weighted checks, inconclusive behavior, appraisal states, and rejection. |
 | [Reporting](design/reporting.md) | Console, JSON, HTML, CSV, and Excel output contracts. |
-
-The secondary chapter defines the service protocol:
-
-| Chapter | Contract |
-| --- | --- |
 | [Backend API](design/backend-api.md) | Service protocol, resources, caching, freshness, and compact hosting payloads. |

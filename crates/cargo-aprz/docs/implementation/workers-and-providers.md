@@ -4,14 +4,6 @@
 
 Workers convert external public data into stable backend artifacts. They bound subprocesses, network transfers, archive extraction, retries, and rate consumption so one target cannot consume the whole service.
 
-## Terminology
-
-- **Tarball Analysis**: immutable source analysis of one published `.crate` archive.
-- **Repository Analysis**: evolving Git, workflow, hosting, and coverage analysis of a repository.
-- **Gentle Customer Mode**: unauthenticated GitHub access with conservative concurrency and pacing.
-- **Whole-Transfer Retry**: a retry that discards an incomplete or invalid response and restarts the transfer.
-- **Cache Lease**: the expiring Queue visibility period for one dequeued job.
-
 ## Daily bulk ingest
 
 ```text
@@ -44,10 +36,13 @@ The RustSec provider acquires a `.tar.gz` archive, accepts the `crates/` root or
 ```mermaid
 flowchart TD
     D[Worker dispatcher] --> OD{jobs-ondemand available?}
-    OD -->|yes| O[Claim reserved slot]
-    OD -->|no| RF{GitHub quota permits refresh?}
-    RF -->|yes| R[Run jobs-refresh]
-    RF -->|no| WAIT[Wait and renew telemetry]
+    OD -->|yes| O[Run jobs-ondemand]
+    OD -->|no| RF[Select jobs-refresh]
+    RF --> GH{GitHub-dependent refresh?}
+    GH -->|no| R[Run refresh job]
+    GH -->|yes| Q{GitHub quota permits refresh?}
+    Q -->|yes| R
+    Q -->|no| WAIT[Wait and emit job telemetry]
     O --> KIND{Job kind}
     R --> KIND
     KIND -->|version| V[.crate + docs.rs analysis]
@@ -70,7 +65,7 @@ The docs provider fetches the matching rustdoc JSON from docs.rs. A docs failure
 
 ## Repository analysis
 
-The Worker uses `git clone --filter=blob:none --single-branch --no-tags` to create a blobless partial clone in ephemeral scratch storage. The clone retains the full commit history needed for lifetime commit counts, the first commit, contributors, and rolling windows while avoiding unnecessary blob downloads. Workflow detection inspects `.github/workflows` via `git ls-tree` and targeted blob reads or sparse fetch rather than a full working-tree checkout so the clone does not fetch unrelated repository blobs. The process environment sets `GIT_TERMINAL_PROMPT=0`, disables submodule recursion, and sets `core.hooksPath=/dev/null`. Network policy restricts outbound destinations to the upstream hosts required by the canonical repository specification.
+The Worker uses `git clone --filter=blob:none --no-checkout --single-branch --no-tags` to create a blobless partial clone in ephemeral scratch storage. The clone retains the full commit history needed for lifetime commit counts, the first commit, contributors, and rolling windows without checking out `HEAD` and downloading its working-tree blobs. Workflow detection inspects `.github/workflows` via `git ls-tree` and targeted blob reads or sparse fetch, so the clone does not fetch unrelated repository blobs. The process environment sets `GIT_TERMINAL_PROMPT=0`, disables submodule recursion, and sets `core.hooksPath=/dev/null`. Network policy restricts outbound destinations to the upstream hosts required by the canonical repository specification.
 
 Repository analysis derives:
 
@@ -81,7 +76,7 @@ Repository analysis derives:
 - raw GitHub or Codeberg issue and pull-request records;
 - Codecov coverage when available.
 
-The raw hosting payload interns label strings and separates issues from pull requests. It preserves `created_at`, `closed_at`, `merged_at`, and `is_open` independently so the frontend can handle reopened items. The combined collection stays within 1,000 records and a 10-year `updated_since` window.
+The raw hosting payload interns label strings and separates issues from pull requests. It preserves `created_at`, `closed_at`, `merged_at`, and `is_open` independently so the client can handle reopened items. The combined collection stays within 1,000 records and a 10-year `updated_since` window.
 
 Repository analysis does not run `cargo metadata`; package-level metadata belongs to the immutable `.crate` path.
 
@@ -101,13 +96,13 @@ stateDiagram-v2
 
 The Worker starts `git` and `cargo metadata` only through `offspring`. A hard deadline or backend `SIGTERM` terminates the complete child process tree before scratch cleanup starts. This ordering prevents a detached child from holding files, continuing network activity, or writing into a directory that the Worker has removed.
 
-The Worker releases its Queue lease only by deleting the completed message. Interrupted work retains the lease until visibility expiry, allowing another Worker to replay it without changing the completed result.
+The Worker deletes a completed message before its queue visibility timeout expires. If processing stops, the message becomes visible when the timeout expires, allowing another Worker to replay it without changing the completed result.
 
 ## HTTP transport
 
 `fetch` uses a direct Tokio and rustls transport. It does not trust environment proxy configuration, which keeps service behavior independent from host environment variables. Runtime construction is lazy so configuration and unit tests do not open a network stack unnecessarily.
 
-Small responses use a one-minute body deadline. Large transfers use a whole-transfer Seatbelt wrapper so a retry starts from a clean state instead of resuming from an ambiguous partial body. The client retries transport failures, 5xx responses, 429 responses, and 403 responses with `Retry-After` up to the bounded retry policy. Redirect handling permits at most 10 redirects and removes sensitive `Authorization` values when the origin changes.
+Small responses use a one-minute body deadline. Large transfers discard incomplete bodies and restart the bounded transfer from a clean state rather than resuming an ambiguous partial body. The client retries transport failures, 5xx responses, 429 responses, and 403 responses with `Retry-After` up to the bounded retry policy. Redirect handling permits at most 10 redirects and removes sensitive `Authorization` values when the origin changes.
 
 Requests send `User-Agent: cargo-aprz`. Hosting calls pause for at most one hour when the upstream provides a rate-limit reset. Request instrumentation records transfer duration and bytes without putting crate names or repository specifications on metric labels.
 
@@ -115,7 +110,7 @@ Requests send `User-Agent: cargo-aprz`. Hosting calls pause for at most one hour
 
 The Worker operates without a personal access token. With GitHub App configuration, it reads the private key from a versionless Key Vault reference, creates a short-lived installation token, and renews that token as needed. Multi-key rotation uploads a new secret version, refreshes the Key Vault reference, verifies traffic, and then revokes the old GitHub App key.
 
-Without GitHub App configuration, the Worker enters gentle customer mode:
+Without GitHub App configuration, the Worker uses unauthenticated GitHub access:
 
 ```text
 GitHub call scheduler
@@ -128,10 +123,10 @@ GitHub call scheduler
   X-RateLimit-Remaining and Retry-After remain safety limits
 ```
 
-The backend shares no provider credentials with the frontend. A local PEM path provides the same authenticated behavior for local development, while unauthenticated mode remains usable for a filtered catalog.
+The backend shares no provider credentials with the client. A local PEM path provides the same authenticated behavior for local development, while unauthenticated GitHub access remains usable for a filtered catalog.
 
 ## Provider testing
 
-Unit tests use channel-controlled in-memory `fakeable` I/O and `future_assert` to prove cancellation, lease, and retry behavior without relying on wall-clock delays. Native provider tests use Wiremock for HTTP request and response behavior, including pagination, retry headers, malformed bodies, redirect policy, and cancellation.
+Unit tests use channel-controlled in-memory `fakeable` I/O and `future_assert` to prove cancellation, queue visibility timeout, and retry behavior without relying on wall-clock delays. Native provider tests use Wiremock for HTTP request and response behavior, including pagination, retry headers, malformed bodies, redirect policy, and cancellation.
 
-The testing boundary exercises provider behavior at the HTTP and process interface rather than asserting that specific implementation helpers were called. Azurite tests cover claim, Queue, Blob, and expiry behavior independently of the public providers.
+Azurite tests cover claim, Queue, Blob, and expiry behavior independently of the public providers.

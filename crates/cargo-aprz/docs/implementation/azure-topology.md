@@ -4,19 +4,12 @@
 
 The Azure topology separates public reads, long-running analysis, catalog ingest bursts, and scheduled refresh work. Each service scales according to its actual workload while all backend roles pull the same immutable container image.
 
-## Terminology
-
-- **Origin Lock-Down**: the API App Service access rule that accepts requests only from its Front Door instance.
-- **Sitecontainer Sidecar**: a companion container in an App Service Linux Web App, sharing the app network and configured through `sitecontainers`.
-- **Consumption Free Grant**: Azure Container Apps Job usage that can run within the subscription's free allocation.
-- **Managed Identity**: a Microsoft cloud identity assigned to an Azure resource; a user-assigned identity can be shared, while a system-assigned identity belongs to one resource.
-
 ## Resource topology
 
 ```mermaid
 flowchart TB
     Client[Developer and CI client] -->|HTTPS| AFD[Azure Front Door Standard]
-    AFD -->|200 OK origin traffic<br/>service tag plus X-Azure-FDID| API[API App Service for Linux]
+    AFD -->|HTTPS requests<br/>service tag plus X-Azure-FDID| API[API App Service for Linux]
     API --> Storage[(Azure Storage)]
     API -->|OTLP localhost:4318| AIC[API OTel sidecar]
 
@@ -28,18 +21,19 @@ flowchart TB
 
     Jobs[Scheduled Container Apps Jobs] --> Storage
     Jobs --> Upstream
+    Jobs -->|OTLP configured endpoint| JOC[Job OTel collector]
     API ~~~ Worker
     Images[(Dedicated ACR Basic)] --> API
     Images --> Worker
     Images --> Jobs
     AIC --> Monitor[Application Insights<br/>Log Analytics<br/>Managed Prometheus]
     WIC --> Monitor
-    Jobs --> Monitor
+    JOC --> Monitor
 ```
 
-Azure Front Door Standard terminates public HTTPS, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. In full local mode, a rules operation attaches `X-Tunnel-Skip-AntiPhishing-Page` when the origin is Microsoft Dev Tunnels. The API remains anonymous; callers do not supply Azure or backend credentials.
+Azure Front Door Standard terminates public HTTPS, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. In full mode, a rules operation attaches `X-Tunnel-Skip-AntiPhishing-Page` when the origin is Microsoft Dev Tunnels. The API remains anonymous; callers do not supply Azure or backend credentials.
 
-The API App Service runs the Axum `serve-api` role on its own Linux plan with HTTP/2 enabled, `/healthz`, and an OTel Collector in its sidecar container. Access Restrictions accept only `AzureFrontDoor.Backend` traffic whose `X-Azure-FDID` matches this environment. Direct access to the default `azurewebsites.net` name therefore does not bypass Front Door.
+The API App Service runs the Axum `serve-api` role on its own Linux plan with HTTP/2 enabled, `/healthz`, and an OTel Collector in a sitecontainer sidecar. The origin lock-down uses Access Restrictions to accept only `AzureFrontDoor.Backend` traffic whose `X-Azure-FDID` matches this environment. Direct access to the default `azurewebsites.net` name does not bypass Front Door.
 
 The Worker App Service runs `run-worker` on a separate Linux plan with `Always On = true`, a health endpoint, queue-depth scale-out, and a collector sidecar. The separate plans prevent API traffic and worker CPU or memory demand from competing at the host level. The Worker reserves concurrency for `jobs-ondemand`, so a busy refresh queue cannot starve interactive requests. A process receiving `SIGTERM` stops claiming work and terminates active child process trees before the App Service shutdown window closes.
 
@@ -53,6 +47,8 @@ Scheduled Azure Container Apps Jobs consume the same image:
 Consumption billing fits the short execution periods, and separate job identities produce clear ownership of ingest and queue activity.
 
 ## Credential-free identity
+
+A Managed Identity provides an Azure resource with an identity for credential-free authorization. A user-assigned identity can be shared across resources; a system-assigned identity belongs to one resource.
 
 | Resource and operation | Identity | Azure role |
 | --- | --- | --- |
@@ -85,7 +81,7 @@ cargo-aprz-backend Linux ELF
 
 The Dockerfile performs no Cargo dependency download and no compilation. It copies the host-built Linux executable and installs only runtime packages. An exec-form entry point starts the selected backend subcommand under `tini`; `tini` forwards termination signals and reaps child processes that `offspring` terminates.
 
-A dedicated ACR Basic stores the image. When the registry does not yet exist, `Deploy-Backend.ps1` deploys `modules/acr.bicep` first. It then pushes the image with a Git-SHA tag, resolves the immutable digest, and deploys the full `main.bicep` with that digest. App Service and Container Apps Jobs pull with `AcrPull`; registry credentials are never application secrets.
+A dedicated ACR Basic stores the image. Deployment tooling publishes the immutable image digest and uses that digest in `main.bicep`. App Service and Container Apps Jobs pull with `AcrPull`; registry credentials are never application secrets.
 
 The API and Worker launch a stock `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later through `sitecontainers`. The container starts with `--config=env:OTEL_CONFIG`, so the backend image does not embed collector configuration or a forked collector binary.
 
@@ -110,6 +106,6 @@ infra/
     dev-full.bicepparam
 ```
 
-`main.bicep` deploys these modules at resource-group scope. Parameter files select behavior without duplicating templates. The same templates produce `pre01` and a developer full-stack resource group; the latter substitutes the Dev Tunnel endpoint as the Front Door origin.
+`main.bicep` deploys these modules at resource-group scope. Parameter files select behavior without duplicating templates. The same templates produce `pre01` and a developer resource group for full mode; the latter substitutes the Dev Tunnel endpoint as the Front Door origin.
 
 The Bicep dependency graph deliberately passes resource identifiers and identity principal IDs rather than generated secrets. This makes every application permission reviewable beside the workload that uses it.

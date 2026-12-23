@@ -4,15 +4,6 @@ Every report format consumes the same sorted crate, metric, and appraisal
 structures. A report therefore reflects the same facts and policy decision
 regardless of output format.
 
-## Terminology
-
-- **Display Column Width** is the terminal width measured in rendered columns,
-  including wide and combining characters.
-- **Formula Neutralization** changes formula-like spreadsheet text so spreadsheet
-  applications treat it as a string.
-- A **Structured Appraisal Object** is the machine-readable state, score, and
-  check-outcome representation in JSON.
-
 ## Shared report model
 
 For each crate, the report model contains:
@@ -22,27 +13,15 @@ For each crate, the report model contains:
 - an optional appraisal with one valid state;
 - ordered check outcomes.
 
-The report omits the appraisal when both `high_risk` and `eval` are empty and no
-risk-rejection flag is active. A risk-rejection flag still runs evaluation.
-When that evaluation runs with no positive-weight `eval` checks, Phase 2 yields
-low risk with the neutral score `100`.
+The report omits the appraisal when both `high_risk` and `eval` are empty and
+no risk-rejection flag is active. A risk-rejection flag still runs evaluation.
+See [Policy and evaluation](policy-and-evaluation.md) for scoring and check
+outcome rules.
 
 File report flags can be combined. The console remains implicit only when no
 file report is generated and no risk rejection flag is selected. An explicit
 `--console` choice selects appraisal, reasons, and metric sections individually
 or together.
-
-```text
-crate facts
-    -> typed metrics
-    -> optional appraisal
-    -> shared ReportableCrate
-          +-> console
-          +-> JSON
-          +-> HTML
-          +-> CSV
-          +-> Excel
-```
 
 Crates sort by name and version so repeated runs produce stable row order.
 
@@ -83,25 +62,25 @@ The appraisal contract is:
 
 ```json
 {
-  "result": "HIGH RISK (...)",
-  "risk": "low | medium | high",
+  "result": "LOW RISK (75.0)",
+  "risk": "low",
   "required_check_failure": false,
   "score": 75.0,
   "awarded_points": 3,
   "available_points": 4,
-  "reasons": ["display string"],
+  "reasons": ["Published crate has no advisories"],
   "outcomes": [
     {
-      "name": "check name",
-      "description": "expected policy condition",
-      "disposition": "passed | failed | inconclusive",
+      "name": "no advisories",
+      "description": "The crate version has no advisories",
+      "disposition": "passed",
       "evaluation_error": null
     }
   ]
 }
 ```
 
-State invariants are visible in the JSON:
+The JSON exposes the appraisal state:
 
 - a scored appraisal sets `required_check_failure` to `false` and uses numeric
   score and point fields;
@@ -113,11 +92,10 @@ State invariants are visible in the JSON:
 use `risk`, the required-gate state, score fields, and check outcomes for
 decisions.
 
-An inconclusive required check appears in `outcomes` but does not set
+A required-gate failure records only required-check outcomes. An inconclusive
+required check appears in `outcomes` but does not set
 `required_check_failure`. An inconclusive weighted check appears in `outcomes`
-and contributes to neither `awarded_points` nor `available_points`. If no
-positive-weight check produces a boolean result, the scored appraisal has low
-risk and the neutral score `100`.
+and contributes to neither `awarded_points` nor `available_points`.
 
 ## HTML report
 
@@ -127,15 +105,16 @@ header uses the caller's local time.
 
 ## CSV and Excel reports
 
-CSV and Excel preserve numeric metrics as numeric values. Text values remain
-text, including list rendering and policy descriptions.
+CSV and Excel preserve numeric metric values without modification. Text values
+remain text, including list rendering and policy descriptions.
 
 CSV treats crate headers, metric names, and textual metric values as untrusted
 spreadsheet input. If the first non-whitespace character is `=`, `+`, `-`, or
 `@`, the writer prefixes an apostrophe before ordinary RFC-style escaping.
 This neutralization occurs before comma, quote, carriage-return, and newline
-escaping. Numeric metrics do not pass through text neutralization, which keeps
-their cell type numeric.
+escaping. CSV has no native numeric cell type, but numeric metric values remain
+unquoted and unmodified where applicable rather than passing through text
+neutralization.
 
 Excel writes textual metrics as string cells and integer or floating-point
 metrics as numeric cells. Missing metrics produce empty cells rather than

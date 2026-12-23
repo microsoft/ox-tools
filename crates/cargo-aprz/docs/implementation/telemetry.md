@@ -1,4 +1,3 @@
-
 # Telemetry
 
 ## Purpose
@@ -8,15 +7,13 @@ Telemetry explains request, queue, provider, and job behavior without making sen
 ## Terminology
 
 - **Low-Cardinality Metric**: a numeric time series with labels drawn from small, bounded sets.
-- **High-Cardinality Event or Span**: a structured record that can contain target-specific identifiers.
-- **Delta Temporality**: a metric representation that reports change since the prior collection interval.
-- **Data Collection Endpoint and Rule (DCE/DCR)**: Azure Monitor resources that receive OTLP data and route it to destinations.
+- **Events and Spans**: structured records that can contain target-specific identifiers.
 
 ## Instrumentation pipeline
 
 ```text
 +-------------------------+     OTLP/HTTP     +-----------------------------+
-| Rust backend role       | ----------------> | OTel Collector sidecar      |
+| App Service role        | ----------------> | OTel Collector sidecar      |
 | observed                | localhost:4318    | otel-contrib >= 0.148.0     |
 | observed_destination    |                   | --config=env:OTEL_CONFIG    |
 | azure_resource_detector |                   | Managed Identity            |
@@ -26,18 +23,18 @@ Telemetry explains request, queue, provider, and job behavior without making sen
                          |                                                  |
                          v                                                  v
               Managed Prometheus                            Log Analytics / Application Insights
-              low-cardinality metrics                      high-cardinality events and spans
+              low-cardinality metrics                      events and spans
                          |                                                  |
                          +----------------------+---------------------------+
                                                 v
                               Portal Grafana dashboards and Workbooks
 ```
 
-Every backend role configures `observed`, `observed_destination`, and `azure_resource_detector`. `AzureResourceDetector::new()` enriches resources with available Azure platform identity. `opentelemetry-otlp` targets `http://localhost:4318`. If minimal local mode has no OTLP endpoint, the same structured events go to stdout.
+Every backend role configures `observed`, `observed_destination`, and `azure_resource_detector`. `AzureResourceDetector::new()` enriches resources with available Azure platform identity. App Service roles export OTLP to their localhost sidecar at `http://localhost:4318`. Scheduled Container Apps Jobs export OTLP to the configured collector endpoint. Minimal mode emits the same structured telemetry to stdout when it has no OTLP endpoint.
 
 ## Cardinality boundary
 
-Metric labels remain small and finite:
+Each Low-Cardinality Metric uses labels from a small, finite set:
 
 | Metric | Label set |
 | --- | --- |
@@ -49,7 +46,7 @@ Metric labels remain small and finite:
 
 `repo_spec`, crate name, and version never appear as metric labels. Their unbounded values would create expensive time-series growth in Managed Prometheus.
 
-Structured events and spans carry those identifiers where they support diagnosis. A worker completion span records `repo_spec`, `crate_name`, `version`, `git_clone_ms`, `tarball_ms`, `hosting_api_ms`, `bytes_downloaded`, and `outcome`. Event payloads omit secrets, request authorization values, GitHub App keys, raw archive content, and private local dependency names.
+Events and Spans carry those identifiers where they support diagnosis. A worker completion span records `repo_spec`, `crate_name`, `version`, `git_clone_ms`, `tarball_ms`, `hosting_api_ms`, `bytes_downloaded`, and `outcome`. Event payloads omit secrets, request authorization values, GitHub App keys, raw archive content, and private local dependency names.
 
 ```mermaid
 flowchart LR
@@ -62,11 +59,11 @@ flowchart LR
 
 ## Collector and Azure Monitor
 
-App Service runs the stock `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later as a sidecar. Bicep configures `sitecontainers` and passes `--config=env:OTEL_CONFIG`. The collector receives OTLP on localhost, authenticates to Azure Monitor with Managed Identity, and exports through the DCE and DCR provisioned with Application Insights.
+App Service runs the stock `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later as a sidecar. Bicep configures `sitecontainers` and passes `--config=env:OTEL_CONFIG`. The collector receives OTLP on localhost, authenticates to Azure Monitor with Managed Identity, and exports through the Data Collection Endpoint (DCE) and Data Collection Rule (DCR) provisioned with Application Insights.
 
-Application Insights metrics ingestion expects delta temporality. The collector's `cumulativetodelta` processor converts cumulative counters and uses exponential histogram aggregation for duration distributions. The Rust application does not implement Azure bearer-token refresh or embed per-signal DCE URLs.
+Low-cardinality operational metrics can export to Managed Prometheus in the Azure Monitor Workspace, Application Insights, or both. The Application Insights exporter needs delta temporality, which reports change since the previous collection interval; the collector's `cumulativetodelta` processor converts cumulative counters for that route. The Managed Prometheus route uses exponential histogram aggregation for duration distributions and retains cumulative counters for PromQL. The Rust application does not implement Azure bearer-token refresh or embed per-signal DCE URLs.
 
-Scheduled jobs run an internal collector strategy suited to their short lifetime: a collector in the job pod or a shared internal collector Container App receives OTLP and owns cloud export. The job process itself still sends only to a local or internal OTLP endpoint.
+Scheduled jobs use a collector strategy suited to their short lifetime: a collector in the job pod or a shared internal collector Container App receives OTLP and owns cloud export. The job process sends only to that configured OTLP endpoint.
 
 Azure Monitor Full Suite stores:
 
