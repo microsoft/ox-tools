@@ -27,6 +27,8 @@ exclude-files = [
     "crates/cargo-gamma-engine/src/ops/collect/collector/resource/acceptance/guarded.rs",
     "crates/cargo-gamma-engine/src/ops/collect/collector/resource/effects/fixture.rs",
     "crates/cargo-gamma-lib/src/exec/build/fixtures/**",
+    # In-process CLI scenario tests: fixture data, not production code.
+    "crates/cargo-each/src/run/cli_tests.rs",
     # Process fault injection exists only to force test-only operating-system failure paths.
     "crates/cargo-gamma-process/src/faults.rs",
 ]
