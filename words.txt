@@ -67,6 +67,7 @@ autodetection
 autodetects
 autoload
 awk
+Azurite
 B6
 backedge
 backend
@@ -95,6 +96,7 @@ bitflag
 bitset
 bitwise
 BLAKE3
+blobless
 bodiless
 BOM
 bool
@@ -141,6 +143,7 @@ canonicalize
 canonicalized
 canonicalizes
 canonicalizing
+cardinality
 cargo-llvm-cov
 cartography
 catchable
@@ -406,6 +409,7 @@ globbing
 glommio
 glspc
 gradeable
+Grafana
 grapheme
 GraphQL
 greppable
@@ -535,6 +539,7 @@ llvm
 llvm-cov
 llvm-tools
 loadability
+localhost
 lockfile
 lockfiles
 lookahead
@@ -982,6 +987,7 @@ SIGKILL
 signalled
 signalling
 Sigstore
+sitecontainer
 skimmable
 skippable
 SLAs
@@ -1080,6 +1086,7 @@ tempfile
 templated
 templates
 templating
+temporality
 testability
 testable
 testcase

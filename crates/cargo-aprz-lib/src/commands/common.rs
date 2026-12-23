@@ -696,7 +696,7 @@ fn check_risk_errors(
     // enough independent failures to reveal whether rejection is widespread.
     const MAX_REJECTED_CRATES: usize = 20;
     // Per-crate detail is capped separately so one dependency cannot crowd out
-    // diagnostics for the other blocking crates. See docs/DESIGN.md.
+    // diagnostics for the other blocking crates.
     const MAX_OUTCOMES_PER_CRATE: usize = 10;
 
     let rejected_risks: fn(Risk) -> bool = if error_if_medium_risk {

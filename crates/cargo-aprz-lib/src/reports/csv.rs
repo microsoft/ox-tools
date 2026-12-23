@@ -108,8 +108,7 @@ fn is_textual_metric_value(value: &MetricValue) -> bool {
 /// Spreadsheet engines can ignore leading whitespace before `=`, `+`, `-`, or
 /// `@`, so inspect the first non-whitespace character and prefix an apostrophe
 /// before applying ordinary CSV escaping. Numeric-only metrics intentionally
-/// bypass this helper to preserve numeric cell types. See docs/DESIGN.md and
-/// OWASP's CSV Injection guidance.
+/// bypass this helper to preserve numeric cell types.
 fn escape_csv_untrusted(s: &str) -> Cow<'_, str> {
     if s.trim_start()
         .chars()
