@@ -35,7 +35,7 @@ with:
   windows_runner: self-hosted-rust-win
   linux_arm_runner: self-hosted-rust-arm
   windows_arm_runner: self-hosted-rust-win-arm
-  base_ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+  base_ref: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
   publish_commit_statuses: ${{ github.event_name == 'pull_request' }}
 ```
 
@@ -74,6 +74,33 @@ are emitted for all backends.
 
 ## Impact scoping
 
+`base_ref` tells impact analysis, Miri selection, mutation testing, and
+release discovery which revision to compare against the checkout.
+For `pull_request` runs, GitHub tests a temporary merge, not the PR branch
+alone. The target branch can advance between opening the PR and that test.
+
+Suppose a PR opens when `main` is at `A`. A package version then increases
+from `0.9.1` to `0.9.2` on `main` alone. The next push to the PR triggers a
+run that tests `M`, the result of merging the updated PR head `D` into `B`.
+
+```mermaid
+flowchart LR
+    A["A: main when the PR opened<br/>0.9.1"] --> B["B: target for this run<br/>0.9.2 (HEAD^1)"]
+    A --> C["C: initial PR head<br/>0.9.1"] --> D["D: updated PR head<br/>0.9.1 (HEAD^2)"]
+    B --> M["M: tested merge<br/>0.9.2 (HEAD)"]
+    D --> M
+```
+
+`github.event.pull_request.base.sha` can still point to `A`. Comparing `A`
+with `M` would incorrectly attribute the version bump to the PR. Anvil uses
+the merge's first parent (`HEAD^1`) instead. Comparing `B` with `M` shows
+`0.9.2` on both sides, so the package is not a release candidate. This
+comparison stays the same even if `main` moves again before the job runs.
+
+Merge groups use `github.event.merge_group.base_sha`. If you customize the
+checkout, make sure `base_ref` identifies the intended target commit and
+that jobs comparing revisions fetch enough history to resolve it.
+
 Two preparation jobs compute impact on Linux and Windows and upload
 `anvil-impact-Linux` and `anvil-impact-Windows`. PR groups download their OS
 family's artifact into `target/anvil/impact/`; ARM legs reuse the corresponding
@@ -103,9 +130,9 @@ It has the same name for pull requests and merge groups, so matrix changes do
 not require enumerating new required checks.
 
 Release observations run on all four PR runner platforms, without consuming
-impact artifacts. They use the event's target commit and log each check's
-outcome. The jobs are non-blocking and are not dependencies of `Required
-Anvil checks`; do not add them to the repository's required contexts.
+impact artifacts. They log each check's outcome. The jobs are non-blocking
+and are not dependencies of `Required Anvil checks`; do not add them to the
+repository's required contexts.
 
 `pr-fast` retrieves the current PR title from GitHub immediately before running
 each matrix leg. Reruns therefore validate title edits, not the original event

@@ -4118,7 +4118,7 @@ on:
         type: string
         default: windows-11-arm
       base_ref:
-        description: Event-specific target commit SHA used by base-dependent checks.
+        description: Git revision to compare against the checked-out PR merge or merge group.
         type: string
         required: true
       publish_commit_statuses:
@@ -4638,7 +4638,8 @@ jobs:
       # concrete failed Just recipe before the aggregate workflow job.
       statuses: write
     with:
-      base_ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      # The PR event's base SHA can lag the target used to build the tested merge.
+      base_ref: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
       publish_commit_statuses: ${{ github.event_name == 'pull_request' }}
     secrets: inherit
 
