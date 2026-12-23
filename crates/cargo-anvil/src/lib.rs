@@ -33,7 +33,7 @@
 //!
 //! - commands for individual checks, groups of related checks, and complete
 //!   pull-request or scheduled validation tiers;
-//! - pinned Rust nightly and Cargo tool versions;
+//! - pinned Rust nightly toolchains and minimum-versioned Cargo tools;
 //! - impact analysis that limits pull-request work to affected crates while
 //!   retaining full-workspace scheduled validation;
 //! - GitHub Actions workflows, Azure DevOps pipelines, or both;
@@ -199,6 +199,9 @@
 //! ambient compiler. Nightly-only checks use catalog pins. The MSRV group
 //! separately installs and tests the minimum version declared by the
 //! repository.
+//! Cargo catalog tools use inclusive minimum versions: setup installs the
+//! latest available release at or above each minimum, while validation accepts
+//! any installed version at or above it.
 //!
 //! Tool installation is explicit:
 //!
@@ -454,7 +457,8 @@
 //! Only use credentials with reviewed, trusted code: recipes and hooks run on
 //! the host, and opt-in prevents accidental exposure, not malicious code.
 //!
-//! The image contains the same tool versions used by the generated checks.
+//! The image installs pinned Rust toolchains and minimum-versioned Cargo catalog
+//! tools through `just anvil-setup binstall`.
 //! Its tag is derived from the Dockerfile and its ignore file, the generated
 //! recipe tree, the declared root MSRV, and a root `rust-toolchain` file where
 //! the repository owns one, so changes to those inputs select a different

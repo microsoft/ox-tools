@@ -17,8 +17,8 @@ credentials, runner pools, and additional checks.
   prerequisites of the selected checks. PowerShell Core (`pwsh`) is required
   for container orchestration and as the recipe interpreter on Windows.
   Impact analysis uses cargo-delta's managed snapshots and portable Just logic.
-  `just anvil-setup` installs catalog tools and pinned public toolchains; it
-  does not provision private toolchains, credentials,
+  `just anvil-setup` installs minimum-versioned Cargo catalog tools and pinned
+  public Rust toolchains; it does not provision private toolchains, credentials,
   compliance infrastructure, or arbitrary native libraries.
 - Generation is anchored at the Git repository root, including when invoked
   inside a nested Cargo workspace. Cargo lint regions target the discovered
@@ -44,9 +44,10 @@ credentials, runner pools, and additional checks.
   prefix selects them.
   Explicit members may be siblings of a nested workspace when their paths
   stay inside the repository. This layout currently cannot run mutation checks:
-  the pinned Gamma release refuses source files outside the Cargo workspace root
-  because they cannot be placed safely inside its scratch copy. Other nested
-  layouts with members beneath the workspace root do not have this limitation.
+  Gamma at the catalog minimum refuses source files outside the Cargo workspace
+  root because they cannot be placed safely inside its scratch copy. Other
+  nested layouts with members beneath the workspace root do not have this
+  limitation.
   The root Justfile runs recipes from the selected workspace. GitHub and Azure
   DevOps bootstrap install that workspace's toolchain before Cargo inventory
   or tool installation; recursive Anvil recipes keep selecting
@@ -63,17 +64,18 @@ credentials, runner pools, and additional checks.
   Heather retains its workspace Cargo-license fallback.
   Explicit check reports stay under the repository's `target/` directory for CI publication;
   Cargo's build target directory remains controlled by Cargo configuration.
-  The pinned Gamma release still emits workspace-relative source locations in
-  SARIF and workflow annotations. For nested workspaces these locations omit
-  the workspace directory prefix and do not point to the correct checkout files.
-  Root-level report placement does not correct this known reporting limitation.
+  Gamma at the catalog minimum still emits workspace-relative source locations
+  in SARIF and workflow annotations. For nested workspaces these locations
+  omit the workspace directory prefix and do not point to the correct checkout
+  files. Root-level report placement does not correct this known reporting
+  limitation.
   Repository-wide Git diffs for unsafe-change detection and mutation selection
   include member files outside the workspace directory. Mutation diffs contain
   only Rust files, so changes without Rust files produce an empty mutation
   selection. A diff containing a standalone Rust file outside a nested workspace
-  can still fail as an unmatched path in the pinned Gamma release. This is a
-  known limitation; Anvil does not discard outside-workspace Rust paths because
-  they can also belong to workspace members or modules.
+  can still fail as an unmatched path in Gamma at the catalog minimum. This is
+  a known limitation; Anvil does not discard outside-workspace Rust paths
+  because they can also belong to workspace members or modules.
   For a nested workspace, Anvil owns the global Just `working-directory`
   setting. Remove any repository-owned declaration before running Just:
   duplicate settings fail to parse even when their values match. Mark

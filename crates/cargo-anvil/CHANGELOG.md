@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-22
+
+- ✨ Features
+
+  - cargo-anvil: install catalog tools with inclusive >= minimum versions
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
+
+- 📚 Documentation
+
+  - cargo-anvil: note minimum-versioned Cargo tools in container docs
+
 ## [0.36.0] - 2026-12-22
 
 - ✨ Features
