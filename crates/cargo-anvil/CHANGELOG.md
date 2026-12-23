@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-23
+
+- ✨ Features
+
+  - cargo-anvil: honor Cargo source redirection in binstall and containers (#526)
+  - cargo-anvil: add optional update agent hooks
+  - cargo-anvil: add standalone extensible update automation
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: support Cargo workspaces in non-root repo directories (#493)
+  - cargo-anvil: harden updater discovery
+  - cargo-anvil: preserve derived backend artifacts
+  - cargo-anvil: include retired files in update patches
+  - cargo-anvil: preserve updater failure semantics
+  - cargo-anvil: harden update publication
+  - cargo-anvil: delegate updates through agent tasks
+  - cargo-anvil: derive frontmatter delimiter length
+  - cargo-anvil: mark ADO update template as generated
+
+- ✔️ Tasks
+
+  - cargo-anvil: release 0.30.1 and regenerate artifacts
+
+- ♻️ Code Refactoring
+
+  - cargo-anvil: simplify update automation
+
 ## [0.37.0] - 2026-12-22
 
 - ✨ Features

@@ -69,8 +69,36 @@ workarounds for serializing tests are forbidden; production synchronization
 being tested is outside this restriction.
 
 These are agent guidance, not CI jobs.
-The adoption skill and repository-wide Anvil instructions under `.github/`
-are emitted for all backends.
+The adoption skill, update skill, and repository-wide Anvil instructions under
+`.github/` are emitted for all backends.
+
+## Automated Anvil updates
+
+`.github/workflows/anvil-update.yml` runs only on `workflow_dispatch` by
+default; add a schedule when ready. Its read-only `generate` job checks the
+registry, runs the exact newer generator, and uploads a binary Git patch. Its
+`publish` job applies that patch without running repository code and opens a
+pull request against the repository default branch.
+
+The workflow defaults to the `crates-io` registry through `ANVIL_REGISTRY`.
+Repositories using another registry customize the root workflow to authenticate
+and change that value. Cargo's version-requirement parser enforces SemVer
+ordering. The jobs use standard GitHub-hosted tools: Cargo, Bash, Git, `jq`, and
+GitHub CLI.
+
+Without an agent, configure `ANVIL_PUBLISH_TOKEN` with a publication-only
+writer token that can push generated workflow changes and open pull requests.
+The token is available only in `publish`; generator commands never receive it.
+
+Set repository variable `ANVIL_UPDATE_AGENT` to `agent-merge` and configure
+secret `ANVIL_AGENT_TOKEN` to attach Agent Merge to the published PR. The token
+must identify a paid Copilot user with repository write access and Agent tasks
+write permission. The workflow uses GitHub's per-PR GraphQL mutation to enable
+review feedback, Copilot review feedback, CI fixes, and conflict resolution.
+It does not enable automatic merging. A wrong target branch, publication
+failure, or Agent Merge enrollment failure fails the workflow visibly while
+leaving any already-created PR open. Existing update PRs are not dispatched
+again.
 
 ## Impact scoping
 
