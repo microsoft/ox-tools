@@ -579,6 +579,10 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 | `--resource-concurrency` | `<NAME=N>` | Override the maximum concurrency of a test resource declared with `#[gamma::resource]`. |
 | `--test-timeout-multiplier` | `<FACTOR>` | Multiple of each test binary's baseline duration that a mutant is allowed. |
 | `--minimum-test-timeout` | `<SECONDS>` | Lower bound on a test binary's timeout, however fast the baseline was. |
+| `--maximum-test-timeout` | `<SECONDS>` | Upper bound on a test binary's timeout, however slow the baseline was. |
+| `--max-confirmations` | `<N>` | Upper bound on confirmation launches per mutant. |
+| `--stop-on-timeout` |  | Stop probing a mutant on its first confirmed timeout or stall. |
+| `--recheck-timeouts` | `<SECONDS>` | Recheck every `Timeout` mutant after the main sweep once per binary at this budget in seconds. |
 | `--cargo-test-arg` | `<ARG>` | Pass an argument through to every test binary. |
 | `--test-package` | `<NAME>` | Run the tests of these packages when deciding a verdict. |
 | `--test-lib` |  | Use only library unit-test harnesses as the verdict oracle. |

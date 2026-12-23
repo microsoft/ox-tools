@@ -71,6 +71,14 @@ pub(crate) struct TestingSettings {
     #[serde(default)]
     pub(crate) mutators: Option<String>,
     pub(super) timeout_floor: core::time::Duration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) timeout_ceiling: Option<core::time::Duration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) max_confirmations: Option<usize>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub(super) stop_on_timeout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recheck_timeouts: Option<core::time::Duration>,
     pub(super) narrowed: bool,
     pub(super) incremental: bool,
 }
@@ -513,7 +521,13 @@ impl TestingState {
     }
 
     pub(crate) fn is_settled(&self) -> bool {
-        self.plan.mutants.iter().all(|mutant| mutant.outcome != Outcome::Pending)
+        let recheck_pending = self.settings.recheck_timeouts.is_some()
+            && self
+                .plan
+                .mutants
+                .iter()
+                .any(|mutant| mutant.ordinal != 0 && mutant.outcome == Outcome::Timeout && mutant.timeout_recheck.is_none());
+        !recheck_pending && self.plan.mutants.iter().all(|mutant| mutant.outcome != Outcome::Pending)
     }
 
     pub(crate) fn complete_testing(&self) -> Result<()> {
@@ -733,7 +747,11 @@ fn replay_verdicts(
             .get(&settled_mutant.ordinal)
             .ok_or_else(|| error!("testing verdicts `{path}` name an unknown mutant"))?;
         let mutant = &mut mutants[*index];
-        if mutant.id != settled_mutant.id || mutant.outcome != Outcome::Pending || settled_mutant.outcome == Outcome::Pending {
+        let valid_transition = mutant.outcome == Outcome::Pending
+            || (mutant.outcome == Outcome::Timeout
+                && mutant.timeout_recheck.is_none()
+                && (settled_mutant.timeout_recheck.is_some() || settled_mutant.outcome != Outcome::Timeout));
+        if mutant.id != settled_mutant.id || !valid_transition || settled_mutant.outcome == Outcome::Pending {
             return Err(error!("testing verdicts `{path}` contain conflicting or unfinished outcomes"));
         }
         mutant.outcome = settled_mutant.outcome;
@@ -741,6 +759,7 @@ fn replay_verdicts(
         mutant.killed_by = settled_mutant.killed_by;
         mutant.killer = settled_mutant.killer;
         mutant.note = settled_mutant.note;
+        mutant.timeout_recheck = settled_mutant.timeout_recheck;
         match probe {
             Some(probe) => killers.record(mutant.id.clone(), probe),
             None => killers.forget(&mutant.id),
@@ -1550,6 +1569,10 @@ mod tests {
                 jobs: 1,
                 mutators: None,
                 timeout_floor: Duration::ZERO,
+                timeout_ceiling: None,
+                max_confirmations: None,
+                stop_on_timeout: false,
+                recheck_timeouts: None,
                 narrowed: false,
                 incremental: false,
             },
@@ -2171,6 +2194,10 @@ mod tests {
             jobs: 7,
             mutators: Some("arith.add_to_sub,relational.lt_to_le".to_owned()),
             timeout_floor: Duration::from_secs(20),
+            timeout_ceiling: None,
+            max_confirmations: None,
+            stop_on_timeout: false,
+            recheck_timeouts: None,
             narrowed: true,
             incremental: false,
         };
@@ -2463,13 +2490,7 @@ mod tests {
                 whole_workspace: false,
             },
             workspace: json!({ "root": root.join("src") }),
-            settings: TestingSettings {
-                jobs: 1,
-                mutators: None,
-                timeout_floor: Duration::from_secs(20),
-                narrowed: true,
-                incremental: false,
-            },
+            settings: fixture_settings(),
             killers: Killers::default(),
             record: RecordPreparation {
                 report_info: fixtures::report_with(Some((1, 3)), 123, Vec::new()).config,
@@ -2491,6 +2512,20 @@ mod tests {
         };
         save(&state);
         (directory, state)
+    }
+
+    fn fixture_settings() -> TestingSettings {
+        TestingSettings {
+            jobs: 1,
+            mutators: None,
+            timeout_floor: Duration::from_secs(20),
+            timeout_ceiling: None,
+            max_confirmations: None,
+            stop_on_timeout: false,
+            recheck_timeouts: None,
+            narrowed: true,
+            incremental: false,
+        }
     }
 
     fn save(state: &TestingState) {
@@ -2675,6 +2710,9 @@ mod tests {
         let reach = Reachability::build(&state.plan, &binaries, &scope);
         let options = Sweep {
             timeout_floor: Duration::ZERO,
+            timeout_ceiling: None,
+            max_confirmations: None,
+            stop_on_timeout: false,
             stall: Stall::NONE,
             jobs: 4,
             meter: false,
@@ -2900,6 +2938,168 @@ mod tests {
                 state.record.base.join(JOURNAL)
             )
         );
+    }
+
+    fn committed_verdict_bytes(mutants: &[&Mutant]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for mutant in mutants {
+            let entry = JournalEntry::Verdict {
+                mutant: (*mutant).clone(),
+                probe: None,
+                sweep: None,
+                diagnostic: None,
+            };
+            let verdict = entry.wire();
+            let encoded = to_vec(&verdict).unwrap();
+            let mut line = to_vec(&Committed {
+                verdict,
+                checksum: blake3::hash(&encoded).to_hex().to_string(),
+            })
+            .unwrap();
+            line.push(b'\n');
+            bytes.extend_from_slice(&line);
+        }
+        bytes
+    }
+
+    #[test]
+    fn journal_replay_allows_timeout_to_recheck_transition_and_restores_tag() {
+        let initial = Mutant {
+            outcome: Outcome::Pending,
+            ..fixtures::mutant()
+        };
+        let timed_out = Mutant {
+            outcome: Outcome::Timeout,
+            ..initial.clone()
+        };
+        let rechecked = Mutant {
+            outcome: Outcome::Killed,
+            timeout_recheck: Some(crate::model::TimeoutRecheck::Killed),
+            ..timed_out.clone()
+        };
+        let ordinals: HashMap<u32, usize> = HashMap::from_iter([(initial.ordinal, 0)]);
+
+        let bytes = committed_verdict_bytes(&[&timed_out, &rechecked]);
+        let mut mutants = [initial.clone()];
+        let mut reader = std::io::Cursor::new(&bytes);
+        let valid_bytes = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut reader,
+            4096,
+            &mut mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap();
+        assert_eq!(valid_bytes, bytes.len() as u64);
+        assert_eq!(mutants[0].outcome, Outcome::Killed);
+        assert_eq!(mutants[0].timeout_recheck, Some(crate::model::TimeoutRecheck::Killed));
+
+        // A third verdict for an already-rechecked mutant must still be rejected.
+        let duplicate_bytes = committed_verdict_bytes(&[&timed_out, &rechecked, &rechecked]);
+        let mut duplicate_mutants = [initial];
+        let error = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut std::io::Cursor::new(duplicate_bytes),
+            4096,
+            &mut duplicate_mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "testing verdicts `memory` contain conflicting or unfinished outcomes"
+        );
+    }
+
+    #[test]
+    fn journal_replay_allows_timeout_to_untagged_terminal_recheck_outcomes() {
+        let initial = Mutant {
+            outcome: Outcome::Pending,
+            ..fixtures::mutant()
+        };
+        let timed_out = Mutant {
+            outcome: Outcome::Timeout,
+            ..initial.clone()
+        };
+        let oom = Mutant {
+            outcome: Outcome::OutOfMemory,
+            timeout_recheck: None,
+            ..timed_out.clone()
+        };
+        let ordinals: HashMap<u32, usize> = HashMap::from_iter([(initial.ordinal, 0)]);
+
+        let bytes = committed_verdict_bytes(&[&timed_out, &oom]);
+        let mut mutants = [initial.clone()];
+        let mut reader = std::io::Cursor::new(&bytes);
+        let valid_bytes = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut reader,
+            4096,
+            &mut mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap();
+        assert_eq!(valid_bytes, bytes.len() as u64);
+        assert_eq!(mutants[0].outcome, Outcome::OutOfMemory);
+        assert_eq!(mutants[0].timeout_recheck, None);
+
+        // A duplicate verdict after a terminal non-Timeout recheck outcome must still be rejected.
+        let duplicate_bytes = committed_verdict_bytes(&[&timed_out, &oom, &oom]);
+        let mut duplicate_mutants = [initial];
+        let error = replay_verdicts(
+            Utf8Path::new("memory"),
+            &mut std::io::Cursor::new(duplicate_bytes),
+            4096,
+            &mut duplicate_mutants,
+            &mut Phases::default(),
+            &mut Killers::default(),
+            &ordinals,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "testing verdicts `memory` contain conflicting or unfinished outcomes"
+        );
+    }
+
+    #[test]
+    fn is_settled_requires_recheck_completion_when_recheck_timeouts_configured() {
+        let m1 = Mutant {
+            id: "m1".into(),
+            ordinal: 1,
+            outcome: Outcome::Timeout,
+            ..fixtures::mutant()
+        };
+        let m2 = Mutant {
+            id: "m2".into(),
+            ordinal: 2,
+            outcome: Outcome::Timeout,
+            ..fixtures::mutant()
+        };
+        let mut state = TestingState::from_test_plan(fixtures::plan(vec![m1, m2]));
+
+        // Without recheck_timeouts configured, untagged Timeout mutants are settled.
+        assert!(state.is_settled());
+
+        // With recheck_timeouts configured, untagged Timeout mutants are not settled.
+        state.settings.recheck_timeouts = Some(Duration::from_secs(30));
+        assert!(!state.is_settled());
+
+        // With one rechecked and one still untagged Timeout, the state is not settled.
+        state.plan.mutants[0].outcome = Outcome::Killed;
+        state.plan.mutants[0].timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        assert!(!state.is_settled());
+
+        // Once the remaining Timeout mutant is rechecked, the state is settled.
+        state.plan.mutants[1].outcome = Outcome::Timeout;
+        state.plan.mutants[1].timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        assert!(state.is_settled());
     }
 
     #[test]
@@ -4149,7 +4349,7 @@ mod tests {
 
     fn scripted_sweep_with_cost(
         state: &mut TestingState,
-        checkpoint: impl FnMut(&Mutant, &Killers, &super::super::session::SweepCost) -> Result<()>,
+        checkpoint: impl FnMut(&mut Mutant, &Killers, &super::super::session::SweepCost) -> Result<()>,
         first: Outcome,
     ) -> Result<usize> {
         use super::super::stall::Stall;
@@ -4171,6 +4371,9 @@ mod tests {
             &reach,
             Sweep {
                 timeout_floor: Duration::ZERO,
+                timeout_ceiling: None,
+                max_confirmations: None,
+                stop_on_timeout: false,
                 stall: Stall::NONE,
                 jobs: 1,
                 meter: false,

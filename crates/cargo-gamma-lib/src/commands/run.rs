@@ -690,9 +690,19 @@ fn report_cache<H: Host>(host: &mut H, adopted: usize, styler: Styler) -> crate:
 /// which is the right side to fail on for a cache whose entries are believed rather than re-checked.
 // #[gamma::skip(all, reason = "process toolchain and rustflags discovery is process-global and cannot be replaced safely in parallel tests; record-context hashing is tested independently with injected values")]
 fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::discover::ContextDigest> {
-    let features = &args.select.features;
     let toolchain = crate::discover::toolchain();
     let rustflags = crate::discover::rustflags();
+
+    cache_context_with(args, cargo, toolchain.as_deref(), rustflags.as_deref())
+}
+
+fn cache_context_with(
+    args: &RunArgs,
+    cargo: &exec::CargoOptions,
+    toolchain: Option<&str>,
+    rustflags: Option<&str>,
+) -> Option<crate::discover::ContextDigest> {
+    let features = &args.select.features;
 
     crate::discover::record_context(&crate::discover::RecordContext {
         features: &features.features,
@@ -700,8 +710,8 @@ fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::di
         no_default_features: features.no_default_features,
         profile: cargo.effective_profile(),
         extra: &cargo.effective_extra(),
-        rustflags: rustflags.as_deref(),
-        toolchain: toolchain.as_deref(),
+        rustflags,
+        toolchain,
         test_packages: &args.measure.test_packages,
         test_lib: args.measure.test_lib,
         include_tests: &args.measure.include_tests,
@@ -716,6 +726,10 @@ fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::di
         stall: !args.no_stall_detection,
         test_timeout_multiplier: args.measure.test_timeout_multiplier,
         minimum_test_timeout: args.measure.minimum_test_timeout,
+        maximum_test_timeout: args.measure.maximum_test_timeout,
+        recheck_timeouts: args.measure.recheck_timeouts,
+        max_confirmations: args.measure.max_confirmations,
+        stop_on_timeout: args.measure.stop_on_timeout,
         memory: args.measure.memory,
         memory_multiplier: args.measure.memory_multiplier,
         memory_headroom: args.measure.memory_headroom,
@@ -951,6 +965,10 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
             .measure
             .minimum_test_timeout
             .map_or_else(|| exec::Config::default().timeout_floor, Duration::from_secs_f64),
+        timeout_ceiling: args.measure.maximum_test_timeout.map(Duration::from_secs_f64),
+        max_confirmations: args.measure.max_confirmations,
+        stop_on_timeout: args.measure.stop_on_timeout,
+        recheck_timeouts: args.measure.recheck_timeouts.map(Duration::from_secs_f64),
         ..exec::Config::default()
     }
 }
@@ -1069,6 +1087,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     let started = Instant::now();
     let selection = args.select.selection()?;
     let shard = args.select.shard()?;
+    args.measure.validate_timeouts()?;
     let visible = progress_when.resolve(host.is_terminal());
     let mut progress = Progress::new(visible, styler, host.terminal_width());
 
@@ -1403,7 +1422,7 @@ fn resumed_testing_with_support<H: Host, E: std::error::Error + Send + Sync + 's
             "cannot resume testing: the saved campaign belongs to a different workspace; start a new campaign"
         ));
     }
-    validate_resumed_environment(&state.plan.mutants, || state.record.context.validate_inherited_environment())?;
+    validate_resumed_environment(&state, || state.record.context.validate_inherited_environment())?;
     crate::discover::RunRecord::validate_update(&base)?;
     if !publication_only {
         state.validate_artifacts()?;
@@ -1659,8 +1678,8 @@ fn finish_resumed_events<H: Host, T>(
     Ok((outcome, log_failure))
 }
 
-fn validate_resumed_environment(mutants: &[Mutant], validate: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
-    if mutants.iter().any(|mutant| mutant.outcome == Outcome::Pending) {
+fn validate_resumed_environment(state: &exec::TestingState, validate: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
+    if !state.is_settled() {
         validate()?;
     }
     Ok(())
@@ -4551,6 +4570,51 @@ mod tests {
     }
 
     #[test]
+    fn cache_context_distinguishes_stop_on_timeout_and_max_confirmations() {
+        let default = cache_context_with(&RunArgs::default(), &exec::CargoOptions::default(), Some("rustc 1.0.0"), None)
+            .expect("default run has cache context");
+        let stop_on_timeout = cache_context_with(
+            &RunArgs {
+                measure: MeasureArgs {
+                    stop_on_timeout: true,
+                    ..MeasureArgs::default()
+                },
+                ..RunArgs::default()
+            },
+            &exec::CargoOptions::default(),
+            Some("rustc 1.0.0"),
+            None,
+        )
+        .expect("stop_on_timeout run has cache context");
+        let max_confirmations = cache_context_with(
+            &RunArgs {
+                measure: MeasureArgs {
+                    max_confirmations: Some(0),
+                    ..MeasureArgs::default()
+                },
+                ..RunArgs::default()
+            },
+            &exec::CargoOptions::default(),
+            Some("rustc 1.0.0"),
+            None,
+        )
+        .expect("max_confirmations run has cache context");
+
+        assert_ne!(
+            default.term(crate::discover::Term::Policy),
+            stop_on_timeout.term(crate::discover::Term::Policy)
+        );
+        assert_ne!(
+            default.term(crate::discover::Term::Policy),
+            max_confirmations.term(crate::discover::Term::Policy)
+        );
+        assert_ne!(
+            stop_on_timeout.term(crate::discover::Term::Policy),
+            max_confirmations.term(crate::discover::Term::Policy)
+        );
+    }
+
+    #[test]
     fn incremental_no_disables_context_reuse_not_authoritative_historical_exclusions() {
         let args = RunArgs {
             incremental: Some(exec::IncrementalMode::No),
@@ -5785,20 +5849,44 @@ mod tests {
     fn resumed_environment_is_checked_only_when_mutants_remain_pending() {
         for outcomes in [vec![], vec![Outcome::Killed, Outcome::Survived], vec![Outcome::NoCoverage]] {
             let mutants: Vec<_> = outcomes.into_iter().map(|outcome| mutant(0, outcome, 0)).collect();
-            validate_resumed_environment(&mutants, || panic!("completed verdicts inherit no new environment")).unwrap();
+            let state = exec::TestingState::from_test_plan(fixtures::plan(mutants));
+            validate_resumed_environment(&state, || panic!("completed verdicts inherit no new environment")).unwrap();
         }
         for outcomes in [vec![Outcome::Pending], vec![Outcome::Killed, Outcome::Pending]] {
             let mutants: Vec<_> = outcomes.into_iter().map(|outcome| mutant(0, outcome, 0)).collect();
+            let state = exec::TestingState::from_test_plan(fixtures::plan(mutants));
             let mut checked = false;
-            validate_resumed_environment(&mutants, || {
+            validate_resumed_environment(&state, || {
                 checked = true;
                 Ok(())
             })
             .unwrap();
             assert!(checked);
-            let failure = validate_resumed_environment(&mutants, || Err(error!("scripted environment mismatch"))).unwrap_err();
+            let failure = validate_resumed_environment(&state, || Err(error!("scripted environment mismatch"))).unwrap_err();
             assert_eq!(failure.to_string(), "scripted environment mismatch");
         }
+    }
+
+    #[test]
+    fn resumed_environment_is_checked_for_untagged_timeouts_awaiting_recheck() {
+        let mut timeout = mutant(0, Outcome::Timeout, 0);
+        let mut state = exec::TestingState::from_test_plan(fixtures::plan(vec![timeout.clone()]));
+        validate_resumed_environment(&state, || panic!("unconfigured timeout needs no recheck")).unwrap();
+
+        state.settings.recheck_timeouts = Some(Duration::from_secs(30));
+        let mut checked = false;
+        validate_resumed_environment(&state, || {
+            checked = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(checked);
+        let failure = validate_resumed_environment(&state, || Err(error!("scripted environment mismatch"))).unwrap_err();
+        assert_eq!(failure.to_string(), "scripted environment mismatch");
+
+        timeout.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        state.plan.mutants = vec![timeout];
+        validate_resumed_environment(&state, || panic!("rechecked timeout inherits no new environment")).unwrap();
     }
 
     #[test]
@@ -5876,6 +5964,10 @@ mod tests {
         args.measure.jobs = Some(3);
         args.measure.test_timeout_multiplier = Some(2.25);
         args.measure.minimum_test_timeout = Some(13.5);
+        args.measure.maximum_test_timeout = Some(45.5);
+        args.measure.max_confirmations = Some(0);
+        args.measure.stop_on_timeout = true;
+        args.measure.recheck_timeouts = Some(60.0);
         args.measure.memory = Some(exec::MemoryControl::Measure);
         args.measure.memory_multiplier = Some(1.75);
         args.measure.memory_headroom = Some(123_456);
@@ -5907,6 +5999,10 @@ mod tests {
         assert_eq!(config.jobs, 3);
         assert_eq!(config.test_timeout_multiplier.to_bits(), 2.25_f64.to_bits());
         assert_eq!(config.timeout_floor, Duration::from_secs_f64(13.5));
+        assert_eq!(config.timeout_ceiling, Some(Duration::from_secs_f64(45.5)));
+        assert_eq!(config.max_confirmations, Some(0));
+        assert!(config.stop_on_timeout);
+        assert_eq!(config.recheck_timeouts, Some(Duration::from_secs_f64(60.0)));
         assert!(!config.baseline);
         assert!(!config.stall);
         assert_eq!(config.stall_factor.to_bits(), defaults.stall_factor.to_bits());
@@ -5949,6 +6045,10 @@ mod tests {
         // `float_cmp` lint quiet on a deliberate exact comparison.
         assert_eq!(config.test_timeout_multiplier.to_bits(), DEFAULT_TEST_TIMEOUT_MULTIPLIER.to_bits());
         assert_eq!(config.test_timeout_multiplier.to_bits(), 1.5_f64.to_bits());
+        assert_eq!(config.timeout_ceiling, None);
+        assert_eq!(config.max_confirmations, None);
+        assert!(!config.stop_on_timeout);
+        assert_eq!(config.recheck_timeouts, None);
     }
 
     /// An explicit multiplier wins outright over the default, whichever way the default moves.

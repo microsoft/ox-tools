@@ -342,6 +342,10 @@ pub struct MutantResult {
     /// The test that killed it, when one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_by: Option<Vec<String>>,
+
+    /// Outcome of rechecking a timed-out mutant under `--recheck-timeouts`, if run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_recheck: Option<crate::model::TimeoutRecheck>,
 }
 
 /// A half-open source range, in the schema's one-based line and column terms.
@@ -428,6 +432,14 @@ const fn status_of(outcome: Outcome) -> &'static str {
     }
 }
 
+const fn timeout_recheck_tag(recheck: crate::model::TimeoutRecheck) -> &'static str {
+    match recheck {
+        crate::model::TimeoutRecheck::Slow => "(slow)",
+        crate::model::TimeoutRecheck::Hang => "(hang)",
+        crate::model::TimeoutRecheck::Killed => "(recheck)",
+    }
+}
+
 /// Explains a verdict in one sentence, for the viewer's detail pane.
 fn reason_for(mutant: &Mutant) -> Option<String> {
     if let Some(suppression) = mutant.suppression.as_ref() {
@@ -445,7 +457,7 @@ fn reason_for(mutant: &Mutant) -> Option<String> {
         return Some(text);
     }
 
-    match mutant.outcome {
+    let reason = match mutant.outcome {
         Outcome::Killed => mutant
             .killed_by
             .as_ref()
@@ -490,6 +502,16 @@ fn reason_for(mutant: &Mutant) -> Option<String> {
                 .to_owned(),
         ),
         _ => None,
+    };
+
+    match (reason, mutant.timeout_recheck) {
+        (Some(mut text), Some(recheck)) => {
+            text.push(' ');
+            text.push_str(timeout_recheck_tag(recheck));
+            Some(text)
+        }
+        (None, Some(recheck)) => Some(timeout_recheck_tag(recheck).to_owned()),
+        (reason, None) => reason,
     }
 }
 
@@ -1019,6 +1041,7 @@ fn render_with_first_line_offset(mutant: &Mutant, source: &SourceFile, first_lin
         status_reason: reason_for(mutant),
         duration: (mutant.elapsed_ms > 0).then_some(mutant.elapsed_ms as f64),
         killed_by: mutant.killed_by.clone().map(|test| vec![test]),
+        timeout_recheck: mutant.timeout_recheck,
     }
 }
 
@@ -2583,6 +2606,30 @@ mod tests {
     }
 
     #[test]
+    fn survivor_selection_admits_rendered_slow_survivors() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut slow = mutant(Outcome::Survived, 9..14);
+        slow.id = "slow-survivor".to_owned().into();
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+
+        let mut hang = mutant(Outcome::Timeout, 9..14);
+        hang.id = "hang-timeout".to_owned().into();
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+
+        let report = fixtures::report_with(None, 100, vec![render(&slow, &source), render(&hang, &source)]);
+        let encoded = to_json(&report).expect("serializes");
+        let decoded: Report = from_str(&encoded).expect("deserializes");
+
+        assert_eq!(decoded.files["src/lib.rs"].mutants[0].status_reason.as_deref(), Some("(slow)"));
+
+        let survivors = surviving_mutants(&decoded).expect("the cargo-gamma report is compatible");
+        let ids: Vec<&str> = survivors.iter().map(MutantId::as_str).collect();
+
+        assert_eq!(ids, ["slow-survivor"]);
+    }
+
+    #[test]
     fn survivor_selection_rejects_an_incompatible_identity_scheme() {
         let mut report = fixtures::report_with(None, 0, Vec::new());
         report.config.as_mut().expect("the fixture has run metadata").mutant_id_version = Some(MUTANT_ID_VERSION + 1);
@@ -3063,5 +3110,83 @@ mod tests {
 
         let written = fs::read_to_string(&path).expect("read back");
         assert_eq!(written, expected, "streaming write must produce identical bytes");
+    }
+
+    #[test]
+    fn timeout_recheck_tags_serialize_in_report_json_untagged_omits_and_unknown_is_rejected() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut hang = mutant(Outcome::Timeout, 9..14);
+        hang.id = "hang".to_owned().into();
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+
+        let mut slow = mutant(Outcome::Survived, 9..14);
+        slow.id = "slow".to_owned().into();
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+
+        let mut killed = mutant(Outcome::Killed, 9..14);
+        killed.id = "killed".to_owned().into();
+        killed.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+
+        let mut untagged = mutant(Outcome::Timeout, 9..14);
+        untagged.id = "untagged".to_owned().into();
+
+        let report = fixtures::report_with(
+            None,
+            100,
+            vec![
+                render(&hang, &source),
+                render(&slow, &source),
+                render(&killed, &source),
+                render(&untagged, &source),
+            ],
+        );
+        let mut json: serde_json::Value = from_str(&to_json(&report).expect("serializes")).expect("valid JSON");
+        let mutants = json["files"]["src/lib.rs"]["mutants"].as_array().expect("mutants array");
+
+        assert_eq!(mutants[0]["id"], "hang");
+        assert_eq!(mutants[0]["timeoutRecheck"], "hang");
+        assert_eq!(mutants[1]["id"], "slow");
+        assert_eq!(mutants[1]["timeoutRecheck"], "slow");
+        assert_eq!(mutants[2]["id"], "killed");
+        assert_eq!(mutants[2]["timeoutRecheck"], "killed");
+        assert_eq!(mutants[3]["id"], "untagged");
+        assert!(mutants[3].get("timeoutRecheck").is_none());
+
+        json["files"]["src/lib.rs"]["mutants"][0]["timeoutRecheck"] = json!("bogus");
+        let error = serde_json::from_value::<Report>(json).expect_err("unknown timeoutRecheck tag must fail");
+        assert_eq!(
+            error.to_string(),
+            "unknown variant `bogus`, expected one of `killed`, `hang`, `slow`"
+        );
+    }
+
+    #[test]
+    fn timeout_recheck_appends_tag_to_existing_status_reason() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut hang = mutant(Outcome::Timeout, 9..14);
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        assert_eq!(
+            render(&hang, &source).status_reason.as_deref(),
+            Some("timed out: the test run exceeded its budget (hang)")
+        );
+
+        let mut killed = mutant(Outcome::Killed, 9..14);
+        killed.killed_by = Some("test_a".to_owned());
+        killed.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        assert_eq!(render(&killed, &source).status_reason.as_deref(), Some("failed `test_a` (recheck)"));
+    }
+
+    #[test]
+    fn timeout_recheck_sets_status_reason_when_outcome_has_none_and_leaves_untagged_empty() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
+
+        let mut slow = mutant(Outcome::Survived, 9..14);
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+        assert_eq!(render(&slow, &source).status_reason.as_deref(), Some("(slow)"));
+
+        let untagged = mutant(Outcome::Survived, 9..14);
+        assert_eq!(render(&untagged, &source).status_reason, None);
     }
 }

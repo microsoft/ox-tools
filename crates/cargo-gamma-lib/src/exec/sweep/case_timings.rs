@@ -30,19 +30,27 @@ impl CaseTimings {
             .copied()
     }
 
-    pub(super) fn budget(&self, binary: &TestBinary, case: &Killer, multiplier: Option<f64>, floor: Duration) -> Option<Duration> {
-        let whole = binary.budget_for(multiplier, floor)?;
+    pub(super) fn budget(
+        &self,
+        binary: &TestBinary,
+        case: &Killer,
+        multiplier: Option<f64>,
+        floor: Duration,
+        ceiling: Option<Duration>,
+    ) -> Option<Duration> {
+        let whole = binary.uncapped_budget_for(multiplier, floor)?;
+        let cap = |budget: Duration| ceiling.map_or(budget, |ceiling| budget.min(ceiling));
         let Some(minimum) = self.minimum(case) else {
-            return Some(whole);
+            return Some(cap(whole));
         };
         // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "A zero baseline always satisfies minimum >= baseline because durations cannot be negative.")]
         if binary.baseline.is_zero() || minimum >= binary.baseline {
-            return Some(whole);
+            return Some(cap(whole));
         }
         // The calibrated budget already contains the configured multiplier or its override.
         // If calibration hit the floor, the same floor also prevents shortening a case.
         let fraction = minimum.as_secs_f64() / binary.baseline.as_secs_f64();
-        Some(whole.mul_f64(fraction).max(floor).min(whole))
+        Some(cap(whole.mul_f64(fraction).max(floor).min(whole)))
     }
 }
 
@@ -61,7 +69,7 @@ mod tests {
         binary.budget = Some(Duration::from_secs(30));
         let case = killer_for(&binary, "selected");
         let floor = Duration::from_millis(100);
-        let budget = || timings.budget(&binary, &case, None, floor);
+        let budget = || timings.budget(&binary, &case, None, floor, None);
         assert_eq!(budget(), binary.budget);
         for verdict in [
             Verdict::Failed(Some("selected".into())),
@@ -78,21 +86,21 @@ mod tests {
         }
         timings.observe(case.clone(), &Verdict::Failed(None), Duration::ZERO);
         assert_eq!(budget(), Some(Duration::from_secs(3)));
-        assert_eq!(timings.budget(&binary, &case, Some(4.0), floor), Some(Duration::from_secs(4)));
+        assert_eq!(timings.budget(&binary, &case, Some(4.0), floor, None), Some(Duration::from_secs(4)));
         assert_eq!(
-            timings.budget(&binary, &case, None, Duration::from_secs(5)),
+            timings.budget(&binary, &case, None, Duration::from_secs(5), None),
             Some(Duration::from_secs(5))
         );
         assert_eq!(
-            timings.budget(&binary, &case, None, Duration::from_mins(1)),
+            timings.budget(&binary, &case, None, Duration::from_mins(1), None),
             Some(Duration::from_secs(30))
         );
         binary.budget = None;
-        assert_eq!(timings.budget(&binary, &case, Some(4.0), floor), None);
+        assert_eq!(timings.budget(&binary, &case, Some(4.0), floor, None), None);
         binary.budget = Some(floor);
-        assert_eq!(timings.budget(&binary, &case, None, floor), Some(floor));
+        assert_eq!(timings.budget(&binary, &case, None, floor, None), Some(floor));
         binary.baseline = Duration::ZERO;
-        assert_eq!(timings.budget(&binary, &case, None, floor), Some(floor));
+        assert_eq!(timings.budget(&binary, &case, None, floor, None), Some(floor));
     }
 
     #[test]
@@ -130,9 +138,40 @@ mod tests {
             let case = killer_for(&binary, "selected");
             timings.observe(case.clone(), &Verdict::Passed, elapsed);
             assert_eq!(
-                timings.budget(&binary, &case, None, Duration::from_millis(100)),
+                timings.budget(&binary, &case, None, Duration::from_millis(100), None),
                 Some(Duration::MAX)
             );
         }
+    }
+
+    #[test]
+    fn ceiling_applies_after_named_test_fraction_of_uncapped_budget() {
+        let timings = CaseTimings::default();
+        let mut binary = ranked_binaries()[0].clone();
+        binary.baseline = Duration::from_secs(100);
+        binary.budget = Some(Duration::from_secs(5));
+        let case = killer_for(&binary, "selected");
+        timings.observe(case.clone(), &Verdict::Passed, Duration::from_secs(1));
+
+        assert_eq!(
+            timings.budget(&binary, &case, Some(1.5), Duration::from_millis(100), Some(Duration::from_secs(5))),
+            Some(Duration::from_millis(1500))
+        );
+    }
+
+    #[test]
+    fn ceiling_applies_after_named_test_fraction_of_stored_uncapped_budget_without_override() {
+        let timings = CaseTimings::default();
+        let mut binary = ranked_binaries()[0].clone();
+        binary.baseline = Duration::from_secs(100);
+        binary.budget = Some(Duration::from_secs(5));
+        binary.uncapped_budget = Some(Duration::from_secs(150));
+        let case = killer_for(&binary, "selected");
+        timings.observe(case.clone(), &Verdict::Passed, Duration::from_secs(1));
+
+        assert_eq!(
+            timings.budget(&binary, &case, None, Duration::from_millis(100), Some(Duration::from_secs(5))),
+            Some(Duration::from_millis(1500))
+        );
     }
 }

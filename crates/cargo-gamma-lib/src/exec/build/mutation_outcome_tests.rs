@@ -48,6 +48,7 @@ fn mutant(ordinal: u32, package: &str, item: &str) -> Mutant {
         killed_by: None,
         killer: None,
         note: None,
+        timeout_recheck: None,
     }
 }
 
