@@ -30,6 +30,39 @@ pub(super) fn syn_dependency(root: &str) -> crate::ops::collect::ResourceDepende
 }
 
 #[test]
+fn reference_receivers_parenthesize_their_self_type() {
+    let receiver_type = |signature: syn::Signature, self_type: syn::Type| {
+        let Some(syn::FnArg::Receiver(receiver)) = signature.inputs.first() else {
+            panic!("receiver fixture")
+        };
+
+        super::impl_receiver_type(receiver, self_type)
+    };
+
+    assert_eq!(
+        receiver_type(syn::parse_quote!(fn f(&self)), syn::parse_quote!(dyn Marker + '_)),
+        Some(syn::parse_quote!(&(dyn Marker + '_)))
+    );
+    assert_eq!(
+        receiver_type(syn::parse_quote!(fn f(&mut self)), syn::parse_quote!(dyn Marker + Send)),
+        Some(syn::parse_quote!(&mut (dyn Marker + Send)))
+    );
+    assert_eq!(
+        receiver_type(syn::parse_quote!(fn f(&self)), syn::parse_quote!(dyn Marker)),
+        Some(syn::parse_quote!(&(dyn Marker)))
+    );
+    assert_eq!(
+        receiver_type(syn::parse_quote!(fn f(&mut self)), syn::parse_quote!(Owner)),
+        Some(syn::parse_quote!(&mut (Owner)))
+    );
+    // Only a reference needs them: nothing binds tighter than the self type elsewhere.
+    assert_eq!(
+        receiver_type(syn::parse_quote!(fn f(self)), syn::parse_quote!(dyn Marker + Send)),
+        Some(syn::parse_quote!(dyn Marker + Send))
+    );
+}
+
+#[test]
 fn test_only_method_providers_preserve_replacement_mutations() {
     let cfg = CfgSet::parse("").with_test();
     let selection = Selection::parse("iter.take_to_skip").unwrap();

@@ -1870,8 +1870,8 @@ fn followup_call_scope_annotations_withhold_block_enum_shadows_without_hiding_ex
 fn campaign_receiver_bindings_preserve_reference_modes_and_later_destructured_parameters() {
     for (signature, receiver) in [
         ("fn method(self, (count, flag): (u16, bool))", parse_quote!(Owner)),
-        ("fn method(&self, (count, flag): (u16, bool))", parse_quote!(&Owner)),
-        ("fn method(&mut self, (count, flag): (u16, bool))", parse_quote!(&mut Owner)),
+        ("fn method(&self, (count, flag): (u16, bool))", parse_quote!(&(Owner))),
+        ("fn method(&mut self, (count, flag): (u16, bool))", parse_quote!(&mut (Owner))),
         ("fn method(self: Box<Self>, (count, flag): (u16, bool))", parse_quote!(Box<Owner>)),
     ] {
         with_collector("struct Owner;", |collector| {
@@ -5254,7 +5254,7 @@ fn method_function_context_keeps_parameters_after_self_and_initializes_unsigned_
         collector.impl_self_type = Some(parse_quote!(Owner));
         let signature: Signature = parse_quote!(fn method(&self, value: u16) -> u8);
         collector.in_function(&signature, |collector| {
-            assert_eq!(collector.type_of_place(&parse_quote!(self)), Some(&parse_quote!(&Owner)));
+            assert_eq!(collector.type_of_place(&parse_quote!(self)), Some(&parse_quote!(&(Owner))));
             assert_eq!(collector.type_of_place(&parse_quote!(value)), Some(&parse_quote!(u16)));
             assert_eq!(collector.parameter_types.get("value"), Some(&parse_quote!(u16)));
             assert!(matches!(collector.unsigned_return, super::UnsignedReturn::BodyPending));
