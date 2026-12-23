@@ -346,7 +346,9 @@ impl Calls {
         if !self.closed {
             return OperatorResult::Unknown;
         }
-        let Type::Path(left) = left else { return OperatorResult::Unknown };
+        let Type::Path(left) = super::values::strip(left) else {
+            return OperatorResult::Unknown;
+        };
         if left.path.leading_colon.is_some() {
             return OperatorResult::Unknown;
         }
@@ -356,6 +358,7 @@ impl Calls {
         if self.declarations.identities.resolve_path(&owner).is_none() {
             return OperatorResult::Unknown;
         }
+        let right = &super::values::unparenthesized(right);
         let right_identity = super::types::frozen_type_identity(right);
         if super::types::contains_unknown_type(&right_identity) {
             return OperatorResult::Unknown;
@@ -363,6 +366,7 @@ impl Calls {
         let mut found = None;
         for (implemented, operation, rhs, output) in &self.operators {
             if implemented == &owner && operation == operator {
+                let rhs = &super::values::unparenthesized(rhs);
                 let rhs_identity = super::types::frozen_type_identity(rhs);
                 if super::types::contains_unknown_type(&rhs_identity) {
                     return OperatorResult::Unknown;

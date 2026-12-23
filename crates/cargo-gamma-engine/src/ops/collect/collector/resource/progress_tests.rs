@@ -517,6 +517,38 @@ fn parenthesized_receiver_types_keep_owned_output_fields_stationary() {
 }
 
 #[test]
+fn parenthesized_collection_types_keep_cursor_progress_proofs() {
+    // Deleting the advancing assignment leaves a loop that never ends.
+    let characters = "while index < end && values[index] == 'x' { index += 1; } index";
+    let bytes = "while index < values.len() && values[index].is_ascii_whitespace() { index += 1; } index";
+    for (self_type, body) in [
+        ("Vec<char>", characters),
+        ("(Vec<char>)", characters),
+        ("[u8]", bytes),
+        ("([u8])", bytes),
+    ] {
+        let body = body.replace("values", "self");
+        let source = format!(
+            "trait Scan {{ fn scan(&self, index: usize, end: usize) -> usize; }} impl Scan for {self_type} {{ fn scan(&self, mut index: usize, end: usize) -> usize {{ {body} }} }}"
+        );
+        let found = candidates(&source, "stmt.delete_assign");
+        assert!(found.is_empty(), "{self_type}: {found:?}");
+    }
+    for (parameter, body) in [
+        ("&Vec<char>", characters),
+        ("&(Vec<char>)", characters),
+        ("(&Vec<char>)", characters),
+        ("&[u8]", bytes),
+        ("&([u8])", bytes),
+        ("(&[u8])", bytes),
+    ] {
+        let source = format!("fn scan(values: {parameter}, mut index: usize, end: usize) -> usize {{ {body} }}");
+        let found = candidates(&source, "stmt.delete_assign");
+        assert!(found.is_empty(), "{parameter}: {found:?}");
+    }
+}
+
+#[test]
 fn borrowed_slice_zero_steps_and_owned_output_fields_are_proven_stationary() {
     let source = "struct Writer{buf:String}impl Writer{fn scan(&mut self,mut rest:&str){while let Some(index)=rest.find(\"?>\"){self.buf.push_str(&rest[..=index]);self.buf.push(' ');rest=&rest[0..];}}}";
     let found = candidates(source, "stmt.delete_assign");

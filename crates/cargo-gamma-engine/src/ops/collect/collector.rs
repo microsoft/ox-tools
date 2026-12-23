@@ -1015,9 +1015,10 @@ impl<'a> Collector<'a> {
         if types.supports_str_reference(ty) {
             return Some(resource::Binding::StrReference);
         }
+        let ty = values::strip(ty);
         if let Type::Reference(reference) = ty
             && reference.mutability.is_none()
-            && let Type::Slice(slice) = &*reference.elem
+            && let Type::Slice(slice) = values::strip(&reference.elem)
             && types.supports_primitive_type(&slice.elem, "u8")
         {
             return Some(resource::Binding::Bytes);

@@ -4458,6 +4458,30 @@ fn resource_binding_kinds_preserve_primitive_collection_and_reference_distinctio
 }
 
 #[test]
+fn resource_binding_kinds_see_through_parentheses() {
+    with_collector("", |collector| {
+        for (plain, parenthesized, expected) in [
+            ("Vec<u8>", "(Vec<u8>)", Binding::Vec),
+            ("&Vec<char>", "&(Vec<char>)", Binding::VecChar),
+            ("&Vec<char>", "(&Vec<char>)", Binding::VecChar),
+            ("&mut Vec<String>", "&mut (Vec<String>)", Binding::VecString),
+            ("&[u8]", "&([u8])", Binding::Bytes),
+            ("&[u8]", "(&[u8])", Binding::Bytes),
+            ("&str", "&(str)", Binding::StrReference),
+            (
+                "&mut std::iter::Peekable<std::str::Chars<'static>>",
+                "&mut (std::iter::Peekable<std::str::Chars<'static>>)",
+                Binding::PeekableChars,
+            ),
+        ] {
+            for ty in [plain, parenthesized] {
+                assert_eq!(collector.resource_binding(&parse_str(ty).unwrap(), &ROOT), Some(expected), "{ty}");
+            }
+        }
+    });
+}
+
+#[test]
 fn resource_aliases_are_lexical_nongeneric_unimported_and_cycle_bounded() {
     with_collector(
         "type Flag = bool;

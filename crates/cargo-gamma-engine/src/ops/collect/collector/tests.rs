@@ -8805,6 +8805,51 @@ fn parenthesized_receiver_types_keep_known_method_return_types() {
 }
 
 #[test]
+fn parenthesized_operand_types_keep_known_operator_results() {
+    // `Left` adds a `&Owner` and has no other operator, so `-` in place of `+` cannot compile.
+    for (rhs, self_type, function) in [
+        ("&crate::Owner", "crate::Owner", "fn f(&self, lhs: Left) -> u8 { lhs + self }"),
+        ("&crate::Owner", "(crate::Owner)", "fn f(&self, lhs: Left) -> u8 { lhs + self }"),
+        (
+            "&crate::Owner",
+            "crate::Owner",
+            "fn f(owner: &(crate::Owner), lhs: Left) -> u8 { lhs + owner }",
+        ),
+        (
+            "&crate::Owner",
+            "crate::Owner",
+            "fn f(owner: (&crate::Owner), lhs: Left) -> u8 { lhs + owner }",
+        ),
+        ("&(crate::Owner)", "crate::Owner", "fn f(&self, lhs: Left) -> u8 { lhs + self }"),
+        ("&crate::Owner", "crate::Owner", "fn f(&self, lhs: (Left)) -> u8 { lhs + self }"),
+        (
+            "crate::Owner",
+            "crate::Owner",
+            "fn f(owner: Owner, lhs: Left) -> u8 { lhs + owner }",
+        ),
+        (
+            "crate::Owner",
+            "crate::Owner",
+            "fn f(owner: (Owner), lhs: Left) -> u8 { lhs + owner }",
+        ),
+        (
+            "(crate::Owner)",
+            "crate::Owner",
+            "fn f(owner: Owner, lhs: Left) -> u8 { lhs + owner }",
+        ),
+    ] {
+        let source = format!(
+            "struct Owner(u8); struct Left(u8); impl core::ops::Add<{rhs}> for Left {{ type Output = u8; fn add(self, rhs: {rhs}) -> u8 {{ rhs.0 }} }} impl {self_type} {{ {function} }}"
+        );
+        assert_eq!(
+            mutators(&source, "arith.add_to_sub", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{rhs} / {self_type}: {function}"
+        );
+    }
+}
+
+#[test]
 fn type_namespace_self_imports_preserve_outer_values() {
     for import in [
         "use crate as VALUE;",

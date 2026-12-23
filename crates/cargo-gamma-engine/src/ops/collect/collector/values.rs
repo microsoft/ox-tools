@@ -745,6 +745,18 @@ pub(super) fn strip(ty: &Type) -> &Type {
     }
 }
 
+/// A copy of `ty` without parentheses around it or around what its references refer to.
+pub(super) fn unparenthesized(ty: &Type) -> Type {
+    match strip(ty) {
+        Type::Reference(reference) => {
+            let mut reference = reference.clone();
+            *reference.elem = unparenthesized(&reference.elem);
+            Type::Reference(reference)
+        }
+        other => other.clone(),
+    }
+}
+
 /// The coarse classification of a return type that decides which values are worth trying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
