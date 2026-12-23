@@ -24,7 +24,7 @@ on:
         type: string
         default: windows-11-arm
       base_ref:
-        description: Event-specific target commit SHA used by base-dependent checks.
+        description: Git revision to compare against the checked-out PR merge or merge group.
         type: string
         required: true
       publish_commit_statuses:

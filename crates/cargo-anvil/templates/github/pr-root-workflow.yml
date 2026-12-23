@@ -32,6 +32,7 @@ jobs:
       # concrete failed Just recipe before the aggregate workflow job.
       statuses: write
     with:
-      base_ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      # The PR event's base SHA can lag the target used to build the tested merge.
+      base_ref: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
       publish_commit_statuses: ${{ github.event_name == 'pull_request' }}
     secrets: inherit
