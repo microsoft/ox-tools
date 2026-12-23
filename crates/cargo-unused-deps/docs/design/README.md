@@ -1,12 +1,122 @@
 # cargo-unused-deps — Design
 
-> Status: **Implemented.**
 > Crate name: `cargo-unused-deps`.
 > Home: `github.com/microsoft/ox-tools`, published to crates.io.
 >
 > Built: the catalog check with `--fix`, the unused and misplaced checks from
 > compile evidence, doctest evidence through the shim, package selection, and the
 > allow-list. Removing or moving package declarations remains deliberately manual.
+
+## Compiler-edge evidence
+
+The source check joins successful rustc processes to the selected jobs in Cargo's
+unit graph and to the compiler artifacts that supply each extern. It compares
+the number of jobs in each equivalent plan bucket and identifies development
+compilations from the bound artifact's `profile.test` and Cargo target kinds.
+For check and build jobs that otherwise look alike, the compiler's recorded
+emissions distinguish metadata-only checks from linking builds. An extern's
+mode can only be witnessed by the compiler invocation that produced its
+artifact, not by the filename or by the consumer's emissions.
+
+If several full jobs still match and their planned consumer panic strategies
+differ, the check can distinguish them using the output-bound compiler's
+`-C panic` or `--codegen panic` option. Only `abort` and `unwind` are
+supported, and repeated options must agree. An absent option supports
+`unwind` only when the job's own compile-kind cfg probe reports a unique
+`panic="unwind"`; an abort or unknown default cannot distinguish jobs.
+A
+single match needs no panic check, and an unresolved ambiguity still fails.
+Full job identities and their multiplicities are retained.
+
+Cargo stdout can also contain plain text, such as output from a procedural
+macro. Both check and doctest collection skip non-JSON lines and JSON messages
+without a top-level `reason` of `"compiler-artifact"`. Messages identified as
+compiler artifacts must decode successfully, and missing artifact joins still
+fail evidence collection.
+
+Rustc stderr and rustdoc suite stdout are separate line-oriented protocols.
+The former recognizes top-level `$message_type` records; the latter recognizes
+top-level `suite` and `test` types and validates any record with both `type` and
+`event`. Other lines, including procedural macro output and unrelated JSON,
+provide no evidence. Malformed lines whose first key canonically identifies a
+protocol record still fail, as do missing artifact joins or suite completions.
+The checker does not recover records spliced onto a noise line, or authenticate
+protocol records that procedural macros could emit indistinguishably.
+
+Repeated `--extern` options for one alias describe one local compiler slot.
+Every distinct explicit path must resolve to an output of the same Cargo
+artifact record, which must match the planned producer. Pathless occurrences
+cannot replace that proof, and an unindexed output or a different record
+cannot be ignored. The effective modifiers follow rustc: `priv`, `nounused`,
+and `force` apply if present on any occurrence, while `noprelude` applies only
+if present on every occurrence. Each `noprelude` occurrence requires an
+explicit path on that occurrence or an earlier one. The checker still rejects
+effective `force` and publishes neither the paths nor a path representative.
+Test compilation and an actual `--test` harness are separate observation facts:
+`harness = false` library and binary tests still receive dev-dependencies.
+Harness coverage continues to require the actual `--test` invocations requested
+by the target's own manifest options, not another target sharing its source.
+It does not deduce use by subtracting Cargo warning counts from artifact counts.
+
+Target sources normally use package-relative identities. A source shared elsewhere
+inside the workspace uses a `workspace:`-prefixed workspace-relative identity.
+Sources and path dependencies outside the workspace are permitted and use local
+absolute source identities when needed. Explicit
+dependency renames, including a `package` entry equal to the declaration key,
+use Cargo's rename metadata rather than the producer library's name.
+
+A slot can cover multiple manifest declarations only where they are applicable
+to the same consumer and resolve to the same direct producer and extern alias.
+For example, a test may receive one extern for a normal declaration and a
+target-specific dev declaration that adds features. That test cannot establish
+which declaration was necessary. The independent plain build observes only the
+normal obligation in its own configuration; an ordinary build from the
+all-targets phase cannot substitute for it. Inactive declarations do not vote.
+Rustdoc runs compile-only; ignored and compile-fail tests do not establish use.
+
+Cargo passes an extern only for a Rust-linkable library (`lib`, `rlib`,
+`dylib` or `proc-macro`). It warns about and ignores a dependency on a package
+without a library target, which may then be missing from the metadata
+packages, and it builds a dependency that offers only a static or C dynamic
+library without passing it as an extern. A declaration whose own resolved
+dependency edges (those under its extern name or rename) reach no linkable
+library therefore needs no planned extern and is judged unused, never used; a
+linkable edge under another declaration's alias is not its evidence, and an
+unrenamed declaration never claims an edge named after a sibling's rename. Such an
+optional declaration has no extern to activate it, so it is active wherever an
+admitting consumer enables one of its activating features. Because metadata is
+resolved for every feature and platform, any other applicable declaration
+without its planned extern still fails the run.
+
+Both Cargo checks still run for packages with only integration tests or
+examples. Plain coverage follows the selected production roots in the
+independently generated Cargo plan rather than requiring one production
+consumer per selected package. Only a valid plain graph with zero roots and
+units, consistent with selected targets and feature requirements, permits
+empty evidence, and only with zero jobs, observations and harness rows. All-targets coverage is still required. A
+development dependency used by an integration test or example counts as used;
+an all-targets ordinary compile does not substitute for plain or development
+evidence.
+
+Ordinary checking uses Cargo's own target-info probes from the unit-graph
+planning invocation, rather than assembling rustflags or fingerprinting the
+checker. The probe reader consumes the supported crate types' filenames and
+sysroot before looking for the delimiter after the split debug info, so a Unix binary
+filename equal to the delimiter cannot be mistaken for the start of cfg.
+Cargo resolves included configuration, environment settings,
+target-specific flags and outer wrappers. With one explicit build target,
+declarations are evaluated using the consumer job's host or target cfg, even
+when the explicit target triple equals the host triple. Missing platform
+evidence is an operational error. Findings therefore describe only the host
+and target platforms that the run compiled; a declaration that is active only
+on another platform is not judged.
+
+Cargo plans the rustdoc jobs, not their individual compiler launches. Launch
+and completion coverage comes from the compile-only rustdoc suite of each
+package whose doctests are needed for a pending finding.
+
+The sections below retain the original investigation and design rationale.
+Descriptions of target-level counters and their decision rules are historical.
 
 ## 1. Problem
 
@@ -138,6 +248,12 @@ installs a chaining `RUSTC_WORKSPACE_WRAPPER` and appends `--force-warn
 unused_crate_dependencies` after Cargo has resolved configured and environment flags.
 `--force-warn` cannot be lowered by crate attributes. Cargo's outer wrapper remains
 outside this one, and an environment-selected workspace wrapper is invoked behind it.
+The workspace wrapper must invoke the supplied compiler with the supplied arguments
+unchanged. A driver that compiles in-process, such as `clippy-driver`, cannot be
+attested through this chain. Unset the workspace wrapper for this check.
+The expected arguments travel to the inner end of the chain as a file in a private
+handshake directory, not as an environment value, so long compiler command lines are
+not bounded by per-variable environment limits such as Linux's 128 KiB.
 If Cargo requests `unused-externs` or `unused-externs-silent` JSON output, the wrapper
 removes those options. The wrapper handles both `--json=...` and `--json ...`.
 Rustc otherwise emits separate unused-extern records instead of
@@ -147,12 +263,16 @@ The tool reads the stable Cargo configuration hierarchy for the caller's working
 directory and refuses to replace a file-configured workspace wrapper whose executable
 cannot be chained safely. Each analysis gets a fresh temporary directory under
 Cargo's configured target directory, with separate `--target-dir` subdirectories
-for plain checks, all-targets checks, and doctests. Cargo does not replay lint
-diagnostics for cached artifacts; ordinary builds stay silent and stale evidence
-cannot cross invocations.
+for plain checks, all-targets checks, and each package's doctests. For each of
+these roots, the checker also sets Cargo's `build.build-dir` to its `build`
+subdirectory, overriding both file configuration and `CARGO_BUILD_BUILD_DIR`.
+Unit-graph planning uses the same directories as compilation. Cargo does not replay
+lint diagnostics for cached artifacts, so isolating intermediates as well as
+final artifacts keeps stale evidence from crossing phases or invocations and
+leaves ordinary builds silent.
 
 On Windows, the checker removes a verbatim (`\\?\`) prefix from `--manifest-path`
-and the finished `--target-dir` argument only where it can preserve the path's
+and the finished target and build directory paths only where it can preserve their
 meaning. This keeps Cargo metadata and build messages consistent for evidence
 matching and avoids passing needless prefixes to native build tools. Filesystem
 identity, symlink and write checks, and private capture paths are unchanged.
@@ -390,10 +510,11 @@ unstable-options`), and a replacement is free to keep what rustdoc throws away:
 The tool installs itself as a chaining `RUSTDOC` executable. After Cargo resolves
 configured and environment rustdoc flags, the wrapper appends `-Z unstable-options
 --no-run --test-builder <shim>`. The shim runs the real rustc with `--force-warn
-unused_crate_dependencies`, replaces only diagnostic-format/color arguments with
-`--error-format=human --color=never`, preserves those diagnostics for rustdoc, and
-writes the unused-crate names it parses to one unique record per compiler invocation.
-Measured, on a crate whose
+unused_crate_dependencies`, drops any diagnostic-format, color and `--json` arguments,
+and forces `--error-format=json`. It parses the unused-crate names from those JSON
+records, forwards each diagnostic's `rendered` text to rustdoc so failures stay
+readable, and writes one unique record per compiler invocation.
+Measured (with human-format diagnostics, before the shim switched to JSON), on a crate whose
 `doconly` dev-dependency is used only from a doctest and whose `deaddev` is used
 nowhere:
 
@@ -440,10 +561,12 @@ is manifest-only; the rest need compile evidence.
 | 4 | Is a `[dev-dependencies]` entry unused, doctests included? | compile (`--all-targets` + doctest shim) | udeps' second pass, minus doctests |
 | 5 | Is a dependency declared more broadly than the build ever uses it? | compile (absence) | nothing |
 
-Question 3 is the clearest simplification. Elsewhere it is inferred from the
-*difference* between two whole udeps runs — an encoding so indirect that the invoking
-recipe carries a paragraph explaining it. This tool compares target-level counters from
-the default-target and all-target passes and reports the declaration directly.
+For question 3, the audit plans the default-target and all-target passes
+separately. It binds successful compiler attestations to planned Cargo jobs and
+uses the extern slots of those jobs to distinguish ordinary use from development
+use. When a finding could change based on doctest use, the audit collects
+compile-only doctest evidence for the eligible library and judges the resulting
+observations.
 
 Question 5 is question 2's finding phrased usefully: rather than "unused", the report
 names the declarations Cargo offers — a target table, an optional dependency, a
@@ -472,17 +595,14 @@ member's declared dependencies by section; the root manifest for the catalog and
 the allow-lists. This phase alone answers question 1, and it always reads *every*
 member regardless of package selection — see below.
 
-**2. Gather compile evidence.** Twice — once over default targets, once over
-`--all-targets` — into separate target directories. Cargo emits fresh
-`compiler-artifact` messages for cached units without replaying their lint diagnostics;
-sharing artifacts would therefore make the unit count exceed the report count and turn
-an unused dependency into false evidence of use. The two runs answer different
-questions; see phase 4.
+**2. Gather compile evidence.** Twice — once over default targets (`plain`), once
+over `--all-targets` — into separate target directories under a run directory that
+is new for every invocation, so no cached unit or stale record crosses phases or
+invocations. The two passes answer different questions; see phase 4.
 
-The tool runs `cargo +nightly check <selection> --all-targets --all-features
---target-dir target/unused-deps/run-<unique>/all-targets --message-format=json`
-with its chaining rustc wrapper; the default-target pass uses the sibling `plain`
-directory. The whole run directory is new for every invocation.
+For each pass the tool first plans the jobs with `cargo +nightly check <selection>
+[--all-targets] --all-features -Z unstable-options --unit-graph`, then runs the
+same check with `--message-format=json` and itself as a chaining rustc wrapper.
 Explicit package selectors are first resolved and deduplicated against the
 workspace metadata. A selector that matches no workspace member fails before
 `cargo check` or `cargo test --doc` starts. Only distinct workspace members are
@@ -506,9 +626,16 @@ source-qualified ID would otherwise be repeated for every `--package` argument
 and could exceed the Windows process command-line limit. `--workspace` and
 `--exclude` retain their Cargo forms.
 The wrapper preserves Cargo's resolved flags and appends the non-overridable lint for
-this run only, never in the workspace lint catalog. Every diagnostic carries the target
-it came from, so the output is a stream of `(target, target kind, extern name, unused)`
-facts.
+this run only, never in the workspace lint catalog. It records each successful rustc
+invocation with its `--extern` slots and the unused-crate diagnostics, and the tool
+binds those records to the planned jobs and their compiler artifacts as described in
+[Compiler-edge evidence](#compiler-edge-evidence). The output is one fact per
+planned extern slot: which declarations it serves and whether the consumer used it.
+A build script can run a nested Cargo, with its own target directory, which
+inherits the wrapper environment, even for packages of this workspace. A record
+none of whose outputs lies in a directory where the outer Cargo reported a
+compiler artifact cannot bind to the outer plan and is ignored; every other
+record must still bind to exactly one compiler artifact.
 
 **3. Gather doctest evidence.**
 
@@ -519,15 +646,29 @@ appends the unstable test-builder options
 without replacing Cargo's active rustdoc flags, and chains to `RUSTDOC` when set or
 otherwise to the rustdoc in the active rustc's sysroot, so no rustup is required.
 `<self>` then acts as the test-builder:
-it invokes the real rustc with `--force-warn unused_crate_dependencies`, writes one
-unique capture record, and forwards rustc's diagnostics and exit status. Per-process
+it invokes the real rustc with `--force-warn unused_crate_dependencies` and JSON
+diagnostics, writes one unique capture record, and forwards rustc's rendered
+diagnostics and exit status. Per-process
 records avoid concurrent append interleaving.
 If `cargo test --doc` exits unsuccessfully, the error names the package rather
 than its Cargo pattern and includes Cargo's stderr.
 
-**4. Aggregate and judge.** The diagnostics are per *unit*, and cargo compiles a
-library or binary twice under `--all-targets` — plainly and with `cfg(test)` — while
-saying nothing in the message about which of the two spoke. Attribution is therefore by
+**4. Aggregate and judge.** Every extern slot fact belongs to one planned job, so the
+tool knows exactly which unit spoke — the plain unit and the `cfg(test)` unit of a
+target are distinct jobs. Each used slot is classified by its pass and its consumer's
+role: an ordinary consumer in the plain pass is **production** use; an ordinary
+consumer seen only in the all-targets pass is ordinary use under the development
+configuration, which is noted but never counts as production evidence; a test, bench,
+example or doctest consumer is **development** use; a build script is **build** use.
+A declaration's evidence is the union over every slot that serves it, never a pool,
+and an active declaration that no applicable compiled consumer received is unused.
+
+*Historical: target-level counting.* Earlier versions saw only per-unit diagnostics
+and artifact counts, without job identities, and attributed use by counting. The
+rest of this phase records that model; the reason it needed a separate plain pass
+still holds for the current one. Under `--all-targets` cargo compiles a
+library or binary twice — plainly and with `cfg(test)` — while
+saying nothing in the message about which of the two spoke. Attribution was therefore by
 counting, **per target**:
 
 - Identify a target by its package manifest, exact Cargo target kind, name,
@@ -606,15 +747,21 @@ skipped: asking cargo for their doctests is an error, not an empty answer.
 Allow-listed names are dropped before judging, as is the crate under test, which
 rustdoc passes to every doctest as an `--extern`.
 
-Reading the counters gives every verdict directly:
+The classified evidence gives every verdict, per declaration and resolved producer:
 
-| Declared in | Used by lib/bin | Used by test/bench/example/doctest | Verdict |
-|-------------|-----------------|-----------------------------------|---------|
+| Declared in | Production use | Development use | Verdict |
+|-------------|----------------|-----------------|---------|
 | `[dependencies]` | yes | — | fine |
-| `[dependencies]` | no | yes | **misplaced** — move to `[dev-dependencies]` |
+| `[dependencies]` | no (only ordinary use under the development configuration) | — | fine, with a note that no plain production witness exists |
+| `[dependencies]` | no | yes | **misplaced** — only development units load it; review the normal scope |
 | `[dependencies]` | no | no | **unused** |
 | `[dev-dependencies]` | — | yes | fine |
 | `[dev-dependencies]` | — | no | **unused dev-dependency** |
+| `[build-dependencies]` | build script use | — | fine, otherwise **unused** |
+
+A misplaced finding does not prescribe a move: a dependency loaded only by
+development units may belong in `[dev-dependencies]`, behind a feature, or under a
+target table, and the author is better placed to choose.
 
 Catalog entries are judged in phase 1 using manifest evidence and Cargo's
 workspace membership, without compiling packages.
@@ -714,6 +861,12 @@ Catalog findings are written to stderr in manifest order. Package findings name 
 package, exact dependency table (including any target predicate), dependency, verdict,
 remediation, and manifest path. Compiler or doctest collection failures are errors, not
 ordinary findings. Success summaries go to stdout.
+
+Before edition 2024 Cargo also accepts the legacy `[dev_dependencies]` and
+`[build_dependencies]` spellings, including under `target.*`, and ignores them where
+the hyphenated table of the same scope is present. The tool reads them the same way,
+so their declarations are judged and their `workspace = true` entries count as
+inheritance. Findings name such a table by its canonical hyphenated spelling.
 
 ### Exit codes
 
@@ -836,7 +989,20 @@ the global manifest question would discard the value of impact scoping.
 - Unused entries in a nested workspace's catalog; each workspace root is checked by
   its own invocation.
 - `[patch]`, `[replace]`, and `[profile]` tables.
-- Dependencies used only on uncompiled platforms or feature selections. The allow-list
-  handles intentional cases; exhaustively cross-compiling every target is not a lint.
+- Dependencies used only on uncompiled feature selections. The allow-list handles
+  intentional cases; exhaustively compiling every feature combination is not a lint.
 - Automatically deleting a package dependency or moving a misplaced declaration.
   Compile evidence is sufficient to fail and explain, not to edit uncompiled paths.
+- Cross-host aggregation. Evidence from several hosts is never combined into one
+  verdict; each run judges only the platforms it compiles.
+
+### Platform-specific dependencies
+
+The supported answer for a dependency that only some platforms use is a
+target-specific table, for example `[target.'cfg(windows)'.dependencies]`.
+A run judges such a declaration only where its predicate is active, so every
+host passes, and the host that declares it still reports it once its code
+stops using it. An unconditional declaration that a host never loads is
+reported there as unused, and the finding names the target-specific table as
+the remedy. Allow-listing an unconditional declaration to silence other hosts
+is discouraged: it also hides real removals on the platform that uses it.
