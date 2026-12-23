@@ -8779,6 +8779,32 @@ fn struct_initializer_fields_preserve_known_method_return_types() {
 }
 
 #[test]
+fn parenthesized_receiver_types_keep_known_method_return_types() {
+    // Deleting `continue` leaves a unit arm beside a `Result` arm, which cannot compile.
+    for (self_type, function) in [
+        (
+            "Owner",
+            "fn f(&self, flag: bool) { loop { let _ = match flag { true => { self.make() }, false => { continue; } }; } }",
+        ),
+        (
+            "(Owner)",
+            "fn f(&self, flag: bool) { loop { let _ = match flag { true => { self.make() }, false => { continue; } }; } }",
+        ),
+        (
+            "Owner",
+            "fn f(owner: &(Owner), flag: bool) { loop { let _ = match flag { true => { owner.make() }, false => { continue; } }; } }",
+        ),
+    ] {
+        let source = format!("struct Owner; impl {self_type} {{ fn make(&self) -> Result<u8, ()> {{ Ok(1) }} {function} }}");
+        assert_eq!(
+            mutators(&source, "loop.delete_continue", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{self_type}: {function}"
+        );
+    }
+}
+
+#[test]
 fn type_namespace_self_imports_preserve_outer_values() {
     for import in [
         "use crate as VALUE;",

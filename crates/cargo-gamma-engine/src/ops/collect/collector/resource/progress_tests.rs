@@ -496,6 +496,27 @@ fn helper_body_mutations_require_complete_callers_and_preserve_finite_uses() {
 }
 
 #[test]
+fn parenthesized_receiver_types_keep_owned_output_fields_stationary() {
+    // Deleting the assignment that advances `rest` leaves a loop that only grows the owned buffer.
+    for (self_type, receiver, buffer) in [
+        ("Writer", "&mut self", "self"),
+        ("(Writer)", "&mut self", "self"),
+        ("Writer", "writer: &mut (Writer)", "writer"),
+        ("Writer", "writer: (&mut Writer)", "writer"),
+    ] {
+        let source = format!(
+            "struct Writer{{buf:String}}impl {self_type}{{fn scan({receiver},mut rest:&str){{while let Some(index)=rest.find(\"?>\"){{{buffer}.buf.push_str(&rest[..=index]);{buffer}.buf.push(' ');rest=&rest[index+1..];}}}}}}"
+        );
+        assert!(
+            !candidates(&source, "stmt.delete_assign")
+                .iter()
+                .any(|candidate| candidate.mutator == "stmt.delete_assign"),
+            "{self_type}: {receiver}"
+        );
+    }
+}
+
+#[test]
 fn borrowed_slice_zero_steps_and_owned_output_fields_are_proven_stationary() {
     let source = "struct Writer{buf:String}impl Writer{fn scan(&mut self,mut rest:&str){while let Some(index)=rest.find(\"?>\"){self.buf.push_str(&rest[..=index]);self.buf.push(' ');rest=&rest[0..];}}}";
     let found = candidates(source, "stmt.delete_assign");

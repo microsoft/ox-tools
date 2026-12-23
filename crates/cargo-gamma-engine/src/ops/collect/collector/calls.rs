@@ -211,7 +211,7 @@ impl Calls {
         imports: &HashMap<String, Option<Vec<String>>>,
     ) -> Option<(&Signature, &ScopePath)> {
         let ty = match super::values::strip(ty) {
-            Type::Reference(reference) => &reference.elem,
+            Type::Reference(reference) => super::values::strip(&reference.elem),
             other => other,
         };
         let Type::Path(path) = ty else {
@@ -297,8 +297,8 @@ impl Calls {
         scope: &ScopePath,
         imports: &HashMap<String, Option<Vec<String>>>,
     ) -> Option<&ScopedField> {
-        let ty = match ty {
-            Type::Reference(reference) => &reference.elem,
+        let ty = match super::values::strip(ty) {
+            Type::Reference(reference) => super::values::strip(&reference.elem),
             other => other,
         };
         let Type::Path(path) = ty else {
@@ -1207,7 +1207,7 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         self.calls.open_methods |= node.trait_.is_some();
         self.operator(node);
-        let owner = match &*node.self_ty {
+        let owner = match super::values::strip(&node.self_ty) {
             Type::Path(path) if node.trait_.is_none() => self.calls.nominal_path(
                 &path.path,
                 &self.scope,
