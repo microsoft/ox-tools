@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use ohno::EnrichableExt;
+use tick::Clock;
 
 use super::cached_repo::{CachedIssue, CachedRepo};
 use super::client::{Client, HostingApiResult, Issue, RateLimitInfo, Repository};
@@ -343,6 +344,7 @@ impl Provider {
                 wait_until,
                 formatted_time,
                 Duration::from_mins(1),
+                Clock::new_tokio(),
             )));
         }
     }
@@ -350,11 +352,10 @@ impl Provider {
     /// Report progress once a minute while the throttler stays paused by a rate limit.
     ///
     /// Runs as a detached task for as long as the pause lasts, which is up to
-    /// `MAX_RATE_LIMIT_WAIT_SECS`. Excluded from coverage: driving it would mean waiting
-    /// out real minute-long sleeps, and its two `log_enabled` branches depend on
-    /// process-wide logger state that tests cannot own.
+    /// `MAX_RATE_LIMIT_WAIT_SECS`. Excluded from coverage: its two `log_enabled` branches
+    /// depend on process-wide logger state that tests cannot own.
     #[cfg_attr(coverage_nightly, coverage(off))]
-    // #[gamma::skip(parameter.default_shadow, stmt.delete_call, bool_expr.negate, call.replace_with_default, call_result.default, expr.decrement, expr.increment, reason = "detached rate-limit progress reporting is a logging adapter driven by process-wide logger state and real-time sleeps")]
+    // #[gamma::skip(parameter.default_shadow, reason = "formatted_time only feeds rate-limit log and progress text, whose emission depends on process-wide logger state that tests cannot own")]
     async fn report_rate_limit_progress(
         throttler: Arc<Throttler>,
         tracker: RequestTracker,
@@ -362,6 +363,7 @@ impl Provider {
         wait_until: Timestamp,
         formatted_time: String,
         progress_interval: Duration,
+        clock: Clock,
     ) {
         Self::report_rate_limit_progress_with(
             tracker,
@@ -369,7 +371,7 @@ impl Provider {
             wait_until,
             &formatted_time,
             || async {
-                tokio::time::sleep(progress_interval).await;
+                clock.delay(progress_interval).await;
                 (throttler.is_paused(), Timestamp::now())
             },
             || log::log_enabled!(log::Level::Info),
@@ -2343,32 +2345,47 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
     async fn rate_limit_progress_waits_until_the_throttler_resumes() {
-        let throttler = Throttler::new(1);
+        let control = tick::ClockControl::new();
+        let throttler = Throttler::with_clock(1, control.to_clock());
         let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
         tracker.add_requests(TrackedTopic::Repos, 1);
         tracker.set_topic_status(TrackedTopic::Repos, TopicStatus::Blocked);
-        assert!(throttler.pause_for(Duration::from_millis(40)));
-
-        let started = std::time::Instant::now();
-        tokio::time::timeout(
-            Duration::from_millis(250),
-            Provider::report_rate_limit_progress(
-                Arc::clone(&throttler),
-                tracker.clone(),
-                "GitHub",
-                Timestamp::now() + 61.seconds(),
-                "soon".to_string(),
-                Duration::from_millis(1),
-            ),
-        )
-        .await
-        .expect("rate-limit progress reporting must finish once the pause lifts");
-
-        assert!(
-            started.elapsed() >= Duration::from_millis(20),
-            "progress reporting must wait for the active pause to lift"
+        let mut resume = std::pin::pin!(
+            throttler
+                .prepare_pause(Duration::from_millis(40))
+                .expect("no existing pause can prevent the first pause")
         );
+        let mut report = std::pin::pin!(Provider::report_rate_limit_progress(
+            Arc::clone(&throttler),
+            tracker.clone(),
+            "GitHub",
+            Timestamp::now() + 61.seconds(),
+            "soon".to_string(),
+            Duration::from_millis(10),
+            control.to_clock(),
+        ));
+
+        assert!(futures_util::poll!(&mut resume).is_pending());
+        assert!(futures_util::poll!(&mut report).is_pending());
+        control.advance(Duration::from_millis(39));
+        assert!(futures_util::poll!(&mut resume).is_pending());
+        assert!(
+            futures_util::poll!(&mut report).is_pending(),
+            "progress reporting must keep waiting while the throttler is paused"
+        );
+        assert_eq!(tracker.topic_state(TrackedTopic::Repos).2, TopicStatus::Blocked);
+
+        control.advance(Duration::from_millis(1));
+        assert!(futures_util::poll!(&mut resume).is_ready());
         assert!(!throttler.is_paused());
+        assert!(
+            futures_util::poll!(&mut report).is_pending(),
+            "progress reporting observes the resume only at its next tick"
+        );
+        assert_eq!(tracker.topic_state(TrackedTopic::Repos).2, TopicStatus::Blocked);
+
+        control.advance(Duration::from_millis(10));
+        assert!(futures_util::poll!(&mut report).is_ready());
         assert_eq!(tracker.topic_state(TrackedTopic::Repos).2, TopicStatus::Active);
     }
 
