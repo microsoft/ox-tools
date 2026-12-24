@@ -49,6 +49,7 @@ internals = []
 blake3 = { workspace = true }
 bytes = { workspace = true }
 camino = { workspace = true }
+cargo-aprz-protocol = { workspace = true }
 cargo_metadata = { workspace = true }
 cel = { workspace = true, features = ["chrono"] }
 chrono = { workspace = true, features = ["std"] }
@@ -106,7 +107,6 @@ seatbelt = { workspace = true, features = ["retry", "timeout"] }
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive", "rc", "std"] }
 serde_json = { workspace = true, features = ["std"] }
-strsim = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 tar = { workspace = true }
 tempfile = { workspace = true }
@@ -190,6 +190,10 @@ required-features = ["internals"]
 
 [[test]]
 name = "hosting_provider_integration"
+required-features = ["internals"]
+
+[[test]]
+name = "hosting_protocol_adapter_integration"
 required-features = ["internals"]
 
 [[test]]

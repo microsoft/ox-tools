@@ -14,7 +14,7 @@ pub enum ProviderResult<T> {
     Unavailable(CompactString),
 
     /// The requested crate name was not found.
-    CrateNotFound(Arc<[CompactString]>),
+    CrateNotFound,
 
     /// The crate exists but the requested version was not found.
     VersionNotFound,
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn test_is_found_for_crate_not_found() {
-        let result: ProviderResult<String> = ProviderResult::CrateNotFound(Arc::from(vec!["similar1".into(), "similar2".into()]));
+        let result: ProviderResult<String> = ProviderResult::CrateNotFound;
         assert!(!result.is_found());
     }
 
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn test_as_ref_for_crate_not_found() {
-        let result: ProviderResult<u32> = ProviderResult::CrateNotFound(Arc::from(vec![]));
+        let result: ProviderResult<u32> = ProviderResult::CrateNotFound;
         assert_eq!(result.as_ref(), None);
     }
 
@@ -107,12 +107,11 @@ mod tests {
 
     #[test]
     fn test_clone_crate_not_found() {
-        let suggestions: Arc<[CompactString]> = Arc::from(vec!["similar".into()]);
-        let result: ProviderResult<String> = ProviderResult::CrateNotFound(suggestions);
+        let result: ProviderResult<String> = ProviderResult::CrateNotFound;
         let cloned = result;
 
         assert!(!cloned.is_found());
-        assert!(matches!(&cloned, ProviderResult::CrateNotFound(s) if s.len() == 1));
+        assert!(matches!(&cloned, ProviderResult::CrateNotFound));
     }
 
     #[test]
@@ -143,7 +142,7 @@ mod tests {
 
     #[test]
     fn test_debug_crate_not_found() {
-        let result: ProviderResult<i32> = ProviderResult::CrateNotFound(Arc::from(vec!["similar".into()]));
+        let result: ProviderResult<i32> = ProviderResult::CrateNotFound;
         let debug_str = format!("{result:?}");
         assert!(debug_str.contains("CrateNotFound"));
     }
@@ -182,17 +181,16 @@ mod tests {
 
     #[test]
     fn test_crate_not_found_empty_suggestions() {
-        let result: ProviderResult<String> = ProviderResult::CrateNotFound(Arc::from(vec![]));
+        let result: ProviderResult<String> = ProviderResult::CrateNotFound;
         assert!(!result.is_found());
         assert_eq!(result.as_ref(), None);
     }
 
     #[test]
     fn test_crate_not_found_multiple_suggestions() {
-        let suggestions: Arc<[CompactString]> = Arc::from(vec!["similar1".into(), "similar2".into(), "similar3".into()]);
-        let result: ProviderResult<String> = ProviderResult::CrateNotFound(suggestions);
+        let result: ProviderResult<String> = ProviderResult::CrateNotFound;
 
-        assert!(matches!(&result, ProviderResult::CrateNotFound(s) if s.len() == 3));
+        assert!(matches!(&result, ProviderResult::CrateNotFound));
     }
 
     #[test]
@@ -200,8 +198,8 @@ mod tests {
         let found: ProviderResult<i32> = ProviderResult::Found(42);
         assert!(matches!(&found, ProviderResult::Found(v) if *v == 42));
 
-        let not_found: ProviderResult<i32> = ProviderResult::CrateNotFound(Arc::from(vec![]));
-        assert!(matches!(not_found, ProviderResult::CrateNotFound(_)));
+        let not_found: ProviderResult<i32> = ProviderResult::CrateNotFound;
+        assert!(matches!(not_found, ProviderResult::CrateNotFound));
 
         let version_not_found: ProviderResult<i32> = ProviderResult::VersionNotFound;
         assert!(matches!(version_not_found, ProviderResult::VersionNotFound));

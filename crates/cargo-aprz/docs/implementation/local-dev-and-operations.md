@@ -25,7 +25,7 @@ Start-DevStack.ps1
 
 The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio`, `arty`, and `serde` crate families quickly enough for an ordinary development loop. On first run, `Start-DevStack.ps1` creates the local gitignored configuration file with those filters, schedule timings, and minimal-mode defaults. The file can override the crate-name prefixes, or disable filtering for an unfiltered ingest. It also stores the optional full-stack settings.
 
-The production `cargo-aprz-fact-service` process accepts only `clap` command-line arguments and does not read this configuration file. `Start-DevStack.ps1` translates the local file into explicit CLI flags. If parsing or schema validation fails, the script exits with a clear instruction to delete and regenerate the local configuration file.
+The production `cargo-aprz-backend` process accepts only `clap` command-line arguments and does not read this configuration file. `Start-DevStack.ps1` translates the local file into explicit CLI flags. If parsing or schema validation fails, the script exits with a clear instruction to delete and regenerate the local configuration file.
 
 `Start-DevStack.ps1` checks for the active `catalog-manifest.json` during startup. If a fresh minimal or full environment has no active manifest, the script runs an immediate initial ingest before entering its scheduling loop. `--ingest-now` and `--refresh-now` force immediate runs. The local configuration controls their normal daily ingest and refresh timings. The default daily refresh timing is equivalent to `0 3 * * *`.
 

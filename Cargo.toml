@@ -34,6 +34,7 @@ bytes = { version = "1.12.1", default-features = false }
 camino = { version = "1.2.6", default-features = false }
 # local dependencies
 cargo-aprz-lib = { path = "crates/cargo-aprz-lib", default-features = false, version = "1.2.2" }
+cargo-aprz-protocol = { path = "crates/cargo-aprz-protocol", default-features = false, version = "1.2.2" }
 cargo-gamma-attrs = { path = "crates/cargo-gamma-attrs", default-features = false, version = "0.9.3" }
 # Internal Gamma crates form one versioned unit: exact pins prevent mixed implementation releases.
 # The public cargo-gamma-attrs crate remains compatible within its release line.

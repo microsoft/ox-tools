@@ -134,7 +134,11 @@ enqueues analysis for it. A catalog-indexed repository can also return
 
 Repository canonicalization respects host, owner, and repository boundaries.
 The resulting `RepoSpec` remains stable enough to deduplicate a repository
-shared by many crates.
+shared by many crates. It stores decoded UTF-8 owner and repository text,
+removes a trailing case-insensitive `.git` suffix, and applies case folding only
+for host identities that use case-insensitive names. Canonical repository URLs
+always use `https` and encode reserved path-segment characters, so encoded
+separators and literal percent sequences remain distinct.
 
 ## Status envelope and HTTP caching
 
@@ -177,6 +181,8 @@ expiry, the next Origin request transitions the URL to `pending` and starts a
 new attempt. For a target absent from the Catalog, the Origin enqueues no work
 and keeps returning `unavailable` until the next daily Catalog generation.
 The CDN never serves an expired origin failure as stale.
+Unavailable worker artifacts always include both `collected_at` and
+`expires_at`.
 
 Origin status expiration and CDN content expiration are intentionally
 independent. Edge TTL is always edge-relative: `max-age=300` for

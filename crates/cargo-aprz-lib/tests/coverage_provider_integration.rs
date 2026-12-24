@@ -114,7 +114,7 @@ async fn test_coverage_provider_with_fixture() {
         ProviderResult::Error(e) => {
             panic!("Expected Found result, got Error: {e:#}");
         }
-        ProviderResult::CrateNotFound(_) => {
+        ProviderResult::CrateNotFound => {
             panic!("Expected Found result, got CrateNotFound");
         }
         ProviderResult::VersionNotFound => {

@@ -1,0 +1,46 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-aprz-backend"
+description = "Backend roles for the cargo-aprz fact service"
+version = "1.2.2"
+publish = false
+readme = "README.md"
+keywords = ["cargo", "backend", "rust", "quality"]
+categories = ["command-line-utilities"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-aprz-backend"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[bin]]
+name = "cargo-aprz-backend"
+path = "src/main.rs"
+
+[dependencies]
+cargo-aprz-protocol = { workspace = true }
+clap = { workspace = true, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
+mimalloc = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

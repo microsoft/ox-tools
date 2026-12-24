@@ -19,8 +19,8 @@ description = "Flag crates with critical vulnerabilities as high risk"
 expression = "current_critical_severity_vulnerabilities > 0"
 
 [[high_risk]]
-name = "too_many_dependencies"
-expression = "transitive_dependencies > 200"
+name = "too_many_lines"
+expression = "code_lines > 200000"
 
 [[eval]]
 name = "good_coverage"
@@ -45,9 +45,9 @@ expression = "current_vulnerabilities == 0"
     );
     assert_eq!(config.high_risk[0].expression(), "current_critical_severity_vulnerabilities > 0");
 
-    assert_eq!(config.high_risk[1].name(), "too_many_dependencies");
+    assert_eq!(config.high_risk[1].name(), "too_many_lines");
     assert_eq!(config.high_risk[1].description(), None);
-    assert_eq!(config.high_risk[1].expression(), "transitive_dependencies > 200");
+    assert_eq!(config.high_risk[1].expression(), "code_lines > 200000");
 
     // Check eval
     assert_eq!(config.eval[0].name(), "good_coverage");

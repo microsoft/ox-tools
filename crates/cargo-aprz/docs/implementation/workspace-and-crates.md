@@ -37,7 +37,7 @@ flowchart TD
 
 The CLI and `cargo-aprz-backend` depend on a dedicated shared protocol crate or module. The protocol contains canonical identifiers, wire envelopes, URL payloads, and compact raw-hosting records. It contains no backend-only analysis dependencies or CLI-only command, evaluation, and report modules.
 
-Every backend production role takes `clap` command-line arguments. `cargo-aprz-fact-service` does not load a production configuration file. Local scripts translate a gitignored developer configuration into those command-line arguments.
+Every backend production role takes `clap` command-line arguments. `cargo-aprz-backend` does not load a production configuration file. Local scripts translate a gitignored developer configuration into those command-line arguments.
 
 Every URL has its own payload and one status: `ready`, `pending`, or `unavailable`. The protocol never combines URL responses. A worker-backed response maps directly to one artifact blob and one tracked claim.
 

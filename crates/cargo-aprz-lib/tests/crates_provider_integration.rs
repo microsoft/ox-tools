@@ -83,7 +83,7 @@ fn dump_formats_fractional_timestamps_as_postgres() {
 }
 
 #[tokio::test]
-async fn suggestions_are_ranked_after_a_later_slot_is_replaced() {
+async fn unknown_crates_do_not_offer_typo_suggestions() {
     let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
     let mut dump = Dump::sample(now);
     // The first three fill the slots, with the second weakest. The best candidate arrives last,
@@ -98,13 +98,9 @@ async fn suggestions_are_ranked_after_a_later_slot_is_replaced() {
     let cache = tempfile::tempdir().unwrap();
     let provider = make_provider(cache.path(), &server, now).await;
     let results = query(&provider, &[crate_ref("survivorfixture", None)]).await;
-    let ProviderResult::CrateNotFound(suggestions) = &results["survivorfixture"] else {
+    let ProviderResult::CrateNotFound = &results["survivorfixture"] else {
         panic!("the requested crate is absent");
     };
-    assert_eq!(
-        suggestions.iter().map(AsRef::<str>::as_ref).collect::<Vec<_>>(),
-        ["survivorfixturx", "survivorfixtuxy", "survivorfixxyze"]
-    );
 }
 
 #[tokio::test]
@@ -230,16 +226,14 @@ async fn reports_missing_crates_and_versions() {
         "a crate with no published versions has no latest version to resolve"
     );
     match &results["no-such-crate-anywhere"] {
-        ProviderResult::CrateNotFound(suggestions) => {
-            assert!(suggestions.is_empty(), "nothing in the dump is close to that name");
-        }
+        ProviderResult::CrateNotFound => {}
         other => panic!("expected CrateNotFound, got {other:?}"),
     }
 }
 
 #[tokio::test]
 #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-async fn suggests_similar_names_for_misspellings() {
+async fn misspelled_names_do_not_offer_suggestions() {
     let now = Timestamp::now();
     let server = dump_server(Dump::sample(now).to_tar_gz(), Some(1)).await;
     let cache = tempfile::tempdir().expect("creating a temp dir");
@@ -248,12 +242,7 @@ async fn suggests_similar_names_for_misspellings() {
     let results = query(&provider, &[crate_ref("serdee", Some("1.0.0"))]).await;
 
     match &results["serdee"] {
-        ProviderResult::CrateNotFound(suggestions) => {
-            assert!(
-                suggestions.iter().any(|name| name == "serde"),
-                "expected 'serde' among the suggestions, got {suggestions:?}"
-            );
-        }
+        ProviderResult::CrateNotFound => {}
         other => panic!("expected CrateNotFound, got {other:?}"),
     }
 }
@@ -273,7 +262,7 @@ async fn suppresses_suggestions_when_not_requested() {
         .collect();
 
     match &results["serdee"] {
-        ProviderResult::CrateNotFound(suggestions) => assert!(suggestions.is_empty()),
+        ProviderResult::CrateNotFound => {}
         other => panic!("expected CrateNotFound, got {other:?}"),
     }
 }
@@ -624,7 +613,7 @@ async fn resolves_the_latest_version_when_versions_ascend() {
 
 #[tokio::test]
 #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-async fn keeps_only_the_closest_suggestions() {
+async fn similar_candidates_never_become_suggestions() {
     let now = Timestamp::now();
 
     // Three candidates at the same distance fill every suggestion slot, then a closer one has to
@@ -655,13 +644,7 @@ async fn keeps_only_the_closest_suggestions() {
     let results = query(&provider, &[crate_ref("suggestionbaseline00", Some("1.0.0"))]).await;
 
     match &results["suggestionbaseline00"] {
-        ProviderResult::CrateNotFound(suggestions) => {
-            assert_eq!(suggestions.len(), 3, "at most three suggestions are kept, got {suggestions:?}");
-            assert_eq!(
-                suggestions[0], "suggestionbaseline01",
-                "the closest name is reported first, got {suggestions:?}"
-            );
-        }
+        ProviderResult::CrateNotFound => {}
         other => panic!("expected CrateNotFound, got {other:?}"),
     }
 }

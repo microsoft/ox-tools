@@ -1688,16 +1688,6 @@ pub const METRIC_DEFINITIONS: &[MetricDef] = &[
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
-        "code.transitive_dependencies",
-        "Number of transitive dependencies",
-        Codebase,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::UInt(data.transitive_dependencies)),
-        || Some(MetricValue::UInt(0))
-    ),
-    metric_def!(
         "trust.unsafe_blocks",
         "Number of unsafe blocks in the codebase",
         Trustworthiness,

@@ -11,7 +11,6 @@ use compact_str::{CompactString, ToCompactString};
 use jiff::civil::Date;
 use jiff::{Timestamp, ToSpan};
 use semver::Version as SemverVersion;
-use strsim::normalized_damerau_levenshtein;
 use url::Url;
 
 use super::crate_overall_data::CrateOverallData;
@@ -30,11 +29,6 @@ use crate::{HashMap, HashSet, Result, hash_map_with_capacity, hash_set_with_capa
 
 const LOG_TARGET: &str = "    crates";
 const LOG_TARGET_DB_CONTENT: &str = "db_content";
-
-// Suggestion matching parameters
-const MAX_NAME_SUGGESTIONS: usize = 3;
-const MIN_SUGGESTION_SCORE: f64 = 0.8;
-const MIN_SUGGESTABLE_LEN: usize = 5;
 
 /// Window covered by the monthly download series, matching the `*_last_90_days` metrics.
 const RECENT_DOWNLOADS_DAYS: i64 = 90;
@@ -157,7 +151,6 @@ impl Provider {
         let (
             crate_name_to_id,
             mut crate_data,
-            suggestions_map,
             version_data_map,
             resolved_versions,
             version_ids,
@@ -170,7 +163,7 @@ impl Provider {
             let lookup_tables = scope.spawn(|| self.phase5_load_lookup_tables());
 
             // Phase 1: Build foundational maps from crates table
-            let (crate_name_to_id, mut crate_data, suggestions_map) = self.phase1_build_crate_maps(&requested_names, suggestions);
+            let (crate_name_to_id, mut crate_data) = self.phase1_build_crate_maps(&requested_names, suggestions);
 
             // Phase 2: Build version requirement maps and track crates needing latest version
             let (needed_versions, need_latest_version) = self.phase2_build_version_requirements(&requested, &crate_name_to_id);
@@ -185,7 +178,6 @@ impl Provider {
             (
                 crate_name_to_id,
                 crate_data,
-                suggestions_map,
                 version_data_map,
                 resolved_versions,
                 version_ids,
@@ -223,7 +215,6 @@ impl Provider {
                     &teams,
                     &version_monthly_downloads,
                     &crate_monthly_downloads,
-                    &suggestions_map,
                 )
             })
             .collect();
@@ -244,53 +235,16 @@ impl Provider {
     /// For each requested crate, allocates a `PerCrateData` structure initialized with
     /// empty collections and zero counts.
     ///
-    /// If `suggestions` is true, calculates Damerau-Levenshtein similarity scores for missing
-    /// crates and tracks up to `MAX_NAME_SUGGESTIONS` suggestions with scores meeting or
-    /// exceeding `MIN_SUGGESTION_SCORE`.
-    ///
     /// Returns:
     /// - Name to ID mapping for looking up crate IDs by name
     /// - Per-crate data map indexed by `CrateId`
-    /// - Suggestions map for crates not found (name to similar crate names, empty if suggestions disabled)
-    #[expect(
-        clippy::type_complexity,
-        reason = "Return type represents three distinct lookup structures needed by caller"
-    )]
     fn phase1_build_crate_maps(
         &self,
         requested_names: &HashSet<&str>,
-        suggestions: bool,
-    ) -> (
-        HashMap<CompactString, CrateId>,
-        HashMap<CrateId, PerCrateData>,
-        HashMap<CompactString, Vec<CompactString>>,
-    ) {
+        _suggestions: bool,
+    ) -> (HashMap<CompactString, CrateId>, HashMap<CrateId, PerCrateData>) {
         let mut crate_name_to_id = hash_map_with_capacity(requested_names.len());
         let mut crate_data = hash_map_with_capacity(requested_names.len());
-
-        // Pre-compute normalized versions of requested names for efficient similarity matching (only if suggestions enabled)
-        let (normalized_requested, mut suggestions_map): (
-            HashMap<CompactString, CompactString>,
-            HashMap<CompactString, [Option<(CompactString, f64)>; MAX_NAME_SUGGESTIONS]>,
-        ) = if
-        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when suggestions are disabled the later candidate and extraction branches ignore these maps, so building them cannot change query results")]
-        suggestions {
-            let normalized: HashMap<_, _> = requested_names
-                .iter()
-                .filter(|name| name.len() >= MIN_SUGGESTABLE_LEN)
-                .map(|&name| (name.to_compact_string(), normalize_name(name)))
-                .collect();
-            let best = normalized
-                .keys()
-                .map(|name| (name.clone(), [const { None }; MAX_NAME_SUGGESTIONS]))
-                .collect();
-            (normalized, best)
-        } else {
-            (HashMap::default(), HashMap::default())
-        };
-
-        // Reusable buffer for normalizing crate table names (avoids allocations, only needed if suggestions enabled)
-        let mut normalized_buffer = CompactString::default();
 
         let mut remaining = requested_names.len();
 
@@ -317,77 +271,15 @@ impl Provider {
                         },
                     );
 
-                    // An exact match is never also a suggestion. The map is empty when suggestions
-                    // are disabled, so applying this unconditionally keeps that mode branch-free.
-                    let _ = suggestions_map.remove(row.name);
-
                     remaining -= 1;
                     if remaining == 0 {
                         break;
-                    }
-                } else if
-                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when suggestions are disabled suggestions_map is empty, so this branch only normalizes a name and its candidate loop does no work")]
-                suggestions {
-                    // Check for similar names using Damerau-Levenshtein on normalized names
-                    normalize_name_into(row.name, &mut normalized_buffer);
-
-                    for (requested_name, best) in &mut suggestions_map {
-                        let normalized_requested = &normalized_requested[requested_name];
-                        let score = normalized_damerau_levenshtein(normalized_requested, &normalized_buffer);
-                        if score >= MIN_SUGGESTION_SCORE {
-                            // Find the lowest score in the array (or first empty slot)
-                            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "an empty slot leaves min_score infinite and the index unused; a full array always overwrites min_idx with the first finite score before replacement")]
-                            let mut min_idx = 0;
-                            let mut min_score = f64::INFINITY;
-
-                            for (idx, slot) in best.iter_mut().enumerate() {
-                                match slot {
-                                    None => {
-                                        // Empty slot found, use it immediately
-                                        *slot = Some((CompactString::new(row.name), score));
-                                        break;
-                                    }
-                                    Some((_, s)) if *s < min_score => {
-                                        min_score = *s;
-                                        min_idx = idx;
-                                    }
-                                    _ => {}
-                                }
-                            }
-
-                            // If we found a score to beat (didn't find empty slot), replace it
-                            // #[gamma::skip(logical.and_remove_left, reason = "score is finite, so score > positive infinity is false and the left operand is redundant to the result")]
-                            if min_score != f64::INFINITY && score > min_score {
-                                best[min_idx] = Some((CompactString::new(row.name), score));
-                            }
-                        }
                     }
                 }
             }
         }
 
-        // Extract just the names, sorted by score (only if suggestions enabled)
-        let final_suggestions: HashMap<CompactString, Vec<CompactString>> = if
-        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when suggestions are disabled suggestions_map is empty and collecting it returns the same empty map as the false branch")]
-        suggestions {
-            suggestions_map
-                .into_iter()
-                .map(|(name, top3)| {
-                    let mut suggestions: Vec<_> = top3.into_iter().flatten().collect();
-
-                    // Sort by score descending
-                    suggestions.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-                    // Extract just the names
-                    let names = suggestions.into_iter().map(|(name, _)| name).collect();
-                    (name, names)
-                })
-                .collect()
-        } else {
-            HashMap::default()
-        };
-
-        (crate_name_to_id, crate_data, final_suggestions)
+        (crate_name_to_id, crate_data)
     }
 
     /// Phase 2: Build version requirement maps and track crates needing latest version.
@@ -709,19 +601,13 @@ impl Provider {
         teams: &HashMap<TeamId, TeamsTableIndex>,
         version_monthly_downloads: &HashMap<VersionId, Vec<(Date, u64)>>,
         crate_monthly_downloads: &HashMap<CrateId, Vec<(Date, u64)>>,
-        suggestions: &HashMap<CompactString, Vec<CompactString>>,
     ) -> (CrateSpec, ProviderResult<CratesData>) {
         // Check if the crate exists
         let Some(&crate_id) = crate_name_to_id.get(crate_ref.name()) else {
             // Build CrateSpec with whatever version we have (or a placeholder)
             let crate_spec = missing_crate_spec(crate_ref);
 
-            // Get suggestions for this crate name if available
-            let similar_names: Arc<[CompactString]> = suggestions
-                .get(crate_ref.name())
-                .map_or_else(|| Arc::from([]), |v| Arc::from(v.as_slice()));
-
-            return (crate_spec, ProviderResult::CrateNotFound(similar_names));
+            return (crate_spec, ProviderResult::CrateNotFound);
         };
 
         // Check if the version was found
@@ -1076,27 +962,6 @@ fn missing_crate_spec(crate_ref: &CrateRef) -> CrateSpec {
         .unwrap_or_else(|| CrateSpec::from_arcs(crate_ref.name_arc(), Arc::new(SemverVersion::new(0, 0, 0))))
 }
 
-/// Normalize a crate name for similarity matching by converting to lowercase and removing separators.
-fn normalize_name_into(name: &str, buffer: &mut CompactString) {
-    buffer.clear();
-    // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "CompactString grows during push as needed, so removing reserve does not change the normalized bytes")]
-    buffer.reserve(name.len());
-    for byte in name.bytes() {
-        if byte == b'-' || byte == b'_' || byte == b' ' {
-            // Skip separator characters
-            continue;
-        }
-        buffer.push(byte.to_ascii_lowercase() as char);
-    }
-}
-
-/// Create a normalized version of a crate name.
-fn normalize_name(name: &str) -> CompactString {
-    let mut result = CompactString::with_capacity(name.len());
-    normalize_name_into(name, &mut result);
-    result
-}
-
 fn count_dependents(
     crate_data: &mut HashMap<CrateId, PerCrateData>,
     crate_to_dependent_versions: &HashMap<CrateId, HashSet<VersionId>>,
@@ -1129,7 +994,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use compact_str::CompactString;
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use jiff::civil::Date;
@@ -1138,7 +1002,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{PerCrateData, Provider, VersionDownloadRow, count_dependents, missing_crate_spec, monthly_btree_to_vec, normalize_name};
+    use super::{PerCrateData, Provider, VersionDownloadRow, count_dependents, missing_crate_spec, monthly_btree_to_vec};
     use crate::facts::crates::tables::{CategoryId, CrateId, CratesTableIndex, KeywordId, OwnerKind as TableOwnerKind, UserId, VersionId};
     use crate::facts::{CrateRef, Progress, ProviderResult};
     use crate::{HashMap, HashSet};
@@ -1577,14 +1441,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_name_skips_each_separator_independently() {
-        assert_eq!(normalize_name("-"), "");
-        assert_eq!(normalize_name("_"), "");
-        assert_eq!(normalize_name(" "), "");
-        assert_eq!(normalize_name("Mi-X_Ed Case"), "mixedcase");
-    }
-
-    #[test]
     fn missing_crate_specs_use_the_zero_version_placeholder() {
         assert_eq!(missing_crate_spec(&crate_ref("missing", None)).version().to_string(), "0.0.0");
         assert_eq!(
@@ -1652,16 +1508,14 @@ mod tests {
             .await
             .next()
             .expect("one request returns one result");
-        let ProviderResult::CrateNotFound(suggestions) = result else {
+        let ProviderResult::CrateNotFound = result else {
             panic!("the short crate name is absent");
         };
-
-        assert!(suggestions.is_empty());
     }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-    async fn minimum_length_names_are_offered_suggestions() {
+    async fn unknown_crate_names_are_not_offered_suggestions() {
         let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("abcdf", None)];
@@ -1670,11 +1524,9 @@ mod tests {
             .await
             .next()
             .expect("one request returns one result");
-        let ProviderResult::CrateNotFound(suggestions) = result else {
+        let ProviderResult::CrateNotFound = result else {
             panic!("the requested crate is absent");
         };
-
-        assert_eq!(suggestions.as_ref(), [CompactString::from("abcde")]);
     }
 
     #[tokio::test]
@@ -1688,32 +1540,23 @@ mod tests {
             .await
             .next()
             .expect("one request returns one result");
-        let ProviderResult::CrateNotFound(suggestions) = result else {
+        let ProviderResult::CrateNotFound = result else {
             panic!("the requested crate is absent");
         };
-
-        assert!(suggestions.is_empty());
     }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-    async fn phase1_honors_suggestion_selection_and_score_order_directly() {
+    async fn phase1_never_builds_typo_suggestions() {
         let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
         let provider = provider_from_dump(now).await;
         let requested = HashSet::from_iter(["abcdefghijklmnopqrst"]);
 
-        let (_, _, disabled) = provider.phase1_build_crate_maps(&requested, false);
+        let (_, disabled) = provider.phase1_build_crate_maps(&requested, false);
         assert!(disabled.is_empty());
 
-        let (_, _, enabled) = provider.phase1_build_crate_maps(&requested, true);
-        assert_eq!(
-            enabled["abcdefghijklmnopqrst"],
-            [
-                CompactString::from("abcdefghijklmnopqrsu"),
-                CompactString::from("xbcdefghijklmnopqrsx"),
-                CompactString::from("abcxefghxjklxnxpqrst")
-            ]
-        );
+        let (_, enabled) = provider.phase1_build_crate_maps(&requested, true);
+        assert!(enabled.is_empty());
     }
 
     #[tokio::test]
@@ -1801,7 +1644,7 @@ mod tests {
             .next()
             .expect("one request returns one result");
 
-        assert!(matches!(result, ProviderResult::CrateNotFound(_)));
+        assert!(matches!(result, ProviderResult::CrateNotFound));
         assert_eq!(spec.version().to_string(), "0.0.0");
     }
 
@@ -2120,7 +1963,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-    async fn suggestions_keep_the_first_three_equal_best_matches() {
+    async fn similar_exact_names_do_not_create_suggestions() {
         let now = "2026-08-11T04:13:36Z"
             .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
@@ -2130,41 +1973,8 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         let (_spec, result) = results.pop().expect("the provider returns one result per request");
-        let ProviderResult::CrateNotFound(suggestions) = result else {
+        let ProviderResult::CrateNotFound = result else {
             panic!("expected the crate to be absent");
         };
-        assert_eq!(
-            suggestions.as_ref(),
-            [
-                CompactString::from("abcdefghik"),
-                CompactString::from("abcdefxhij"),
-                CompactString::from("abcxefghij")
-            ]
-        );
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-    async fn suggestions_replace_the_lowest_scoring_full_slot() {
-        let now = "2026-08-11T04:13:36Z"
-            .parse::<Timestamp>()
-            .expect("the fixed test timestamp is valid");
-        let provider = provider_from_dump(now).await;
-        let requested = [crate_ref("abcdefghijklmnopqrst", None)];
-        let mut results: Vec<_> = provider.get_crates_data(&requested, &NoOpProgress, true).await.collect();
-
-        assert_eq!(results.len(), 1);
-        let (_spec, result) = results.pop().expect("the provider returns one result per request");
-        let ProviderResult::CrateNotFound(suggestions) = result else {
-            panic!("expected the crate to be absent");
-        };
-        assert_eq!(
-            suggestions.as_ref(),
-            [
-                CompactString::from("abcdefghijklmnopqrsu"),
-                CompactString::from("xbcdefghijklmnopqrsx"),
-                CompactString::from("abcxefghxjklxnxpqrst")
-            ]
-        );
     }
 }

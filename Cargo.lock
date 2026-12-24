@@ -506,12 +506,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-aprz-backend"
+version = "1.2.2"
+dependencies = [
+ "cargo-aprz-protocol",
+ "clap",
+ "mimalloc",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "cargo-aprz-lib"
 version = "1.2.2"
 dependencies = [
  "blake3",
  "bytes",
  "camino",
+ "cargo-aprz-protocol",
  "cargo-gamma-attrs",
  "cargo_metadata",
  "cel",
@@ -555,7 +567,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "strsim",
  "strum",
  "tar",
  "tempfile",
@@ -571,6 +582,17 @@ dependencies = [
  "windows 0.101.0",
  "wiremock",
  "zstd",
+]
+
+[[package]]
+name = "cargo-aprz-protocol"
+version = "1.2.2"
+dependencies = [
+ "percent-encoding",
+ "semver",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

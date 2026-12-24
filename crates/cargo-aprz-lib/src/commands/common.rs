@@ -654,20 +654,9 @@ fn report_unanalyzable_crates<W: Write>(writer: &mut W, failed_crates: &[CrateFa
     let _ = writeln!(writer, "\nUnable to analyze {} crate(s)", failed_crates.len());
     for facts in failed_crates {
         match &facts.crates_data {
-            ProviderResult::CrateNotFound(suggestions) => {
+            ProviderResult::CrateNotFound => {
                 let name = facts.crate_spec.name();
-                let message = match suggestions.as_ref() {
-                    [] => format!("  Could not find information on crate '{name}'"),
-                    [single] => format!("  Could not find information on crate '{name}'. Did you mean '{single}'?"),
-                    [first, second] => {
-                        format!("  Could not find information on crate '{name}'. Did you mean '{first}' or '{second}'?")
-                    }
-                    [all_but_last @ .., last] => {
-                        let quoted_suggestions = all_but_last.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
-                        format!("  Could not find information on crate '{name}'. Did you mean {quoted_suggestions}, or '{last}'?")
-                    }
-                };
-                let _ = writeln!(writer, "{message}");
+                let _ = writeln!(writer, "  Could not find information on crate '{name}'");
             }
             ProviderResult::VersionNotFound => {
                 let _ = writeln!(
@@ -2014,8 +2003,8 @@ mod tests {
         }
     }
 
-    fn not_found(suggestions: &[&str]) -> ProviderResult<crate::facts::CratesData> {
-        ProviderResult::CrateNotFound(suggestions.iter().map(|s| (*s).into()).collect())
+    fn not_found(_suggestions: &[&str]) -> ProviderResult<crate::facts::CratesData> {
+        ProviderResult::CrateNotFound
     }
 
     fn report_failures(failed: &[CrateFacts]) -> String {
@@ -2044,19 +2033,14 @@ mod tests {
     }
 
     #[test]
-    fn test_report_unanalyzable_crates_lists_suggestions() {
+    fn test_report_unanalyzable_crates_ignores_stale_suggestion_data() {
         let output = report_failures(&[
             unanalyzable("serdee", not_found(&["serde"])),
             unanalyzable("serd", not_found(&["serde", "serde_json"])),
             unanalyzable("ser", not_found(&["serde", "serde_json", "serde_yaml"])),
         ]);
 
-        assert!(output.contains("crate 'serdee'. Did you mean 'serde'?"), "{output}");
-        assert!(output.contains("crate 'serd'. Did you mean 'serde' or 'serde_json'?"), "{output}");
-        assert!(
-            output.contains("crate 'ser'. Did you mean 'serde', 'serde_json', or 'serde_yaml'?"),
-            "{output}"
-        );
+        assert_eq!(output.matches("Did you mean").count(), 0);
     }
 
     #[test]

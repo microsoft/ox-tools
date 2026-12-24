@@ -589,7 +589,6 @@
 //! | `code.code_lines`               | Number of lines of production code (excluding tests) |
 //! | `code.test_lines`               | Number of lines of test code                         |
 //! | `code.comment_lines`            | Number of comment lines in the codebase              |
-//! | `code.transitive_dependencies`  | Number of transitive dependencies                    |
 //!
 //! ### Trustworthiness Metrics
 //!

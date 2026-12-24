@@ -6,11 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cargo_metadata::{Metadata, MetadataCommand, PackageId, TargetKind};
+use cargo_metadata::{Metadata, MetadataCommand, TargetKind};
 use futures_util::future::join_all;
 use jiff::Timestamp;
 use ohno::{EnrichableExt, IntoAppError, app_err};
 use tokio::task::{JoinHandle, spawn_blocking};
+use url::Url;
 
 use super::{CodebaseData, git, source_file_analyzer};
 use crate::facts::ProviderResult;
@@ -33,6 +34,8 @@ pub struct Provider {
     cache: Cache,
     throttler: Arc<Throttler>,
     timeouts: Timeouts,
+    /// Overrides the canonical remote for private test fixtures.
+    repository_sources: Arc<HashMap<RepoSpec, Url>>,
 }
 
 const METADATA_TIMEOUT: Duration = Duration::from_mins(5);
@@ -84,6 +87,7 @@ impl Provider {
             // #[gamma::skip(expr.decrement, tag = "timeout", reason = "the campaign reduced the single repository permit to zero, leaving repository analysis waiting forever")]
             throttler: Throttler::new(MAX_CONCURRENT_REQUESTS),
             timeouts: Timeouts::default(),
+            repository_sources: Arc::new(HashMap::default()),
         }
     }
 
@@ -95,7 +99,15 @@ impl Provider {
             cache,
             throttler: Throttler::new(MAX_CONCURRENT_REQUESTS),
             timeouts,
+            repository_sources: Arc::new(HashMap::default()),
         }
+    }
+
+    /// Associates one canonical identity with an isolated repository fixture.
+    #[cfg(test)]
+    fn with_repository_source(mut self, repo_spec: RepoSpec, url: Url) -> Self {
+        Arc::make_mut(&mut self.repository_sources).insert(repo_spec, url);
+        self
     }
 
     pub async fn get_codebase_data(
@@ -177,7 +189,16 @@ impl Provider {
         let _permit = self.throttler.acquire().await;
         // Sync the git repo first — failures here are transient (network) and should not be cached
         let repo_path = self.get_repo_cache_path(&repo_spec);
-        match Self::sync_repo(&repo_path, &repo_spec, self.timeouts.git_repo, self.timeouts.git_command).await {
+        let repository_url = self.repository_sources.get(&repo_spec).unwrap_or_else(|| repo_spec.url());
+        match Self::sync_repo(
+            &repo_path,
+            &repo_spec,
+            repository_url,
+            self.timeouts.git_repo,
+            self.timeouts.git_command,
+        )
+        .await
+        {
             Err(e) => {
                 let error = Arc::new(e);
                 return crates
@@ -247,10 +268,11 @@ impl Provider {
     async fn sync_repo(
         repo_path: &Path,
         repo_spec: &RepoSpec,
+        repository_url: &Url,
         repo_timeout: Duration,
         command_timeout: Duration,
     ) -> Result<git::RepoStatus> {
-        let git_result = tokio::time::timeout(repo_timeout, git::get_repo(repo_path, repo_spec.url(), command_timeout)).await;
+        let git_result = tokio::time::timeout(repo_timeout, git::get_repo(repo_path, repository_url, command_timeout)).await;
 
         match git_result {
             Err(_) => Err(app_err!(
@@ -400,8 +422,6 @@ impl Provider {
         log::debug!(target: LOG_TARGET, "Found crate at {crate_path}");
 
         let example_count = package.targets.iter().filter(|t| t.kind.contains(&TargetKind::Example)).count();
-        let transitive_dependencies = Self::count_transitive_dependencies(&package.id, &repo_data.metadata);
-
         // Create CodebaseData with non-source fields initialized
         let mut codebase_data = CodebaseData {
             source_files_analyzed: 0,
@@ -411,7 +431,6 @@ impl Provider {
             unsafe_count: 0,
             source_files_with_errors: 0,
             example_count: example_count as u64,
-            transitive_dependencies: transitive_dependencies as u64,
             workflows_detected: repo_data.workflows.workflows_detected,
             miri_detected: repo_data.workflows.miri_detected,
             clippy_detected: repo_data.workflows.clippy_detected,
@@ -534,48 +553,6 @@ impl Provider {
         let safe_crate = sanitize_path_component(crate_name);
 
         format!("analysis/{safe_host}/{safe_owner}/{safe_repo}/{safe_crate}.bin")
-    }
-
-    /// Count transitive dependencies by walking the dependency graph
-    fn count_transitive_dependencies(package_id: &PackageId, metadata: &Metadata) -> usize {
-        use std::collections::VecDeque;
-
-        use crate::HashSet;
-
-        let Some(resolve) = &metadata.resolve else {
-            log::debug!(target: LOG_TARGET, "No resolve graph in metadata, cannot count transitive dependencies");
-            return 0;
-        };
-
-        let node_map: HashMap<&PackageId, &cargo_metadata::Node> = resolve.nodes.iter().map(|n| (&n.id, n)).collect();
-
-        // Find the node for this package in the resolve graph
-        let Some(node) = node_map.get(package_id) else {
-            log::debug!(target: LOG_TARGET, "Could not find package '{package_id}' in resolve graph, cannot count transitive dependencies");
-            return 0;
-        };
-
-        // Breadth-first traversal of the dependency graph using references
-        let mut visited: HashSet<&PackageId> = HashSet::default();
-        let mut to_visit: VecDeque<&PackageId> = VecDeque::new();
-
-        // Start with direct dependencies (push references)
-        for dep_id in &node.dependencies {
-            to_visit.push_back(dep_id);
-        }
-
-        // Visit all transitive dependencies
-        while let Some(dep_id) = to_visit.pop_front() {
-            if visited.insert(dep_id)
-                && let Some(dep_node) = node_map.get(dep_id)
-            {
-                for transitive_dep_id in &dep_node.dependencies {
-                    to_visit.push_back(transitive_dep_id);
-                }
-            }
-        }
-
-        visited.len()
     }
 }
 
@@ -719,7 +696,6 @@ mod tests {
     use jiff::ToSpan;
     use semver::Version;
     use tempfile::TempDir;
-    use url::Url;
 
     use super::*;
     use crate::facts::Progress;
@@ -1071,22 +1047,36 @@ jobs:
         }
     }
 
-    /// Build a [`RepoSpec`] that keeps `url` verbatim.
-    ///
-    /// `RepoSpec::parse` rebuilds the URL as `scheme://host/owner/repo`, which
-    /// throws away the tail of a filesystem path and the port of a local test
-    /// server, so it cannot describe either kind of fixture remote.
-    /// Round-tripping through the serialized form keeps the URL intact while
-    /// still producing the host/owner/repo components the provider uses to
-    /// build cache paths.
+    const TEST_SOURCE_PREFIX: &str = "cargo-aprz-test-source:";
+    const TEST_SOURCE_SUFFIX: &str = ":end";
+
+    /// Builds a canonical identity that carries an isolated test source.
     fn repo_spec_for_url(url: &Url) -> RepoSpec {
-        serde_json::from_value(serde_json::json!({
-            "url": url.as_str(),
-            "host": "local",
-            "owner": "fixtures",
-            "repo": "aprz-fixture",
-        }))
-        .expect("RepoSpec deserializes from the shape produced by its own Serialize impl")
+        RepoSpec::from_parts(
+            "local.invalid",
+            "fixtures",
+            format!("{TEST_SOURCE_PREFIX}{url}{TEST_SOURCE_SUFFIX}"),
+        )
+        .expect("the encoded test source is a valid repository component")
+    }
+
+    /// Recovers the isolated remote encoded by [`repo_spec_for_url`].
+    fn repository_source(repo_spec: &RepoSpec) -> Option<Url> {
+        repo_spec
+            .repo()
+            .strip_prefix(TEST_SOURCE_PREFIX)?
+            .strip_suffix(TEST_SOURCE_SUFFIX)?
+            .parse()
+            .ok()
+    }
+
+    /// Adds the encoded fixture source without weakening production identity rules.
+    fn provider_with_repository_source(provider: &Provider, repo_spec: &RepoSpec) -> Provider {
+        if let Some(url) = repository_source(repo_spec) {
+            provider.clone().with_repository_source(repo_spec.clone(), url)
+        } else {
+            provider.clone()
+        }
     }
 
     fn crate_spec(name: &str, repo_spec: &RepoSpec) -> CrateSpec {
@@ -1096,6 +1086,7 @@ jobs:
     /// Run the provider over a single crate and return its result.
     async fn analyze_one(provider: &Provider, name: &str, repo_spec: &RepoSpec) -> ProviderResult<CodebaseData> {
         let crates: Arc<[CrateSpec]> = Arc::from(vec![crate_spec(name, repo_spec)]);
+        let provider = provider_with_repository_source(provider, repo_spec);
         let mut results: Vec<_> = provider.get_codebase_data(crates, &test_tracker()).await.collect();
         assert_eq!(results.len(), 1, "expected exactly one result");
         results.remove(0).1
@@ -1227,7 +1218,6 @@ jobs:
         assert_eq!(data.unsafe_count, 2); // `unsafe fn` plus the `unsafe` block inside it
 
         assert_eq!(data.example_count, 1);
-        assert_eq!(data.transitive_dependencies, 2); // aprz-helper plus aprz-leaf
         assert!(data.workflows_detected);
         assert!(data.clippy_detected);
         assert!(data.miri_detected);
@@ -1243,8 +1233,8 @@ jobs:
     async fn get_codebase_data_tracks_one_request_per_repository() {
         let fixture = RepoFixture::new(FixtureOptions::default());
         let cache_dir = tempfile::tempdir().expect("creating temp dir");
-        let provider = Provider::new(test_cache(cache_dir.path()));
         let repo_spec = fixture.repo_spec();
+        let provider = provider_with_repository_source(&Provider::new(test_cache(cache_dir.path())), &repo_spec);
         let tracker = test_tracker();
         let crates: Arc<[CrateSpec]> = Arc::from(vec![crate_spec("aprz-fixture", &repo_spec), crate_spec("aprz-helper", &repo_spec)]);
 
@@ -1273,8 +1263,8 @@ jobs:
         install_capturing_logger();
         let fixture = RepoFixture::new(FixtureOptions::default());
         let directory = tempfile::tempdir_in(".").unwrap();
-        let provider = Provider::new(test_cache(directory.path()));
         let repo = fixture.repo_spec();
+        let provider = provider_with_repository_source(&Provider::new(test_cache(directory.path())), &repo);
         let later = Provider::get_data_filename("aprz-helper", &repo);
         provider.cache.save_no_data(&later, "previous unavailable result").unwrap();
         let crates = Arc::from(vec![crate_spec("aprz-fixture", &repo), crate_spec("aprz-helper", &repo)]);
@@ -1292,8 +1282,8 @@ jobs:
             ..FixtureOptions::default()
         });
         let cache_dir = tempfile::tempdir().expect("creating temp dir");
-        let provider = Provider::new(test_cache(cache_dir.path()));
         let repo_spec = fixture.repo_spec();
+        let provider = provider_with_repository_source(&Provider::new(test_cache(cache_dir.path())), &repo_spec);
         let tracker = test_tracker();
         let crates: Arc<[CrateSpec]> = Arc::from(vec![crate_spec("aprz-fixture", &repo_spec)]);
 
@@ -1308,9 +1298,9 @@ jobs:
         let missing = tmp.path().join("missing-repository");
         let repo_spec = repo_spec_for_url(&Url::from_file_path(&missing).expect("temporary path is absolute"));
         let cache_dir = tempfile::tempdir().expect("creating temp dir");
-        let provider = Provider::new(test_cache(cache_dir.path()));
         let tracker = test_tracker();
         let crates: Arc<[CrateSpec]> = Arc::from(vec![crate_spec("aprz-fixture", &repo_spec)]);
+        let provider = provider_with_repository_source(&Provider::new(test_cache(cache_dir.path())), &repo_spec);
 
         assert_eq!(provider.get_codebase_data(crates, &tracker).await.count(), 1);
         assert_eq!(tracker.topic_state(TrackedTopic::Codebase), (1, 1, TopicStatus::Done));
@@ -1560,13 +1550,14 @@ jobs:
         let cache_dir = tempfile::tempdir().expect("creating temp dir");
         let repo_path = cache_dir.path().join("repos").join("clone");
         let repo_spec = fixture.repo_spec();
+        let repository_url = fixture.url();
 
-        let status = Provider::sync_repo(&repo_path, &repo_spec, GIT_REPO_TIMEOUT, git::GIT_TIMEOUT)
+        let status = Provider::sync_repo(&repo_path, &repo_spec, &repository_url, GIT_REPO_TIMEOUT, git::GIT_TIMEOUT)
             .await
             .expect("cloning the fixture");
         assert!(matches!(status, git::RepoStatus::Ok));
 
-        let status = Provider::sync_repo(&repo_path, &repo_spec, GIT_REPO_TIMEOUT, git::GIT_TIMEOUT)
+        let status = Provider::sync_repo(&repo_path, &repo_spec, &repository_url, GIT_REPO_TIMEOUT, git::GIT_TIMEOUT)
             .await
             .expect("updating the clone");
         assert!(matches!(status, git::RepoStatus::Ok));
@@ -1837,59 +1828,6 @@ jobs:
     }
 
     #[tokio::test]
-    #[gamma::resource("cargo-aprz-cargo-subprocess")]
-    #[cfg_attr(miri, ignore = "Miri cannot run external commands")]
-    async fn test_count_transitive_dependencies_for_unknown_package() {
-        let tmp = tempfile::tempdir().expect("creating temp dir");
-        write_file(&tmp.path().join("Cargo.toml"), FIXTURE_STANDALONE_MANIFEST);
-        write_file(&tmp.path().join("src").join("lib.rs"), FIXTURE_LIB_RS);
-
-        let manifest = tmp.path().join("Cargo.toml");
-        let metadata = MetadataCommand::new().manifest_path(&manifest).exec().expect("cargo metadata");
-        let unknown = PackageId {
-            repr: "not-a-real-package".to_owned(),
-        };
-        assert_eq!(Provider::count_transitive_dependencies(&unknown, &metadata), 0);
-
-        let package = metadata.packages.first().expect("the fixture has one package");
-        assert_eq!(Provider::count_transitive_dependencies(&package.id, &metadata), 0);
-
-        let no_deps = MetadataCommand::new()
-            .manifest_path(&manifest)
-            .no_deps()
-            .exec()
-            .expect("cargo metadata --no-deps");
-        assert!(no_deps.resolve.is_none());
-        assert_eq!(Provider::count_transitive_dependencies(&package.id, &no_deps), 0);
-    }
-
-    #[test]
-    fn transitive_dependency_counts_include_grandchildren_once() {
-        let metadata: Metadata = serde_json::from_value(serde_json::json!({
-            "packages": [],
-            "workspace_members": [],
-            "workspace_default_members": [],
-            "workspace_root": "/fixture",
-            "target_directory": "/fixture/target",
-            "version": 1,
-            "metadata": null,
-            "resolve": {
-                "root": "root",
-                "nodes": [
-                    {"id": "root", "dependencies": ["middle", "shared"], "deps": [], "features": []},
-                    {"id": "middle", "dependencies": ["leaf", "shared"], "deps": [], "features": []},
-                    {"id": "leaf", "dependencies": ["middle"], "deps": [], "features": []},
-                    {"id": "shared", "dependencies": [], "deps": [], "features": []}
-                ]
-            }
-        }))
-        .expect("the fixture supplies the required Cargo metadata fields");
-        let root = PackageId { repr: "root".into() };
-
-        assert_eq!(Provider::count_transitive_dependencies(&root, &metadata), 3);
-    }
-
-    #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot run external commands")]
     async fn test_repository_not_found_reports_error_when_the_cache_cannot_be_written() {
         let server = wiremock::MockServer::start().await;
@@ -1985,7 +1923,8 @@ jobs:
 
     #[tokio::test]
     async fn exclusively_locked_workflows_return_repository_analysis_errors() {
-        let repo_spec = repo_spec_for_url(&Url::parse("https://github.com/fixture/repository").unwrap());
+        let repo_spec = RepoSpec::parse(&Url::parse("https://github.com/fixture/repository").expect("fixture URL is valid"))
+            .expect("fixture spec is valid");
         let calls = std::cell::RefCell::new(Vec::new());
         let error = Provider::fetch_repo_data_with(
             &repo_spec,
@@ -2186,8 +2125,9 @@ jobs:
         let fixture = RepoFixture::new(FixtureOptions::default());
         let cache_dir = tempfile::tempdir().expect("creating temp dir");
         let repo_path = cache_dir.path().join("repos").join("clone");
+        let repository_url = fixture.url();
 
-        let error = Provider::sync_repo(&repo_path, &fixture.repo_spec(), Duration::ZERO, git::GIT_TIMEOUT)
+        let error = Provider::sync_repo(&repo_path, &fixture.repo_spec(), &repository_url, Duration::ZERO, git::GIT_TIMEOUT)
             .await
             .expect_err("a zero timeout must expire");
 
@@ -2300,7 +2240,6 @@ jobs:
             unsafe_count: 0,
             source_files_with_errors: 0,
             example_count: 0,
-            transitive_dependencies: 0,
             workflows_detected: false,
             miri_detected: false,
             clippy_detected: false,

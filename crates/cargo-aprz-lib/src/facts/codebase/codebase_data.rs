@@ -13,7 +13,6 @@ pub struct CodebaseData {
     pub comment_lines: u64,
     pub unsafe_count: u64,
     pub example_count: u64,
-    pub transitive_dependencies: u64,
     pub workflows_detected: bool,
     pub miri_detected: bool,
     pub clippy_detected: bool,

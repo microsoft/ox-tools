@@ -173,7 +173,6 @@ mod tests {
                 comment_lines: 200,
                 unsafe_count: 2,
                 example_count: 3,
-                transitive_dependencies: 25,
                 workflows_detected: true,
                 miri_detected: false,
                 clippy_detected: true,

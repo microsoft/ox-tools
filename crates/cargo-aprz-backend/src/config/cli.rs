@@ -1,0 +1,126 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use core::num::NonZeroUsize;
+use std::net::SocketAddr;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use url::Url;
+
+/// Command-line selection and shared storage settings for every backend role.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "cargo-aprz-backend")]
+#[command(version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Shared Azure Storage connection inputs accepted by each backend process.
+#[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the storage prefix produces unambiguous command-line option names after flattening"
+)]
+pub struct StorageOptions {
+    /// Azure Storage account name.
+    #[arg(long, value_parser = parse_nonempty)]
+    pub storage_account: String,
+
+    /// Blob, Table, and Queue container namespace.
+    #[arg(long, default_value = "aprz", value_parser = parse_nonempty)]
+    pub storage_container: String,
+
+    /// Optional custom endpoint for Azurite or a compatible storage service.
+    #[arg(long, value_parser = parse_storage_endpoint)]
+    pub storage_endpoint: Option<Url>,
+
+    /// Optional shared storage key for local Azurite development.
+    #[arg(long, value_parser = parse_nonempty)]
+    pub storage_key: Option<String>,
+}
+
+/// The independent runtime roles of the backend binary.
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    ServeApi(ServeApiOptions),
+    RunWorker(WorkerOptions),
+    RunIngest(IngestOptions),
+    RunRefreshSweep(RefreshSweepOptions),
+}
+
+/// Inputs for the public API Origin process.
+#[derive(Debug, Clone, Args)]
+pub struct ServeApiOptions {
+    #[command(flatten)]
+    pub storage: StorageOptions,
+
+    /// TCP address on which the public API listens.
+    #[arg(long, default_value = "0.0.0.0:8080")]
+    pub listen: SocketAddr,
+}
+
+/// Inputs for the queue worker process.
+#[derive(Debug, Clone, Args)]
+pub struct WorkerOptions {
+    #[command(flatten)]
+    pub storage: StorageOptions,
+
+    /// Artifact classes handled by this worker; repeat to select multiple classes.
+    #[arg(long = "worker-kind", value_enum)]
+    pub worker_kinds: Vec<WorkerKind>,
+
+    /// Maximum number of worker jobs executing concurrently.
+    // A small default keeps local and constrained Azure jobs within bounded CPU and queue usage.
+    #[arg(long, default_value = "4")]
+    pub concurrency: NonZeroUsize,
+}
+
+/// Worker jobs selected by the queue consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WorkerKind {
+    Code,
+    Docs,
+    Git,
+    Hosting,
+    Coverage,
+}
+
+/// Inputs for the daily Catalog ingestion process.
+#[derive(Debug, Clone, Args)]
+pub struct IngestOptions {
+    #[command(flatten)]
+    pub storage: StorageOptions,
+
+    /// Only ingest crate names beginning with this case-sensitive prefix.
+    #[arg(long = "crate-prefix", value_parser = parse_nonempty)]
+    pub crate_prefixes: Vec<String>,
+}
+
+/// Inputs for the daily active-repository refresh scanner.
+#[derive(Debug, Clone, Args)]
+pub struct RefreshSweepOptions {
+    #[command(flatten)]
+    pub storage: StorageOptions,
+
+    /// Maximum number of refresh jobs enqueued by one scan.
+    // The daily sweep bounds a single run so one scan cannot monopolize the queue.
+    #[arg(long, default_value = "10000")]
+    pub max_jobs: NonZeroUsize,
+}
+
+fn parse_nonempty(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("value must not be empty".to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn parse_storage_endpoint(value: &str) -> Result<Url, String> {
+    let endpoint = Url::parse(value).map_err(|cause| format!("invalid storage endpoint: {cause}"))?;
+    if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
+        return Err("storage endpoint must be an HTTP(S) URL with a host".to_string());
+    }
+    Ok(endpoint)
+}

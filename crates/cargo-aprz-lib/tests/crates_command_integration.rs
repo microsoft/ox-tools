@@ -216,25 +216,24 @@ async fn test_crates_command_nonexistent_crate() {
 }
 
 // ---------------------------------------------------------------------------
-// CrateNotFound with non-empty suggestions ("Did you mean ...?").
-// Uses a misspelled name close to a crate in the dump so suggestions are returned.
+// CrateNotFound does not speculate about alternative crate identities.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
-async fn test_crates_command_misspelled_crate_shows_suggestions() {
+async fn test_crates_command_misspelled_crate_has_no_suggestions() {
     let world = MockWorld::new().await;
     let host = run_cli(&world, &["crates", "serdee@1.0.0", "--console"]).await;
 
     // The command itself succeeds; the crate is reported as not found.
     let error_output = host.error_str();
     assert!(
-        error_output.contains("Did you mean"),
-        "error output should contain suggestions, got: {error_output}"
+        !error_output.contains("Did you mean"),
+        "error output should not suggest a different crate, got: {error_output}"
     );
     assert!(
-        error_output.contains("serde"),
-        "error output should suggest the real crate name, got: {error_output}"
+        error_output.contains("Could not find information on crate 'serdee'"),
+        "error output should identify the requested crate, got: {error_output}"
     );
 }
 
