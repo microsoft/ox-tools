@@ -1,8 +1,8 @@
 # Backend API
 
-The Fact Service exposes anonymous, caller-independent resources. A public
-CDN caches these resources by URL, so users share analysis work and the Origin
-primarily handles cache misses and freshness transitions.
+The Fact Service exposes anonymous resources that are identical for every
+caller. A public CDN caches these resources by URL. Users share analysis work,
+and the Origin mainly handles cache misses and changes in data freshness.
 
 ## Terminology
 
@@ -11,8 +11,8 @@ primarily handles cache misses and freshness transitions.
 - A **CDN** is the public cache layer in front of the Origin.
 - The **Edge TTL** controls how long the CDN may serve a response without
   contacting the Origin.
-- An **Artifact** is a cached Fact Service analysis result that contributes
-  to one public data resource.
+- An **Artifact** is a cached Fact Service analysis result used to build one
+  public data resource.
 - A **Component Outcome** is `found`, `unavailable`, or `error` and describes
   one independent fact provider inside a ready resource.
 - A **Repository Specification (`RepoSpec`)** is the canonical host, owner,
@@ -21,9 +21,9 @@ primarily handles cache misses and freshness transitions.
 ## Static-resource model
 
 Every network endpoint accepts only read-only `GET` requests. The public
-resource response depends only on its URL, not on the caller, authentication,
-policy, local clock, or configuration. The client uses HTTP/2 multiplexing to
-fetch many resources over a shared connection.
+response depends only on its URL. It does not depend on the caller,
+authentication, Policy, local clock, or configuration. The client uses HTTP/2
+multiplexing to fetch many resources over a shared connection.
 
 ```text
 GET /v1/crates/{name}
@@ -112,25 +112,26 @@ The service uses `200 OK` for all application-level resource states:
 
 `status` controls client waiting. A ready resource can contain independent
 Component Outcome values of `found`, `unavailable`, or `error`. The client
-treats those outcomes as fact availability rather than replacing the entire
-resource.
+treats those outcomes as the availability of each fact provider. It does not
+replace the whole resource when one provider fails.
 
 | Response | Edge `Cache-Control` | Meaning |
 | --- | --- | --- |
 | `pending` | `public, max-age=30` | Analysis is in progress or queued. |
 | `not_found` | `public, max-age=300` | The canonical resource is absent from the current catalog. |
-| ready crate or version | `public, max-age=3600` | The resource composition is ready. |
-| ready repository | `public, max-age=86400` | The repository composition is ready. |
+| ready crate or version | `public, max-age=3600` | The combined crate or version response is ready. |
+| ready repository | `public, max-age=86400` | The combined repository response is ready. |
 
 When any component in a `ready` response has an `error` or `unavailable`
 outcome, the response uses
 `public, max-age=min(tier_edge_ttl, remaining_origin_expiry_seconds)`. The
-remaining expiry is the minimum remaining Origin expiry across those
-components, so the Edge TTL never permits an edge to serve a terminal failure
-after its Origin expiry.
+remaining expiry is the minimum remaining Origin expiry across those parts.
+The Edge TTL therefore never lets an edge serve a failed result after its
+Origin expiry.
 
-The Edge TTL and Origin state serve different purposes. `not_found` reflects
-absence from the active daily catalog generation. The CDN caches that result
+The Edge TTL and Origin state serve different purposes. A `not_found` result
+means the item is absent from the active daily Catalog generation. The CDN
+caches that result
 for `max-age=300`, while the Origin serves `not_found` directly from the active
 catalog generation until the next daily catalog generation publishes. A ready
 resource's Edge TTL does not shorten the state of its artifacts.
@@ -139,9 +140,9 @@ resource's Edge TTL does not shorten the state of its artifacts.
 Clients may use that timestamp as information, but freshness does not depend on
 conditional CDN revalidation.
 
-Responses use JSON and advertise `schema_version`. Schema growth is additive:
-an older client ignores new JSON fields. Eligible responses use `br` or `gzip`
-compression.
+Responses use JSON and advertise `schema_version`. New fields can be added
+without breaking older clients, and an older client ignores them. Eligible
+responses use `br` or `gzip` compression.
 
 ## Freshness and failure expiry
 
@@ -167,13 +168,13 @@ found artifact
                     +-- failure: preserve last known good artifact
 ```
 
-Terminal failure outcomes follow expire-and-retry. `unavailable` and `error`
-components retain a fixed Origin invalidation lifetime. While valid, the Origin
-returns the stored terminal outcome without re-enqueueing analysis. When that
-lifetime expires, the component triggers retry: the next request returns
-`pending` and starts new analysis. This retry applies only to the expired
-component and does not invalidate successful sibling components or turn the
-stale failure into a success.
+Failed outcomes expire and then become eligible for retry. `unavailable` and
+`error` components keep a fixed Origin invalidation lifetime. While the result
+is valid, the Origin returns the stored failure without putting analysis back
+in the queue. When that lifetime expires, the next request returns `pending`
+and starts new analysis for that component. This retry applies only to the
+expired component. It does not invalidate other successful parts or turn the
+old failure into a success.
 
 The Origin can track approximate recent activity on requests that reach it.
 That activity supports automatic refresh for resources used in approximately
@@ -191,9 +192,9 @@ stateDiagram-v2
     [*] --> NotFound: identifier absent from catalog
 ```
 
-Independent resources and CDN objects can have slight freshness skew. A new
-catalog generation can become visible at the edge before related version or
-advisory data. Callers wait only for `pending`; they do not reinterpret a
+Independent resources and CDN objects can have slight timing differences. A
+new Catalog generation can become visible at the edge before related version
+or advisory data. Callers wait only for `pending`. They do not reinterpret a
 ready resource because another resource has a later timestamp.
 
 ## Compact raw hosting payload

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The Azure topology separates public reads, long-running analysis, catalog ingest bursts, and scheduled refresh work. Each service scales according to its actual workload while all backend roles pull the same immutable container image.
+The Azure topology separates public reads, long-running analysis, short runs that load a large catalog, and scheduled refresh work. Each service scales to its workload, while all backend roles pull the same container image. Once published, that image cannot change.
 
 ## Resource topology
 
@@ -31,11 +31,11 @@ flowchart TB
     JOC --> Monitor
 ```
 
-Azure Front Door Standard terminates public HTTPS, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. In full mode, a rules operation attaches `X-Tunnel-Skip-AntiPhishing-Page` when the origin is Microsoft Dev Tunnels. The API remains anonymous; callers do not supply Azure or backend credentials.
+Azure Front Door Standard ends public HTTPS connections, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. In full mode, a rule adds `X-Tunnel-Skip-AntiPhishing-Page` when the origin is Microsoft Dev Tunnels. The API remains anonymous. Callers do not provide Azure or backend credentials.
 
-The API App Service runs the Axum `serve-api` role on its own Linux plan with HTTP/2 enabled, `/healthz`, and an OTel Collector in a sitecontainer sidecar. The origin lock-down uses Access Restrictions to accept only `AzureFrontDoor.Backend` traffic whose `X-Azure-FDID` matches this environment. Direct access to the default `azurewebsites.net` name does not bypass Front Door.
+The API App Service runs the Axum `serve-api` role on its own Linux plan. It enables HTTP/2, exposes `/healthz`, and runs an OTel Collector in a sitecontainer sidecar. Access Restrictions accept only `AzureFrontDoor.Backend` traffic with this environment's `X-Azure-FDID` value. A direct request to the default `azurewebsites.net` name cannot bypass Front Door.
 
-The Worker App Service runs `run-worker` on a separate Linux plan with `Always On = true`, a health endpoint, queue-depth scale-out, and a collector sidecar. The separate plans prevent API traffic and worker CPU or memory demand from competing at the host level. The Worker reserves concurrency for `jobs-ondemand`, so a busy refresh queue cannot starve interactive requests. A process receiving `SIGTERM` stops claiming work and terminates active child process trees before the App Service shutdown window closes.
+The Worker App Service runs `run-worker` on a separate Linux plan with `Always On = true`, a health endpoint, queue-depth scale-out, and a collector sidecar. Separate plans prevent API traffic and worker CPU or memory demand from competing on the same host. The Worker reserves processing slots for `jobs-ondemand`, so a busy refresh queue cannot block interactive requests. A process that receives `SIGTERM` stops claiming work. It also terminates active child process trees before the App Service shutdown window closes.
 
 Scheduled Azure Container Apps Jobs consume the same image:
 
@@ -44,11 +44,11 @@ Scheduled Azure Container Apps Jobs consume the same image:
 | `run-ingest` | Daily; 4 vCPU and 8 GiB RAM | Catalog parsing is CPU and memory intensive but brief; isolation avoids starving the API and Worker. |
 | `run-refresh-sweep` | Hourly; 0.25 vCPU and 0.5 GiB RAM | The paginated Table scan is small and scales naturally to zero between runs. |
 
-Consumption billing fits the short execution periods, and separate job identities produce clear ownership of ingest and queue activity.
+Consumption billing fits the short run times. Separate job identities also make it clear which job loaded the catalog or added queue work.
 
 ## Credential-free identity
 
-A Managed Identity provides an Azure resource with an identity for credential-free authorization. A user-assigned identity can be shared across resources; a system-assigned identity belongs to one resource.
+A Managed Identity gives an Azure resource an identity for authorization without stored credentials. Multiple resources can share a user-assigned identity. A system-assigned identity belongs to one resource.
 
 | Resource and operation | Identity | Azure role |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ A Managed Identity provides an Azure resource with an identity for credential-fr
 | App Service and Jobs pull the backend image | Workload Managed Identities | `AcrPull` |
 | Collector exports telemetry | Collector's workload identity | Monitoring Metrics Publisher plus the Azure Monitor ingestion assignment |
 
-Connection strings and personal access tokens do not appear in app settings. GitHub App authentication uses a versionless Key Vault reference only in the Worker. The OTel sidecar receives no Worker secret settings.
+App settings do not contain connection strings or personal access tokens. Only the Worker uses a versionless Key Vault reference for GitHub App authentication. The OTel sidecar receives no Worker secret settings.
 
 ## Container packaging
 
@@ -79,9 +79,9 @@ cargo-aprz-backend Linux ELF
 +--------------------------------------+
 ```
 
-The Dockerfile performs no Cargo dependency download and no compilation. It copies the host-built Linux executable and installs only runtime packages. An exec-form entry point starts the selected backend subcommand under `tini`; `tini` forwards termination signals and reaps child processes that `offspring` terminates.
+The Dockerfile does not download Cargo dependencies or compile code. It copies the host-built Linux executable and installs only runtime packages. An exec-form entry point starts the selected backend subcommand under `tini`. `tini` forwards termination signals and removes finished child processes that `offspring` terminates.
 
-A dedicated ACR Basic stores the image. Deployment tooling publishes the immutable image digest and uses that digest in `main.bicep`. App Service and Container Apps Jobs pull with `AcrPull`; registry credentials are never application secrets.
+A dedicated ACR Basic stores the image. Deployment tooling saves the image digest, which cannot change, and uses that digest in `main.bicep`. App Service and Container Apps Jobs pull with `AcrPull`. Registry credentials never become application secrets.
 
 The API and Worker launch a stock `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later through `sitecontainers`. The container starts with `--config=env:OTEL_CONFIG`, so the backend image does not embed collector configuration or a forked collector binary.
 
@@ -106,6 +106,6 @@ infra/
     dev-full.bicepparam
 ```
 
-`main.bicep` deploys these modules at resource-group scope. Parameter files select behavior without duplicating templates. The same templates produce `pre01` and a developer resource group for full mode; the latter substitutes the Dev Tunnel endpoint as the Front Door origin.
+`main.bicep` creates these modules at resource-group scope. Parameter files select behavior without copying templates. The same templates create `pre01` and a developer resource group for full mode. The developer version uses the Dev Tunnel endpoint as the Front Door origin.
 
-The Bicep dependency graph deliberately passes resource identifiers and identity principal IDs rather than generated secrets. This makes every application permission reviewable beside the workload that uses it.
+The Bicep dependency graph passes resource identifiers and identity principal IDs instead of generated secrets. Reviewers can therefore check each application permission next to the workload that uses it.

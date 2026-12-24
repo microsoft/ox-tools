@@ -8,8 +8,9 @@ their public dependencies.
 ## Commands and process boundary
 
 The CLI writes normal report output to standard output and diagnostics to
-standard error. A successful command exits with status `0`. Command errors and
-requested policy rejection exit with status `1`.
+standard error. A successful command exits with status `0`. A command error,
+or risk high enough to trigger a selected policy option, exits with status
+`1`.
 
 | Command | User-visible behavior |
 | --- | --- |
@@ -23,26 +24,28 @@ and `--excel`. Console output appears by default when no file report is
 requested and no risk exit option is active. `--color` controls terminal
 color, and `--log-level` controls diagnostics.
 
-`--error-if-high-risk` rejects a high-risk appraisal.
-`--error-if-medium-risk` rejects a medium- or high-risk appraisal. An allow-list
-item matches a crate name and semantic-version requirement. A match leaves the
-appraisal visible in every report but prevents that crate from causing a policy
-rejection.
+`--error-if-high-risk` exits with an error for a high-risk Appraisal.
+`--error-if-medium-risk` exits with an error for a medium- or high-risk
+Appraisal. An allow-list item matches a crate name and semantic-version
+requirement. A match leaves the Appraisal visible in every Report. It also
+prevents that crate from making the command exit with an error.
 
 ## Target selection and crates.io scope
 
 `cargo aprz crates` accepts crate names and exact `name@version` identifiers.
-The Fact Service never searches private identities or offers typo
-suggestions. An unknown crate name or version produces a terminal `not_found`
-result because the active catalog cannot appraise that crate version. A
-missing or unindexed repository resource also produces `not_found`, but the
-client still appraises the crate from its available crate and version facts,
-omits repository metrics, and applies fail-open policy evaluation to those
-missing repository metrics. The command diagnoses crates that it cannot
-appraise to standard error and reports every remaining target it can appraise. A
-mixed request exits with status `0` unless another command or rejection
-condition fails. A request where every target is missing exits with a non-zero
-status after its diagnostics.
+The Fact Service never searches private identities or offers typo suggestions.
+An unknown crate name or version produces a terminal `not_found` result because
+the active Catalog cannot appraise that crate version.
+
+A missing or unindexed repository resource also produces `not_found`. The
+client still appraises the crate from the available crate and version facts. It
+omits repository metrics and evaluates Policy without the missing repository
+data. The command prints a warning to standard error for each crate it cannot
+appraise. It also reports every remaining target it can appraise.
+
+A request with some valid and some missing targets exits with status `0`
+unless another command or risk condition fails. A request where every target is
+missing exits with a non-zero status after its diagnostics.
 
 A recently published crate can remain absent until the next daily catalog
 snapshot. The Fact Service then recognizes the crate during a later
@@ -52,9 +55,9 @@ For a name without a version, the client obtains `latest_version` from the crate
 resource. The catalog selects the highest non-yanked stable version. If the
 crate has no such release, it selects the highest remaining version.
 
-`cargo aprz deps` asks Cargo for the resolved graph and follows the complete
-dependency graph through workspace, path, git, and registry packages. It honors
-package, feature, and dependency-type selection:
+`cargo aprz deps` asks Cargo for the resolved graph. It follows the complete
+dependency graph through workspace, path, git, and registry packages. The
+command applies package, feature, and dependency-type selections:
 
 - `--package` selects named workspace packages; `--workspace` selects every
   workspace package.
@@ -125,21 +128,21 @@ use the shared cached service; there is no `--ignore-cached` mode.
 | `--wait-timeout DURATION` | Bounds the complete pending-data operation across both request waves. |
 | `--console[=SECTIONS]` | Selects terminal appraisal, reason, and metric output. |
 | `--html`, `--json`, `--csv`, `--excel` | Select one or more file reports. |
-| `--error-if-high-risk`, `--error-if-medium-risk` | Selects policy-based exit failure. |
+| `--error-if-high-risk`, `--error-if-medium-risk` | Makes the command exit with an error when risk is high enough. |
 
 ## Waiting and progress
 
 The CLI starts the required requests in two waves. It always waits for
-`pending` resources. `--wait-timeout` defines one overall wait deadline that
-begins with the first request and continues across both waves and all polling
-iterations. A `not_found` result is terminal in either wave and is never
+`pending` resources. `--wait-timeout` sets one overall deadline. The deadline
+starts with the first request and continues across both waves and every
+polling attempt. A `not_found` result is terminal in either wave and is never
 polled.
 
 The client polls according to the pending cache interval. A pending resource
-does not reset the deadline. If the deadline expires, the command fails with
-one diagnostic that identifies the retrieval timeout. Ready data received
-before expiry remains available for the current operation, but the command
-does not evaluate or reject an incomplete target set.
+does not reset the deadline. If the deadline expires, the command fails with a
+single diagnostic that identifies the retrieval timeout. Ready data received
+before expiry remains available for the current operation. The command does not
+evaluate Policy or select an error exit for an incomplete target set.
 
 ```mermaid
 sequenceDiagram
@@ -185,5 +188,5 @@ are bold cyan. Plain mode emits no ANSI styling.
 | `pending` data reaches the overall wait deadline | `1` |
 | Every requested target returns `not_found` | `1` |
 | Some targets return `not_found` while others remain reportable | `0`, with warnings to standard error, unless another failure applies |
-| Requested high- or medium-risk rejection | `1` unless the target is allow-listed |
+| Selected high- or medium-risk error condition | `1` unless the target is allow-listed |
 | Otherwise successful completion | `0` |

@@ -8,7 +8,7 @@ consume upstream rate limits.
 
 ## Terminology
 
-- A **Fact** is a raw, typed observation collected about a crate, version, or
+- A **Fact** is a raw, typed observation about a crate, version, or
   repository.
 - A **Metric** is a named value derived from facts and exposed to checks and
   reports.
@@ -24,8 +24,8 @@ consume upstream rate limits.
   risk level, score, point totals, and check outcomes.
 - A **Report** is a rendered output in console, JSON, HTML, CSV, or Excel form
   that presents metrics and appraisals for selected crates.
-- The **Fact Service** is the shared public service that collects and
-  caches caller-independent facts.
+- The **Fact Service** is the shared public service that collects and caches
+  facts that are identical for all callers.
 - The **Catalog** is the daily snapshot of public crates.io packages and
   RustSec advisories.
 
@@ -33,40 +33,39 @@ consume upstream rate limits.
 
 ### Cheap and efficient at great scale
 
-Collect each public crate's facts once and reuse them globally across all
-users. The Fact Service therefore exposes caller-independent static
-resources: many `cargo-aprz` runs share the expensive public analysis instead
-of repeating it.
+Collect each public crate's facts once and reuse them for all users. The Fact
+Service exposes static resources that are identical for every caller. Many
+`cargo-aprz` runs can share the expensive public analysis instead of repeating
+it.
 
 ### Hands-off, low-maintenance operation
 
-Keep moving parts to a minimum. Automated daily catalog refreshes and
-asynchronous analysis let the service maintain itself, while rich
-observability shows operators where time and cost go. Upgrades require no
-caller migration beyond the normal `cargo-aprz` release process.
+Keep the service simple. The service refreshes the catalog daily and runs
+analysis in the background. Detailed monitoring shows operators where the
+service spends time and money. Upgrades require no caller migration beyond the
+normal `cargo-aprz` release process.
 
 ### Honest, accepted latency
 
-Use daily catalog snapshots and refresh shared facts asynchronously. The
-system accepts and communicates the resulting latency instead of adding
-complex live fallback paths. A newly published crate or advisory can take up
-to about a day to appear.
+Use daily catalog snapshots and refresh shared facts in the background. The
+system accepts and communicates the resulting delay instead of adding complex
+live fallback paths. A newly published crate or advisory can take up to about a
+day to appear.
 
-### Best-effort, fail-open appraisal
+### Continue appraisal when policy data is missing
 
-Missing or temporarily unavailable metrics never make policy evaluation
-falsely block a build. Only an explicit `false` result from a required check
-triggers a required-gate failure. An inconclusive check remains visible in
-reports, and scoring excludes inconclusive weighted checks from both point
-totals. Inconclusive policy checks do not fail an appraisal, whereas a failure
-to run the tool (such as a connectivity error or timeout) is still a fatal
-error.
+Missing or temporarily unavailable metrics never make policy evaluation block
+a build by mistake. Only an explicit `false` result from a Required check
+makes the check fail. An inconclusive check remains visible in reports.
+Scoring excludes inconclusive Weighted checks from both point totals.
+Inconclusive Policy checks do not fail an Appraisal. A failure to run the tool,
+such as a connectivity error or timeout, is still a fatal error.
 
 ### Local privacy and local policy
 
 Keep private, workspace, path, git, and private-registry crate identities on
 the client. Every caller applies its own `aprz.toml` locally, including bug
-classification, allow-list matching, thresholds, and rejection choices.
+classification, allow-list matching, thresholds, and risk exit options.
 
 ## User experience
 
@@ -78,12 +77,13 @@ appraisal model in every report format.
 For `cargo aprz deps`, the client traverses the complete Cargo dependency graph
 to discover public crates.io dependencies. Commands with explicit crate
 targets do not traverse a Cargo graph. The client sends only canonical public
-crate and version identifiers to the Fact Service. It evaluates policy and
+crate and version identifiers to the Fact Service. It applies Policy and
 renders reports on the caller's machine.
 
 The Fact Service gathers package metadata, advisories, source quality,
-documentation, repository health, and maintenance activity. Independent
-providers can be unavailable without discarding facts from other providers.
+documentation, repository health, and maintenance activity. Each data source
+can succeed or fail on its own, so one failure does not discard data from
+another source.
 
 ## End-to-end pipeline
 
@@ -123,8 +123,9 @@ The Fact Service owns:
 - daily crates.io and RustSec catalog ingestion;
 - version-level `.crate` tarball and documentation analysis;
 - repository-level git, CI, coverage, and public hosting collection;
-- independent fact availability, asynchronous refresh, and failure expiry;
-- shared, caller-independent public facts.
+- facts that can be available independently, background refresh, and
+  failure expiry;
+- public facts shared by all callers.
 
 The client never sends manifests, private package names, local source, policy
 checks, or caller-specific issue classifications to the Fact Service.
@@ -135,7 +136,7 @@ checks, or caller-specific issue classifications to the Fact Service.
 | --- | --- |
 | [CLI and selection](design/cli-and-selection.md) | Commands, package selection, public crates.io scope, configuration, waiting, and exit status. |
 | [Facts and metrics](design/facts-and-metrics.md) | Fact ownership, typed metrics, timestamps, collection sizes, issue and bug classification. |
-| [Policy and evaluation](design/policy-and-evaluation.md) | Required and weighted checks, inconclusive behavior, appraisal states, and rejection. |
+| [Policy and evaluation](design/policy-and-evaluation.md) | Required and weighted checks, inconclusive behavior, appraisal states, and non-zero exit behavior. |
 | [Reporting](design/reporting.md) | Console, JSON, HTML, CSV, and Excel output contracts. |
 | [Backend API](design/backend-api.md) | Service protocol, resources, caching, freshness, and compact hosting payloads. |
 | [Development and deployment](design/development-and-deployment.md) | Local development modes, cloud deployment, testing, and operator experience. |

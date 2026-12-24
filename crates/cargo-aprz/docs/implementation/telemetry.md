@@ -2,11 +2,11 @@
 
 ## Purpose
 
-Telemetry explains request, queue, provider, and job behavior without making sensitive or high-cardinality identifiers into metric labels. A local collector keeps Azure authentication and export configuration outside backend code.
+Telemetry explains request, queue, provider, and job behavior. It does not put sensitive identifiers or identifiers with many possible values into metric labels. A local collector keeps Azure authentication and export configuration outside backend code.
 
 ## Terminology
 
-- **Low-Cardinality Metric**: a numeric time series with labels drawn from small, bounded sets.
+- **Low-Cardinality Metric**: a numeric time series with labels drawn from small, fixed sets.
 - **Events and Spans**: structured records that can contain target-specific identifiers.
 
 ## Instrumentation pipeline
@@ -34,7 +34,7 @@ Every backend role configures `observed`, `observed_destination`, and `azure_res
 
 ## Cardinality boundary
 
-Each Low-Cardinality Metric uses labels from a small, finite set:
+Each Low-Cardinality Metric uses labels from a small, fixed set:
 
 | Metric | Label set |
 | --- | --- |
@@ -44,14 +44,14 @@ Each Low-Cardinality Metric uses labels from a small, finite set:
 | `aprz_github_quota_remaining` | no target-specific label |
 | `aprz_worker_active_jobs` | `job_kind` |
 
-`repo_spec`, crate name, and version never appear as metric labels. Their unbounded values would create expensive time-series growth in Managed Prometheus.
+`repo_spec`, crate name, and version never appear as metric labels. Each identifier has many possible values, which would create expensive time-series growth in Managed Prometheus.
 
 Events and Spans carry those identifiers where they support diagnosis. A worker completion span records `repo_spec`, `crate_name`, `version`, `git_clone_ms`, `tarball_ms`, `hosting_api_ms`, `bytes_downloaded`, and `outcome`. Event payloads omit secrets, request authorization values, GitHub App keys, raw archive content, and private local dependency names.
 
 ```mermaid
 flowchart LR
     Event[One worker completion] --> Decision{Data type}
-    Decision -->|bounded operation dimensions| Metric[Managed Prometheus metric]
+    Decision -->|small fixed label sets| Metric[Managed Prometheus metric]
     Decision -->|target and stage details| Trace[Log Analytics span or event]
     Metric --> Grafana[PromQL dashboard]
     Trace --> KQL[KQL table, Workbook, query pack]
@@ -59,11 +59,11 @@ flowchart LR
 
 ## Collector and Azure Monitor
 
-App Service runs the stock `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later as a sidecar. Bicep configures `sitecontainers` and passes `--config=env:OTEL_CONFIG`. The collector receives OTLP on localhost, authenticates to Azure Monitor with Managed Identity, and exports through the Data Collection Endpoint (DCE) and Data Collection Rule (DCR) provisioned with Application Insights.
+App Service runs the standard `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later as a sidecar. Bicep configures `sitecontainers` and passes `--config=env:OTEL_CONFIG`. The collector receives OTLP on localhost. It authenticates to Azure Monitor with Managed Identity and exports through the Data Collection Endpoint (DCE) and Data Collection Rule (DCR) created with Application Insights.
 
-Low-cardinality operational metrics can export to Managed Prometheus in the Azure Monitor Workspace, Application Insights, or both. The Application Insights exporter needs delta temporality, which reports change since the previous collection interval; the collector's `cumulativetodelta` processor converts cumulative counters for that route. The Managed Prometheus route uses exponential histogram aggregation for duration distributions and retains cumulative counters for PromQL. The Rust application does not implement Azure bearer-token refresh or embed per-signal DCE URLs.
+Low-cardinality operational metrics can export to Managed Prometheus in the Azure Monitor Workspace, Application Insights, or both. The Application Insights exporter uses delta temporality. Delta temporality reports only the change since the previous collection interval. The collector's `cumulativetodelta` processor converts cumulative counters for that route. The Managed Prometheus route groups duration values into exponential histograms and keeps cumulative counters for PromQL. The Rust application does not refresh Azure bearer tokens or include a DCE URL for each signal.
 
-Scheduled jobs use a collector strategy suited to their short lifetime: a collector in the job pod or a shared internal collector Container App receives OTLP and owns cloud export. The job process sends only to that configured OTLP endpoint.
+Scheduled jobs use a collector that fits their short lifetime. A collector in the job pod or a shared internal collector Container App receives OTLP and sends it to the cloud. The job process sends data only to that configured OTLP endpoint.
 
 Azure Monitor Full Suite stores:
 
@@ -71,7 +71,7 @@ Azure Monitor Full Suite stores:
 - traces and structured events in Application Insights and Log Analytics;
 - Azure platform telemetry from Front Door, App Service, Storage, and scheduled jobs in the same monitoring boundary.
 
-## Declarative dashboards and queries
+## Dashboards and queries from configuration
 
 `monitoring.bicep` deploys operational views with the monitoring resources:
 
@@ -94,4 +94,4 @@ dependencies
 | top 10 by p95_ms desc
 ```
 
-The Workbook includes operational tables for slow repository processing, recently active targets, queue behavior, and time since the latest successful ingest. The integrated Grafana dashboard combines PromQL panels for bounded metrics with KQL panels for target-specific diagnosis.
+The Workbook includes operational tables for slow repository processing, recently active targets, queue behavior, and time since the latest successful ingest. The integrated Grafana dashboard combines PromQL panels for Low-Cardinality Metrics with KQL panels for target-specific diagnosis.

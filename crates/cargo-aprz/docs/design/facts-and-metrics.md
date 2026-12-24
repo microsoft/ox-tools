@@ -1,8 +1,8 @@
 # Facts and metrics
 
-Facts represent independently collected observations about a crate, its
-published version, and its public repository. Metric extraction converts those
-facts into one typed map that checks and every report generator consume.
+Facts contain observations collected independently about a crate, its
+published version, and its public repository. The client converts these facts
+into one typed map. Checks and every Report generator use this map.
 
 ## Fact domains and immutability
 
@@ -28,9 +28,9 @@ first and last commit timestamps, and detected CI, Miri, and Clippy workflows.
 This split keeps historical version code metrics attached to the exact artifact
 while allowing repository activity to evolve.
 
-Component outcomes remain independent. A missing docs result does not discard
-catalog facts, and an unavailable hosting result does not discard version code
-metrics.
+Each part of the analysis can succeed or fail on its own. A missing docs result
+does not discard catalog facts. An unavailable hosting result does not discard
+version code metrics.
 
 ## Metric representation and missing data
 
@@ -120,11 +120,11 @@ patterns once per run into a regular-expression set and applies them to labels
 from the raw hosting payload. Invalid patterns fail configuration loading.
 
 Issues without labels are not bugs. The `activity.labeled_issue_ratio` metric
-exposes labeling coverage so policy can distinguish a small bug population
+shows how often issues have labels. Policy can use it to tell a small bug count
 from a repository that does not label issues. When hosting data is available,
-an empty `bug_labels` list disables bug classification and leaves bug counts
-at zero. When hosting data is unavailable, the corresponding metrics remain
-absent rather than becoming zero.
+an empty `bug_labels` list turns off bug classification and leaves bug counts
+at zero. When hosting data is unavailable, the related metrics remain absent
+rather than becoming zero.
 
 Pull requests never participate in bug matching. Reopened issues retain both
 their `closed_at` timestamp and open state, so the client can include the

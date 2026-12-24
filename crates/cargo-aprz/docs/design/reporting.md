@@ -1,7 +1,7 @@
 # Reporting
 
-Every report format consumes the same sorted crate, metric, and appraisal
-structures. A report therefore reflects the same facts and policy decision
+Every Report format uses the same sorted crate, Metric, and Appraisal
+structures. A Report therefore shows the same facts and Policy decision
 regardless of output format.
 
 ## Shared report model
@@ -10,27 +10,27 @@ For each crate, the report model contains:
 
 - package name and exact version;
 - typed metrics that are present;
-- an optional appraisal with one valid state;
+- an optional Appraisal in one valid state;
 - ordered check outcomes.
 
-The report omits the appraisal when both `high_risk` and `eval` are empty and
-no risk-rejection flag is active. A risk-rejection flag still runs evaluation.
+The Report omits the Appraisal when both `high_risk` and `eval` are empty and
+no risk exit option is active. A risk exit option still runs evaluation.
 See [Policy and evaluation](policy-and-evaluation.md) for scoring and check
 outcome rules.
 
-File report flags can be combined. The console remains implicit only when no
-file report is generated and no risk rejection flag is selected. An explicit
-`--console` choice selects appraisal, reasons, and metric sections individually
+File Report flags can be combined. The console appears automatically only when
+no file Report is generated and no risk exit option is selected. An explicit
+`--console` choice selects appraisal, reasons, and metric sections separately
 or together.
 
 Crates sort by name and version so repeated runs produce stable row order.
 
 ## Console report
 
-Console text wraps to the detected terminal display width, with an
-80-column fallback when terminal width is unavailable. Wrapping uses display
-columns rather than UTF-8 byte count or Unicode character count. Combining
-characters consume no additional column, and wide characters consume two.
+Console text wraps to the terminal's detected display width. It uses 80
+columns when terminal width is unavailable. Wrapping uses display columns
+rather than UTF-8 byte count or Unicode character count. Combining characters
+consume no additional column, and wide characters consume two.
 
 The first line includes the metric-name prefix in its width budget.
 Continuation lines reserve the same prefix width as indentation. Words that fit
@@ -80,21 +80,21 @@ The appraisal contract is:
 }
 ```
 
-The JSON exposes the appraisal state:
+The JSON exposes the Appraisal state:
 
-- a scored appraisal sets `required_check_failure` to `false` and uses numeric
+- a scored Appraisal sets `required_check_failure` to `false` and uses numeric
   score and point fields;
-- required-gate failure sets `required_check_failure` to `true`;
-- required-gate failure uses `null` for score and point fields;
+- a failed Required check sets `required_check_failure` to `true`;
+- a failed Required check uses `null` for score and point fields;
 - `evaluation_error` is non-null only when `disposition` is `inconclusive`.
 
 `result` and `reasons` provide compact display text. Machine consumers should
-use `risk`, the required-gate state, score fields, and check outcomes for
+use `risk`, `required_check_failure`, score fields, and check outcomes for
 decisions.
 
-A required-gate failure records only required-check outcomes. An inconclusive
-required check appears in `outcomes` but does not set
-`required_check_failure`. An inconclusive weighted check appears in `outcomes`
+A failed Required check records only Required-check outcomes. An inconclusive
+Required check appears in `outcomes` but does not set
+`required_check_failure`. An inconclusive Weighted check appears in `outcomes`
 and contributes to neither `awarded_points` nor `available_points`.
 
 ## HTML report
@@ -105,16 +105,16 @@ header uses the caller's local time.
 
 ## CSV and Excel reports
 
-CSV and Excel preserve numeric metric values without modification. Text values
+CSV and Excel preserve numeric Metric values without modification. Text values
 remain text, including list rendering and policy descriptions.
 
-CSV treats crate headers, metric names, and textual metric values as untrusted
-spreadsheet input. If the first non-whitespace character is `=`, `+`, `-`, or
-`@`, the writer prefixes an apostrophe before ordinary RFC-style escaping.
-This neutralization occurs before comma, quote, carriage-return, and newline
-escaping. CSV has no native numeric cell type, but numeric metric values remain
-unquoted and unmodified where applicable rather than passing through text
-neutralization.
+CSV treats crate headers, Metric names, and text Metric values as untrusted
+spreadsheet input. This prevents spreadsheet apps from running cell values as
+formulas. If the first non-whitespace character is `=`, `+`, `-`, or `@`, the
+writer adds an apostrophe before ordinary RFC-style escaping. The writer adds
+that apostrophe before escaping commas, quotes, carriage returns, and newlines.
+CSV has no native numeric cell type. Numeric Metric values remain unquoted and
+unchanged where applicable instead of receiving text protection.
 
 Excel writes textual metrics as string cells and integer or floating-point
 metrics as numeric cells. Missing metrics produce empty cells rather than

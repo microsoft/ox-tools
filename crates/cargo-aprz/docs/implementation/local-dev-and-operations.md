@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Local development provides a fast Azure-free loop and an opt-in Azure-connected mode. Deployment tooling builds once on the host, packages a thin image, and applies the same Bicep used by the developer and `pre01` environments.
+Local development provides a fast loop that does not require Azure and an optional Azure-connected mode. Deployment tooling builds once on the host, packages a thin image, and runs the same Bicep used by the developer and `pre01` environments.
 
 ## Minimal mode
 
@@ -83,7 +83,7 @@ $env:APRZ_BACKEND_URL = 'https://aprz-dev-name.azurefd.net'
 
 ## Azurite test harness
 
-The run-level test recipe surrounding `cargo nextest` owns the Azurite process. It reuses a listening instance when one is available; otherwise, it starts Azurite, polls each TCP endpoint for readiness for 30 seconds, and terminates the process tree it created in a `finally` path. Rust tests never spawn an Azurite process. They connect to the run-level endpoints and clean up only the UUID-v4 containers, tables, and queues they create, so concurrent `cargo nextest` processes share endpoints without sharing state.
+The test recipe that runs `cargo nextest` manages the Azurite process. It reuses a listening instance when one is available. Otherwise, it starts Azurite, checks each TCP endpoint for readiness for 30 seconds, and terminates the process tree it created in a `finally` path. Rust tests never start an Azurite process. They connect to the recipe's endpoints and clean up only the UUID-v4 containers, tables, and queues they create. Concurrent `cargo nextest` processes can therefore share endpoints without sharing state.
 
 CI installs Azurite, starts it, performs the readiness check, and sets `APRZ_REQUIRE_AZURITE=1`. With that variable, storage integration tests fail when Azurite is unavailable instead of silently skipping. CI receives no Azure deployment credentials.
 
@@ -100,6 +100,6 @@ The deployment sequence performs these operations:
 5. Resolve the image's `@sha256:...` digest.
 6. Run `az deployment group create` for `rg-aprz-pre01`, using `main.bicep`, `pre01.bicepparam`, and the immutable digest.
 
-`pre01` restarts App Service containers directly and has no deployment slots. Azure Front Door shields cached `200 OK` responses during the short restart. Interrupted worker jobs become visible after their queue visibility timeout expires, and `offspring` termination handles active child process trees before cleanup.
+`pre01` restarts App Service containers directly and has no deployment slots. During the short restart, Azure Front Door continues to serve cached `200 OK` responses. Interrupted worker jobs become visible after their queue visibility timeout expires. `offspring` terminates active child process trees before cleanup.
 
 The environment uses default Azure DNS names. Front Door remains public while origin access stays limited to the `AzureFrontDoor.Backend` service tag and the environment's Front Door identifier.
