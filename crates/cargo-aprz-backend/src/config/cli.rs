@@ -104,9 +104,21 @@ pub struct IngestOptions {
     #[command(flatten)]
     pub storage: StorageOptions,
 
-    /// Only ingest crate names beginning with this case-sensitive prefix.
-    #[arg(long = "crate-prefix", value_parser = parse_nonempty)]
-    pub crate_prefixes: Vec<String>,
+    /// crates.io database dump archive.
+    #[arg(long, default_value = "https://static.crates.io/db-dump.tar.gz", value_parser = parse_http_url)]
+    pub crates_dump_url: Url,
+
+    /// `RustSec` advisory database archive.
+    #[arg(
+        long,
+        default_value = "https://github.com/rustsec/advisory-db/archive/refs/heads/main.tar.gz",
+        value_parser = parse_http_url
+    )]
+    pub rustsec_archive_url: Url,
+
+    /// Only ingest crate names beginning with this case-insensitive prefix.
+    #[arg(long = "filter-crates", value_parser = parse_nonempty)]
+    pub filter_crates: Vec<String>,
 }
 
 /// Inputs for the daily active-repository refresh scanner.
@@ -135,4 +147,8 @@ fn parse_storage_endpoint(value: &str) -> Result<Url, String> {
         return Err("storage endpoint must be an HTTP(S) URL with a host".to_string());
     }
     Ok(endpoint)
+}
+
+fn parse_http_url(value: &str) -> Result<Url, String> {
+    parse_storage_endpoint(value)
 }

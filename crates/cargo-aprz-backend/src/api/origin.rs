@@ -1,0 +1,395 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use cargo_aprz_protocol::{
+    ArtifactEnvelope, ArtifactKind, CodePayload, CoveragePayload, DocsPayload, GitPayload, HostingPayload, RepoSpec, StatusEnvelope,
+    artifact_blob_path,
+};
+use jiff::Timestamp;
+use ohno::{IntoAppError, app_err};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tick::Clock;
+use tokio::sync::{Mutex, RwLock};
+use tower_http::compression::CompressionLayer;
+
+use crate::ingest::CatalogIndex;
+use crate::storage::{CatalogManifest, ClaimOutcome, FactStore, JobMessage};
+
+// These edge lifetimes are deliberately independent from Origin artifact expiry.
+const CATALOG_MAX_AGE: u32 = 60 * 60;
+const WORKER_MAX_AGE: u32 = 24 * 60 * 60;
+const PENDING_MAX_AGE: u32 = 30;
+const UNAVAILABLE_MAX_AGE: u32 = 5 * 60;
+const REFRESH_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
+const CLAIM_TTL_SECS: i64 = 15 * 60;
+// A bounded retry prevents a continuously changing manifest from delaying requests forever.
+const MAX_CATALOG_RELOAD_ATTEMPTS: usize = 3;
+
+/// Shared service state for one Axum Origin.
+#[derive(Clone, Debug)]
+struct OriginState {
+    /// Durable source for Catalog and worker payloads.
+    store: FactStore,
+    /// Cached validated Catalog selected by the active manifest.
+    index: Arc<RwLock<Option<Arc<CatalogIndex>>>>,
+    /// Serializes manifest re-check, snapshot load, and cache replacement.
+    reload_lock: Arc<Mutex<()>>,
+    /// Time source used for worker activity, expiry, and claims.
+    clock: Clock,
+}
+
+impl OriginState {
+    /// Constructs Origin state and loads its active Catalog Generation.
+    pub(crate) async fn new(store: FactStore) -> Result<Self, ohno::AppError> {
+        Self::new_with_clock(store, Clock::new_tokio()).await
+    }
+
+    /// Constructs Origin state with an explicitly controlled clock.
+    async fn new_with_clock(store: FactStore, clock: Clock) -> Result<Self, ohno::AppError> {
+        store.ensure_schema().await?;
+        let state = Self {
+            store,
+            index: Arc::new(RwLock::new(None)),
+            reload_lock: Arc::new(Mutex::new(())),
+            clock,
+        };
+        state.reload().await?;
+        Ok(state)
+    }
+
+    /// Reloads the active Catalog regardless of the cached generation identity.
+    pub async fn reload(&self) -> Result<(), ohno::AppError> {
+        let _reload = self.reload_lock.lock().await;
+        let next = self.load_latest_index().await?;
+        *self.index.write().await = next;
+        Ok(())
+    }
+
+    async fn current_index(&self) -> Result<Option<Arc<CatalogIndex>>, ohno::AppError> {
+        let manifest = self.store.read_active_manifest().await?;
+        let cached = self.index.read().await.clone();
+        if Self::matches_manifest(cached.as_deref(), manifest.as_ref()) {
+            return Ok(cached);
+        }
+
+        let _reload = self.reload_lock.lock().await;
+        let manifest = self.store.read_active_manifest().await?;
+        let cached = self.index.read().await.clone();
+        if Self::matches_manifest(cached.as_deref(), manifest.as_ref()) {
+            return Ok(cached);
+        }
+        let next = self.load_latest_index().await?;
+        *self.index.write().await = next.clone();
+        Ok(next)
+    }
+
+    async fn load_latest_index(&self) -> Result<Option<Arc<CatalogIndex>>, ohno::AppError> {
+        for _ in 0..MAX_CATALOG_RELOAD_ATTEMPTS {
+            let manifest = self.store.read_active_manifest().await?;
+            let next = match manifest.as_ref() {
+                Some(manifest) => Some(Arc::new(CatalogIndex::load(&self.store, manifest).await?)),
+                None => None,
+            };
+            if self.store.read_active_manifest().await? == manifest {
+                return Ok(next);
+            }
+        }
+        Err(app_err!("catalog manifest changed repeatedly while loading"))
+    }
+
+    fn matches_manifest(index: Option<&CatalogIndex>, manifest: Option<&CatalogManifest>) -> bool {
+        match (index, manifest) {
+            (None, None) => true,
+            (Some(index), Some(manifest)) => {
+                index.generation_id() == manifest.generation_id && index.published_at() == manifest.published_at
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Explicit control for tests that publish a Catalog outside Origin requests.
+#[derive(Clone, Debug)]
+pub struct CatalogReload {
+    state: OriginState,
+}
+
+impl CatalogReload {
+    /// Reloads the active Catalog and replaces the cached index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Storage or catalog snapshot validation fails.
+    pub async fn reload(&self) -> Result<(), ohno::AppError> {
+        self.state.reload().await
+    }
+}
+
+/// Builds the complete public Origin router backed by one storage domain client.
+///
+/// # Errors
+///
+/// Returns an error when initial Storage or catalog loading fails.
+pub async fn api_router(store: FactStore) -> Result<Router, ohno::AppError> {
+    let (router, _) = api_router_with_reload(store).await?;
+    Ok(router)
+}
+
+/// Builds an Origin with an explicitly controlled clock.
+///
+/// # Errors
+///
+/// Returns an error when initial Storage or catalog loading fails.
+pub async fn api_router_with_clock(store: FactStore, clock: Clock) -> Result<Router, ohno::AppError> {
+    let state = OriginState::new_with_clock(store, clock).await?;
+    Ok(router(state))
+}
+
+/// Builds an Origin and returns an explicit Catalog reload handle for tests.
+///
+/// # Errors
+///
+/// Returns an error when initial Storage or catalog loading fails.
+pub async fn api_router_with_reload(store: FactStore) -> Result<(Router, CatalogReload), ohno::AppError> {
+    let state = OriginState::new(store).await?;
+    let router = router(state.clone());
+    Ok((router, CatalogReload { state }))
+}
+
+fn router(state: OriginState) -> Router {
+    Router::new()
+        .route("/v1/crates/{name}", get(crate_catalog))
+        .route("/v1/crates/{name}/{version}", get(version_catalog))
+        .route("/v1/crates/{name}/{version}/code", get(code))
+        .route("/v1/crates/{name}/{version}/docs", get(docs))
+        .route("/v1/repos/{host}/{owner}/{repo}/git", get(git))
+        .route("/v1/repos/{host}/{owner}/{repo}/hosting", get(hosting))
+        .route("/v1/repos/{host}/{owner}/{repo}/coverage", get(coverage))
+        .route("/health", get(health))
+        .route("/healthz", get(health))
+        .layer(CompressionLayer::new().br(true).gzip(true))
+        .with_state(state)
+}
+
+async fn crate_catalog(State(state): State<OriginState>, Path(name): Path<String>) -> Response {
+    let index = match state.current_index().await {
+        Ok(index) => index,
+        Err(error) => return internal_error(error),
+    };
+    let Some(index) = index else {
+        return json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    match index.crate_payload(&name) {
+        Some(payload) => json_response(StatusEnvelope::ready(payload), CATALOG_MAX_AGE, Some(index.published_at())),
+        None => json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None),
+    }
+}
+
+async fn version_catalog(State(state): State<OriginState>, Path((name, version)): Path<(String, String)>) -> Response {
+    let index = match state.current_index().await {
+        Ok(index) => index,
+        Err(error) => return internal_error(error),
+    };
+    let Some(index) = index else {
+        return json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    match index.version_payload(&name, &version) {
+        Some(payload) => json_response(StatusEnvelope::ready(payload), CATALOG_MAX_AGE, Some(index.published_at())),
+        None => json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None),
+    }
+}
+
+async fn code(State(state): State<OriginState>, Path((name, version)): Path<(String, String)>) -> Response {
+    let index = match state.current_index().await {
+        Ok(index) => index,
+        Err(error) => return internal_error(error),
+    };
+    let Some(index) = index else {
+        return json_response(StatusEnvelope::<CodePayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    if index.version_payload(&name, &version).is_none() {
+        return json_response(StatusEnvelope::<CodePayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    }
+    worker_response::<CodePayload>(&state, ArtifactKind::Code, &format!("{name}@{version}"), &name, &version, None).await
+}
+
+async fn docs(State(state): State<OriginState>, Path((name, version)): Path<(String, String)>) -> Response {
+    let index = match state.current_index().await {
+        Ok(index) => index,
+        Err(error) => return internal_error(error),
+    };
+    let Some(index) = index else {
+        return json_response(StatusEnvelope::<DocsPayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    if index.version_payload(&name, &version).is_none() {
+        return json_response(StatusEnvelope::<DocsPayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    }
+    worker_response::<DocsPayload>(&state, ArtifactKind::Docs, &format!("{name}@{version}"), &name, &version, None).await
+}
+
+async fn git(State(state): State<OriginState>, path: Path<(String, String, String)>) -> Response {
+    repository_worker::<GitPayload>(&state, ArtifactKind::Git, path).await
+}
+
+async fn hosting(State(state): State<OriginState>, path: Path<(String, String, String)>) -> Response {
+    repository_worker::<HostingPayload>(&state, ArtifactKind::Hosting, path).await
+}
+
+async fn coverage(State(state): State<OriginState>, path: Path<(String, String, String)>) -> Response {
+    repository_worker::<CoveragePayload>(&state, ArtifactKind::Coverage, path).await
+}
+
+async fn repository_worker<T>(
+    state: &OriginState,
+    kind: ArtifactKind,
+    Path((host, owner, repo)): Path<(String, String, String)>,
+) -> Response
+where
+    T: DeserializeOwned + Serialize + Send,
+{
+    let Ok(requested) = RepoSpec::from_parts(host, owner, repo) else {
+        return json_response(StatusEnvelope::<T>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    let index = match state.current_index().await {
+        Ok(index) => index,
+        Err(error) => return internal_error(error),
+    };
+    let Some(index) = index else {
+        return json_response(StatusEnvelope::<T>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    let Some(repo_spec) = index.authorize_repo(&requested).cloned() else {
+        return json_response(StatusEnvelope::<T>::unavailable(), UNAVAILABLE_MAX_AGE, None);
+    };
+    let target_key = repo_spec.to_string();
+    let now = match clock_unix_seconds(&state.clock) {
+        Ok(now) => now,
+        Err(error) => return internal_error(error),
+    };
+    if let Err(error) = state
+        .store
+        .record_target_activity(&kind.to_string(), &target_key, now, REFRESH_INTERVAL_SECS)
+        .await
+    {
+        return internal_error(error);
+    }
+    worker_response::<T>(state, kind, &target_key, "", "", Some(&repo_spec)).await
+}
+
+async fn worker_response<T>(
+    state: &OriginState,
+    kind: ArtifactKind,
+    target_key: &str,
+    crate_name: &str,
+    version: &str,
+    repo_spec: Option<&RepoSpec>,
+) -> Response
+where
+    T: DeserializeOwned + Serialize + Send,
+{
+    let path = match artifact_blob_path(kind, crate_name, version, repo_spec) {
+        Ok(path) => path,
+        Err(error) => return internal_error(app_err!("{error}")),
+    };
+    let artifact = match state.store.read_artifact::<T>(&path).await {
+        Ok(artifact) => artifact,
+        Err(error) => return internal_error(error),
+    };
+    let now = match clock_unix_seconds(&state.clock) {
+        Ok(now) => now,
+        Err(error) => return internal_error(error),
+    };
+    if let Some(artifact) = artifact {
+        match artifact {
+            ArtifactEnvelope::Ready { collected_at, data, .. } => {
+                return json_response(StatusEnvelope::ready(data), WORKER_MAX_AGE, Some(collected_at));
+            }
+            ArtifactEnvelope::Unavailable {
+                collected_at, expires_at, ..
+            } if expires_at > now => {
+                return json_response(StatusEnvelope::<T>::unavailable(), UNAVAILABLE_MAX_AGE, Some(collected_at));
+            }
+            ArtifactEnvelope::Unavailable { .. } => {}
+        }
+    }
+    let token = blake3::hash(format!("{kind}:{target_key}:{now}").as_bytes()).to_hex().to_string();
+    let claim = match state
+        .store
+        .try_acquire_claim(&kind.to_string(), target_key, now, CLAIM_TTL_SECS, &token)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => return internal_error(error),
+    };
+    if claim == ClaimOutcome::Acquired
+        && let Err(error) = state
+            .store
+            .enqueue_ondemand(&JobMessage {
+                job_kind: kind.to_string(),
+                target_key: target_key.to_owned(),
+                enqueued_at: now,
+            })
+            .await
+    {
+        return internal_error(error);
+    }
+    json_response(StatusEnvelope::<T>::pending(PENDING_MAX_AGE), PENDING_MAX_AGE, None)
+}
+
+async fn health(State(state): State<OriginState>) -> Response {
+    match state.store.read_active_manifest().await {
+        Ok(_) => {
+            let mut response = Json(StatusEnvelope::ready(serde_json::json!({"storage":"reachable"}))).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(error) => internal_error(error),
+    }
+}
+
+fn clock_unix_seconds(clock: &Clock) -> Result<i64, ohno::AppError> {
+    let elapsed = clock
+        .system_time()
+        .duration_since(UNIX_EPOCH)
+        .into_app_err("reading Origin clock before Unix epoch")?;
+    i64::try_from(elapsed.as_secs()).into_app_err("converting Origin clock to Unix seconds")
+}
+
+fn json_response<T: Serialize>(envelope: StatusEnvelope<T>, max_age: u32, last_modified: Option<i64>) -> Response {
+    let mut response = Json(envelope).into_response();
+    set_cache_control(response.headers_mut(), max_age);
+    if let Some(timestamp) = last_modified
+        && let Ok(timestamp) = Timestamp::from_second(timestamp)
+    {
+        response.headers_mut().insert(
+            header::LAST_MODIFIED,
+            HeaderValue::from_str(&timestamp.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string())
+                .expect("a formatted HTTP date contains valid header characters"),
+        );
+    }
+    response
+}
+
+fn set_cache_control(headers: &mut HeaderMap, max_age: u32) {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_str(&format!("public, max-age={max_age}")).expect("numeric max-age is a valid header value"),
+    );
+}
+
+fn internal_error(error: ohno::AppError) -> Response {
+    tracing::error!("{error}");
+    let message = error.to_string();
+    drop(error);
+    (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+}

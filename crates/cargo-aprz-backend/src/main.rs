@@ -6,7 +6,7 @@ use clap::Parser;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() {
+fn main() -> Result<(), ohno::AppError> {
     let cli = cargo_aprz_backend::Cli::parse();
-    cargo_aprz_backend::run(&cli.command);
+    cargo_aprz_backend::run(&cli.command)
 }

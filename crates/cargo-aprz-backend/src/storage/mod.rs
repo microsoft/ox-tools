@@ -16,6 +16,8 @@ mod store;
 mod table;
 mod transport;
 
+use std::sync::Arc;
+
 pub use auth::{EntraTokenProvider, StorageAuth, TokenProvider};
 pub use blob::BlobClient;
 pub use endpoints::StorageEndpoints;
@@ -23,7 +25,14 @@ pub use queue::{DequeuedMessage, QueueClient};
 pub use store::{CatalogGenerationBlobs, CatalogManifest, ClaimOutcome, FactStore, JobMessage, PoisonMessageOutcome, TargetRefresh};
 pub use table::{EntityInsert, EntityReplace, TableClient};
 
-use crate::config::RefreshSweepOptions;
+use crate::config::StorageOptions;
 
-/// Retains validated refresh inputs at the role boundary for the later scanner.
-pub(crate) fn run_refresh_sweep(_options: &RefreshSweepOptions) {}
+/// Creates a storage domain client from validated command-line configuration.
+pub fn fact_store_from_options(options: &StorageOptions) -> Result<FactStore, ohno::AppError> {
+    let endpoints = StorageEndpoints::from_options(options)?;
+    let auth = match options.storage_key.as_deref() {
+        Some(key) => StorageAuth::shared_key(&options.storage_account, key)?,
+        None => StorageAuth::Bearer(Arc::new(EntraTokenProvider::new())),
+    };
+    Ok(FactStore::new(endpoints, auth, options.storage_container.clone()))
+}

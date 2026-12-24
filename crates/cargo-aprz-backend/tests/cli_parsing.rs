@@ -51,16 +51,16 @@ fn parses_role_specific_options() {
         "run-ingest",
         "--storage-account",
         "dev",
-        "--crate-prefix",
+        "--filter-crates",
         "cargo-",
-        "--crate-prefix",
+        "--filter-crates",
         "aprz",
     ])
     .expect("ingest filters parse");
     let Command::RunIngest(options) = cli.command else {
         panic!("run-ingest selected");
     };
-    assert_eq!(options.crate_prefixes, ["cargo-", "aprz"]);
+    assert_eq!(options.filter_crates, ["cargo-", "aprz"]);
 }
 
 #[test]
