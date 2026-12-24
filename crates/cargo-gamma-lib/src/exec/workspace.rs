@@ -568,7 +568,11 @@ impl Workspace {
     ) -> Result<()> {
         let owners = self.compilation_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut packages = packages.clone();
+        let mut seen = crate::HashSet::default();
         for path in guards {
+            if !seen.insert(path) {
+                continue;
+            }
             if let Some(compiled) = owners.get(&physical(&self.root.join(path))) {
                 packages.extend(compiled.iter().map(String::as_str));
             }
@@ -5397,6 +5401,31 @@ pub(super) mod tests {
         work.link_runtime("subject", &files).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("gamma_rt"));
         assert!(work.runtime_links.lock().unwrap().contains_key("subject"));
+    }
+
+    #[test]
+    fn guard_ownership_resolves_each_distinct_path_once() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let work = Workspace::adopt("workspace".into(), "target".into());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&calls);
+        let previous = WORKSPACE_RESOLVER.with_borrow_mut(|provider| {
+            provider.replace(Box::new(move |path| {
+                observed.borrow_mut().push(path.to_owned());
+                path.to_owned()
+            }))
+        });
+        let result = work.retain_guard_runtime_links(
+            &crate::HashSet::default(),
+            ["one.rs", "one.rs", "two.rs", "one.rs"].into_iter().map(Utf8Path::new),
+        );
+        WORKSPACE_RESOLVER.with_borrow_mut(|provider| *provider = previous);
+        result.unwrap();
+        let mut calls = calls.borrow().clone();
+        calls.sort();
+        assert_eq!(calls, [work.root.join("one.rs"), work.root.join("two.rs")]);
     }
 
     #[test]

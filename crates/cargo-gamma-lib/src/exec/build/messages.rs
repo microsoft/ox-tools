@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 use crate::{HashMap, HashSet};
 
+mod source_inputs;
+
 /// One line of cargo's `--message-format=json` stream, decoded to the fields this tool reads.
 ///
 /// A borrowed decode rather than a `serde_json::Value`: the stream runs to megabytes, four separate
@@ -64,6 +66,9 @@ pub(super) struct CargoTarget<'line> {
 
     #[serde(borrow, default)]
     pub(super) kind: Vec<Cow<'line, str>>,
+
+    #[serde(borrow, default)]
+    pub(super) src_path: Option<Cow<'line, str>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -236,7 +241,41 @@ pub(super) fn compilation_owners(
     root: &Utf8Path,
     packages: &HashMap<Utf8PathBuf, &str>,
 ) -> HashMap<Utf8PathBuf, HashSet<String>> {
-    compilation_owners_with(stdout, packages, |line| compiled_sources(line, root))
+    compilation_owners_at_with(stdout, root, packages, |directory| {
+        Ok(fs::read_dir(directory)?
+            .flatten()
+            .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+            .collect())
+    })
+}
+
+fn compilation_owners_at_with(
+    stdout: &str,
+    root: &Utf8Path,
+    packages: &HashMap<Utf8PathBuf, &str>,
+    entries: impl FnMut(&Utf8Path) -> std::io::Result<Vec<Utf8PathBuf>>,
+) -> HashMap<Utf8PathBuf, HashSet<String>> {
+    let mut indexed: HashMap<(Utf8PathBuf, String), Vec<Utf8PathBuf>> = HashMap::default();
+    for path in dep_files_with(stdout, entries) {
+        let (directory, (_, hash)) = path
+            .parent()
+            .zip(path.file_stem().and_then(|stem| stem.rsplit_once('-')))
+            .expect("dep_files_with returns matched files with a parent and validated unit hash");
+        indexed.entry((directory.to_owned(), hash.to_owned())).or_default().push(path);
+    }
+    compilation_owners_with(stdout, packages, |line| {
+        let mut files = Vec::new();
+        for (directory, hashes) in artifact_hashes(line) {
+            for hash in hashes {
+                if let Some(paths) = indexed.get(&(directory.clone(), hash)) {
+                    files.extend(paths.iter().cloned());
+                }
+            }
+        }
+        let mut found = compiled_sources_with(line, root, |_| files, |path| fs::read_to_string(path.as_std_path()))?;
+        source_inputs::remove_embedded_data(line, root, &mut found);
+        Some(found)
+    })
 }
 
 fn compilation_owners_with(
@@ -357,6 +396,29 @@ pub(super) fn dep_files(stdout: &str) -> Vec<Utf8PathBuf> {
 }
 
 fn dep_files_with(stdout: &str, mut entries: impl FnMut(&Utf8Path) -> std::io::Result<Vec<Utf8PathBuf>>) -> Vec<Utf8PathBuf> {
+    let wanted = artifact_hashes(stdout);
+    let mut found = Vec::new();
+    for (directory, hashes) in wanted {
+        let Ok(entries) = entries(&directory) else {
+            continue;
+        };
+        for path in entries {
+            if path.extension() != Some("d") {
+                continue;
+            }
+            let matched = path
+                .file_stem()
+                .and_then(|stem| stem.rsplit_once('-'))
+                .is_some_and(|(_name, hash)| hashes.contains(hash));
+            if matched {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn artifact_hashes(stdout: &str) -> HashMap<Utf8PathBuf, HashSet<String>> {
     let mut wanted: HashMap<Utf8PathBuf, HashSet<String>> = HashMap::default();
 
     for line in stdout.lines() {
@@ -387,30 +449,7 @@ fn dep_files_with(stdout: &str, mut entries: impl FnMut(&Utf8Path) -> std::io::R
         }
     }
 
-    let mut found = Vec::new();
-
-    for (directory, hashes) in wanted {
-        let Ok(entries) = entries(&directory) else {
-            continue;
-        };
-
-        for path in entries {
-            if path.extension() != Some("d") {
-                continue;
-            }
-
-            let matched = path
-                .file_stem()
-                .and_then(|stem| stem.rsplit_once('-'))
-                .is_some_and(|(_name, hash)| hashes.contains(hash));
-
-            if matched {
-                found.push(path);
-            }
-        }
-    }
-
-    found
+    wanted
 }
 
 /// Rewrites `\` to `/` so that a dep-info path compares equal to a discovered one on Windows.
@@ -424,6 +463,84 @@ mod final_survivor_tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn compilation_ownership_removes_only_embedded_inputs_and_tolerates_missing_directories() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
+        let mut messages = Vec::new();
+        let mut packages = HashMap::default();
+        for (package, hash, source) in [
+            ("compiled", "aaaaaaaaaaaaaaaa", "#[path=\"shared.rs\"] mod shared;"),
+            ("embedded", "bbbbbbbbbbbbbbbb", "const DATA: &str = include_str!(\"shared.rs\");"),
+        ] {
+            let entry = root.join(format!("{package}.rs"));
+            fs::write(&entry, source).unwrap();
+            let manifest = root.join(format!("{package}/Cargo.toml"));
+            packages.insert(manifest.clone(), package);
+            fs::write(
+                root.join(format!("{package}-{hash}.d")),
+                format!("artifact: {entry} {}\n", root.join("shared.rs")),
+            )
+            .unwrap();
+            messages.push(json!({"reason":"compiler-artifact","manifest_path":manifest,
+                "target":{"src_path":entry},"filenames":[root.join(format!("lib{package}-{hash}.rmeta"))]}));
+        }
+        let missing = root.join("missing/Cargo.toml");
+        packages.insert(missing.clone(), "missing");
+        messages.push(json!({"reason":"compiler-artifact","manifest_path":missing,
+            "filenames":[root.join("missing/libmissing-cccccccccccccccc.rmeta")]}));
+        let stdout = messages
+            .into_iter()
+            .map(|message| message.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let owners = compilation_owners(&stdout, &root, &packages);
+        assert_eq!(owners[Utf8Path::new("shared.rs")], HashSet::from_iter(["compiled".to_owned()]));
+        assert_eq!(owners[Utf8Path::new("embedded.rs")], HashSet::from_iter(["embedded".to_owned()]));
+        assert_eq!(owners.len(), 3);
+    }
+
+    #[test]
+    fn compilation_ownership_indexes_each_artifact_directory_once() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let deps = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let first = deps.join("a-aaaaaaaaaaaaaaaa.d");
+        let second = deps.join("b-bbbbbbbbbbbbbbbb.d");
+        fs::write(&first, "artifact: a/src/lib.rs shared.rs\n").unwrap();
+        fs::write(&second, "artifact: b/src/lib.rs shared.rs\n").unwrap();
+        let root = Utf8Path::new("workspace");
+        let packages = HashMap::from_iter([(root.join("a/Cargo.toml"), "a"), (root.join("b/Cargo.toml"), "b")]);
+        let stdout = [
+            json!({"reason":"compiler-artifact","manifest_path":root.join("a/Cargo.toml"),
+                "filenames":[deps.join("liba-aaaaaaaaaaaaaaaa.rmeta")]}),
+            json!({"reason":"compiler-artifact","manifest_path":root.join("b/Cargo.toml"),
+                "filenames":[deps.join("libb-bbbbbbbbbbbbbbbb.rmeta")]}),
+            json!({"reason":"compiler-artifact","manifest_path":root.join("a/Cargo.toml"),
+                "filenames":[deps.join("missing/liba-cccccccccccccccc.rmeta")]}),
+            json!({"reason":"compiler-artifact","manifest_path":root.join("b/Cargo.toml"),
+                "filenames":[deps.join("missing/libb-dddddddddddddddd.rmeta")]}),
+        ]
+        .map(|message| message.to_string())
+        .join("\n");
+        let mut scans = Vec::new();
+        let owners = compilation_owners_at_with(&stdout, root, &packages, |path| {
+            scans.push(path.to_owned());
+            if path == deps {
+                Ok(vec![first.clone(), second.clone(), deps.join("stale-eeeeeeeeeeeeeeee.d")])
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        });
+        scans.sort();
+        assert_eq!(scans, [deps.clone(), deps.join("missing")]);
+        assert_eq!(
+            owners[Utf8Path::new("shared.rs")],
+            HashSet::from_iter(["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(owners.len(), 3);
+    }
 
     #[test]
     fn compilation_ownership_unions_shared_sources_and_skips_unattributed_or_unreadable_artifacts() {

@@ -63,6 +63,7 @@ fn cleanup_preserves_cross_file_default_and_selection_dependent_return_identitie
     ]);
 }
 
+#[cfg_attr(not(miri), cfg(test))]
 fn assert_cleanup_preserves_package_identities(cases: &[(&str, &str, &str, &str)]) {
     let root = Utf8Path::new("workspace");
     let cfg = crate::cfg::CfgSet::unconditional();
@@ -270,6 +271,7 @@ fn cleanup_preserves_configured_error_payload_identities() {
     }
 }
 
+#[cfg_attr(not(miri), cfg(test))]
 fn killer(test: &str) -> Killer {
     Killer {
         package: "subject".to_owned(),
@@ -278,6 +280,7 @@ fn killer(test: &str) -> Killer {
     }
 }
 
+#[cfg_attr(not(miri), cfg(test))]
 fn hint_context() -> HintContext {
     HintContext {
         repo_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
@@ -285,6 +288,7 @@ fn hint_context() -> HintContext {
     }
 }
 
+#[cfg_attr(not(miri), cfg(test))]
 fn survivor_hints() -> Hints {
     Hints {
         version: VERSION,

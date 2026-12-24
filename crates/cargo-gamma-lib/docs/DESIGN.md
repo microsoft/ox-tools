@@ -367,6 +367,10 @@ Gamma installs runtime dependency links for mutable packages before this validat
 Cargo's dependency files from successful validation identify every package that
 compiles each physical source file. Additional compiling packages receive links
 after validation, including packages with no files in the mutation selection.
+Source declarations distinguish compiled modules and `include!` inputs from
+literal `include_str!` and `include_bytes!` data inputs. Data-only peers do not
+retain runtime links, while a file that is both compiled and embedded still does.
+Unresolved or shadowed inclusion evidence retains the compiler's ownership.
 Each schema or isolation proof then restores the prepared manifest of every
 package that compiles no guarded file. Shared-source compilation ownership is
 independent of the package used to report a mutant. This removes only Gamma's injection, preserves

@@ -21,6 +21,8 @@ mod survey;
 mod target_file;
 mod workspace_snapshot;
 
+pub(crate) use modules::{DeclarationKind, declarations, identity};
+
 #[cfg(any(test, feature = "internals"))]
 #[doc(hidden)]
 pub mod acceptance {

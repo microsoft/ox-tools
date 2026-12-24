@@ -1805,12 +1805,32 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
     let cache = TempDir::new().unwrap();
     fs::write(
         dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers=['a','b','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+        "[workspace]\nmembers=['a','b','both','included','alias','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
     )
     .unwrap();
     for (package, source) in [
         ("a", "mod shared; pub use shared::double;"),
         ("b", "#[path=\"../../a/src/shared.rs\"] mod shared; pub use shared::double;"),
+        (
+            "both",
+            "#[path=\"../../a/src/shared.rs\"] mod shared; pub use shared::double; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "included",
+            "include!(\"../../a/src/shared.rs\"); pub const SOURCE: &[u8] = include_bytes!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "alias",
+            "use core::include as include_str; include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "embed",
+            "pub const SOURCE: &str = std::include_str!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { x }",
+        ),
+        (
+            "bytes",
+            "pub const SOURCE: &[u8] = core::include_bytes!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { x }",
+        ),
         ("without", "pub fn double(x: u32) -> u32 { x }"),
     ] {
         write_fixture(
@@ -1846,12 +1866,12 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
         args.extend(filter);
         let (code, output) = session(&dir, &args);
         assert_eq!(code, EXIT_OK, "{output}");
-        for package in ["a", "b", "without"] {
+        for package in ["a", "b", "both", "included", "alias", "embed", "bytes", "without"] {
             assert_eq!(
                 fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
                     .unwrap()
                     .contains("gamma_rt"),
-                package != "without",
+                matches!(package, "a" | "b" | "both" | "included" | "alias"),
                 "{package}"
             );
             assert!(

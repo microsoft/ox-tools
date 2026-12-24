@@ -61,7 +61,7 @@ saphyr-parser = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
-syn = { workspace = true, features = ["full", "parsing", "printing", "visit", "extra-traits", "clone-impls", "proc-macro"] }
+syn = { workspace = true, features = ["full", "parsing", "printing", "visit", "visit-mut", "extra-traits", "clone-impls", "proc-macro"] }
 tempfile = { workspace = true, optional = true }
 tick = { workspace = true, features = ["fmt"] }
 toml = { workspace = true, features = ["parse", "display", "serde", "std"] }
