@@ -77,8 +77,7 @@ struct EmbeddedInputs<'a> {
 }
 
 impl EmbeddedInputs<'_> {
-    fn scoped_names(&mut self, (shadowed, aliases): (bool, HashSet<String>), visit: impl FnOnce(&mut Self)) {
-        self.shadowed |= shadowed;
+    fn scoped_aliases(&mut self, aliases: HashSet<String>, visit: impl FnOnce(&mut Self)) {
         let previous = self.aliases.clone();
         self.aliases.extend(aliases);
         visit(self);
@@ -89,22 +88,22 @@ impl EmbeddedInputs<'_> {
 impl VisitMut for EmbeddedInputs<'_> {
     fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
         if let Some((_, items)) = &i.content {
-            let names = inclusion_names_in_items(items, &CfgSet::unconditional());
-            self.scoped_names(names, |this| syn::visit_mut::visit_item_mod_mut(this, i));
+            let (_, aliases) = inclusion_names_in_items(items, &CfgSet::unconditional());
+            self.scoped_aliases(aliases, |this| syn::visit_mut::visit_item_mod_mut(this, i));
         } else {
             syn::visit_mut::visit_item_mod_mut(self, i);
         }
     }
 
     fn visit_block_mut(&mut self, i: &mut syn::Block) {
-        let names = inclusion_names_in_items(
+        let (_, aliases) = inclusion_names_in_items(
             i.stmts.iter().filter_map(|statement| match statement {
                 syn::Stmt::Item(item) => Some(item),
                 _ => None,
             }),
             &CfgSet::unconditional(),
         );
-        self.scoped_names(names, |this| syn::visit_mut::visit_block_mut(this, i));
+        self.scoped_aliases(aliases, |this| syn::visit_mut::visit_block_mut(this, i));
     }
 
     fn visit_item_macro_mut(&mut self, i: &mut syn::ItemMacro) {
@@ -234,6 +233,20 @@ mod tests {
                 assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
             }
         }
+    }
+
+    #[test]
+    fn file_module_attributes_can_embed_data_without_compiling_it() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let entry = root.join("lib.rs");
+        fs::write(&entry, "#[doc = include_str!(\"docs.rs\")] mod shared;").unwrap();
+        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
+        fs::write(root.join("docs.rs"), "pub fn embedded() {}").unwrap();
+        assert_eq!(
+            data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap(),
+            HashSet::from_iter([root.join("docs.rs")])
+        );
     }
 
     #[test]
