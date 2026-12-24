@@ -20,8 +20,10 @@ pub(super) const LOCAL_MODULE: &str = "<gamma-local-module>";
 
 /// The identity that frozen types are compared by.
 ///
-/// Parentheses only group a type's tokens, so an identity has none and `&(T)` equals `&T`. Compare an
-/// identity, never print it: without its parentheses `&(dyn A + B)` is not a type.
+/// A parenthesized type is the type inside it, so an identity has every `Type::Paren` node replaced by
+/// its contents and `&(T)` equals `&T`. Only those nodes go: parentheses around a trait bound, in an
+/// expression or in a macro's tokens stay as written. Compare an identity, never print it: without its
+/// parentheses `&(dyn A + B)` is not a type.
 pub(super) fn frozen_type_identity(ty: &Type) -> Type {
     struct Unparenthesized;
     impl VisitMut for Unparenthesized {
