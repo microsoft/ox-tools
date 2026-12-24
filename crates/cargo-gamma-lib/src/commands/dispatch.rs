@@ -395,6 +395,7 @@ fn promotion_args(args: &super::cli::RunArgs) -> HintsArgs {
     HintsArgs {
         dir: args.select.dir.clone(),
         cache_dir: args.measure.cache_dir.clone(),
+        output: args.hints_output.clone(),
         ..HintsArgs::default()
     }
 }
@@ -826,10 +827,12 @@ mod tests {
         let mut args = super::super::cli::RunArgs::default();
         args.select.dir = camino::Utf8PathBuf::from("selected-workspace");
         args.measure.cache_dir = Some(camino::Utf8PathBuf::from("effective-cache"));
+        args.hints_output = Some(camino::Utf8PathBuf::from("local-hints.yaml"));
 
         let promotion = promotion_args(&args);
         assert_eq!(promotion.dir, args.select.dir);
         assert_eq!(promotion.cache_dir, args.measure.cache_dir);
+        assert_eq!(promotion.output, args.hints_output);
     }
 
     #[test]

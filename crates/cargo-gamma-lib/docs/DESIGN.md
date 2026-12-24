@@ -365,6 +365,9 @@ A campaign validates its pristine scratch workspace once and freezes the package
 target, feature, profile, and compiler context for all subsequent exclusion work.
 Runtime dependency links are installed before this validation, not between
 validation and instrumented compilation.
+Each schema or isolation proof then restores the prepared manifest of every
+package with no emitted guard. This removes only Gamma's injection, preserves
+dependencies declared by the project, and also applies after compiler withdrawals.
 Checks and isolation proofs use that same metadata-check invocation; the final
 build adds code generation without narrowing the target or package selection.
 Before baseline execution, resource discovery, and runner setup, emitted test
@@ -911,7 +914,23 @@ incremental records are read under a 256 MiB bound. An oversized diff is a
 usage error, while oversized optimization artifacts are ignored under the same
 fail-open contract as corrupt or foreign-version artifacts.
 
-Checked-in hints use grouped YAML schema version 4. `cargo gamma hints` reads
+Runs load `hints-files` in order, or the default `gamma-hints.yaml` when unset.
+CLI input lists replace configured lists. Relative paths start at the workspace root.
+Later inputs replace matching exact and generalized hints. Local records retain precedence.
+`hints-output` selects only the destination for automatic promotion.
+Testing resume applies the current output destination without reloading hints inputs.
+`hints --output` selects the destination for explicit promotion or cleanup.
+Inputs never implicitly select an output.
+
+`hints --cleanup` does not require a campaign record.
+It scans current source with all mutators and configured error replacements.
+It removes obsolete identities and deleted paths, then compacts generalized test sets.
+Conditionally compiled files other than ordinary test modules and unparseable
+files retain their entries. Their absence from one discovery cannot prove staleness.
+Cleanup supports `--dry-run`, refuses unsupported generations, and reuses promotion
+locking and compare-before-publication safeguards.
+
+Checked-in hints use grouped YAML schema version 4. Ordinary `cargo gamma hints` reads
 the persisted campaign record directly: after resolving and validating the
 current workspace identity, it performs no source walk, parse, or mutation
 discovery, and therefore accepts no mutant selection flags: it promotes the
@@ -1026,12 +1045,12 @@ oracle, test arguments, budgets, resource declarations, launch environment,
 and learned reach evidence remain frozen. Live checkout edits, including
 promoted hints and suppression edits, do not change the resumed campaign.
 Reporting flags and score gates apply to the resumed result. Live `gamma.toml`
-is loaded only for `min-score` and `max-flaky`, with command-line gates taking
-precedence; execution settings remain frozen. Repeated interrupts and resumes
+is loaded for `min-score`, `max-flaky`, and the `hints-output` publication destination.
+Command-line values take precedence. Execution settings remain frozen. Repeated interrupts and resumes
 are supported.
 The reporting-only configuration schema recognizes the same top-level keys as
 a fresh run but ignores the values of known execution settings, even when they
-would be invalid for a fresh run. Unknown keys, reporting gates and TOML syntax
+would be invalid for a fresh run. Unknown keys, reporting gates, hints output paths, and TOML syntax
 still require valid input.
 Resume announces `Planning` and completes with `Planned` for the remaining
 mutants before testing starts; it does not print an unlabeled population count.

@@ -122,7 +122,11 @@ fn sample() -> Report {
             merged: false,
             population_complete: false,
             name_filtered: false,
-            shard: Some(ShardInfo { index: 1, count: 4 }),
+            shard: Some(ShardInfo {
+                index: 1,
+                count: 4,
+                weights: Vec::new(),
+            }),
             tests: Some(37),
             not_built: Some(2),
             dropped_test_packages: vec!["awkward-fixtures".to_owned()],

@@ -34,6 +34,33 @@ use crate::report::{Styler, quantity};
 pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> crate::Result<i32> {
     let selected = crate::paths::physical(&args.dir)?;
     let (root, base, _lock) = crate::exec::claim_campaign_state(&selected, args.cache_dir.as_deref())?;
+    let path = args.output.as_ref().map_or_else(|| hints_path(&root), |path| root.join(path));
+    let (existing, generation) = Hints::load_for_promotion_at(&path, args.replace)?;
+    if args.cleanup {
+        let config = crate::config::Config::resolve(&super::cli::SelectArgs {
+            dir: root.clone(),
+            ..super::cli::SelectArgs::default()
+        })?;
+        let cleaned = existing.cleaned(&root, &config.errors)?;
+        let cleaned = if cleaned.changes_from(&existing).is_empty() {
+            existing.clone()
+        } else {
+            Hints::merged(&existing, cleaned, true, &root)?
+        };
+        return finish_promotion(
+            host,
+            args,
+            PreparedPromotion {
+                root: &root,
+                base: &base,
+                existing: &existing,
+                generation: generation.as_deref(),
+                merged: &cleaned,
+                omitted: 0,
+            },
+            styler,
+        );
+    }
     let record = promotion_record(
         args.replace,
         || crate::exec::partial_testing_record(&base),
@@ -45,7 +72,6 @@ pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> 
             }
         },
     )?;
-    let (existing, generation) = Hints::load_for_promotion(&root, args.replace)?;
     let (promoted, omitted) = Hints::promoted_record(&record);
     let merged = if args.replace {
         Hints::merged(&existing, promoted, true, &root)?
@@ -109,7 +135,7 @@ fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: Prepared
         return Ok(EXIT_OK);
     }
 
-    let path = hints_path(root);
+    let path = args.output.as_ref().map_or_else(|| hints_path(root), |path| root.join(path));
 
     if args.dry_run {
         writeln!(
@@ -199,6 +225,7 @@ mod tests {
                 cache_dir: None,
                 replace: false,
                 dry_run: true,
+                ..HintsArgs::default()
             },
             PreparedPromotion {
                 root,
@@ -233,6 +260,7 @@ mod tests {
                 cache_dir: None,
                 replace: false,
                 dry_run: false,
+                ..HintsArgs::default()
             },
             PreparedPromotion {
                 root,
@@ -264,6 +292,7 @@ mod tests {
                 cache_dir: None,
                 replace: false,
                 dry_run: false,
+                ..HintsArgs::default()
             },
             PreparedPromotion {
                 root,
@@ -291,6 +320,7 @@ mod tests {
                 cache_dir: None,
                 replace,
                 dry_run,
+                ..HintsArgs::default()
             }
         }
 
@@ -352,6 +382,7 @@ mod tests {
                 cache_dir: Some(base),
                 replace: false,
                 dry_run: false,
+                ..HintsArgs::default()
             };
             (directory, args, id)
         }

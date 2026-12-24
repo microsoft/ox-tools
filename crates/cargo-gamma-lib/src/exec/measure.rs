@@ -122,7 +122,7 @@ pub(crate) fn run_with_locks(
     let narrowed = !config.whole_test_binaries;
 
     let mut killers = if incremental {
-        Killers::load(&base, &survey.root)
+        Killers::load_files(&base, &survey.root, &config.hints_files)
     } else {
         Killers::default()
     };

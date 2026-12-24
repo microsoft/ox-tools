@@ -646,7 +646,11 @@ mod tests {
                 merged: false,
                 population_complete: false,
                 name_filtered: false,
-                shard: Some(ShardInfo { index, count }),
+                shard: Some(ShardInfo {
+                    index,
+                    count,
+                    weights: Vec::new(),
+                }),
                 tests: None,
                 not_built: None,
                 dropped_test_packages: Vec::new(),

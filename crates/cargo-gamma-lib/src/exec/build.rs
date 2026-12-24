@@ -768,6 +768,106 @@ mod final_survivor_tests {
     }
 
     #[test]
+    fn runtime_links_follow_emitted_guards_through_withdrawal_and_isolation() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let mut plan = crate::fixtures::plan(Vec::new());
+        plan.root = root.clone();
+        let original = "[package]\nname='subject'\nversion='0.0.0'\n# retained\n";
+        for (ordinal, package) in [(1, "with"), (2, "without")] {
+            std::fs::create_dir(root.join(package)).unwrap();
+            std::fs::write(root.join(package).join("Cargo.toml"), original).unwrap();
+            let path = Utf8PathBuf::from(format!("{package}/lib.rs"));
+            std::fs::write(root.join(&path), "fn f(){1;}\n").unwrap();
+            plan.files.push(crate::discover::TargetFile {
+                absolute: root.join(&path),
+                path: path.clone(),
+                package: package.into(),
+                source: None,
+            });
+            plan.mutants.push(Mutant {
+                ordinal,
+                package: package.into(),
+                file: path.into(),
+                span: 7..8,
+                original: "1".into(),
+                replacement: "2".into(),
+                ..crate::fixtures::mutant()
+            });
+        }
+        for package in ["with", "without"] {
+            work.link_runtime(package, &plan.files).unwrap();
+            assert!(
+                std::fs::read_to_string(root.join(package).join("Cargo.toml"))
+                    .unwrap()
+                    .contains("gamma_rt")
+            );
+        }
+        let mut converger = Converger::default();
+        converger.instrument_schema(&work, &plan, &HashSet::from_iter([2])).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("without/Cargo.toml")).unwrap(), original);
+        assert!(std::fs::read_to_string(root.join("with/Cargo.toml")).unwrap().contains("gamma_rt"));
+        converger.instrument_active_schema(&work, &plan, &HashSet::from_iter([2])).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("with/Cargo.toml")).unwrap(), original);
+        assert!(
+            std::fs::read_to_string(root.join("without/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt")
+        );
+        converger.instrument_schema(&work, &plan, &HashSet::from_iter([1, 2])).unwrap();
+        for package in ["with", "without"] {
+            assert_eq!(std::fs::read_to_string(root.join(package).join("Cargo.toml")).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(root.join(package).join("lib.rs")).unwrap(), "fn f(){1;}\n");
+        }
+        let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for package in ["with", "without"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(package).join("Cargo.toml"))
+                .unwrap()
+                .set_modified(unchanged)
+                .unwrap();
+        }
+        work.retain_runtime_links(&HashSet::default()).unwrap();
+        for package in ["with", "without"] {
+            assert_eq!(
+                std::fs::metadata(root.join(package).join("Cargo.toml"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                unchanged
+            );
+        }
+        let manifest = root.join("without/Cargo.toml");
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let error = work.retain_runtime_links(&HashSet::from_iter(["without"])).unwrap_err();
+        assert!(error.message().contains("could not update"), "{error}");
+        std::fs::remove_dir(&manifest).unwrap();
+        std::fs::write(&manifest, original).unwrap();
+        work.retain_runtime_links(&HashSet::from_iter(["without"])).unwrap();
+        assert!(std::fs::read_to_string(&manifest).unwrap().contains("gamma_rt"));
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let error = converger.instrument_schema(&work, &plan, &HashSet::from_iter([1, 2])).unwrap_err();
+        assert!(error.message().contains("could not update"), "{error}");
+        std::fs::remove_dir(&manifest).unwrap();
+        std::fs::write(&manifest, original).unwrap();
+        work.retain_runtime_links(&HashSet::default()).unwrap();
+        let permissions = std::fs::metadata(&manifest).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&manifest, readonly).unwrap();
+        if std::fs::write(&manifest, original).is_err() {
+            let error = work.link_runtime("without", &plan.files).unwrap_err();
+            assert!(error.message().contains("could not update"), "{error}");
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+        }
+        std::fs::set_permissions(&manifest, permissions).unwrap();
+    }
+
+    #[test]
     fn nov21_finish_keeps_only_harnesses_with_proven_linkage_to_the_pending_population() {
         use super::super::rustc_wrapper::RustcInvocation;
 

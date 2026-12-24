@@ -67,6 +67,7 @@ pub use record::{
 pub(crate) use record::{Settled, digest};
 #[doc(inline)]
 pub use shard::shard_of;
+pub(crate) use shard::validate_weights as validate_shard_weights;
 #[cfg(test)]
 #[doc(inline)]
 pub use survey::plan;

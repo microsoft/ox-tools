@@ -110,9 +110,9 @@ pub struct Workspace {
     /// How cargo is invoked in this tree.
     pub(super) cargo: CargoOptions,
 
-    /// Where the vendored guard runtime lives, so that a package can be linked to it at the moment
-    /// its own mutants are known rather than all of them up front.
+    /// Where the vendored guard runtime lives.
     runtime: Utf8PathBuf,
+    runtime_links: Mutex<crate::HashMap<String, (Manifest, bool)>>,
 
     /// Compiler invocations retained across every Cargo command in one build sequence.
     rustc_captures: Option<Utf8PathBuf>,
@@ -464,6 +464,7 @@ impl Workspace {
             libraries,
             cargo: config.cargo.clone(),
             runtime,
+            runtime_links: Mutex::default(),
             rustc_captures,
             rustc_captures_ready: AtomicBool::new(false),
             physical_root: OnceLock::new(),
@@ -511,9 +512,7 @@ impl Workspace {
 
     /// Adds the guard runtime as a dependency of one package.
     ///
-    /// Called when a package is about to be instrumented, not when the tree is copied: which
-    /// packages need it is not known until they have been scanned, and a package that turned out
-    /// to have no mutants should not carry a dependency it never uses.
+    /// Links are validated with pristine sources, then retained only where guards are emitted.
     pub(super) fn link_runtime(&self, package: &str, files: &[TargetFile]) -> Result<()> {
         let runtime = &self.runtime;
         let Some(path) = self.manifest_of(package, files) else {
@@ -521,9 +520,35 @@ impl Workspace {
         };
 
         let mut manifest = Manifest::read(&path)?;
-
+        let original = manifest.clone();
         manifest.link_runtime(runtime)?;
-        manifest.save()
+        manifest.save()?;
+        self.runtime_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(package.to_owned())
+            .or_insert((original, true));
+        Ok(())
+    }
+
+    pub(super) fn retain_runtime_links(&self, packages: &crate::HashSet<&str>) -> Result<()> {
+        let mut links = self.runtime_links.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (package, (original, linked)) in links.iter_mut() {
+            let needed = packages.contains(package.as_str());
+            if needed != *linked {
+                if needed {
+                    let mut manifest = original.clone();
+                    manifest
+                        .link_runtime(&self.runtime)
+                        .expect("the prepared manifest already linked successfully to this unchanged runtime");
+                    manifest.save()?;
+                } else {
+                    original.restore()?;
+                }
+                *linked = needed;
+            }
+        }
+        Ok(())
     }
 
     /// Locates a package's manifest inside the copied tree.
@@ -619,6 +644,7 @@ impl Workspace {
         Self {
             base,
             runtime: root.join("gamma-rt"),
+            runtime_links: Mutex::default(),
             root,
             target,
             rustc_captures: None,
@@ -744,6 +770,7 @@ impl Workspace {
             root: saved.root,
             target: saved.target,
             runtime: saved.runtime,
+            runtime_links: Mutex::default(),
             libraries: saved.libraries,
             cargo: saved.cargo,
             nextest: saved.nextest,
@@ -7515,6 +7542,7 @@ pub(super) mod tests {
             base: base.to_owned(),
             root: root.to_owned(),
             runtime: base.join("rt"),
+            runtime_links: Mutex::default(),
             target: target.to_owned(),
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
@@ -8045,6 +8073,7 @@ pub(super) mod tests {
             root,
             runtime,
             target: Utf8PathBuf::from("/scratch/build"),
+            runtime_links: Mutex::default(),
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
             physical_root: OnceLock::new(),

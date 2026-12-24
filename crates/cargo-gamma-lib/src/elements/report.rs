@@ -237,7 +237,7 @@ pub struct VerdictProvenance {
 }
 
 /// Identifies one shard of a rotation.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardInfo {
     /// Which shard this was, from zero.
@@ -245,6 +245,20 @@ pub struct ShardInfo {
 
     /// How many shards the population was divided into.
     pub count: u32,
+
+    /// Relative capacities in shard-index order. Absent for an equal split.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u32>,
+}
+
+impl ShardInfo {
+    pub(crate) fn effective_weights(&self) -> Vec<u32> {
+        if self.weights.iter().all(|weight| *weight == 1) {
+            Vec::new()
+        } else {
+            self.weights.clone()
+        }
+    }
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde requires a predicate over a reference")]

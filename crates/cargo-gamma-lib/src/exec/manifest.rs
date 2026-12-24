@@ -26,7 +26,7 @@ const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build
 /// Edits go through `toml_edit` rather than a parse-and-reserialize, so a manifest comes back out
 /// with its comments, key order and formatting exactly as the user wrote them. Only the values
 /// actually changed are touched.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Manifest {
     path: Utf8PathBuf,
     document: DocumentMut,
@@ -405,6 +405,12 @@ mod final_survivor_tests {
 }
 
 impl Manifest {
+    pub(super) fn restore(&self) -> Result<()> {
+        let mut original = self.clone();
+        original.changed = true;
+        original.save()
+    }
+
     /// Writes the manifest back if anything changed.
     pub(super) fn save(&self) -> Result<()> {
         if !self.changed {

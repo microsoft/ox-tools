@@ -30,11 +30,19 @@
 #   Flags add entries to lists such as `files`, `cargo-args`, and `packages`.
 #   Flags cannot subtract configured entries. Use `--no-config` to ignore the file.
 #
-#   `mutators` is the list exception. `--mutators` replaces the configured list entirely.
+#   `mutators`, `hints-files`, and shard weights are exceptions.
+#   Their command-line flags replace the complete configured list.
 #
 # Unknown keys are a hard error rather than a warning, so a typo cannot silently do nothing.
 #
 # See docs/CONFIG.md for the full reference and docs/CMDLINE.md for command-line options.
+
+# Ordered hints inputs. Relative paths start at the workspace root.
+# Later files replace matching hints. CLI --hints-file flags replace this list.
+# Default input and output: gamma-hints.yaml. Inputs never select an output.
+#
+# hints-files = ["ci-hints.yaml", "local-hints.yaml"]
+# hints-output = "local-hints.yaml"
 
 # ---------------------------------------------------------------------------------------------
 # Selecting what to mutate
@@ -293,12 +301,13 @@
 
 # Split the population across parallel CI jobs, then combine the reports with `cargo gamma merge`.
 #
-# Both keys are required together.
+# An index and either a count or weights are required.
 # The count can stay in this file while each job passes its own index on the command line.
 #
 # [shard]
 # count = 8
 # index = 0
+# weights = [3, 1] # Alternative to count: two machines with different capacities.
 
 # ---------------------------------------------------------------------------------------------
 # Artifact destination
