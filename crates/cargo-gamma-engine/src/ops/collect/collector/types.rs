@@ -166,6 +166,7 @@ fn substitute_type_in_place(ty: &mut Type, substitutions: &HashMap<String, Type>
         }
         Type::Reference(reference) => {
             substitute_type_in_place(&mut reference.elem, substitutions);
+            group_bounded_referent(&mut reference.elem);
         }
         Type::Slice(slice) => {
             substitute_type_in_place(&mut slice.elem, substitutions);
@@ -176,6 +177,12 @@ fn substitute_type_in_place(ty: &mut Type, substitutions: &HashMap<String, Type>
             }
         }
         _ => {}
+    }
+}
+
+fn group_bounded_referent(ty: &mut Type) {
+    if matches!(ty, Type::TraitObject(object) if object.bounds.len() > 1) {
+        *ty = syn::parse_quote!((#ty));
     }
 }
 
@@ -804,6 +811,7 @@ impl Types<'_> {
             }
             Type::Reference(reference) => {
                 *reference.elem = self.source_type_at(&reference.elem, remaining, qualification, expand_aliases, budget);
+                group_bounded_referent(&mut reference.elem);
             }
             Type::Tuple(tuple) => {
                 for element in &mut tuple.elems {
@@ -2227,6 +2235,64 @@ mod tests {
             self_type: None,
             self_associated: None,
         }
+    }
+
+    fn normalized_references(target: Type) -> (Type, Type) {
+        let substitutions = HashMap::from_iter([("Self".into(), target.clone())]);
+        let substituted = substitute_type(&parse_quote!((&'a Self, &'a mut Self)), &substitutions);
+        let defaults = Defaults::default();
+        let imports = HashMap::default();
+        let aliases = HashMap::from_iter([(
+            "Obj".into(),
+            Some(Alias {
+                parameters: Vec::new(),
+                target,
+            }),
+        )]);
+        let types = Types {
+            aliases: Some(&aliases),
+            ..facts(&defaults, &imports)
+        };
+        let expanded = types.source_type(&parse_quote!((&'a Obj, &'a mut Obj)));
+        let _: Type = syn::parse2(quote::quote!(IteratorOf<#substituted, #expanded>))
+            .expect("normalized reference types must remain valid in generic arguments");
+
+        (substituted, expanded)
+    }
+
+    #[test]
+    fn bounded_trait_object_substitutions_group_lifetime_bounds() {
+        let expected: Type = parse_quote!((&'a (dyn A + 'a), &'a mut (dyn A + 'a)));
+
+        assert_eq!(normalized_references(parse_quote!(dyn A + 'a)), (expected.clone(), expected));
+    }
+
+    #[test]
+    fn bounded_trait_object_substitutions_group_auto_trait_bounds() {
+        let expected: Type = parse_quote!((&'a (dyn A + Send), &'a mut (dyn A + Send)));
+
+        assert_eq!(normalized_references(parse_quote!(dyn A + Send)), (expected.clone(), expected));
+    }
+
+    #[test]
+    fn bounded_trait_object_substitutions_preserve_nominal_referents() {
+        let expected: Type = parse_quote!((&'a Record, &'a mut Record));
+
+        assert_eq!(normalized_references(parse_quote!(Record)), (expected.clone(), expected));
+    }
+
+    #[test]
+    fn bounded_trait_object_substitutions_preserve_single_bounds() {
+        let expected: Type = parse_quote!((&'a dyn A, &'a mut dyn A));
+
+        assert_eq!(normalized_references(parse_quote!(dyn A)), (expected.clone(), expected));
+    }
+
+    #[test]
+    fn bounded_trait_object_substitutions_preserve_existing_parentheses() {
+        let expected: Type = parse_quote!((&'a (dyn A + Send), &'a mut (dyn A + Send)));
+
+        assert_eq!(normalized_references(parse_quote!((dyn A + Send))), (expected.clone(), expected));
     }
 
     #[test]
