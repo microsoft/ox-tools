@@ -164,6 +164,12 @@ Alias arguments resolve in the caller's context before substitution into the
 alias's declaration context. Cycles, ambiguous imports, incomplete module
 graphs, and exhausted expansion budgets produce unknown evidence.
 
+When `Self` substitution or alias expansion places a multiply bounded trait
+object beneath a reference, normalization groups the referent with parentheses.
+The resulting type remains valid when reconstructed inside tuples or iterator
+arguments; nominal, single-bound, and already parenthesized referents retain
+their existing shapes.
+
 Standard-library recognition requires genuine external provenance. A local
 lookalike or a foreign crate renamed to `std`, `core`, or another recognized
 crate cannot establish that crate's contracts. Absolute paths bypass local

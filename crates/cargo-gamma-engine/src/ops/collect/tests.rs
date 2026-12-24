@@ -27,6 +27,60 @@ fn candidates(source: &str, ops: &str) -> Vec<Candidate> {
     collect_with(&file, &selection, &CfgSet::unconditional(), &defaults)
 }
 
+fn default_population(source: &str) -> usize {
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let defaults = Defaults::of(&file.ast);
+
+    collect_with(&file, &Selection::default_preset(), &CfgSet::unconditional(), &defaults).len()
+}
+
+#[test]
+fn bounded_trait_object_substitutions_in_explicit_self_tuples() {
+    let source = "
+        pub trait A { fn a(&self) -> u8; }
+        pub trait B { fn b(self: &Self) -> u8; }
+        impl B for dyn A + '_ {
+            fn b(self: &Self) -> u8 {
+                let pair = (self, 1u8);
+                pair.1 + self.a()
+            }
+        }";
+    let control = source.replace("impl B for dyn A + '_", "impl B for (dyn A + '_)");
+
+    assert_eq!((default_population(source), default_population(&control)), (8, 8));
+}
+
+#[test]
+fn bounded_trait_object_substitutions_in_alias_tuples() {
+    let source = "
+        pub trait A { fn a(&self) -> u8; }
+        pub type Obj = dyn A + Send;
+        pub fn f(x: &Obj) -> u8 {
+            let pair = (x, 1u8);
+            pair.1 + x.a()
+        }";
+    let control = source.replace("x: &Obj", "x: &(dyn A + Send)");
+
+    assert_eq!((default_population(source), default_population(&control)), (8, 8));
+}
+
+#[test]
+fn bounded_trait_object_substitutions_in_alias_iterators() {
+    let source = "
+        pub trait A { fn a(&self) -> u8; }
+        pub type Obj = dyn A + Send;
+        pub fn g(items: &[&Obj]) -> u8 {
+            let mut total = 0;
+            for item in items.iter() {
+                total += item.a();
+            }
+            total
+        }";
+    let control = source.replace("items: &[&Obj]", "items: &[&(dyn A + Send)]");
+
+    assert_eq!((default_population(source), default_population(&control)), (8, 8));
+}
+
 #[test]
 fn doc_heavy_attributes_preserve_the_collected_population() {
     let plain = "fn f(value: u8) -> u8 { value + 7 }";
