@@ -2739,7 +2739,7 @@ impl<'a> Collector<'a> {
             Expr::Group(group) => self.type_of_place_in_scope(&group.expr, scope),
             Expr::Unary(unary) if matches!(unary.op, UnOp::Deref(_)) => {
                 let (ty, scope, imports) = self.type_of_place_in_scope(&unary.expr, scope)?;
-                let Type::Reference(reference) = ty else {
+                let Type::Reference(reference) = values::strip(ty) else {
                     return None;
                 };
                 Some((&reference.elem, scope, imports))
@@ -4517,7 +4517,7 @@ impl<'a> Collector<'a> {
                 }
             }
             Pat::Reference(reference) => {
-                let expected = expected.and_then(|ty| match ty {
+                let expected = expected.and_then(|ty| match values::strip(ty) {
                     Type::Reference(reference) => Some(&*reference.elem),
                     _ => None,
                 });

@@ -404,7 +404,7 @@ impl Calls {
         if !self.closed {
             return false;
         }
-        let Type::Path(path) = ty else {
+        let Type::Path(path) = super::values::strip(ty) else {
             return false;
         };
         if path.path.leading_colon.is_some() {

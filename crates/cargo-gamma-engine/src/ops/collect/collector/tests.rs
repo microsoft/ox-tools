@@ -8850,6 +8850,90 @@ fn parenthesized_operand_types_keep_known_operator_results() {
 }
 
 #[test]
+fn parenthesized_reference_types_keep_dereferenced_method_return_types() {
+    // Deleting `continue` leaves a unit arm beside a `Result` arm, which cannot compile.
+    for (parameter, binding, receiver) in [
+        ("&Owner", "", "*owner"),
+        ("(&Owner)", "", "*owner"),
+        ("&(&Owner)", "", "**owner"),
+        // The collector records the type of `&owner` as `&(&Owner)`.
+        ("&Owner", "let again = &owner;", "**again"),
+    ] {
+        let source = format!(
+            "struct Owner; impl Owner {{ fn make(&self) -> Result<u8, ()> {{ Ok(1) }} }} fn f(owner: {parameter}, flag: bool) {{ {binding} loop {{ let _ = match flag {{ true => ({receiver}).make(), false => {{ continue; }} }}; }} }}"
+        );
+        assert_eq!(
+            mutators(&source, "loop.delete_continue", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{parameter}: {binding} {receiver}"
+        );
+    }
+}
+
+#[test]
+fn parenthesized_reference_types_keep_reference_pattern_bindings() {
+    // Deleting `continue` leaves a unit arm beside a `Result` arm, which cannot compile.
+    for (parameter, binding) in [
+        ("this: &&Owner", "let &&owner = this;"),
+        ("this: (&Owner)", "let &owner = this;"),
+        ("&owner: (&Owner)", ""),
+        // The collector records the type of `&this` as `&(&Owner)`.
+        ("this: &Owner", "let &&owner = &this;"),
+    ] {
+        let source = format!(
+            "#[derive(Clone, Copy)] struct Owner; impl Owner {{ fn make(&self) -> Result<u8, ()> {{ Ok(1) }} }} fn f({parameter}, flag: bool) {{ {binding} loop {{ let _ = match flag {{ true => owner.make(), false => {{ continue; }} }}; }} }}"
+        );
+        assert_eq!(
+            mutators(&source, "loop.delete_continue", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{parameter}: {binding}"
+        );
+    }
+}
+
+#[test]
+fn parenthesized_callable_types_keep_known_call_return_types() {
+    // Deleting `continue` leaves a unit arm beside a `Result` arm, which cannot compile.
+    for (parameter, binding, callee) in [
+        ("&dyn Fn() -> Result<u8, ()>", "", "call"),
+        // A reference to a trait object with more than one bound has to be written with parentheses.
+        ("&(dyn Fn() -> Result<u8, ()> + Send)", "", "call"),
+        ("(&dyn Fn() -> Result<u8, ()>)", "", "call"),
+        // The collector records the type of `&call` as `&(&dyn Fn() -> Result<u8, ()>)`.
+        ("&dyn Fn() -> Result<u8, ()>", "let again = &call;", "again"),
+    ] {
+        let source = format!(
+            "fn f(call: {parameter}, flag: bool) {{ {binding} loop {{ let _ = match flag {{ true => {callee}(), false => {{ continue; }} }}; }} }}"
+        );
+        assert_eq!(
+            mutators(&source, "loop.delete_continue", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{parameter}: {binding} {callee}"
+        );
+    }
+}
+
+#[test]
+fn parenthesized_operand_types_keep_missing_unit_operators() {
+    // `Version` has no `+`, so an inclusive range that ends at `hi + 1` cannot compile.
+    for (parameter, binding, end) in [
+        ("Version", "", "hi"),
+        ("(Version)", "", "hi"),
+        // The collector records the type of `&hi` as `&(Version)`.
+        ("Version", "let last = &hi;", "*last"),
+    ] {
+        let source = format!(
+            "struct Version(u32); impl Clone for Version {{ fn clone(&self) -> Self {{ *self }} }} impl Copy for Version {{}} fn f(hi: {parameter}, lo: Version) -> core::ops::Range<Version> {{ {binding} lo..{end} }}"
+        );
+        assert_eq!(
+            mutators(&source, "range.exclusive_to_inclusive", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{parameter}: {binding} {end}"
+        );
+    }
+}
+
+#[test]
 fn type_namespace_self_imports_preserve_outer_values() {
     for import in [
         "use crate as VALUE;",
