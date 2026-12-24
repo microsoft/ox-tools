@@ -610,7 +610,9 @@ dependencies = [
  "blake3",
  "bytes",
  "cargo-aprz-protocol",
+ "cargo_metadata",
  "clap",
+ "command-group",
  "csv",
  "fetch",
  "flate2",
@@ -620,6 +622,15 @@ dependencies = [
  "mimalloc",
  "ohno",
  "percent-encoding",
+ "ra_ap_syntax",
+ "rustdoc-types 0.50.0",
+ "rustdoc-types 0.51.0",
+ "rustdoc-types 0.52.0",
+ "rustdoc-types 0.53.0",
+ "rustdoc-types 0.54.0",
+ "rustdoc-types 0.55.0",
+ "rustdoc-types 0.56.0",
+ "rustdoc-types 0.57.4",
  "rustsec",
  "semver",
  "serde",
@@ -634,6 +645,7 @@ dependencies = [
  "url",
  "wiremock",
  "xmlparser",
+ "zstd",
 ]
 
 [[package]]

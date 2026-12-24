@@ -141,7 +141,8 @@ impl FactStore {
             (CatalogBlobKind::Generation, blobs.generation),
         ];
         for (kind, body) in members {
-            self.blob
+            _ = self
+                .blob
                 .put_blob_if_absent(&generation_blob_path(generation_id, kind), body)
                 .await?;
         }
@@ -184,12 +185,45 @@ impl FactStore {
             .transpose()
     }
 
+    /// Reads one worker artifact and the `ETag` guarding its next conditional write.
+    pub async fn read_artifact_with_etag<T>(&self, blob_path: &str) -> Result<Option<(ArtifactEnvelope<T>, String)>, ohno::AppError>
+    where
+        T: DeserializeOwned,
+    {
+        self.blob
+            .get_blob_with_etag(blob_path)
+            .await?
+            .map(|(body, etag)| -> Result<(ArtifactEnvelope<T>, String), ohno::AppError> { Ok((serde_json::from_slice(&body)?, etag)) })
+            .transpose()
+    }
+
     /// Replaces one durable worker artifact envelope.
     pub async fn write_artifact<T>(&self, blob_path: &str, envelope: &ArtifactEnvelope<T>) -> Result<(), ohno::AppError>
     where
         T: Serialize + Sync,
     {
         self.blob.put_blob(blob_path, serde_json::to_vec(envelope)?).await
+    }
+
+    /// Creates one artifact only when the blob is absent.
+    pub async fn write_artifact_if_absent<T>(&self, blob_path: &str, envelope: &ArtifactEnvelope<T>) -> Result<bool, ohno::AppError>
+    where
+        T: Serialize + Sync,
+    {
+        self.blob.put_blob_if_absent(blob_path, serde_json::to_vec(envelope)?).await
+    }
+
+    /// Replaces one artifact only when `etag` still identifies the current blob.
+    pub async fn write_artifact_if_match<T>(
+        &self,
+        blob_path: &str,
+        etag: &str,
+        envelope: &ArtifactEnvelope<T>,
+    ) -> Result<bool, ohno::AppError>
+    where
+        T: Serialize + Sync,
+    {
+        self.blob.put_blob_if_match(blob_path, etag, serde_json::to_vec(envelope)?).await
     }
 
     /// Atomically acquires an absent Claim or takes over an expired Claim.
@@ -244,6 +278,31 @@ impl FactStore {
         self.table
             .delete_entity_if_match(JOB_CLAIMS_TABLE, &partition_key, &row_key, &etag)
             .await
+    }
+
+    /// Moves an existing repository tracking row to its next refresh time.
+    pub async fn advance_target_refresh(&self, kind: &str, target_key: &str, next_refresh_at: i64) -> Result<(), ohno::AppError> {
+        let partition_key = encode_storage_key(kind);
+        let row_key = encode_storage_key(target_key);
+        for _ in 0..2 {
+            let Some((existing, etag)) = self
+                .table
+                .get_entity::<TrackingEntity>(TARGET_TRACKING_TABLE, &partition_key, &row_key)
+                .await?
+            else {
+                return Ok(());
+            };
+            let replacement = TrackingEntity::new(&partition_key, &row_key, existing.last_requested_at, next_refresh_at);
+            if self
+                .table
+                .replace_entity(TARGET_TRACKING_TABLE, &partition_key, &row_key, &etag, &replacement)
+                .await?
+                == EntityReplace::Replaced
+            {
+                return Ok(());
+            }
+        }
+        Err(app_err!("target tracking changed repeatedly while advancing refresh time"))
     }
 
     /// Records Origin demand while throttling writes to once per day.
@@ -363,13 +422,29 @@ impl FactStore {
 
     /// Copies a failed message verbatim to the poison queue before deleting it.
     pub async fn move_to_poison(&self, source_queue: &str, message: &DequeuedMessage) -> Result<PoisonMessageOutcome, ohno::AppError> {
-        self.queue.enqueue(POISON_QUEUE, &message.message_text).await?;
+        self.queue.enqueue(POISON_QUEUE, &message.message_text, None).await?;
         self.delete_job(source_queue, message).await?;
         Ok(PoisonMessageOutcome::Moved)
     }
 
+    /// Re-enqueues one valid job with a Queue visibility delay.
+    pub async fn defer_job(&self, queue: &str, message: &JobMessage, visibility_timeout_secs: u32) -> Result<(), ohno::AppError> {
+        self.enqueue_with_visibility(queue, message, Some(visibility_timeout_secs)).await
+    }
+
     async fn enqueue(&self, queue: &str, message: &JobMessage) -> Result<(), ohno::AppError> {
-        self.queue.enqueue(queue, &serde_json::to_string(message)?).await
+        self.enqueue_with_visibility(queue, message, None).await
+    }
+
+    async fn enqueue_with_visibility(
+        &self,
+        queue: &str,
+        message: &JobMessage,
+        visibility_timeout_secs: Option<u32>,
+    ) -> Result<(), ohno::AppError> {
+        self.queue
+            .enqueue(queue, &serde_json::to_string(message)?, visibility_timeout_secs)
+            .await
     }
 
     async fn dequeue(

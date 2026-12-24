@@ -7,6 +7,7 @@ mod catalog;
 mod rustsec;
 mod source;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,8 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Buf;
 pub use catalog::CatalogIndex;
-use fetch::tokio::TokioDeps;
-use fetch::{HttpClient, StatusCode};
+use fetch::{HeaderValue, HttpClient, StatusCode};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use jiff::Timestamp;
@@ -27,7 +27,6 @@ use url::Url;
 use crate::config::IngestOptions;
 use crate::storage::fact_store_from_options;
 
-const MAX_REDIRECTS: usize = 10;
 static NEXT_GENERATION_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one complete daily Catalog ingestion.
@@ -43,10 +42,7 @@ pub(crate) async fn run(options: &IngestOptions) -> Result<(), ohno::AppError> {
 ///
 /// Returns an error when an input, catalog validation, or Storage operation fails.
 pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::FactStore) -> Result<(), ohno::AppError> {
-    let client = HttpClient::builder_tokio(TokioDeps::default())
-        .tls_options(fetch::tls::TlsOptions::new_rustls())
-        .insecure_allow_http()
-        .build();
+    let client = crate::http::client();
     let work = tempfile::Builder::new()
         .prefix("cargo-aprz-ingest-")
         .tempdir_in(std::env::temp_dir())
@@ -68,38 +64,18 @@ pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::
 
 async fn download(client: &HttpClient, url: &str, destination: &std::path::Path) -> Result<String, ohno::AppError> {
     let mut current = Url::parse(url).into_app_err("parsing Catalog input URL")?;
-    ensure_http_url(&current)?;
     let mut authorization = take_url_authorization(&mut current);
-    let initial_origin = current.origin();
-    let response = 'redirects: {
-        for redirects in 0..=MAX_REDIRECTS {
-            let mut request = client.get(current.as_str()).header("User-Agent", "cargo-aprz");
-            if let Some(authorization) = authorization.as_deref() {
-                request = request.header("Authorization", authorization);
-            }
-            let response = request.fetch().await.into_app_err("downloading Catalog input")?;
-            if !is_redirect(response.status()) {
-                break 'redirects response;
-            }
-            if redirects == MAX_REDIRECTS {
-                return Err(app_err!("Catalog input {url} exceeded the redirect limit"));
-            }
-            let location = response
-                .headers()
-                .get("Location")
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| app_err!("Catalog input {} returned a redirect without Location", current))?;
-            let next = current
-                .join(location)
-                .into_app_err_with(|| format!("parsing Catalog input redirect {location:?}"))?;
-            ensure_http_url(&next)?;
-            if next.origin() != initial_origin {
-                authorization = None;
-            }
-            current = next;
-        }
-        unreachable!("the bounded redirect loop returns from every path")
-    };
+    let authorization = authorization
+        .take()
+        .map(|value| {
+            HeaderValue::from_str(&value).map(|mut header| {
+                header.set_sensitive(true);
+                header
+            })
+        })
+        .transpose()
+        .into_app_err("encoding Catalog input authorization")?;
+    let response = crate::http::get(client, current, BTreeMap::new(), authorization).await?;
     if response.status() != StatusCode::OK {
         return Err(app_err!("Catalog input {url} returned HTTP {}", response.status().as_u16()));
     }
@@ -115,25 +91,6 @@ async fn download(client: &HttpClient, url: &str, destination: &std::path::Path)
     }
     output.flush().await.into_app_err("flushing Catalog input")?;
     Ok(fingerprint.finalize().to_hex().to_string())
-}
-
-fn ensure_http_url(url: &Url) -> Result<(), ohno::AppError> {
-    if matches!(url.scheme(), "http" | "https") {
-        Ok(())
-    } else {
-        Err(app_err!("Catalog input URL uses unsupported scheme {}", url.scheme()))
-    }
-}
-
-fn is_redirect(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    )
 }
 
 fn take_url_authorization(url: &mut Url) -> Option<String> {

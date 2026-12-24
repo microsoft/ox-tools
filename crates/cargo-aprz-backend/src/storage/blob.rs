@@ -52,13 +52,24 @@ impl BlobClient {
 
     /// Reads one blob, returning `None` when the blob does not exist.
     pub async fn get_blob(&self, path: &str) -> Result<Option<Bytes>, ohno::AppError> {
+        self.get_blob_with_etag(path).await.map(|blob| blob.map(|(body, _)| body))
+    }
+
+    /// Reads one blob and its `ETag`, returning `None` when the blob does not exist.
+    pub async fn get_blob_with_etag(&self, path: &str) -> Result<Option<(Bytes, String)>, ohno::AppError> {
         let url = self.blob_url(path);
         let response = self.transport.send(Method::GET, url, BTreeMap::new(), None).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         require_status(&response, |status| status == StatusCode::OK)?;
-        Ok(Some(response.into_body().into_bytes().await?.to_bytes()))
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|header| header.to_str().ok())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| app_err!("Blob read response is missing ETag"))?;
+        Ok(Some((response.into_body().into_bytes().await?.to_bytes(), etag)))
     }
 
     /// Replaces one blob's complete contents.
@@ -74,16 +85,39 @@ impl BlobClient {
     }
 
     /// Creates one blob without replacing an existing blob.
-    pub async fn put_blob_if_absent(&self, path: &str, body: impl Into<Bytes>) -> Result<(), ohno::AppError> {
+    pub async fn put_blob_if_absent(&self, path: &str, body: impl Into<Bytes>) -> Result<bool, ohno::AppError> {
         let body = body.into();
         let url = self.blob_url(path);
+        let mut headers = Self::blob_put_headers(body.len());
+        headers.insert("if-none-match".to_owned(), "*".to_owned());
+        let response = self.transport.send(Method::PUT, url, headers, Some(body)).await?;
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Ok(false);
+        }
+        require_status(&response, |status| status == StatusCode::CREATED)?;
+        Ok(true)
+    }
+
+    /// Replaces one blob only when its `ETag` still matches `etag`.
+    pub async fn put_blob_if_match(&self, path: &str, etag: &str, body: impl Into<Bytes>) -> Result<bool, ohno::AppError> {
+        let body = body.into();
+        let url = self.blob_url(path);
+        let mut headers = Self::blob_put_headers(body.len());
+        headers.insert("if-match".to_owned(), etag.to_owned());
+        let response = self.transport.send(Method::PUT, url, headers, Some(body)).await?;
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Ok(false);
+        }
+        require_status(&response, |status| status == StatusCode::CREATED)?;
+        Ok(true)
+    }
+
+    fn blob_put_headers(length: usize) -> BTreeMap<String, String> {
         let mut headers = BTreeMap::new();
         headers.insert("x-ms-blob-type".to_owned(), "BlockBlob".to_owned());
         headers.insert("content-type".to_owned(), "application/octet-stream".to_owned());
-        headers.insert("content-length".to_owned(), body.len().to_string());
-        headers.insert("if-none-match".to_owned(), "*".to_owned());
-        let response = self.transport.send(Method::PUT, url, headers, Some(body)).await?;
-        require_status(&response, |status| status == StatusCode::CREATED)
+        headers.insert("content-length".to_owned(), length.to_string());
+        headers
     }
 
     /// Deletes one blob, treating an absent blob as already deleted.

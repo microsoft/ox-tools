@@ -54,6 +54,10 @@ pub struct StorageOptions {
 
 /// The independent runtime roles of the backend binary.
 #[derive(Debug, Clone, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "role options intentionally remain directly constructible through Clap without heap allocation"
+)]
 pub enum Command {
     ServeApi(ServeApiOptions),
     RunWorker(WorkerOptions),
@@ -86,6 +90,34 @@ pub struct WorkerOptions {
     // A small default keeps local and constrained Azure jobs within bounded CPU and queue usage.
     #[arg(long, default_value = "4")]
     pub concurrency: NonZeroUsize,
+
+    /// On-demand queue slots reserved from the worker concurrency limit.
+    #[arg(long, default_value = "1")]
+    pub ondemand_reserve: NonZeroUsize,
+
+    /// GitHub API requests retained for interactive on-demand hosting jobs.
+    #[arg(long, default_value = "100")]
+    pub github_quota_reserve: i64,
+
+    /// Published crate archive service.
+    #[arg(long, default_value = "https://static.crates.io/crates", value_parser = parse_http_url)]
+    pub crates_download_base_url: Url,
+
+    /// docs.rs rustdoc JSON service.
+    #[arg(long, default_value = "https://docs.rs", value_parser = parse_http_url)]
+    pub docs_rs_base_url: Url,
+
+    /// GitHub repository API service.
+    #[arg(long, default_value = "https://api.github.com", value_parser = parse_http_url)]
+    pub github_base_url: Url,
+
+    /// Codeberg repository API service.
+    #[arg(long, default_value = "https://codeberg.org/api/v1", value_parser = parse_http_url)]
+    pub codeberg_base_url: Url,
+
+    /// Codecov API service.
+    #[arg(long, default_value = "https://api.codecov.io", value_parser = parse_http_url)]
+    pub codecov_base_url: Url,
 }
 
 /// Worker jobs selected by the queue consumer.

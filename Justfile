@@ -9,3 +9,7 @@ _default:
 # >>> anvil-managed: anvil-imports
 import '.anvil/anvil.just'
 # <<< anvil-managed: anvil-imports
+
+[env('ENABLE_UPSTREAM_TESTS', '1')]
+aprz-test-upstream:
+    cargo test -p cargo-aprz-backend --test upstream_smoke -- --nocapture

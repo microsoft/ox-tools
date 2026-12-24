@@ -55,19 +55,19 @@ impl QueueClient {
     }
 
     /// Adds one UTF-8 message using the Queue service XML envelope.
-    pub async fn enqueue(&self, queue: &str, message: &str) -> Result<(), ohno::AppError> {
+    pub async fn enqueue(&self, queue: &str, message: &str, visibility_timeout_secs: Option<u32>) -> Result<(), ohno::AppError> {
         let encoded = base64::engine::general_purpose::STANDARD.encode(message);
         let body = format!("<QueueMessage><MessageText>{encoded}</MessageText></QueueMessage>");
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/xml".to_owned());
+        let mut url = self.endpoints.queue(&format!("{queue}/messages"));
+        if let Some(visibility_timeout_secs) = visibility_timeout_secs {
+            url.query_pairs_mut()
+                .append_pair("visibilitytimeout", &visibility_timeout_secs.to_string());
+        }
         let response = self
             .transport
-            .send(
-                Method::POST,
-                self.endpoints.queue(&format!("{queue}/messages")),
-                headers,
-                Some(Bytes::copy_from_slice(body.as_bytes())),
-            )
+            .send(Method::POST, url, headers, Some(Bytes::copy_from_slice(body.as_bytes())))
             .await?;
         require_status(&response, |status| status == StatusCode::CREATED)
     }

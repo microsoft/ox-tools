@@ -3,4 +3,4 @@
 
 mod cli;
 
-pub use cli::{Cli, Command, IngestOptions, RefreshSweepOptions, ServeApiOptions, StorageOptions, WorkerOptions};
+pub use cli::{Cli, Command, IngestOptions, RefreshSweepOptions, ServeApiOptions, StorageOptions, WorkerKind, WorkerOptions};

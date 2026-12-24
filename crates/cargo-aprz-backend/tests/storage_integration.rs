@@ -392,7 +392,7 @@ async fn malformed_queue_message_is_preserved_and_moved_to_poison() {
     };
     azurite
         .queue()
-        .enqueue("jobs-ondemand", malformed)
+        .enqueue("jobs-ondemand", malformed, None)
         .await
         .expect("malformed message enqueues");
     store.enqueue_ondemand(&valid).await.expect("valid message enqueues");
