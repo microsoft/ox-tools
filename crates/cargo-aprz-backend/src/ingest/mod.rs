@@ -4,6 +4,7 @@
 //! Catalog ingestion role startup.
 
 mod catalog;
+mod framed;
 mod rustsec;
 mod source;
 
@@ -54,11 +55,18 @@ pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::
     let timestamp = Timestamp::now();
     let published_at = timestamp.as_second();
     let source = source::CratesSource::parse(&crates_archive, published_at, &options.filter_crates)?;
-    let advisory_counts = rustsec::parse(&rustsec_archive, &source.catalog_versions())?;
+    let rustsec = rustsec::RustSecIndex::open(&rustsec_archive)?;
     let generation_id = generation_id(timestamp, &crates_fingerprint, &rustsec_fingerprint, &options.filter_crates);
-    source
-        .assemble(generation_id, crates_fingerprint, rustsec_fingerprint, &advisory_counts)?
-        .publish(store)
+    let files = source.assemble(
+        &crates_archive,
+        work.path(),
+        generation_id.clone(),
+        crates_fingerprint,
+        rustsec_fingerprint,
+        &rustsec,
+    )?;
+    store
+        .publish_catalog_generation_from_files(&generation_id, published_at, &files)
         .await
 }
 

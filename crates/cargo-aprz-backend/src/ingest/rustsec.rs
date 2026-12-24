@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -13,22 +14,61 @@ use rustsec::database::Database;
 use semver::Version;
 use tar::Archive;
 
-use super::source::RustSecCounts;
-
 // These limits match the full advisory database's ordinary size while bounding untrusted extraction.
 const MAX_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 
-/// Extracts and parses one `RustSec` database archive.
-pub(crate) fn parse(archive_path: &Path, catalog_versions: &[(String, Version)]) -> Result<RustSecCounts, ohno::AppError> {
-    let temp_root = tempfile::Builder::new()
-        .prefix("cargo-aprz-rustsec-")
-        .tempdir_in(std::env::temp_dir())
-        .into_app_err("creating RustSec extraction directory")?;
-    safe_extract(archive_path, temp_root.path())?;
-    let root = database_root(temp_root.path())?;
-    let database = Database::open(&root).map_err(|cause| app_err!("opening RustSec advisory database: {cause}"))?;
-    Ok(count_advisories(&database, catalog_versions))
+/// Package-keyed advisory index retained for the selected Catalog versions.
+#[derive(Debug)]
+pub(crate) struct RustSecIndex {
+    advisories: HashMap<String, Vec<rustsec::Advisory>>,
+}
+
+impl RustSecIndex {
+    /// Extracts the database and indexes all non-withdrawn advisories by package.
+    pub(crate) fn open(archive_path: &Path) -> Result<Self, ohno::AppError> {
+        let temp_root = tempfile::Builder::new()
+            .prefix("cargo-aprz-rustsec-")
+            .tempdir_in(std::env::temp_dir())
+            .into_app_err("creating RustSec extraction directory")?;
+        safe_extract(archive_path, temp_root.path())?;
+        let root = database_root(temp_root.path())?;
+        let database = Database::open(&root).map_err(|cause| app_err!("opening RustSec advisory database: {cause}"))?;
+        let mut advisories: HashMap<String, Vec<rustsec::Advisory>> = HashMap::new();
+        for advisory in database.iter() {
+            if advisory.metadata.withdrawn.is_none() {
+                advisories
+                    .entry(advisory.metadata.package.as_str().to_owned())
+                    .or_default()
+                    .push(advisory.clone());
+            }
+        }
+        Ok(Self { advisories })
+    }
+
+    /// Computes aggregate advisory counts for one package.
+    pub(crate) fn crate_advisories(&self, name: &str) -> AdvisoryCountsPayload {
+        let mut counts = AdvisoryCountsPayload::default();
+        if let Some(advisories) = self.advisories.get(name) {
+            for advisory in advisories {
+                add_advisory(&mut counts, advisory);
+            }
+        }
+        counts
+    }
+
+    /// Computes advisory counts for one exact package version.
+    pub(crate) fn version_advisories(&self, name: &str, version: &Version) -> AdvisoryCountsPayload {
+        let mut counts = AdvisoryCountsPayload::default();
+        if let Some(advisories) = self.advisories.get(name) {
+            for advisory in advisories {
+                if advisory.versions.is_vulnerable(version) {
+                    add_advisory(&mut counts, advisory);
+                }
+            }
+        }
+        counts
+    }
 }
 
 fn safe_extract(archive_path: &Path, destination: &Path) -> Result<(), ohno::AppError> {
@@ -95,33 +135,6 @@ fn database_root(contents: &Path) -> Result<PathBuf, ohno::AppError> {
         ));
     }
     Ok(root.path())
-}
-
-fn count_advisories(database: &Database, catalog_versions: &[(String, Version)]) -> RustSecCounts {
-    let mut counts = RustSecCounts::default();
-    let mut versions_by_crate: std::collections::HashMap<&str, Vec<&(String, Version)>> = std::collections::HashMap::new();
-    for identity in catalog_versions {
-        versions_by_crate.entry(&identity.0).or_default().push(identity);
-    }
-    for advisory in database.iter() {
-        if advisory.metadata.withdrawn.is_some() {
-            continue;
-        }
-        let package = advisory.metadata.package.as_str();
-        let Some(versions) = versions_by_crate.get(package) else {
-            continue;
-        };
-        add_advisory(counts.crates.entry(package.to_owned()).or_default(), advisory);
-        for identity in versions {
-            if advisory.versions.is_vulnerable(&identity.1) {
-                add_advisory(
-                    counts.versions.entry((identity.0.clone(), identity.1.to_string())).or_default(),
-                    advisory,
-                );
-            }
-        }
-    }
-    counts
 }
 
 fn add_advisory(counts: &mut AdvisoryCountsPayload, advisory: &rustsec::Advisory) {

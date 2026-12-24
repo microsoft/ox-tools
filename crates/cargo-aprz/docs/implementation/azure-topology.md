@@ -37,7 +37,7 @@ Scheduled Azure Container Apps Jobs consume the same image:
 
 | Job | Allocation and schedule | Reason |
 | --- | --- | --- |
-| `run-ingest` | Daily; 4 vCPU and 8 GiB RAM | Catalog parsing is CPU and memory intensive but brief; isolation avoids starving the API and Worker. |
+| `run-ingest` | Daily; 2 vCPU and 4 GiB RAM | Streaming Catalog parsing is CPU intensive but memory bounded; isolation avoids starving the API and Worker. |
 | `run-refresh-sweep` | Daily at `0 3 * * *`; 0.25 vCPU and 0.5 GiB RAM | The paginated Table scan is small and scales naturally to zero between runs. |
 
 Consumption billing fits the short run times. Separate job identities also make it clear which job loaded the catalog or added queue work.

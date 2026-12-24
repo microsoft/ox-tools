@@ -98,7 +98,28 @@ async fn verify_blob_conditionals(store: &FactStore, blob: &BlobClient) -> Resul
             .write_artifact_if_absent("validation/fact-store-blob", &artifact("initial"))
             .await?,
         "FactStore uses the configured Blob container",
-    )
+    )?;
+
+    let temporary = tempfile::tempdir()?;
+    let source = temporary.path().join("source.bin");
+    let destination = temporary.path().join("destination.bin");
+    let body = (0..8 * 1024 * 1024 + 37)
+        .map(|index| u8::try_from(index % 251).expect("remainder fits in u8"))
+        .collect::<Vec<_>>();
+    std::fs::write(&source, &body)?;
+    check(
+        blob.put_blob_file_if_absent("validation/multi-block", &source).await?,
+        "file-backed Blob upload stages multiple blocks",
+    )?;
+    check(
+        !blob.put_blob_file_if_absent("validation/multi-block", &source).await?,
+        "file-backed Blob upload preserves If-None-Match conflicts",
+    )?;
+    check(
+        blob.download_blob_to_file("validation/multi-block", &destination).await?,
+        "file-backed Blob download finds the uploaded blob",
+    )?;
+    check(std::fs::read(&destination)? == body, "file-backed Blob download preserves bytes")
 }
 
 /// Verifies Table Int64 filters, conditional Claim release, merge, and upsert.

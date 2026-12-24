@@ -23,7 +23,8 @@ pub use blob::BlobClient;
 pub use endpoints::StorageEndpoints;
 pub use queue::{DequeuedMessage, QueueClient};
 pub use store::{
-    CatalogGenerationBlobs, CatalogManifest, ClaimOutcome, FactStore, JobMessage, PoisonMessageOutcome, StorageNames, TargetRefresh,
+    CatalogGenerationBlobs, CatalogGenerationFiles, CatalogManifest, ClaimOutcome, FactStore, JobMessage, PoisonMessageOutcome,
+    StorageNames, TargetRefresh,
 };
 pub use table::{EntityInsert, EntityReplace, TableClient};
 

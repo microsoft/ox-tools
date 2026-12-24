@@ -189,8 +189,9 @@ async fn crate_catalog(State(state): State<OriginState>, Path(name): Path<String
         return json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     };
     match index.crate_payload(&name) {
-        Some(payload) => json_response(StatusEnvelope::ready(payload), CATALOG_MAX_AGE, Some(index.published_at())),
-        None => json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None),
+        Ok(Some(payload)) => json_response(StatusEnvelope::ready(payload), CATALOG_MAX_AGE, Some(index.published_at())),
+        Ok(None) => json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None),
+        Err(error) => internal_error(error),
     }
 }
 
@@ -203,8 +204,9 @@ async fn version_catalog(State(state): State<OriginState>, Path((name, version))
         return json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     };
     match index.version_payload(&name, &version) {
-        Some(payload) => json_response(StatusEnvelope::ready(payload), CATALOG_MAX_AGE, Some(index.published_at())),
-        None => json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None),
+        Ok(Some(payload)) => json_response(StatusEnvelope::ready(payload), CATALOG_MAX_AGE, Some(index.published_at())),
+        Ok(None) => json_response(StatusEnvelope::<()>::unavailable(), UNAVAILABLE_MAX_AGE, None),
+        Err(error) => internal_error(error),
     }
 }
 
@@ -216,7 +218,7 @@ async fn code(State(state): State<OriginState>, Path((name, version)): Path<(Str
     let Some(index) = index else {
         return json_response(StatusEnvelope::<CodePayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     };
-    if index.version_payload(&name, &version).is_none() {
+    if !index.contains_version(&name, &version) {
         return json_response(StatusEnvelope::<CodePayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     }
     worker_response::<CodePayload>(&state, ArtifactKind::Code, &format!("{name}@{version}"), &name, &version, None).await
@@ -230,7 +232,7 @@ async fn docs(State(state): State<OriginState>, Path((name, version)): Path<(Str
     let Some(index) = index else {
         return json_response(StatusEnvelope::<DocsPayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     };
-    if index.version_payload(&name, &version).is_none() {
+    if !index.contains_version(&name, &version) {
         return json_response(StatusEnvelope::<DocsPayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     }
     worker_response::<DocsPayload>(&state, ArtifactKind::Docs, &format!("{name}@{version}"), &name, &version, None).await

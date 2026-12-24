@@ -44,7 +44,11 @@ worker-artifacts/
   coverage/<encoded-host>/<encoded-owner>/<encoded-repo>.json
 ```
 
-The daily ingest job builds a Catalog Generation in a new path and validates every file. Each Catalog Generation contains exactly the five blobs shown above: four data snapshots and `generation.json`. The job then replaces `catalog-manifest.json` in one atomic operation. Readers resolve the manifest once and use that Catalog Generation for the rest of the operation. They see either the previous complete generation or the next complete generation.
+The daily ingest job builds a Catalog Generation in a new path and validates every file. `crates.snapshot` and `versions.snapshot` use the `APRZSN01` framed format: each frame has a little-endian compressed-length and line-count header followed by one standard zstd frame containing at most 64 newline-delimited JSON entries and about 64 KiB of uncompressed data. `repos.snapshot`, `advisories.snapshot`, and `generation.json` remain plain JSON. `advisories.snapshot` contains only version identities whose advisory counts are nonzero.
+
+Ingest reads the crates.io archive in four streaming passes. The first pass collects crate identities and compact ownership, category, and keyword tables. The second builds the version-to-crate index and stops decompression after `versions.csv`. The third collects selected relationships and a 90-day month window, then releases the large dependency and version maps. The fourth pass streams version payloads directly into framed output. It retains only per-crate summaries, repository identities, duplicate-version fingerprints, and the compact month arrays. The job uploads complete snapshot files as Azure Block Blobs without materializing whole snapshots in memory.
+
+The five generation files are published before the manifest advances. Each Catalog Generation contains exactly the five blobs shown above: four data snapshots and `generation.json`. The job then replaces `catalog-manifest.json` in one atomic operation. Readers resolve the manifest once and use that Catalog Generation for the rest of the operation. They see either the previous complete generation or the next complete generation.
 
 After the atomic manifest update succeeds, the ingest job prunes the oldest Catalog Generations until fewer than 10 remain. Published Catalog Generations cannot change, and every generation includes a canonical `RepoSpec` index.
 
@@ -78,12 +82,15 @@ sequenceDiagram
     participant API as API Origin
 
     Job->>Stage: stream crates.io and RustSec inputs
-    Job->>Stage: write read-only snapshots and metadata
+    Job->>Stage: write framed crate and version snapshots plus compact metadata
     Job->>Stage: validate indexes and counts
     Job->>Manifest: replace active generation ID atomically
     API->>Manifest: resolve active Catalog Generation
-    API->>Stage: read the requested catalog entry
+    API->>Stage: stream snapshots to local disk and validate compact indexes
+    API->>Stage: random-access one compressed frame for a catalog request
 ```
+
+An API process downloads the two framed snapshots to a temporary directory when a new generation becomes active. It validates every row while building compact sorted crate and version indexes with string pools and frame coordinates. The retained catalog state holds the temporary files, read-only file handles, compact index arrays, frame spans, and canonical repository identities. Exact crate and version lookups identify one frame and decompress only that frame; worker admission checks use the in-memory exact-version index without disk I/O. Removing the old cached index closes its handles and deletes its temporary snapshot directory.
 
 ## Table layout
 
@@ -169,7 +176,7 @@ flowchart TD
     Claim --> Pending[pending; max-age 30]
 ```
 
-For each worker-backed repository URL, the Origin authorizes the canonical repository against the active generation's `RepoSpec` index before reading a blob, creating a Claim, or enqueuing work. The version catalog checks the crate and version before `code` or `docs` work.
+For each worker-backed repository URL, the Origin authorizes the canonical repository against the active generation's `RepoSpec` index before reading a blob, creating a Claim, or enqueuing work. The version catalog uses the in-memory version index before `code` or `docs` work, so worker requests do not decompress a snapshot frame.
 
 `ready` catalog and version responses use `max-age=3600`. Ready worker artifacts use a long edge lifetime appropriate to their refresh interval. `pending` uses `max-age=30`. `unavailable` always uses the edge-relative `max-age=300`, independent of the artifact's one-hour origin retry expiry. The Origin sets `Last-Modified` from the catalog or URL artifact timestamp. Front Door does not need to revalidate the response with that header.
 

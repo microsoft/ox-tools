@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use cargo_aprz_protocol::{ArtifactEnvelope, CatalogBlobKind, catalog_manifest_blob_path, encode_storage_key};
 use ohno::app_err;
@@ -151,6 +152,21 @@ pub struct CatalogGenerationBlobs {
     pub advisories: Vec<u8>,
     /// Generation metadata and validation details.
     pub generation: Vec<u8>,
+}
+
+/// File-backed contents of the five immutable Catalog Generation blobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogGenerationFiles {
+    /// Framed crate identity and metadata snapshot.
+    pub crates: PathBuf,
+    /// Framed version metadata snapshot.
+    pub versions: PathBuf,
+    /// Canonical repository index snapshot.
+    pub repositories: PathBuf,
+    /// Nonzero advisory association snapshot.
+    pub advisories: PathBuf,
+    /// Generation metadata and validation details.
+    pub generation: PathBuf,
 }
 
 /// A compact queue command for one independently collected target.
@@ -306,6 +322,39 @@ impl FactStore {
         self.prune_catalog_generations(generation_id).await
     }
 
+    /// Streams a file-backed generation into immutable Blobs and advances the manifest.
+    pub async fn publish_catalog_generation_from_files(
+        &self,
+        generation_id: &str,
+        published_at: i64,
+        files: &CatalogGenerationFiles,
+    ) -> Result<(), ohno::AppError> {
+        let members = [
+            (CatalogBlobKind::Crates, &files.crates),
+            (CatalogBlobKind::Versions, &files.versions),
+            (CatalogBlobKind::Repositories, &files.repositories),
+            (CatalogBlobKind::Advisories, &files.advisories),
+            (CatalogBlobKind::Generation, &files.generation),
+        ];
+        for (kind, source) in members {
+            let created = self
+                .blob
+                .put_blob_file_if_absent(&generation_blob_path(generation_id, kind), source)
+                .await?;
+            if !created {
+                return Err(app_err!("Catalog generation {generation_id} already exists"));
+            }
+        }
+        let manifest = CatalogManifest {
+            generation_id: generation_id.to_owned(),
+            published_at,
+        };
+        self.blob
+            .put_blob(catalog_manifest_blob_path(), serde_json::to_vec(&manifest)?)
+            .await?;
+        self.prune_catalog_generations(generation_id).await
+    }
+
     /// Reads the currently active Catalog manifest.
     pub async fn read_active_manifest(&self) -> Result<Option<CatalogManifest>, ohno::AppError> {
         self.blob
@@ -321,6 +370,18 @@ impl FactStore {
             .get_blob(&generation_blob_path(generation_id, kind))
             .await
             .map(|body| body.map(Vec::from))
+    }
+
+    /// Streams one immutable generation member into a local file.
+    pub async fn download_generation_blob_to_file(
+        &self,
+        generation_id: &str,
+        kind: CatalogBlobKind,
+        destination: &Path,
+    ) -> Result<bool, ohno::AppError> {
+        self.blob
+            .download_blob_to_file(&generation_blob_path(generation_id, kind), destination)
+            .await
     }
 
     /// Reads and validates one durable worker artifact.

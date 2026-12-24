@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use cargo_aprz_backend::{api_router_with_clock, ingest_with_store, run_refresh_s
 use cargo_aprz_protocol::{ArtifactEnvelope, ArtifactKind, DocsPayload, GitPayload, RepoSpec, artifact_blob_path};
 use fetch::tokio::TokioDeps;
 use fetch::{HttpClient, StatusCode};
+use jiff::{Timestamp, ToSpan};
 use serde::Serialize;
 use tick::ClockControl;
 use url::Url;
@@ -36,21 +38,32 @@ async fn ingest_streams_full_and_filtered_catalogs() {
         .await
         .expect("catalog reads")
         .expect("catalog exists");
-    assert!(full.crate_payload("alpha").is_some());
-    assert!(full.crate_payload("Beta").is_some());
+    assert!(full.crate_payload("alpha").expect("alpha reads").is_some());
+    assert!(full.crate_payload("Beta").expect("Beta reads").is_some());
     assert_eq!(
         full.crate_payload("fixture-crate")
+            .expect("fixture advisory reads")
             .expect("fixture advisory crate")
             .total_advisories
             .unmaintained_warning_count,
         1
     );
-    assert_eq!(full.crate_payload("alpha").expect("alpha catalog").downloads, 17);
-    assert_eq!(full.crate_payload("alpha").expect("alpha catalog").owners[0].login, "new-name");
-    assert_eq!(full.crate_payload("alpha").expect("alpha catalog").dependents, 1);
-    assert_eq!(full.crate_payload("Beta").expect("Beta catalog").dependents, 1);
+    assert_eq!(
+        full.crate_payload("alpha").expect("alpha reads").expect("alpha catalog").downloads,
+        17
+    );
+    assert_eq!(
+        full.crate_payload("alpha").expect("alpha reads").expect("alpha catalog").owners[0].login,
+        "new-name"
+    );
+    assert_eq!(
+        full.crate_payload("alpha").expect("alpha reads").expect("alpha catalog").dependents,
+        1
+    );
+    assert_eq!(full.crate_payload("Beta").expect("Beta reads").expect("Beta catalog").dependents, 1);
     assert_eq!(
         full.version_payload("fixture-crate", "1.0.0")
+            .expect("fixture version reads")
             .expect("build version remains distinct")
             .advisories
             .unmaintained_warning_count,
@@ -75,8 +88,8 @@ async fn ingest_streams_full_and_filtered_catalogs() {
         .await
         .expect("filtered catalog reads")
         .expect("filtered catalog exists");
-    assert!(filtered.crate_payload("alpha").is_some());
-    assert!(filtered.crate_payload("Beta").is_none());
+    assert!(filtered.crate_payload("alpha").expect("alpha reads").is_some());
+    assert!(filtered.crate_payload("Beta").expect("Beta reads").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -139,6 +152,7 @@ async fn ingest_follows_wiremock_redirects() {
             .expect("catalog reads")
             .expect("catalog exists")
             .crate_payload("alpha")
+            .expect("alpha reads")
             .is_some()
     );
 }
@@ -157,9 +171,35 @@ async fn ingest_accepts_version_downloads_before_versions() {
         .await
         .expect("catalog reads")
         .expect("catalog exists");
+    let version = index
+        .version_payload("alpha", "1.0.0")
+        .expect("version reads")
+        .expect("version exists");
+    assert_eq!(version.monthly_downloads.iter().map(|month| month.downloads).sum::<u64>(), 9);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
+async fn catalog_index_random_accesses_versions_across_frames() {
+    let azurite = Azurite::start();
+    let store = azurite.store();
+    store.ensure_schema().await.expect("schema exists");
+    let archives = ArchiveServer::start_with_crates(crates_archive_with_many_versions()).await;
+
+    ingest(&azurite, &archives, Vec::new()).await;
+
+    let index = cargo_aprz_backend::ingest::CatalogIndex::load_active(&store)
+        .await
+        .expect("catalog reads")
+        .expect("catalog exists");
+    assert!(index.contains_version("alpha", "1.69.0"));
     assert_eq!(
-        index.version_payload("alpha", "1.0.0").expect("version exists").monthly_downloads[0].downloads,
-        9
+        index
+            .version_payload("alpha", "1.69.0")
+            .expect("second frame reads")
+            .expect("later version exists")
+            .version,
+        "1.69.0"
     );
 }
 
@@ -454,25 +494,49 @@ fn crates_archive() -> Vec<u8> {
 }
 
 fn crates_archive_with_downloads_before_versions() -> Vec<u8> {
-    let mut entries = crates_archive_entries();
+    let yesterday = (Timestamp::now() - 24.hours()).to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+    let mut entries = crates_archive_entries()
+        .into_iter()
+        .map(|(name, body)| (name.to_owned(), body.to_owned()))
+        .collect::<Vec<_>>();
     entries.remove(
         entries
             .iter()
-            .position(|(name, _)| *name == "dump/data/version_downloads.csv")
+            .position(|(name, _)| name == "dump/data/version_downloads.csv")
             .expect("downloads table exists"),
     );
     let versions = entries
         .iter()
-        .position(|(name, _)| *name == "dump/data/versions.csv")
+        .position(|(name, _)| name == "dump/data/versions.csv")
         .expect("versions table exists");
     entries.insert(
         versions,
         (
-            "dump/data/version_downloads.csv",
-            "version_id,downloads,date\n10,9,9999-01-01\n11,2,9999-01-02\n20,5,9999-01-02\n",
+            "dump/data/version_downloads.csv".to_owned(),
+            format!("version_id,downloads,date\n10,9,{yesterday}\n11,2,{yesterday}\n20,5,{yesterday}\n"),
         ),
     );
-    archive(&entries)
+    archive_owned(&entries)
+}
+
+fn crates_archive_with_many_versions() -> Vec<u8> {
+    let mut entries = crates_archive_entries()
+        .into_iter()
+        .map(|(name, body)| (name.to_owned(), body.to_owned()))
+        .collect::<Vec<_>>();
+    let (_, versions) = entries
+        .iter_mut()
+        .find(|(name, _)| name == "dump/data/versions.csv")
+        .expect("versions table exists");
+    for minor in 1..=70 {
+        writeln!(
+            versions,
+            "{},1,1.{minor}.0,0,2021,2026-01-01T00:00:00Z,2026-01-01T00:00:00Z,generated,\"{{}}\",MIT,1.80,f,,",
+            100 + minor
+        )
+        .expect("version fixture writes");
+    }
+    archive_owned(&entries)
 }
 
 fn crates_archive_without_crates() -> Vec<u8> {
@@ -520,6 +584,20 @@ fn rustsec_archive() -> Vec<u8> {
 }
 
 fn archive(entries: &[(&str, &str)]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    for (name, body) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_path(name).expect("archive path");
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, body.as_bytes()).expect("archive entry");
+    }
+    builder.into_inner().expect("tar writer").finish().expect("gzip writer")
+}
+
+fn archive_owned(entries: &[(String, String)]) -> Vec<u8> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut builder = tar::Builder::new(encoder);
     for (name, body) in entries {

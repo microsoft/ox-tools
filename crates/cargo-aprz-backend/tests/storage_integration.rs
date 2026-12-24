@@ -171,6 +171,45 @@ async fn shared_key_blob_paths_round_trip_percent_encoded_segments() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
+async fn blob_file_streaming_uploads_multiple_blocks_preserves_conflicts_and_downloads() {
+    let azurite = Azurite::start();
+    let blob = azurite.blob();
+    blob.ensure_container().await.expect("container exists");
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let source = temporary.path().join("source.bin");
+    let destination = temporary.path().join("destination.bin");
+    let body = (0..8 * 1024 * 1024 + 37)
+        .map(|index| u8::try_from(index % 251).expect("remainder fits in u8"))
+        .collect::<Vec<_>>();
+    std::fs::write(&source, &body).expect("source writes");
+
+    assert!(
+        blob.put_blob_file_if_absent("streaming/multi-block.bin", &source)
+            .await
+            .expect("multi-block upload succeeds")
+    );
+    assert!(
+        !blob
+            .put_blob_file_if_absent("streaming/multi-block.bin", &source)
+            .await
+            .expect("duplicate multi-block upload succeeds")
+    );
+    assert!(
+        blob.download_blob_to_file("streaming/multi-block.bin", &destination)
+            .await
+            .expect("blob download succeeds")
+    );
+    assert_eq!(std::fs::read(&destination).expect("download reads"), body);
+    assert!(
+        !blob
+            .download_blob_to_file("streaming/missing.bin", &destination)
+            .await
+            .expect("missing download succeeds")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn artifacts_round_trip_ready_and_unavailable_states() {
     let azurite = Azurite::start();
     let store = azurite.store();

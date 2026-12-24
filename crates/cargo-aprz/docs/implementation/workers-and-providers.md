@@ -25,7 +25,7 @@ static.crates.io: db-dump.tar.gz     RustSec advisory archive
                  catalog manifest
 ```
 
-`run-ingest` streams the crates.io dump instead of loading the full archive into memory. Compact interned IDs and indexes written during ingest keep peak memory around 1–3 GiB, below the 8 GiB scheduled-job limit. The parser calculates reverse dependents and rolling download windows. For each `users.csv` row, it prefers `username` over the legacy `gh_login` identity. It rejects the row when both columns are missing.
+`run-ingest` streams the crates.io dump instead of loading the full archive into memory. Compact interned IDs and indexes written during ingest keep peak memory around 1–3 GiB, below the 4 GiB scheduled-job limit. The parser calculates reverse dependents and rolling download windows. For each `users.csv` row, it prefers `username` over the legacy `gh_login` identity. It rejects the row when both columns are missing.
 
 Local development accepts `--filter-crates`, whose default includes the `tokio`, `arty`, and `serde` crate families. The local configuration can override that list or disable filtering. The filter selects a useful small catalog without introducing a separate ingestion algorithm. The production schedule runs without the filter.
 
