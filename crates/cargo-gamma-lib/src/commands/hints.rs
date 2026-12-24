@@ -310,6 +310,45 @@ mod tests {
         assert_eq!(host.err().len(), 0);
     }
 
+    #[test]
+    #[cfg(not(miri))]
+    fn ordinary_unchanged_promotion_preserves_the_loaded_generation_despite_refreshed_context() {
+        let directory = crate::testing::workdir("hints-unchanged-context-");
+        let root = camino::Utf8Path::from_path(directory.path()).unwrap();
+        let path = hints_path(root);
+        let original = format!(
+            "# retained formatting\nversion: 4\ntool: cargo-gamma fixture\ncontext:\n  repo_sha: '{}'\n  generated_on: '2026-09-16'\nfiles:\n- path: src/lib.rs\n  killers: []\n  mutants:\n  - id: deadbeefcafe\n    unviable: true\n",
+            "a".repeat(40)
+        );
+        std::fs::write(&path, &original).unwrap();
+        let (existing, generation) = Hints::load_for_promotion(root, false).unwrap();
+        std::fs::write(&path, original.replace(&"a".repeat(40), &"b".repeat(40))).unwrap();
+        let (merged, _) = Hints::load_for_promotion(root, false).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        assert!(merged.changes_from(&existing).is_empty());
+        assert_ne!(merged, existing);
+        let mut host = crate::testing::Sink::default();
+        assert_eq!(
+            finish_promotion(
+                &mut host,
+                &HintsArgs::default(),
+                PreparedPromotion {
+                    root,
+                    base: root,
+                    existing: &existing,
+                    generation: generation.as_deref(),
+                    merged: &merged,
+                    omitted: 0,
+                },
+                Styler::new(false),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
     #[cfg(all(feature = "system-tests", not(miri)))]
     mod native_acceptance {
         use super::*;

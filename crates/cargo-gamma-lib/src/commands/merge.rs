@@ -238,7 +238,7 @@ fn report_incomplete_gate<H: Host>(host: &mut H, merged: &crate::merge::Merged, 
     if !merged.inconsistent.is_empty() {
         writeln!(
             host.error(),
-            "{} {} {} used a different shard count, so the {gate} cannot evaluate a complete shard rotation",
+            "{} {} {} used incompatible shard counts or weights, so the {gate} cannot evaluate a complete shard rotation",
             styler.error("error:"),
             merged.inconsistent.len(),
             if merged.inconsistent.len() == 1 { "report" } else { "reports" }
@@ -489,14 +489,14 @@ fn report_merge<H: Host>(host: &mut H, args: &MergeArgs, merged: &crate::merge::
         }
     }
 
-    // Two runs at different shard counts partitioned the population differently, so the coverage
+    // Two runs at different shard counts or weights partitioned the population differently, so the coverage
     // number above is not the claim it appears to be.
     for input in &merged.inconsistent {
         let input = encode_controls(input);
 
         writeln!(
             stream,
-            "{} {input} used a different shard count; rotation coverage is not meaningful across it",
+            "{} {input} used incompatible shard counts or weights; rotation coverage is not meaningful across it",
             styler.verb("Warning")
         )?;
     }
@@ -759,7 +759,7 @@ mod tests {
     fn survivor_incomplete_merge_gate_distinguishes_each_reason_and_propagates_diagnostic_errors() {
         for (reason, expected) in [
             (0, "mutant-ID scheme"),
-            (1, "different shard count"),
+            (1, "incompatible shard counts or weights"),
             (2, "were never run"),
             (3, "still pending"),
             (4, "2 reports were"),
@@ -888,6 +888,34 @@ mod tests {
         merge_at(&mut Sink::default(), &args, Styler::new(false), Some(20))
             .expect_err("a directory blocking JSON output must return its publication error");
         assert!(output.is_dir());
+    }
+
+    #[test]
+    fn equal_shard_counts_with_different_weights_name_the_partition_mismatch_in_both_diagnostics() {
+        let mut first = population(&["Killed"]);
+        let mut second = first.clone();
+        first.config.as_mut().unwrap().shard = Some(crate::elements::ShardInfo {
+            index: 0,
+            count: 2,
+            weights: vec![3, 1],
+        });
+        second.config.as_mut().unwrap().shard = Some(crate::elements::ShardInfo {
+            index: 1,
+            count: 2,
+            weights: vec![1, 3],
+        });
+        let inputs = [("first.json".into(), first), ("second.json".into(), second)];
+        let mut args = survivor_args("unused.json".into());
+        args.min_score = Some(100.0);
+        let mut host = Sink::default();
+        assert_eq!(
+            merge_reports_at(&mut host, &args, Styler::new(false), Some(110), &inputs).unwrap(),
+            EXIT_GATE_FAILED
+        );
+        let output = host.err();
+        assert!(output.contains("second.json used incompatible shard counts or weights"), "{output}");
+        assert!(output.contains("1 report used incompatible shard counts or weights"), "{output}");
+        assert!(!output.contains("used a different shard count"), "{output}");
     }
 
     #[test]
@@ -1169,7 +1197,7 @@ mod tests {
         assert!(root.join("out/report.json").exists());
         assert!(root.join("out/report.html").exists());
         assert!(err.contains("shards never run"), "{err}");
-        assert!(err.contains("different shard count"), "{err}");
+        assert!(err.contains("incompatible shard counts or weights"), "{err}");
         assert!(err.contains("cannot evaluate a complete shard rotation"), "{err}");
         assert_eq!(host.out.len(), 0);
     }

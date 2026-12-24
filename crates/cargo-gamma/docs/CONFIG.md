@@ -84,11 +84,13 @@ It removes obsolete identities and entries for deleted files.
 It preserves entries in unparseable files and files with conditional compilation
 other than `#[cfg(test)]`, because their identities can depend on another build configuration.
 Cleanup also removes obsolete generalized entries and unused reaching-test sets.
-It retains files with nonstandard type annotations, inferred struct types, trait bounds, or imports
+It retains files with nonstandard type annotations, inferred constructor types, trait bounds, or imports
 and declarations that can shadow standard names. Package-wide
 declarations can change their eligible mutants, so a file-local scan cannot prove
 those hints stale. Primitive and explicitly qualified standard-library types
 remain cleanable when the file has no such uncertainty.
+Constructor uncertainty includes nonstandard qualified value paths and calls.
+Cleanup also retains `self` imports because they can bind a standard-looking prefix.
 Cleanup also collects fallback return mutations with stated-value hints disabled.
 It retains identities for identical edits from different mutators, so narrower
 campaign selections do not lose live hints.

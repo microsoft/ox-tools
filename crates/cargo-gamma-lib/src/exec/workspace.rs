@@ -5248,6 +5248,79 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn hints_destination_claim_propagates_scripted_inspection_failure_and_allows_retry() {
+        let directory = crate::testing::workdir("hints-cache-inspection-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let destination = root.join("shared.yaml");
+        fs::write(&destination, "original").unwrap();
+        let failure = native_test_util::with_cache_metadata(
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "scripted hints cache inspection refusal",
+                ))
+            },
+            || claim_hints_destination(&destination).unwrap_err(),
+        );
+        assert!(!failure.is_usage(), "{failure}");
+        assert!(failure.to_string().contains("scripted hints cache inspection refusal"), "{failure}");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        drop(claim_hints_destination(&destination).unwrap());
+    }
+
+    #[test]
+    fn hints_destination_claim_respects_an_existing_protocol_lock_and_owner_marker() {
+        for held in [true, false] {
+            let directory = crate::testing::workdir("hints-existing-claim-");
+            let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+            let destination = root.join("shared.yaml");
+            fs::write(&destination, "original").unwrap();
+            let base = default_cache_home(&root).join("hints").join(workspace_identity(&destination));
+            create_private_dir_all(&base).unwrap();
+            let prior_lock = if held {
+                Some(claim(&base).unwrap())
+            } else {
+                fs::write(base.join(CACHE_OWNER), "another workspace\n").unwrap();
+                None
+            };
+            let failure = claim_hints_destination(&destination).unwrap_err();
+            assert!(failure.is_usage(), "{failure}");
+            assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+            drop(prior_lock);
+            if !held {
+                fs::remove_file(base.join(CACHE_OWNER)).unwrap();
+            }
+            drop(claim_hints_destination(&destination).unwrap());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hints_destination_claim_returns_link_and_foreign_writer_refusals() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for linked in [true, false] {
+            let directory = crate::testing::workdir("hints-cache-refusal-");
+            let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+            let destination = root.join("shared.yaml");
+            fs::write(&destination, "original").unwrap();
+            let base = default_cache_home(&root).join("hints").join(workspace_identity(&destination));
+            create_private_dir_all(base.parent().unwrap()).unwrap();
+            if linked {
+                let other = root.join("other");
+                create_private_dir_all(&other).unwrap();
+                std::os::unix::fs::symlink(&other, &base).unwrap();
+            } else {
+                create_private_dir_all(&base).unwrap();
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+            }
+            let failure = claim_hints_destination(&destination).unwrap_err();
+            assert!(failure.is_usage(), "{failure}");
+            assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        }
+    }
+
+    #[test]
     fn runtime_link_save_refusal_preserves_bytes_and_ownership_until_a_successful_retry() {
         let directory = crate::testing::workdir("workspace-runtime-write-refusal-");
         let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();

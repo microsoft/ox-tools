@@ -622,6 +622,10 @@ Unanalyzed files do not acquire this authority. Merged `notBuilt` counts reflect
 the retained, deduplicated outcomes after supersession, not the sum of input
 report observations.
 
+Merge warnings and incomplete-gate errors identify incompatible shard counts
+or weights. Equal physical counts do not make different weighted partitions
+a complete rotation.
+
 Runtime startup failures are infrastructure failures, not mutant kills. This
 includes both failure to acquire the startup environment and a guard reached
 before the runtime constructor installed its selection; either fixed marker
@@ -929,9 +933,12 @@ Conditionally compiled files other than ordinary test modules and unparseable
 files retain their entries. Their absence from one discovery cannot prove staleness.
 Cleanup supports `--dry-run`, refuses unsupported generations, and reuses promotion
 locking and compare-before-publication safeguards.
-Nonstandard type annotations, inferred struct types, trait bounds, and shadowed standard names preserve
+Nonstandard type annotations, inferred constructor types, trait bounds, and shadowed standard names preserve
 their files' entries. File-local declaration
 evidence is incomplete for return and assignment mutations.
+This includes nonstandard qualified value paths and calls, and `self` imports
+that can bind a standard-looking prefix. Standard-rooted paths and calls remain
+cleanable when the file has no other uncertainty.
 Cleanup unions separately converted stated-value and fallback mutation passes.
 These passes retain distinct mutator identities for identical edits, including
 identities emitted by narrower campaign selections.

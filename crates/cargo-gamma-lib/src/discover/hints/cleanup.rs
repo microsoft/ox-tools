@@ -63,7 +63,7 @@ impl<'ast> Visit<'ast> for Conditional {
     }
 
     fn visit_use_name(&mut self, i: &'ast syn::UseName) {
-        self.uncertain |= known_root(&i.ident.to_string());
+        self.uncertain |= i.ident == "self" || known_root(&i.ident.to_string());
     }
 
     fn visit_use_rename(&mut self, i: &'ast syn::UseRename) {
@@ -104,6 +104,27 @@ impl<'ast> Visit<'ast> for Conditional {
             .first()
             .is_some_and(|segment| matches!(segment.ident.to_string().as_str(), "std" | "core" | "alloc"));
         syn::visit::visit_expr_struct(self, i);
+    }
+
+    fn visit_expr_path(&mut self, i: &'ast syn::ExprPath) {
+        self.uncertain |= i.path.segments.len() > 1
+            && !i
+                .path
+                .segments
+                .first()
+                .is_some_and(|segment| known_root(&segment.ident.to_string()));
+        syn::visit::visit_expr_path(self, i);
+    }
+
+    fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*i.func {
+            self.uncertain |= !path
+                .path
+                .segments
+                .first()
+                .is_some_and(|segment| known_root(&segment.ident.to_string()));
+        }
+        syn::visit::visit_expr_call(self, i);
     }
 }
 

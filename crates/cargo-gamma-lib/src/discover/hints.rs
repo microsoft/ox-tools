@@ -1509,6 +1509,7 @@ mod tests {
         let cfg = crate::cfg::CfgSet::unconditional();
         let unit = "#[derive(Default)] pub struct Widget;\n";
         let fields = "#[derive(Default)] pub struct Widget { pub value: u8 }\n";
+        let mut losses = Vec::new();
         for (text, selected, module, model_text) in [
             (
                 "mod model; pub fn widget() -> model::Widget { model::Widget }\n",
@@ -1535,6 +1536,24 @@ mod tests {
                 fields,
             ),
             (
+                "mod model; use crate::model::std::{self}; pub fn widget() -> std::Widget { std::Widget }\n",
+                "fn_value.default",
+                "model",
+                "pub mod std { #[derive(Default)] pub struct Widget; }\n",
+            ),
+            (
+                "mod model; pub fn set() { let mut value = model::Choice::First; value = model::Choice::Second; }\n",
+                "assign_value.default",
+                "model",
+                "#[derive(Default)] pub enum Choice { #[default] First, Second }\n",
+            ),
+            (
+                "mod model; struct Widget(u8); pub fn set() { let mut value = Widget(1); value = Widget(2); }\n",
+                "assign_value.default",
+                "model",
+                "impl Default for crate::Widget { fn default() -> Self { Self(0) } }\n",
+            ),
+            (
                 "#[gamma::value(9)] pub fn value(a: u8) -> u8 { a + 1 }\n",
                 "fn_value.zero",
                 "model",
@@ -1558,28 +1577,28 @@ mod tests {
             );
             assert_eq!(mutants.len(), 1, "{text}");
             let mut hints = survivor_hints();
-            hints.mutants = vec![Hint {
-                file: mutants[0].file.to_path_buf(),
-                id: mutants[0].id.clone(),
-                killer: Some(killer("retained")),
-                unviable: false,
+            hints.mutants[0].id = mutants[0].id.clone();
+            hints.mutants[0].killer = Some(killer("retained"));
+            hints.generalized = record::GeneralizedHints::empty_supported();
+            hints.generalized.test_sets = vec![vec![killer("retained")]];
+            hints.generalized.reach = vec![record::ReachCluster {
+                site: record::SiteIdentity::from_mutant(&mutants[0]),
+                test_set: 0,
             }];
             let clean = |text: &str| {
                 hints
-                    .cleaned_with(
-                        root,
-                        &[],
-                        |path, _, _| Ok(path.to_owned()),
-                        |path| {
-                            assert_eq!(path, root.join("src/lib.rs"));
-                            Ok(Some(text.to_owned()))
-                        },
-                    )
+                    .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.to_owned())))
                     .unwrap()
             };
-            assert_eq!(clean(text).mutants, hints.mutants, "{selected}");
-            assert_eq!(clean("pub const VALUE: u8 = 7;\n").mutants, [] as [Hint; 0]);
+            let retained = clean(text);
+            if retained.mutants != hints.mutants || retained.generalized != hints.generalized {
+                losses.push(text);
+            }
+            let obsolete = clean("pub const VALUE: u8 = 7;\n");
+            assert_eq!(obsolete.mutants, [] as [Hint; 0]);
+            assert_eq!(obsolete.generalized, record::GeneralizedHints::empty_supported());
         }
+        assert_eq!(losses, [] as [&str; 0], "live exact or reach hints were removed");
     }
 
     #[test]
@@ -1603,6 +1622,20 @@ mod tests {
             .unwrap();
         assert_eq!(cleaned.mutants, hints.mutants);
         assert_eq!(cleaned.generalized, hints.generalized);
+    }
+
+    #[test]
+    fn cleanup_still_removes_stale_hints_with_standard_value_paths_and_constructor_calls() {
+        let root = Utf8Path::new("workspace");
+        for namespace in ["std", "core"] {
+            let text = format!(
+                "pub fn value(input: i32) -> i32 {{ let _ = {namespace}::option::Option::Some(input); let _ = {namespace}::option::Option::<i32>::None; 0 }}"
+            );
+            let cleaned = survivor_hints()
+                .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
+                .unwrap();
+            assert_eq!(cleaned.mutants, [] as [Hint; 0]);
+        }
     }
 
     #[test]
