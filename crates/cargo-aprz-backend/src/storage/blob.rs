@@ -91,7 +91,9 @@ impl BlobClient {
         let mut headers = Self::blob_put_headers(body.len());
         headers.insert("if-none-match".to_owned(), "*".to_owned());
         let response = self.transport.send(Method::PUT, url, headers, Some(body)).await?;
-        if response.status() == StatusCode::PRECONDITION_FAILED {
+        let is_blob_exists_conflict = response.status() == StatusCode::CONFLICT
+            && response.headers().get("x-ms-error-code").and_then(|value| value.to_str().ok()) == Some("BlobAlreadyExists");
+        if is_blob_exists_conflict || response.status() == StatusCode::PRECONDITION_FAILED {
             return Ok(false);
         }
         require_status(&response, |status| status == StatusCode::CREATED)?;

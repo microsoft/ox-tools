@@ -455,3 +455,14 @@ where
         Number::Integer(value) => Ok(value),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
+async fn schema_deletion_treats_absent_resources_as_clean() {
+    let azurite = Azurite::start();
+    let store = azurite.store();
+    store.ensure_schema().await.expect("schema exists");
+
+    store.delete_schema().await.expect("all resources delete");
+    store.delete_schema().await.expect("repeated cleanup remains idempotent");
+}

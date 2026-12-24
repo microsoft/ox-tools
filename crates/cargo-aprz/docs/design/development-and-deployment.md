@@ -140,19 +140,19 @@ credentials. Test isolation uses per-test resources in the shared emulator.
 
 Realistic Azure integration tests run against a dedicated `aprz-validation`
 Azure resource group. They use Entra ID authentication only and create
-isolated resources named `aprz-it-<uuid>` for each test. An automatic cleanup
-sweep removes expired test resources, including resources left after an
-interrupted test run.
+isolated resources named from `t<unix-seconds><short-random-value>` for each
+test. The test deletes every created resource when it completes.
 
 Developers run the realistic Azure tests with `just aprz-test-azure` and
-`ENABLE_AZURE=1` after authenticating with an identity that can access
-`aprz-validation`. CI runs the same tests in a standalone workflow whose path
-filters select changes that can affect `cargo-aprz` cloud integration. The
-workflow obtains Azure access through GitHub OIDC and skips fork pull requests
-because GitHub cannot provide OIDC tokens to those pull requests. Plain
-`cargo test` detects that realistic Azure testing is disabled and self-skips
-those tests, which keeps fork and offline test runs green without changes to
-Anvil-managed files.
+`ENABLE_AZURE_TESTS=1` and
+`APRZ_VALIDATION_STORAGE_ACCOUNT=<account-name>` after authenticating with an
+identity that can access `aprz-validation`. CI runs the same tests in a
+standalone workflow whose path filters select changes that can affect
+`cargo-aprz` cloud integration. The workflow obtains Azure access through
+GitHub OIDC and skips fork pull requests because GitHub cannot provide OIDC
+tokens to those pull requests. Plain `cargo test` detects that realistic Azure
+testing is disabled and self-skips those tests, which keeps fork and offline
+test runs green without changes to Anvil-managed files.
 
 Full-mode development verification uses the developer's dedicated resource
 group and public routing. A developer also starts `pre01` deployment. Normal

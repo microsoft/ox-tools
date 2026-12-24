@@ -102,9 +102,21 @@ CI installs Azurite, starts it, performs the readiness check, and sets `APRZ_REQ
 
 The `aprz-validation` resource group uses Entra ID only, has shared Storage keys disabled, and keeps soft delete off. A user-assigned Managed Identity has GitHub OIDC federated credentials for `main` and `pull_request`. A small committed environment file contains only non-secret identifiers.
 
-Real-Azure tests self-skip unless `ENABLE_AZURE=1`. When the variable is set, missing configuration fails loudly. Each test uses isolated `aprz-it-<uuid>` Blob container, Table, and Queue names and deletes them on exit. A cleanup sweep removes resources left by interrupted runs.
+Real-Azure tests self-skip unless `ENABLE_AZURE_TESTS=1`. When the variable is
+set, `APRZ_VALIDATION_STORAGE_ACCOUNT` must name the validation Storage account
+or the test fails with an actionable error. Each run uses an isolated
+`t<unix-seconds><short-random-value>` suffix in its Blob container, Table, and
+Queue names and deletes all resources on exit. The validation account's Blob
+lifecycle policy deletes old data left by interrupted runs.
 
-The root `justfile` defines `just aprz-test-azure` outside the `# >>> anvil-managed` block. The standalone `.github/workflows/aprz-azure-tests.yml` workflow uses path filters for `cargo-aprz*`, skips fork pull requests through `head.repo.full_name == github.repository`, requests `id-token: write`, and runs the cleanup sweep in an `if: always()` step. This setup leaves every Anvil-managed file unchanged.
+The root `justfile` defines `just aprz-test-azure` outside the
+`# >>> anvil-managed` block. The standalone
+`.github/workflows/aprz-azure-tests.yml` workflow uses path filters for
+`cargo-aprz*`, skips fork pull requests through
+`head.repo.full_name == github.repository`, requests `id-token: write`, and
+passes the validation Storage account through
+`APRZ_VALIDATION_STORAGE_ACCOUNT`. This setup leaves every Anvil-managed file
+unchanged.
 
 ## External provider test harness
 

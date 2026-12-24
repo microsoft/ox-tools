@@ -22,7 +22,9 @@ pub use auth::{EntraTokenProvider, StorageAuth, TokenProvider};
 pub use blob::BlobClient;
 pub use endpoints::StorageEndpoints;
 pub use queue::{DequeuedMessage, QueueClient};
-pub use store::{CatalogGenerationBlobs, CatalogManifest, ClaimOutcome, FactStore, JobMessage, PoisonMessageOutcome, TargetRefresh};
+pub use store::{
+    CatalogGenerationBlobs, CatalogManifest, ClaimOutcome, FactStore, JobMessage, PoisonMessageOutcome, StorageNames, TargetRefresh,
+};
 pub use table::{EntityInsert, EntityReplace, TableClient};
 
 use crate::config::StorageOptions;

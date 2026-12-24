@@ -71,6 +71,21 @@ impl TableClient {
         require_status(&response, |status| status == StatusCode::CREATED || status == StatusCode::CONFLICT)
     }
 
+    /// Deletes one Table, treating an absent table as already deleted.
+    pub async fn delete_table(&self, table: &str) -> Result<(), ohno::AppError> {
+        let response = self
+            .send(
+                Method::DELETE,
+                self.endpoints.table(&format!("Tables('{table}')")),
+                table_headers(),
+                Vec::new(),
+            )
+            .await?;
+        require_status(&response, |status| {
+            status == StatusCode::NO_CONTENT || status == StatusCode::NOT_FOUND
+        })
+    }
+
     /// Reads one entity and its service-generated `ETag`.
     pub async fn get_entity<T>(&self, table: &str, partition_key: &str, row_key: &str) -> Result<Option<(T, String)>, ohno::AppError>
     where
@@ -139,6 +154,21 @@ impl TableClient {
         let body = serde_json::to_vec(entity)?;
         let response = self
             .send(Method::PUT, self.entity_url(table, partition_key, row_key), table_headers(), body)
+            .await?;
+        require_status(&response, |status| status == StatusCode::NO_CONTENT)
+    }
+
+    /// Merges supplied properties into an entity, preserving unspecified properties.
+    pub async fn merge_entity<T>(&self, table: &str, partition_key: &str, row_key: &str, entity: &T) -> Result<(), ohno::AppError>
+    where
+        T: Serialize + Sync,
+    {
+        let body = serde_json::to_vec(entity)?;
+        let mut headers = table_headers();
+        headers.insert("if-match".to_owned(), "*".to_owned());
+        let method = Method::from_bytes(b"MERGE")?;
+        let response = self
+            .send(method, self.entity_url(table, partition_key, row_key), headers, body)
             .await?;
         require_status(&response, |status| status == StatusCode::NO_CONTENT)
     }

@@ -54,6 +54,17 @@ impl QueueClient {
         })
     }
 
+    /// Deletes one Queue, treating an absent queue as already deleted.
+    pub async fn delete_queue(&self, queue: &str) -> Result<(), ohno::AppError> {
+        let response = self
+            .transport
+            .send(Method::DELETE, self.endpoints.queue(queue), BTreeMap::new(), None)
+            .await?;
+        require_status(&response, |status| {
+            status == StatusCode::NO_CONTENT || status == StatusCode::NOT_FOUND
+        })
+    }
+
     /// Adds one UTF-8 message using the Queue service XML envelope.
     pub async fn enqueue(&self, queue: &str, message: &str, visibility_timeout_secs: Option<u32>) -> Result<(), ohno::AppError> {
         let encoded = base64::engine::general_purpose::STANDARD.encode(message);

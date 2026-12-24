@@ -116,6 +116,16 @@ The Bicep dependency graph passes resource identifiers and identity principal ID
 
 The `aprz-validation` resource group uses Entra ID authentication for Storage, disables shared Storage keys, and disables soft delete. A user-assigned Managed Identity uses GitHub OIDC federated credentials for `main` and `pull_request`. The repository commits only non-secret identifiers for this environment in a small environment file.
 
-Real-Azure tests run only when `ENABLE_AZURE=1`. Without that variable, they self-skip. When it is set, missing environment configuration fails the test run. Every test creates isolated `aprz-it-<uuid>` Blob container, Table, and Queue names, deletes them on exit, and relies on a cleanup sweep for interrupted runs.
+Real-Azure tests run only when `ENABLE_AZURE_TESTS=1`. Without that variable,
+they self-skip. When it is set,
+`APRZ_VALIDATION_STORAGE_ACCOUNT` must name the validation Storage account or
+the test fails. Every run creates isolated
+`t<unix-seconds><short-random-value>` Blob container, Table, and Queue names
+and deletes them on exit.
 
-The root `justfile` owns a `just aprz-test-azure` recipe outside the `# >>> anvil-managed` section. A standalone `.github/workflows/aprz-azure-tests.yml` workflow runs it for paths matching `cargo-aprz*`, skips fork pull requests with `head.repo.full_name == github.repository`, requests `id-token: write`, and runs the cleanup sweep through an `if: always()` step. This Azure test setup does not modify Anvil-managed files.
+The root `justfile` owns a `just aprz-test-azure` recipe outside the
+`# >>> anvil-managed` section. A standalone
+`.github/workflows/aprz-azure-tests.yml` workflow runs it for paths matching
+`cargo-aprz*`, skips fork pull requests with
+`head.repo.full_name == github.repository`, and requests `id-token: write`.
+This Azure test setup does not modify Anvil-managed files.

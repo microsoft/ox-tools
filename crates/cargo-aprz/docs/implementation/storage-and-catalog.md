@@ -2,7 +2,11 @@
 
 ## Purpose
 
-The backend uses Blob, Table, and Queue services from one Azure Storage account. All blobs use one Blob container, selected by the `--storage-container` command-line argument. The container holds the catalog manifest, immutable Catalog Generations, and worker-backed URL artifacts. The `pre01`, dev, and minimal local environments use `aprz`; each real-Azure test uses its own `aprz-it-<uuid>` container. Table holds activity, refresh, and Claim state. Queue carries small, at-least-once jobs.
+The backend uses Blob, Table, and Queue services from one Azure Storage account. All blobs use one Blob container, selected by the `--storage-container` command-line argument. The container holds the catalog manifest, immutable Catalog Generations, and worker-backed URL artifacts. The `pre01`, dev, and minimal local environments use `aprz`; each real-Azure test
+uses its own Blob container named from
+`aprz-it-t<unix-seconds><short-random-value>`. Table and Queue names use the
+same isolation suffix. Table holds activity, refresh, and Claim state. Queue
+carries small, at-least-once jobs.
 
 ## URL and Blob mapping
 

@@ -19,12 +19,115 @@ const CATALOG_CONTAINER_GENERATION_LIMIT: usize = 10;
 const LAST_REQUEST_THROTTLE_SECS: i64 = 24 * 60 * 60;
 const ACTIVE_TARGET_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
 
-const TARGET_TRACKING_TABLE: &str = "TargetTracking";
-const JOB_CLAIMS_TABLE: &str = "JobClaims";
-const GITHUB_QUOTA_TABLE: &str = "GithubQuota";
-const ONDEMAND_QUEUE: &str = "jobs-ondemand";
-const REFRESH_QUEUE: &str = "jobs-refresh";
-const POISON_QUEUE: &str = "jobs-poison";
+/// Storage resource names used by one `FactStore` instance.
+///
+/// The default names preserve the production layout. Isolated names let
+/// concurrent integration runs share an account without sharing data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageNames {
+    container: String,
+    target_tracking_table: String,
+    job_claims_table: String,
+    github_quota_table: String,
+    ondemand_queue: String,
+    refresh_queue: String,
+    poison_queue: String,
+}
+
+impl StorageNames {
+    /// Creates production-style names in the selected Blob container.
+    #[must_use]
+    pub fn from_container(container: impl Into<String>) -> Self {
+        Self {
+            container: container.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Creates Azure-valid isolated names from a lowercase alphanumeric suffix.
+    pub fn isolated(suffix: &str) -> Result<Self, ohno::AppError> {
+        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()) {
+            return Err(app_err!(
+                "storage isolation suffix must contain only lowercase ASCII letters and digits"
+            ));
+        }
+        if suffix.len() > 32 {
+            return Err(app_err!("storage isolation suffix must not exceed 32 characters"));
+        }
+        Ok(Self {
+            container: format!("aprz-it-{suffix}"),
+            target_tracking_table: format!("TargetTracking{suffix}"),
+            job_claims_table: format!("JobClaims{suffix}"),
+            github_quota_table: format!("GithubQuota{suffix}"),
+            ondemand_queue: format!("jobs-ondemand-{suffix}"),
+            refresh_queue: format!("jobs-refresh-{suffix}"),
+            poison_queue: format!("jobs-poison-{suffix}"),
+        })
+    }
+
+    /// Returns the Blob container name.
+    #[must_use]
+    #[inline]
+    pub fn container(&self) -> &str {
+        &self.container
+    }
+
+    /// Returns the target tracking Table name.
+    #[must_use]
+    #[inline]
+    pub fn target_tracking_table(&self) -> &str {
+        &self.target_tracking_table
+    }
+
+    /// Returns the Job Claim Table name.
+    #[must_use]
+    #[inline]
+    pub fn job_claims_table(&self) -> &str {
+        &self.job_claims_table
+    }
+
+    /// Returns the GitHub quota Table name.
+    #[must_use]
+    #[inline]
+    pub fn github_quota_table(&self) -> &str {
+        &self.github_quota_table
+    }
+
+    /// Returns the on-demand Queue name.
+    #[must_use]
+    #[inline]
+    pub fn ondemand_queue(&self) -> &str {
+        &self.ondemand_queue
+    }
+
+    /// Returns the refresh Queue name.
+    #[must_use]
+    #[inline]
+    pub fn refresh_queue(&self) -> &str {
+        &self.refresh_queue
+    }
+
+    /// Returns the poison Queue name.
+    #[must_use]
+    #[inline]
+    pub fn poison_queue(&self) -> &str {
+        &self.poison_queue
+    }
+}
+
+impl Default for StorageNames {
+    fn default() -> Self {
+        Self {
+            container: "aprz".to_owned(),
+            target_tracking_table: "TargetTracking".to_owned(),
+            job_claims_table: "JobClaims".to_owned(),
+            github_quota_table: "GithubQuota".to_owned(),
+            ondemand_queue: "jobs-ondemand".to_owned(),
+            refresh_queue: "jobs-refresh".to_owned(),
+            poison_queue: "jobs-poison".to_owned(),
+        }
+    }
+}
 
 /// The active immutable Catalog Generation pointer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,30 +203,74 @@ pub struct FactStore {
     blob: BlobClient,
     table: TableClient,
     queue: QueueClient,
+    names: StorageNames,
 }
 
 impl FactStore {
     /// Creates the domain store for a validated endpoint and authentication mode.
     #[must_use]
     pub fn new(endpoints: StorageEndpoints, auth: StorageAuth, container: impl Into<String>) -> Self {
-        let container = container.into();
+        Self::with_names(endpoints, auth, StorageNames::from_container(container))
+    }
+
+    /// Creates the domain store with explicit Storage resource names.
+    #[must_use]
+    pub fn with_names(endpoints: StorageEndpoints, auth: StorageAuth, names: StorageNames) -> Self {
         Self {
-            blob: BlobClient::new(endpoints.clone(), auth.clone(), container),
+            blob: BlobClient::new(endpoints.clone(), auth.clone(), names.container.clone()),
             table: TableClient::new(endpoints.clone(), auth.clone()),
             queue: QueueClient::new(endpoints, auth),
+            names,
         }
     }
 
     /// Creates all Blob, Table, and Queue resources used by the backend.
     pub async fn ensure_schema(&self) -> Result<(), ohno::AppError> {
         self.blob.ensure_container().await?;
-        self.table.ensure_table(TARGET_TRACKING_TABLE).await?;
-        self.table.ensure_table(JOB_CLAIMS_TABLE).await?;
-        self.table.ensure_table(GITHUB_QUOTA_TABLE).await?;
-        self.queue.ensure_queue(ONDEMAND_QUEUE).await?;
-        self.queue.ensure_queue(REFRESH_QUEUE).await?;
-        self.queue.ensure_queue(POISON_QUEUE).await?;
+        self.table.ensure_table(&self.names.target_tracking_table).await?;
+        self.table.ensure_table(&self.names.job_claims_table).await?;
+        self.table.ensure_table(&self.names.github_quota_table).await?;
+        self.queue.ensure_queue(&self.names.ondemand_queue).await?;
+        self.queue.ensure_queue(&self.names.refresh_queue).await?;
+        self.queue.ensure_queue(&self.names.poison_queue).await?;
         Ok(())
+    }
+
+    /// Deletes all resources used by the backend after attempting every delete.
+    pub async fn delete_schema(&self) -> Result<(), ohno::AppError> {
+        let mut failures = Vec::new();
+        if let Err(error) = self.blob.delete_container().await {
+            failures.push(error.to_string());
+        }
+        for table in [
+            &self.names.target_tracking_table,
+            &self.names.job_claims_table,
+            &self.names.github_quota_table,
+        ] {
+            if let Err(error) = self.table.delete_table(table).await {
+                failures.push(error.to_string());
+            }
+        }
+        for queue in [&self.names.ondemand_queue, &self.names.refresh_queue, &self.names.poison_queue] {
+            if let Err(error) = self.queue.delete_queue(queue).await {
+                failures.push(error.to_string());
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(app_err!(
+                "one or more Storage resources could not be deleted: {}",
+                failures.join("; ")
+            ))
+        }
+    }
+
+    /// Returns the Storage resource names used by this store.
+    #[must_use]
+    #[inline]
+    pub fn names(&self) -> &StorageNames {
+        &self.names
     }
 
     /// Publishes a complete generation and atomically advances the manifest.
@@ -141,10 +288,13 @@ impl FactStore {
             (CatalogBlobKind::Generation, blobs.generation),
         ];
         for (kind, body) in members {
-            _ = self
+            let created = self
                 .blob
                 .put_blob_if_absent(&generation_blob_path(generation_id, kind), body)
                 .await?;
+            if !created {
+                return Err(app_err!("Catalog generation {generation_id} already exists"));
+            }
         }
         let manifest = CatalogManifest {
             generation_id: generation_id.to_owned(),
@@ -240,7 +390,7 @@ impl FactStore {
         let claim = ClaimEntity::new(&partition_key, &row_key, now_secs.saturating_add(ttl_secs), token);
         if let Some((existing, etag)) = self
             .table
-            .get_entity::<ClaimEntity>(JOB_CLAIMS_TABLE, &partition_key, &row_key)
+            .get_entity::<ClaimEntity>(&self.names.job_claims_table, &partition_key, &row_key)
             .await?
         {
             if existing.claim_expires_at > now_secs {
@@ -248,14 +398,14 @@ impl FactStore {
             }
             return match self
                 .table
-                .replace_entity(JOB_CLAIMS_TABLE, &partition_key, &row_key, &etag, &claim)
+                .replace_entity(&self.names.job_claims_table, &partition_key, &row_key, &etag, &claim)
                 .await?
             {
                 EntityReplace::Replaced => Ok(ClaimOutcome::Acquired),
                 EntityReplace::PreconditionFailed => Ok(ClaimOutcome::Rejected),
             };
         }
-        match self.table.insert_entity(JOB_CLAIMS_TABLE, &claim).await? {
+        match self.table.insert_entity(&self.names.job_claims_table, &claim).await? {
             EntityInsert::Created => Ok(ClaimOutcome::Acquired),
             EntityInsert::Conflict => Ok(ClaimOutcome::Rejected),
         }
@@ -267,7 +417,7 @@ impl FactStore {
         let row_key = encode_storage_key(target_key);
         let Some((claim, etag)) = self
             .table
-            .get_entity::<ClaimEntity>(JOB_CLAIMS_TABLE, &partition_key, &row_key)
+            .get_entity::<ClaimEntity>(&self.names.job_claims_table, &partition_key, &row_key)
             .await?
         else {
             return Ok(());
@@ -276,7 +426,7 @@ impl FactStore {
             return Ok(());
         }
         self.table
-            .delete_entity_if_match(JOB_CLAIMS_TABLE, &partition_key, &row_key, &etag)
+            .delete_entity_if_match(&self.names.job_claims_table, &partition_key, &row_key, &etag)
             .await
     }
 
@@ -287,7 +437,7 @@ impl FactStore {
         for _ in 0..2 {
             let Some((existing, etag)) = self
                 .table
-                .get_entity::<TrackingEntity>(TARGET_TRACKING_TABLE, &partition_key, &row_key)
+                .get_entity::<TrackingEntity>(&self.names.target_tracking_table, &partition_key, &row_key)
                 .await?
             else {
                 return Ok(());
@@ -295,7 +445,7 @@ impl FactStore {
             let replacement = TrackingEntity::new(&partition_key, &row_key, existing.last_requested_at, next_refresh_at);
             if self
                 .table
-                .replace_entity(TARGET_TRACKING_TABLE, &partition_key, &row_key, &etag, &replacement)
+                .replace_entity(&self.names.target_tracking_table, &partition_key, &row_key, &etag, &replacement)
                 .await?
                 == EntityReplace::Replaced
             {
@@ -318,7 +468,7 @@ impl FactStore {
         for _ in 0..2 {
             if let Some((existing, etag)) = self
                 .table
-                .get_entity::<TrackingEntity>(TARGET_TRACKING_TABLE, &partition_key, &row_key)
+                .get_entity::<TrackingEntity>(&self.names.target_tracking_table, &partition_key, &row_key)
                 .await?
             {
                 if now_secs.saturating_sub(existing.last_requested_at) < LAST_REQUEST_THROTTLE_SECS {
@@ -327,7 +477,7 @@ impl FactStore {
                 let replacement = existing.with_last_requested_at(&partition_key, &row_key, now_secs);
                 if self
                     .table
-                    .replace_entity(TARGET_TRACKING_TABLE, &partition_key, &row_key, &etag, &replacement)
+                    .replace_entity(&self.names.target_tracking_table, &partition_key, &row_key, &etag, &replacement)
                     .await?
                     == EntityReplace::Replaced
                 {
@@ -335,7 +485,7 @@ impl FactStore {
                 }
             } else {
                 let entity = TrackingEntity::new(&partition_key, &row_key, now_secs, now_secs.saturating_add(refresh_interval_secs));
-                if self.table.insert_entity(TARGET_TRACKING_TABLE, &entity).await? == EntityInsert::Created {
+                if self.table.insert_entity(&self.names.target_tracking_table, &entity).await? == EntityInsert::Created {
                     return Ok(());
                 }
             }
@@ -349,7 +499,7 @@ impl FactStore {
         let filter = format!(
             "(PartitionKey eq 'git' or PartitionKey eq 'hosting' or PartitionKey eq 'coverage') and last_requested_at ge {active_after}L and next_refresh_at le {now_secs}L"
         );
-        let mut targets: Vec<TargetRefresh> = self.table.query_entities(TARGET_TRACKING_TABLE, Some(&filter)).await?;
+        let mut targets: Vec<TargetRefresh> = self.table.query_entities(&self.names.target_tracking_table, Some(&filter)).await?;
         for target in &mut targets {
             target.job_kind = cargo_aprz_protocol::decode_storage_key(&target.job_kind)
                 .ok_or_else(|| app_err!("stored target tracking PartitionKey is not valid storage encoding"))?;
@@ -363,7 +513,7 @@ impl FactStore {
     pub async fn read_github_quota(&self) -> Result<Option<(i64, i64)>, ohno::AppError> {
         Ok(self
             .table
-            .get_entity::<QuotaEntity>(GITHUB_QUOTA_TABLE, "shared", "github")
+            .get_entity::<QuotaEntity>(&self.names.github_quota_table, "shared", "github")
             .await?
             .map(|(quota, _)| (quota.remaining, quota.reset_at)))
     }
@@ -371,18 +521,23 @@ impl FactStore {
     /// Replaces the shared GitHub quota row.
     pub async fn update_github_quota(&self, remaining: i64, reset_at: i64) -> Result<(), ohno::AppError> {
         self.table
-            .upsert_entity(GITHUB_QUOTA_TABLE, "shared", "github", &QuotaEntity::new(remaining, reset_at))
+            .upsert_entity(
+                &self.names.github_quota_table,
+                "shared",
+                "github",
+                &QuotaEntity::new(remaining, reset_at),
+            )
             .await
     }
 
     /// Enqueues one cache-miss job.
     pub async fn enqueue_ondemand(&self, message: &JobMessage) -> Result<(), ohno::AppError> {
-        self.enqueue(ONDEMAND_QUEUE, message).await
+        self.enqueue(&self.names.ondemand_queue, message).await
     }
 
     /// Enqueues one active-repository refresh job.
     pub async fn enqueue_refresh(&self, message: &JobMessage) -> Result<(), ohno::AppError> {
-        self.enqueue(REFRESH_QUEUE, message).await
+        self.enqueue(&self.names.refresh_queue, message).await
     }
 
     /// Dequeues on-demand messages while preserving JSON parse failures.
@@ -391,7 +546,8 @@ impl FactStore {
         max_messages: u8,
         visibility_timeout_secs: u32,
     ) -> Result<Vec<(DequeuedMessage, Result<JobMessage, serde_json::Error>)>, ohno::AppError> {
-        self.dequeue(ONDEMAND_QUEUE, max_messages, visibility_timeout_secs).await
+        self.dequeue(&self.names.ondemand_queue, max_messages, visibility_timeout_secs)
+            .await
     }
 
     /// Dequeues refresh messages while preserving JSON parse failures.
@@ -400,7 +556,7 @@ impl FactStore {
         max_messages: u8,
         visibility_timeout_secs: u32,
     ) -> Result<Vec<(DequeuedMessage, Result<JobMessage, serde_json::Error>)>, ohno::AppError> {
-        self.dequeue(REFRESH_QUEUE, max_messages, visibility_timeout_secs).await
+        self.dequeue(&self.names.refresh_queue, max_messages, visibility_timeout_secs).await
     }
 
     /// Renews one Queue message's visibility lease.
@@ -422,7 +578,7 @@ impl FactStore {
 
     /// Copies a failed message verbatim to the poison queue before deleting it.
     pub async fn move_to_poison(&self, source_queue: &str, message: &DequeuedMessage) -> Result<PoisonMessageOutcome, ohno::AppError> {
-        self.queue.enqueue(POISON_QUEUE, &message.message_text, None).await?;
+        self.queue.enqueue(&self.names.poison_queue, &message.message_text, None).await?;
         self.delete_job(source_queue, message).await?;
         Ok(PoisonMessageOutcome::Moved)
     }
