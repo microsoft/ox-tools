@@ -1798,6 +1798,72 @@ fn nextest_workspace_keeps_runtime_only_in_packages_with_emitted_mutants_on_repe
 }
 
 #[test]
+fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_source() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    let dir = workspace("");
+    let cache = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers=['a','b','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+    )
+    .unwrap();
+    for (package, source) in [
+        ("a", "mod shared; pub use shared::double;"),
+        ("b", "#[path=\"../../a/src/shared.rs\"] mod shared; pub use shared::double;"),
+        ("without", "pub fn double(x: u32) -> u32 { x }"),
+    ] {
+        write_fixture(
+            &dir.path().join(package),
+            &[
+                (
+                    "Cargo.toml",
+                    &format!("[package]\nname='{package}'\nversion='0.0.0'\nedition='2024'\n[lints]\nworkspace=true\n"),
+                ),
+                ("src/lib.rs", &format!("#![deny(unused_crate_dependencies)]\n{source}")),
+            ],
+        );
+    }
+    write_fixture(
+        &dir.path().join("a"),
+        &[(
+            "src/shared.rs",
+            "pub fn double(x: u32) -> u32 { x * 2 }\n#[cfg(test)] mod tests { #[test] fn doubles() { assert_eq!(super::double(3), 6); } }\n",
+        )],
+    );
+    for filter in [Vec::new(), vec!["--file", "a/src/shared.rs"]] {
+        let mut args = vec![
+            "--mutators",
+            "arith",
+            "--nextest",
+            "--test-workspace",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ];
+        args.extend(filter);
+        let (code, output) = session(&dir, &args);
+        assert_eq!(code, EXIT_OK, "{output}");
+        for package in ["a", "b", "without"] {
+            assert_eq!(
+                fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
+                    .unwrap()
+                    .contains("gamma_rt"),
+                package != "without",
+                "{package}"
+            );
+            assert!(
+                !fs::read_to_string(dir.path().join(format!("{package}/Cargo.toml")))
+                    .unwrap()
+                    .contains("gamma_rt")
+            );
+        }
+    }
+}
+
+#[test]
 fn nextest_enumeration_failure_caused_only_by_a_mutant_kills_it() {
     step_aside_if_nested!();
     step_aside_without_nextest!();

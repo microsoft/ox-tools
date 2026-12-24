@@ -24,6 +24,12 @@ mod workspace_snapshot;
 #[cfg(any(test, feature = "internals"))]
 #[doc(hidden)]
 pub mod acceptance {
+    #[cfg(miri)]
+    #[doc(hidden)]
+    pub fn run_hints_cleanup_policy_tests() {
+        super::hints::tests::run();
+    }
+
     #[doc(hidden)]
     pub use super::survey::native_test_util;
     #[doc(hidden)]

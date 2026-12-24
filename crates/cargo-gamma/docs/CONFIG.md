@@ -90,6 +90,8 @@ declarations can change their eligible mutants, so a file-local scan cannot prov
 those hints stale. Primitive and explicitly qualified standard-library types
 remain cleanable when the file has no such uncertainty.
 Constructor uncertainty includes nonstandard qualified value paths and calls.
+Local unit-struct declarations also retain entries because another file can
+implement `Default` for a bare constructor.
 Cleanup also retains `self` imports because they can bind a standard-looking prefix.
 Cleanup also collects fallback return mutations with stated-value hints disabled.
 It retains identities for identical edits from different mutators, so narrower

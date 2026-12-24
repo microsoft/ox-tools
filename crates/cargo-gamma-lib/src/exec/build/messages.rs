@@ -231,6 +231,36 @@ pub(super) fn compiled_sources(stdout: &str, root: &Utf8Path) -> Option<HashSet<
     compiled_sources_with(stdout, root, dep_files, |path| fs::read_to_string(path.as_std_path()))
 }
 
+pub(super) fn compilation_owners(
+    stdout: &str,
+    root: &Utf8Path,
+    packages: &HashMap<Utf8PathBuf, &str>,
+) -> HashMap<Utf8PathBuf, HashSet<String>> {
+    compilation_owners_with(stdout, packages, |line| compiled_sources(line, root))
+}
+
+fn compilation_owners_with(
+    stdout: &str,
+    packages: &HashMap<Utf8PathBuf, &str>,
+    mut sources: impl FnMut(&str) -> Option<HashSet<Utf8PathBuf>>,
+) -> HashMap<Utf8PathBuf, HashSet<String>> {
+    let mut owners: HashMap<Utf8PathBuf, HashSet<String>> = HashMap::default();
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<CargoMessage<'_>>(line) else {
+            continue;
+        };
+        let Some(package) = message.manifest_path.as_deref().and_then(|path| packages.get(Utf8Path::new(path))) else {
+            continue;
+        };
+        if let Some(found) = sources(line) {
+            for path in found {
+                owners.entry(path).or_default().insert((*package).to_owned());
+            }
+        }
+    }
+    owners
+}
+
 fn compiled_sources_with(
     stdout: &str,
     root: &Utf8Path,
@@ -394,6 +424,47 @@ mod final_survivor_tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn compilation_ownership_unions_shared_sources_and_skips_unattributed_or_unreadable_artifacts() {
+        let packages = HashMap::from_iter([
+            (Utf8PathBuf::from("workspace/a/Cargo.toml"), "a"),
+            (Utf8PathBuf::from("workspace/b/Cargo.toml"), "b"),
+        ]);
+        let stdout = [
+            "not json".to_owned(),
+            json!({"reason":"build-finished","success":true}).to_string(),
+            json!({"manifest_path":"workspace/external/Cargo.toml"}).to_string(),
+            json!({"reason":"compiler-artifact","manifest_path":"workspace/a/Cargo.toml","target":{"name":"a"}}).to_string(),
+            json!({"reason":"compiler-artifact","manifest_path":"workspace/b/Cargo.toml","target":{"name":"b"}}).to_string(),
+            json!({"reason":"compiler-artifact","manifest_path":"workspace/b/Cargo.toml","target":{"name":"unreadable"}}).to_string(),
+        ]
+        .join("\n");
+        let mut read = Vec::new();
+        let owners = compilation_owners_with(&stdout, &packages, |line| {
+            let message: CargoMessage<'_> = serde_json::from_str(line).unwrap();
+            let name = message.target.unwrap().name.into_owned();
+            read.push(name.clone());
+            match name.as_str() {
+                "a" => Some(HashSet::from_iter(["a/src/lib.rs".into(), "a/src/shared.rs".into()])),
+                "b" => Some(HashSet::from_iter(["b/src/lib.rs".into(), "a/src/shared.rs".into()])),
+                "unreadable" => None,
+                _ => panic!("only attributable artifacts can read dependency information"),
+            }
+        });
+        assert_eq!(read, ["a", "b", "unreadable"]);
+        assert_eq!(
+            owners,
+            HashMap::from_iter([
+                (Utf8PathBuf::from("a/src/lib.rs"), HashSet::from_iter(["a".to_owned()])),
+                (Utf8PathBuf::from("b/src/lib.rs"), HashSet::from_iter(["b".to_owned()])),
+                (
+                    Utf8PathBuf::from("a/src/shared.rs"),
+                    HashSet::from_iter(["a".to_owned(), "b".to_owned()])
+                ),
+            ])
+        );
+    }
 
     #[test]
     fn nov21_dep_info_selection_skips_nonartifacts_and_continues_after_an_uplifted_filename() {

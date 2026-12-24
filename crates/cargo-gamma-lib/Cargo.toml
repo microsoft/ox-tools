@@ -127,6 +127,10 @@ name = "instrumented_compiles"
 required-features = ["internals"]
 
 [[test]]
+name = "hints_policy_miri"
+required-features = ["internals"]
+
+[[test]]
 name = "loom"
 required-features = ["loom"]
 

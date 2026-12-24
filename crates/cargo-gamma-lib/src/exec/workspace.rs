@@ -113,6 +113,7 @@ pub struct Workspace {
     /// Where the vendored guard runtime lives.
     runtime: Utf8PathBuf,
     runtime_links: Mutex<crate::HashMap<String, (Manifest, bool)>>,
+    compilation_owners: Mutex<crate::HashMap<Utf8PathBuf, crate::HashSet<String>>>,
 
     /// Compiler invocations retained across every Cargo command in one build sequence.
     rustc_captures: Option<Utf8PathBuf>,
@@ -465,6 +466,7 @@ impl Workspace {
             cargo: config.cargo.clone(),
             runtime,
             runtime_links: Mutex::default(),
+            compilation_owners: Mutex::default(),
             rustc_captures,
             rustc_captures_ready: AtomicBool::new(false),
             physical_root: OnceLock::new(),
@@ -518,14 +520,21 @@ impl Workspace {
     }
 
     fn link_runtime_with_save(&self, package: &str, files: &[TargetFile], save: impl FnOnce(&Manifest) -> Result<()>) -> Result<()> {
-        let runtime = &self.runtime;
         let Some(path) = self.manifest_of(package, files) else {
             return Ok(());
         };
+        self.link_runtime_at_with_save(package, &path, save)
+    }
 
-        let mut manifest = Manifest::read(&path)?;
+    pub(super) fn link_runtime_at(&self, package: &str, path: &Utf8Path) -> Result<()> {
+        crate::paths::require_within(path, &self.root, "a runtime manifest")?;
+        self.link_runtime_at_with_save(package, path, Manifest::save)
+    }
+
+    fn link_runtime_at_with_save(&self, package: &str, path: &Utf8Path, save: impl FnOnce(&Manifest) -> Result<()>) -> Result<()> {
+        let mut manifest = Manifest::read(path)?;
         let original = manifest.clone();
-        manifest.link_runtime(runtime)?;
+        manifest.link_runtime(&self.runtime)?;
         save(&manifest)?;
         self.runtime_links
             .lock()
@@ -533,6 +542,38 @@ impl Workspace {
             .entry(package.to_owned())
             .or_insert((original, true));
         Ok(())
+    }
+
+    pub(super) fn remember_compilation_owners(&self, found: crate::HashMap<Utf8PathBuf, crate::HashSet<String>>) {
+        let mut owners = self.compilation_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (path, packages) in found {
+            owners.entry(physical(&self.root.join(path))).or_default().extend(packages);
+        }
+    }
+
+    pub(super) fn compilation_packages(&self) -> crate::HashSet<String> {
+        self.compilation_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn retain_guard_runtime_links<'a>(
+        &self,
+        packages: &crate::HashSet<&str>,
+        guards: impl Iterator<Item = &'a Utf8Path>,
+    ) -> Result<()> {
+        let owners = self.compilation_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut packages = packages.clone();
+        for path in guards {
+            if let Some(compiled) = owners.get(&physical(&self.root.join(path))) {
+                packages.extend(compiled.iter().map(String::as_str));
+            }
+        }
+        self.retain_runtime_links(&packages)
     }
 
     pub(super) fn retain_runtime_links(&self, packages: &crate::HashSet<&str>) -> Result<()> {
@@ -649,6 +690,7 @@ impl Workspace {
             base,
             runtime: root.join("gamma-rt"),
             runtime_links: Mutex::default(),
+            compilation_owners: Mutex::default(),
             root,
             target,
             rustc_captures: None,
@@ -775,6 +817,7 @@ impl Workspace {
             target: saved.target,
             runtime: saved.runtime,
             runtime_links: Mutex::default(),
+            compilation_owners: Mutex::default(),
             libraries: saved.libraries,
             cargo: saved.cargo,
             nextest: saved.nextest,
@@ -5357,6 +5400,28 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn explicit_runtime_manifest_linking_refuses_foreign_files_and_links_owned_files() {
+        let directory = crate::testing::workdir("workspace-runtime-manifest-");
+        let foreign = crate::testing::workdir("foreign-runtime-manifest-");
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let outside = Utf8Path::from_path(foreign.path()).unwrap().join("Cargo.toml");
+        let original = "[package]\nname='subject'\nversion='0.0.0'\n";
+        fs::write(&outside, original).unwrap();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let failure = work.link_runtime_at("subject", &outside).unwrap_err();
+        assert!(!failure.is_usage());
+        assert!(failure.to_string().contains("a runtime manifest"), "{failure}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), original);
+        assert_eq!(work.runtime_links.lock().unwrap().len(), 0);
+        let owned = root.join("Cargo.toml");
+        fs::write(&owned, original).unwrap();
+        work.link_runtime_at("subject", &owned).unwrap();
+        assert!(fs::read_to_string(&owned).unwrap().contains("gamma_rt"));
+        work.retain_runtime_links(&crate::HashSet::default()).unwrap();
+        assert_eq!(fs::read_to_string(&owned).unwrap(), original);
+    }
+
+    #[test]
     fn runtime_linking_returns_malformed_manifest_and_dependency_shape_errors() {
         for malformed in [false, true] {
             let directory = crate::testing::workdir("workspace-parent-runtime-errors-");
@@ -7670,6 +7735,7 @@ pub(super) mod tests {
             root: root.to_owned(),
             runtime: base.join("rt"),
             runtime_links: Mutex::default(),
+            compilation_owners: Mutex::default(),
             target: target.to_owned(),
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
@@ -8201,6 +8267,7 @@ pub(super) mod tests {
             runtime,
             target: Utf8PathBuf::from("/scratch/build"),
             runtime_links: Mutex::default(),
+            compilation_owners: Mutex::default(),
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
             physical_root: OnceLock::new(),

@@ -51,7 +51,10 @@ impl<'ast> Visit<'ast> for Conditional {
             syn::Item::Fn(item) if crate::cfg::CfgSet::unconditional().test_gated(&item.attrs) => return,
             syn::Item::Mod(item) => Some(&item.ident),
             syn::Item::Type(item) => Some(&item.ident),
-            syn::Item::Struct(item) => Some(&item.ident),
+            syn::Item::Struct(item) => {
+                self.uncertain |= matches!(item.fields, syn::Fields::Unit);
+                Some(&item.ident)
+            }
             syn::Item::Enum(item) => Some(&item.ident),
             syn::Item::Union(item) => Some(&item.ident),
             syn::Item::Trait(item) => Some(&item.ident),

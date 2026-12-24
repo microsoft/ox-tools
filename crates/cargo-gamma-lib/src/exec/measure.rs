@@ -475,6 +475,7 @@ fn preflight(
     let checking = reaching_packages(&survey.reach, &intending, &scope);
     converger.freeze_context(checking.as_deref());
     let cleared = Converger::preflight(work, plan, checking.as_deref(), &intended, config.test_lib, config.build, events)?;
+    link_compilation_runtimes(work, survey, plan)?;
     end_preflight(events);
 
     // A check that only passed after widening requires the instrumented build to stay wide too;
@@ -1092,6 +1093,17 @@ fn prepare_runtime_inventory(
 
 fn link_package_runtimes(work: &Workspace, survey: &Survey, plan: &Plan) -> Result<()> {
     link_package_runtimes_with(survey, |package| work.link_runtime(package, &plan.files))
+}
+
+fn link_compilation_runtimes(work: &Workspace, survey: &Survey, plan: &Plan) -> Result<()> {
+    let mutable: HashSet<_> = survey.packages().into_iter().collect();
+    let compiled = work.compilation_packages();
+    for (package, (directory, _)) in &plan.specs {
+        if compiled.contains(package) && !mutable.contains(package) {
+            work.link_runtime_at(package, &work.root.join(directory).join("Cargo.toml"))?;
+        }
+    }
+    Ok(())
 }
 
 fn link_package_runtimes_with(survey: &Survey, mut link: impl FnMut(&str) -> Result<()>) -> Result<()> {
@@ -2109,6 +2121,110 @@ mod tests {
         assert_eq!(result.stuck.len(), 0);
         assert!(!events.phases.iter().any(|(verb, _)| verb == "Excluding"));
         assert!(events.phases.iter().any(|(_, detail)| detail == "0 packages, 0 mutants"));
+    }
+
+    #[test]
+    fn preflight_links_compiling_packages_missing_from_the_mutation_inventory() {
+        for refuse_manifest in [false, true] {
+            let (_directory, initial, _selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            let manifest = initial.root.join("Cargo.toml");
+            let mut document = std::fs::read_to_string(&manifest)
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            document["workspace"]["members"] = toml_edit::value(toml_edit::Array::from_iter(["peer", "uncompiled"]));
+            std::fs::write(&manifest, document.to_string()).unwrap();
+            crate::testing::write_fixture(
+                initial.root.as_std_path(),
+                &[
+                    ("peer/Cargo.toml", "[package]\nname='peer'\nversion='0.0.0'\nedition='2024'\n"),
+                    ("peer/src/lib.rs", "pub fn peer() -> bool { true }\n"),
+                    (
+                        "uncompiled/Cargo.toml",
+                        "[package]\nname='uncompiled'\nversion='0.0.0'\nedition='2024'\n[lib]\ntest=false\ndoctest=false\n",
+                    ),
+                    ("uncompiled/src/lib.rs", "pub fn uncompiled() -> bool { true }\n"),
+                ],
+            );
+            let survey = Survey::new(
+                &crate::commands::SelectArgs {
+                    dir: initial.root,
+                    workspace: true,
+                    files: vec!["peer/src/lib.rs".into()],
+                    ..crate::commands::SelectArgs::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(survey.packages(), ["peer"]);
+            let plan = survey.skeleton();
+            let work = Workspace::adopt(survey.root.clone(), survey.target.clone());
+            work.link_runtime("peer", &plan.files).unwrap();
+            let peer_manifest = work.root.join("peer/Cargo.toml");
+            let uncompiled_manifest = work.root.join("uncompiled/Cargo.toml");
+            let uncompiled_original = std::fs::read_to_string(&uncompiled_manifest).unwrap();
+            let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+            std::fs::File::options()
+                .write(true)
+                .open(&peer_manifest)
+                .unwrap()
+                .set_modified(unchanged)
+                .unwrap();
+            std::fs::create_dir_all(&work.target).unwrap();
+            let mut artifacts = Vec::new();
+            for (package, directory) in [("subject", work.root.clone()), ("peer", work.root.join("peer"))] {
+                let artifact = work.target.join(format!("lib{package}-aaaaaaaaaaaaaaaa.rmeta"));
+                let source = directory.join("src/lib.rs").as_str().replace(' ', "\\ ");
+                std::fs::write(
+                    work.target.join(format!("{package}-aaaaaaaaaaaaaaaa.d")),
+                    format!("{artifact}: {source}\n"),
+                )
+                .unwrap();
+                artifacts.push(
+                    json!({
+                        "reason": "compiler-artifact", "manifest_path": directory.join("Cargo.toml"), "filenames": [artifact]
+                    })
+                    .to_string(),
+                );
+            }
+            let stdout = artifacts.join("\n");
+            let compiled_manifest = work.root.join("Cargo.toml");
+            config.test_workspace = true;
+            let result = super::super::build::with_compiler(
+                move |_, _, _, _| {
+                    if refuse_manifest {
+                        std::fs::write(&compiled_manifest, "[package").unwrap();
+                    }
+                    Ok(Some(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: stdout.clone().into_bytes(),
+                        stderr: Vec::new(),
+                    }))
+                },
+                || {
+                    preflight(
+                        &survey,
+                        &plan,
+                        &work,
+                        &config,
+                        &mut configured_converger(&config),
+                        &mut Recorder::default(),
+                    )
+                },
+            );
+            assert_eq!(
+                work.compilation_packages(),
+                HashSet::from_iter(["subject".to_owned(), "peer".to_owned()])
+            );
+            if refuse_manifest {
+                assert!(result.err().unwrap().message().starts_with("could not parse"));
+            } else {
+                result.unwrap();
+                assert!(std::fs::read_to_string(work.root.join("Cargo.toml")).unwrap().contains("gamma_rt"));
+            }
+            assert_eq!(std::fs::metadata(peer_manifest).unwrap().modified().unwrap(), unchanged);
+            assert_eq!(std::fs::read_to_string(uncompiled_manifest).unwrap(), uncompiled_original);
+        }
     }
 
     #[test]

@@ -324,7 +324,7 @@ impl Splices {
             .filter(|mutant| self.guards.contains_key(&mutant.ordinal))
             .map(|mutant| &*mutant.package)
             .collect();
-        work.retain_runtime_links(&packages)?;
+        work.retain_guard_runtime_links(&packages, self.guards.values().map(|(path, _)| path.as_path()))?;
         Ok(Instrumented {
             guards: if include_guards { Arc::clone(&self.guards) } else { Arc::default() },
             unavailable,

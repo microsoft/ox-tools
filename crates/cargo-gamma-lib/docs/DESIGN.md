@@ -363,10 +363,13 @@ Scores from different profiles are not directly comparable.
 
 A campaign validates its pristine scratch workspace once and freezes the package,
 target, feature, profile, and compiler context for all subsequent exclusion work.
-Runtime dependency links are installed before this validation, not between
-validation and instrumented compilation.
+Gamma installs runtime dependency links for mutable packages before this validation.
+Cargo's dependency files from successful validation identify every package that
+compiles each physical source file. Additional compiling packages receive links
+after validation, including packages with no files in the mutation selection.
 Each schema or isolation proof then restores the prepared manifest of every
-package with no emitted guard. This removes only Gamma's injection, preserves
+package that compiles no guarded file. Shared-source compilation ownership is
+independent of the package used to report a mutant. This removes only Gamma's injection, preserves
 dependencies declared by the project, and also applies after compiler withdrawals.
 Checks and isolation proofs use that same metadata-check invocation; the final
 build adds code generation without narrowing the target or package selection.
@@ -937,7 +940,9 @@ Nonstandard type annotations, inferred constructor types, trait bounds, and shad
 their files' entries. File-local declaration
 evidence is incomplete for return and assignment mutations.
 This includes nonstandard qualified value paths and calls, and `self` imports
-that can bind a standard-looking prefix. Standard-rooted paths and calls remain
+that can bind a standard-looking prefix. Local unit-struct declarations also
+retain entries because another file can implement `Default` for a bare constructor.
+Standard-rooted paths and calls remain
 cleanable when the file has no other uncertainty.
 Cleanup unions separately converted stated-value and fallback mutation passes.
 These passes retain distinct mutator identities for identical edits, including
