@@ -38,7 +38,7 @@ pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> 
     let (existing, generation) = Hints::load_for_promotion_at(&path, args.replace)?;
     if args.cleanup {
         let config = crate::config::Config::resolve(&super::cli::SelectArgs {
-            dir: root.clone(),
+            dir: selected,
             ..super::cli::SelectArgs::default()
         })?;
         let cleaned = existing.cleaned(&root, &config.errors)?;

@@ -82,6 +82,8 @@ Cache-home settings and `--cache-dir` do not change this location.
 Add `--dry-run` to preview removals.
 Cleanup examines current source files, not the last filtered run.
 It scans all mutators with the configured error replacements.
+Cleanup reads `gamma.toml` from the directory selected by `--dir`, including a workspace member.
+Source paths and relative output paths still resolve from the workspace root.
 It removes obsolete identities and entries for deleted files.
 It preserves entries in unparseable files and files with conditional compilation
 other than `#[cfg(test)]`, because their identities can depend on another build configuration.

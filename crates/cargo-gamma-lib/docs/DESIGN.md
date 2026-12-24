@@ -947,6 +947,8 @@ Inputs never implicitly select an output.
 
 `hints --cleanup` does not require a campaign record.
 It scans current source with all mutators and configured error replacements.
+Cleanup reads configuration from the directory selected by `--dir`, including a
+workspace member. Source identities and output paths remain workspace-relative.
 It removes obsolete identities and deleted paths, then compacts generalized test sets.
 Conditionally compiled files other than ordinary test modules and unparseable
 files retain their entries. Their absence from one discovery cannot prove staleness.

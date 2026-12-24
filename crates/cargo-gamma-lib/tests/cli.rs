@@ -1090,6 +1090,85 @@ fn hints_cleanup_needs_no_campaign_and_previews_then_atomically_removes_stale_en
 }
 
 #[test]
+fn hints_cleanup_uses_member_configuration_and_workspace_relative_paths() {
+    for root_config in ["", "errors = ['1', '2']\n"] {
+        let dir = workspace(SUBJECT);
+        write_fixture(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='subject'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member']\n",
+                ),
+                ("gamma.toml", root_config),
+                ("member/Cargo.toml", "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n"),
+                ("member/gamma.toml", "errors = ['7', '8']\n"),
+                (
+                    "member/src/lib.rs",
+                    "pub fn value() -> core::result::Result<u8, u8> { core::result::Result::Ok(9) }\n",
+                ),
+            ],
+        );
+        let member = Utf8PathBuf::from_path_buf(dir.path().join("member")).unwrap();
+        let (code, host) = invoke_at(&member, &["list", "mutants", "--json", "--mutators", "fn_value.err_with"]);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        let listed: serde_json::Value = serde_json::from_str(&host.out()).unwrap();
+        let population: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mutant| {
+                (
+                    mutant["id"].as_str().unwrap().to_owned(),
+                    mutant["file"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(population.len(), 2);
+        assert!(population.iter().all(|(_, file)| file == "member/src/lib.rs"));
+        seed_record(&dir, &population);
+        let base = scratch_base(&dir);
+        let (code, host) = invoke_at(&member, &["hints", "--cache-dir", base.as_str(), "--output", "member-hints.yaml"]);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        fs::remove_file(scratch_base(&dir).join("last-gamma-run.json")).unwrap();
+        let output = dir.path().join("member-hints.yaml");
+        let original = fs::read(&output).unwrap();
+        let (code, host) = invoke_at(
+            &member,
+            &[
+                "hints",
+                "--cleanup",
+                "--cache-dir",
+                base.as_str(),
+                "--output",
+                "member-hints.yaml",
+                "--dry-run",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("0 records removed"), "{}", host.err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        let (code, host) = invoke_at(
+            &member,
+            &["hints", "--cleanup", "--cache-dir", base.as_str(), "--output", "member-hints.yaml"],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert!(!member.join("member-hints.yaml").exists());
+        fs::write(member.join("gamma.toml"), "errors = ['7']\n").unwrap();
+        let (code, host) = invoke_at(
+            &member,
+            &["hints", "--cleanup", "--cache-dir", base.as_str(), "--output", "member-hints.yaml"],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("1 record removed"), "{}", host.err());
+        let cleaned: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+        assert_eq!(cleaned["files"][0]["mutants"].as_sequence().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn unchanged_promotion_and_cleanup_preserve_artifact_formatting_and_context() {
     let dir = workspace(SUBJECT);
     let population = population(&dir);
