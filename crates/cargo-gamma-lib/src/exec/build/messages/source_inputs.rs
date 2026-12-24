@@ -8,13 +8,12 @@ use camino::{Utf8Path, Utf8PathBuf};
 use syn::visit_mut::VisitMut;
 
 use super::cargo_message;
+use crate::HashSet;
 use crate::cfg::CfgSet;
 use crate::discover::{
-    DeclarationKind, block_local_module, declarations, has_conditional_path, identity, inclusion_names_in_items,
-    invalidate_included_module_contexts,
+    block_local_module, declarations, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
 };
 use crate::parse::exceeds_nesting_limit;
-use crate::{HashMap, HashSet};
 
 pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) {
     let Some(entry) = cargo_message(stdout).and_then(|message| message.target?.src_path.map(Cow::into_owned)) else {
@@ -29,7 +28,7 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
     let mut pending = vec![identity(entry)];
     let mut compiled = HashSet::default();
     let mut data = HashSet::default();
-    let mut edges = HashMap::default();
+    let mut edges = Vec::new();
     while let Some(path) = pending.pop() {
         if !compiled.insert(path.clone()) {
             continue;
@@ -42,33 +41,28 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
         if has_conditional_path(&ast.items) || block_local_module(&ast).is_some() {
             return None;
         }
+        let (shadowed, aliases) = inclusion_names_in_items(&ast.items, &CfgSet::unconditional());
         let mut embedded = EmbeddedInputs {
             base: path.parent()?,
             paths: HashSet::default(),
-            shadowed: false,
-            aliases: HashSet::default(),
+            shadowed,
+            aliases,
         };
         embedded.visit_file_mut(&mut ast);
         if embedded.shadowed {
             return None;
         }
         data.extend(embedded.paths);
-        let mut found = declarations(&path, &ast, &CfgSet::unconditional());
-        for declaration in &mut found {
-            if matches!(declaration.kind, DeclarationKind::MacroScope | DeclarationKind::Inclusion) && declaration.target.is_none() {
-                return None;
-            }
-            if let Some(target) = &mut declaration.target {
-                *target = identity(target);
-                pending.push(target.clone());
+        let found = declarations(&path, &ast, &CfgSet::unconditional());
+        for declaration in &found {
+            if let Some(target) = &declaration.target {
+                pending.push(identity(target));
             }
         }
-        edges.insert(path, found);
+        edges.push((path, found));
     }
-    invalidate_included_module_contexts(&mut edges);
-    if edges.values().flatten().any(|declaration| {
-        matches!(declaration.kind, DeclarationKind::Module | DeclarationKind::ShadowedModule) && declaration.target.is_none()
-    }) {
+    let edges = resolved_declarations_with(&edges, identity);
+    if edges.values().flatten().any(|declaration| declaration.target.is_none()) {
         return None;
     }
     data.retain(|path| !compiled.contains(path));
@@ -82,19 +76,35 @@ struct EmbeddedInputs<'a> {
     aliases: HashSet<String>,
 }
 
+impl EmbeddedInputs<'_> {
+    fn scoped_names(&mut self, (shadowed, aliases): (bool, HashSet<String>), visit: impl FnOnce(&mut Self)) {
+        self.shadowed |= shadowed;
+        let previous = self.aliases.clone();
+        self.aliases.extend(aliases);
+        visit(self);
+        self.aliases = previous;
+    }
+}
+
 impl VisitMut for EmbeddedInputs<'_> {
+    fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
+        if let Some((_, items)) = &i.content {
+            let names = inclusion_names_in_items(items, &CfgSet::unconditional());
+            self.scoped_names(names, |this| syn::visit_mut::visit_item_mod_mut(this, i));
+        } else {
+            syn::visit_mut::visit_item_mod_mut(self, i);
+        }
+    }
+
     fn visit_block_mut(&mut self, i: &mut syn::Block) {
-        let (_, aliases) = inclusion_names_in_items(
+        let names = inclusion_names_in_items(
             i.stmts.iter().filter_map(|statement| match statement {
                 syn::Stmt::Item(item) => Some(item),
                 _ => None,
             }),
             &CfgSet::unconditional(),
         );
-        let previous = self.aliases.clone();
-        self.aliases.extend(aliases);
-        syn::visit_mut::visit_block_mut(self, i);
-        self.aliases = previous;
+        self.scoped_names(names, |this| syn::visit_mut::visit_block_mut(this, i));
     }
 
     fn visit_item_macro_mut(&mut self, i: &mut syn::ItemMacro) {
@@ -141,6 +151,8 @@ mod tests {
             "const DATA: &[u8] = core::include_bytes!(\"data.rs\",);",
             "fn data() -> &'static str { std::include_str!(\"data.rs\") }",
             "mod outer { pub const DATA: &str = include_str!(\"data.rs\"); }",
+            "use core::marker::PhantomData; const DATA: &str = include_str!(\"data.rs\");",
+            "mod outer { use core::marker::PhantomData; const DATA: &str = include_str!(\"data.rs\"); }",
         ] {
             let found = data_only_inputs(entry, |_| Ok(source.to_owned())).unwrap();
             assert_eq!(found, HashSet::from_iter([identity(&entry.parent().unwrap().join("data.rs"))]));
@@ -152,6 +164,9 @@ mod tests {
             "fn data() { mod std {} let value = std::include_str!(\"data.rs\"); }",
             "fn data() { mod core {} let value = core::include_bytes!(\"data.rs\"); }",
             "macro_rules! include_str { ($p:literal) => {} } const DATA: &str = include_str!(\"data.rs\");",
+            "use core::include as include_str; const VALUE: u32 = include_str!(\"data.rs\");",
+            "mod outer { use core::include as include_bytes; const VALUE: u32 = include_bytes!(\"data.rs\"); }",
+            "use core::marker::*; const DATA: &str = include_str!(\"data.rs\");",
             "mod outer { macro_rules! include_bytes { ($p:literal) => {} } const DATA: &[u8] = include_bytes!(\"data.rs\"); }",
             "fn data() { macro_rules! include_bytes { ($p:literal) => {0} } let value = include_bytes!(\"data.rs\"); }",
             "include!(concat!(\"generated\", \".rs\")); const DATA: &str = include_str!(\"data.rs\");",
@@ -219,6 +234,21 @@ mod tests {
                 assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
             }
         }
+    }
+
+    #[test]
+    fn imported_macro_scopes_remain_unresolved_across_included_files() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let entry = root.join("lib.rs");
+        fs::write(
+            &entry,
+            "use core::include as payload; include!(\"parts.rs\"); const DATA: &str = include_str!(\"shared.rs\");",
+        )
+        .unwrap();
+        fs::write(root.join("parts.rs"), "payload!(\"shared.rs\");").unwrap();
+        fs::write(root.join("shared.rs"), "pub fn guarded() {}").unwrap();
+        assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
     }
 
     #[test]

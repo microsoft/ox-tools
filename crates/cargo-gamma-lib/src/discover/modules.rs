@@ -770,7 +770,7 @@ pub(super) fn excluded_files_with(
 }
 
 /// Normalizes identities and resolves passive macro evidence into source edges.
-pub(super) fn resolved_declarations_with(
+pub(crate) fn resolved_declarations_with(
     declared: &[(Utf8PathBuf, Vec<Declaration>)],
     mut identity: impl FnMut(&Utf8Path) -> Utf8PathBuf,
 ) -> HashMap<Utf8PathBuf, Vec<Declaration>> {
@@ -856,7 +856,7 @@ pub(super) fn resolved_declarations_with(
     edges
 }
 
-pub(crate) fn invalidate_included_module_contexts(edges: &mut HashMap<Utf8PathBuf, Vec<Declaration>>) {
+fn invalidate_included_module_contexts(edges: &mut HashMap<Utf8PathBuf, Vec<Declaration>>) {
     let included_sources: HashSet<_> = edges
         .values()
         .flatten()

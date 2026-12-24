@@ -376,6 +376,8 @@ Modules inside included files retain ownership because their paths depend on the
 include context. This applies even when the file is also an ordinary module.
 Calls through block-local aliases of data macro names retain ownership before
 macro rewriting. Qualified built-in calls and unrelated scopes remain distinct.
+Passive import inventories alone do not prevent data-only filtering. Existing
+scope resolution preserves unresolved source edges across modules and includes.
 Source analysis applies the existing nesting precheck before recursive parsing.
 Files past that limit retain compiler ownership instead of entering the parser.
 Each schema or isolation proof then restores the prepared manifest of every

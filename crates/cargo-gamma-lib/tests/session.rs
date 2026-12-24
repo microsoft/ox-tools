@@ -1839,7 +1839,7 @@ fn shared_guard_workspace() -> TempDir {
         ),
         (
             "embed",
-            "pub const SOURCE: &str = std::include_str!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { x }",
+            "use core::marker::PhantomData; pub const SOURCE: &str = std::include_str!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { let _ = PhantomData::<u32>; x }",
         ),
         (
             "bytes",
