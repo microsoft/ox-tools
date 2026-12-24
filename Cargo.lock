@@ -509,11 +509,22 @@ dependencies = [
 name = "cargo-aprz-backend"
 version = "1.2.2"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "cargo-aprz-protocol",
  "clap",
+ "fetch",
+ "jiff 1.0.0",
  "mimalloc",
+ "ohno",
+ "percent-encoding",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
  "url",
+ "xmlparser",
 ]
 
 [[package]]

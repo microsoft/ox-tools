@@ -35,6 +35,18 @@ pub struct StorageOptions {
     #[arg(long, value_parser = parse_storage_endpoint)]
     pub storage_endpoint: Option<Url>,
 
+    /// Optional custom Blob service endpoint.
+    #[arg(long, value_parser = parse_storage_endpoint)]
+    pub storage_blob_endpoint: Option<Url>,
+
+    /// Optional custom Table service endpoint.
+    #[arg(long, value_parser = parse_storage_endpoint)]
+    pub storage_table_endpoint: Option<Url>,
+
+    /// Optional custom Queue service endpoint.
+    #[arg(long, value_parser = parse_storage_endpoint)]
+    pub storage_queue_endpoint: Option<Url>,
+
     /// Optional shared storage key for local Azurite development.
     #[arg(long, value_parser = parse_nonempty)]
     pub storage_key: Option<String>,

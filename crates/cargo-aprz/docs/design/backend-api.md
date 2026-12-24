@@ -87,6 +87,11 @@ The daily Catalog contains known crates. A known crate returns `ready` catalog
 data without entering `pending`. A name absent from the loaded Catalog returns
 `unavailable`. The service does not provide spelling suggestions.
 
+The publisher writes each Catalog Generation as immutable blobs before it
+advances the active manifest. Republishing an existing generation identifier
+fails without changing the active Catalog. Historical generation pruning keeps
+fewer than 10 generations and never removes the active generation.
+
 ### Version URL
 
 `GET /v1/crates/{name}/{version}` returns:

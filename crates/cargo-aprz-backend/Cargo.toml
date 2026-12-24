@@ -25,6 +25,8 @@ name = "cargo-aprz-backend"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true, features = ["std"] }
+bytes = { workspace = true }
 cargo-aprz-protocol = { workspace = true }
 clap = { workspace = true, features = [
     "std",
@@ -34,11 +36,21 @@ clap = { workspace = true, features = [
     "error-context",
     "suggestions",
 ] }
+fetch = { workspace = true, features = ["json", "rustls", "tokio"] }
+jiff = { workspace = true, features = ["std"] }
 mimalloc = { workspace = true }
+ohno = { workspace = true, features = ["app-err"] }
+percent-encoding = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync"] }
 url = { workspace = true }
+xmlparser = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true, features = ["std"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 
 # >>> anvil-managed: anvil-lints
 [lints]

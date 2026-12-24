@@ -6,7 +6,7 @@
 mod api;
 pub mod config;
 mod ingest;
-mod storage;
+pub mod storage;
 mod telemetry;
 mod workers;
 

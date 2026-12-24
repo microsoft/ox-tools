@@ -90,6 +90,36 @@ fn accepts_optional_storage_options_for_custom_endpoints() {
 }
 
 #[test]
+fn accepts_independent_custom_service_endpoints() {
+    let cli = Cli::try_parse_from([
+        "cargo-aprz-backend",
+        "run-worker",
+        "--storage-account",
+        "devstoreaccount1",
+        "--storage-blob-endpoint",
+        "http://127.0.0.1:10000/devstoreaccount1",
+        "--storage-table-endpoint",
+        "http://127.0.0.1:10002/devstoreaccount1",
+        "--storage-queue-endpoint",
+        "http://127.0.0.1:10001/devstoreaccount1",
+    ])
+    .expect("independent service endpoints parse");
+
+    let Command::RunWorker(options) = cli.command else {
+        panic!("run-worker selected");
+    };
+    assert_eq!(options.storage.storage_blob_endpoint.as_ref().and_then(url::Url::port), Some(10000));
+    assert_eq!(
+        options.storage.storage_table_endpoint.as_ref().and_then(url::Url::port),
+        Some(10002)
+    );
+    assert_eq!(
+        options.storage.storage_queue_endpoint.as_ref().and_then(url::Url::port),
+        Some(10001)
+    );
+}
+
+#[test]
 fn rejects_empty_shared_values_and_non_http_endpoints() {
     for arguments in [
         vec!["cargo-aprz-backend", "--storage-account", " ", "serve-api"],
