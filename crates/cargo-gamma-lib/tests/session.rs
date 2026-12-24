@@ -1805,7 +1805,7 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
     let cache = TempDir::new().unwrap();
     fs::write(
         dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers=['a','b','both','included','alias','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+        "[workspace]\nmembers=['a','b','both','included','alias','conditional','local','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
     )
     .unwrap();
     for (package, source) in [
@@ -1824,6 +1824,14 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
             "use core::include as include_str; include_str!(\"../../a/src/shared.rs\");",
         ),
         (
+            "conditional",
+            "#[cfg_attr(all(), path=\"../../a/src/shared.rs\")] mod shared; pub use shared::double; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "local",
+            "pub fn double(x: u32) -> u32 { #[path=\"../../a/src/shared.rs\"] mod shared; shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
             "embed",
             "pub const SOURCE: &str = std::include_str!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { x }",
         ),
@@ -1833,16 +1841,9 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
         ),
         ("without", "pub fn double(x: u32) -> u32 { x }"),
     ] {
-        write_fixture(
-            &dir.path().join(package),
-            &[
-                (
-                    "Cargo.toml",
-                    &format!("[package]\nname='{package}'\nversion='0.0.0'\nedition='2024'\n[lints]\nworkspace=true\n"),
-                ),
-                ("src/lib.rs", &format!("#![deny(unused_crate_dependencies)]\n{source}")),
-            ],
-        );
+        let manifest = format!("[package]\nname='{package}'\nversion='0.0.0'\nedition='2024'\n[lints]\nworkspace=true\n");
+        let source = format!("#![deny(unused_crate_dependencies)]\n{source}");
+        write_fixture(&dir.path().join(package), &[("Cargo.toml", &manifest), ("src/lib.rs", &source)]);
     }
     write_fixture(
         &dir.path().join("a"),
@@ -1866,12 +1867,23 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
         args.extend(filter);
         let (code, output) = session(&dir, &args);
         assert_eq!(code, EXIT_OK, "{output}");
-        for package in ["a", "b", "both", "included", "alias", "embed", "bytes", "without"] {
+        for package in [
+            "a",
+            "b",
+            "both",
+            "included",
+            "alias",
+            "conditional",
+            "local",
+            "embed",
+            "bytes",
+            "without",
+        ] {
             assert_eq!(
                 fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
                     .unwrap()
                     .contains("gamma_rt"),
-                matches!(package, "a" | "b" | "both" | "included" | "alias"),
+                matches!(package, "a" | "b" | "both" | "included" | "alias" | "conditional" | "local"),
                 "{package}"
             );
             assert!(

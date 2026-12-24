@@ -677,7 +677,7 @@ pub(super) fn path_attribute(attrs: &[Attribute]) -> Option<String> {
 }
 
 /// Whether a conditional attribute can redirect a module path this walker cannot resolve.
-pub(super) fn has_conditional_path(items: &[Item]) -> bool {
+pub(crate) fn has_conditional_path(items: &[Item]) -> bool {
     items.iter().any(|item| {
         let Item::Mod(module) = item else { return false };
         module.attrs.iter().any(|attr| cfg_attr_has(&attr.meta, "path"))
@@ -686,7 +686,7 @@ pub(super) fn has_conditional_path(items: &[Item]) -> bool {
 }
 
 /// Finds a file-backed module inside a statement block, which the declaration walker does not enter.
-pub(super) fn block_local_module(ast: &syn::File) -> Option<&Ident> {
+pub(crate) fn block_local_module(ast: &syn::File) -> Option<&Ident> {
     #[derive(Default)]
     struct Finder<'ast> {
         inside_block: bool,

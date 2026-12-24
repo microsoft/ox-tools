@@ -371,6 +371,9 @@ Source declarations distinguish compiled modules and `include!` inputs from
 literal `include_str!` and `include_bytes!` data inputs. Data-only peers do not
 retain runtime links, while a file that is both compiled and embedded still does.
 Unresolved or shadowed inclusion evidence retains the compiler's ownership.
+Conditional module paths and block-local file modules also retain that ownership.
+Source analysis applies the existing nesting precheck before recursive parsing.
+Files past that limit retain compiler ownership instead of entering the parser.
 Each schema or isolation proof then restores the prepared manifest of every
 package that compiles no guarded file. Shared-source compilation ownership is
 independent of the package used to report a mutant. This removes only Gamma's injection, preserves

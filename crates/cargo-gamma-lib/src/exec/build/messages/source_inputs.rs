@@ -10,7 +10,8 @@ use syn::visit_mut::VisitMut;
 use super::cargo_message;
 use crate::HashSet;
 use crate::cfg::CfgSet;
-use crate::discover::{DeclarationKind, declarations, identity};
+use crate::discover::{DeclarationKind, block_local_module, declarations, has_conditional_path, identity};
+use crate::parse::exceeds_nesting_limit;
 
 pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) {
     let Some(entry) = cargo_message(stdout).and_then(|message| message.target?.src_path.map(Cow::into_owned)) else {
@@ -29,7 +30,14 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
         if !compiled.insert(path.clone()) {
             continue;
         }
-        let mut ast = syn::parse_file(&read(&path).ok()?).ok()?;
+        let text = read(&path).ok()?;
+        if exceeds_nesting_limit(&text) {
+            return None;
+        }
+        let mut ast = syn::parse_file(&text).ok()?;
+        if has_conditional_path(&ast.items) || block_local_module(&ast).is_some() {
+            return None;
+        }
         let mut embedded = EmbeddedInputs {
             base: path.parent()?,
             paths: HashSet::default(),
@@ -90,6 +98,7 @@ impl VisitMut for EmbeddedInputs<'_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -116,6 +125,8 @@ mod tests {
             "mod outer { macro_rules! include_bytes { ($p:literal) => {} } const DATA: &[u8] = include_bytes!(\"data.rs\"); }",
             "fn data() { macro_rules! include_bytes { ($p:literal) => {0} } let value = include_bytes!(\"data.rs\"); }",
             "include!(concat!(\"generated\", \".rs\")); const DATA: &str = include_str!(\"data.rs\");",
+            "#[cfg_attr(all(), path=\"data.rs\")] mod shared; const DATA: &str = include_str!(\"data.rs\");",
+            "fn data() { #[path=\"data.rs\"] mod shared; } const DATA: &str = include_str!(\"data.rs\");",
             "const DATA: &str = vendor::include_str!(\"data.rs\");",
             "const DATA: &str = vendor::std::include_str!(\"data.rs\");",
             "not valid Rust",
@@ -134,6 +145,14 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn deeply_nested_source_retains_compiler_ownership_without_recursive_parsing() {
+        let depth = crate::parse::nesting::NESTING_LIMIT + 1;
+        let text = format!("fn nested() {{ {} () {} }}", "{".repeat(depth), "}".repeat(depth));
+        assert!(exceeds_nesting_limit(&text));
+        assert!(data_only_inputs(Utf8Path::new("workspace/lib.rs"), |_| Ok(text.clone())).is_none());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 version: 4
 tool: cargo-gamma 0.9.3
 context:
-  repo_sha: 94d1be6f982e584421c08677a366f41341601ecf
+  repo_sha: 063b67d5505a2865c9704282689d8f36afebd4d8
   generated_on: 2026-12-24
 files:
 - path: crates/cargo-anvil/src/anvil/artifacts/ado.rs
@@ -307668,7 +307668,7 @@ generalized:
     test: discover::hints::tests::a_corrupt_artifact_is_no_hints_at_all
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: discover::hints::tests::a_failed_hints_rollback_leaves_a_later_successful_promotion_intact
+    test: discover::hints::tests::a_failed_hints_rollback_preserves_a_noncooperating_writers_generation
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: discover::hints::tests::a_failed_hints_rollback_preserves_a_noncooperating_writers_generation
@@ -413968,10 +413968,10 @@ generalized:
       order: 1731
     - candidate: 5725
       seeds: 1
-      hits: 873
+      hits: 880
       misses: 28
-      measuredMs: 966478
-      samples: 901
+      measuredMs: 970138
+      samples: 908
       order: 1733
     - candidate: 5831
       seeds: 1
@@ -413982,17 +413982,17 @@ generalized:
       order: 1756
     - candidate: 6293
       seeds: 1
-      hits: 151
+      hits: 153
       misses: 27
-      measuredMs: 166686
-      samples: 178
+      measuredMs: 167695
+      samples: 180
       order: 1763
     - candidate: 5479
       seeds: 1
-      hits: 242
+      hits: 243
       misses: 18
-      measuredMs: 269457
-      samples: 260
+      measuredMs: 269984
+      samples: 261
       order: 5658
     - candidate: 6377
       seeds: 1
@@ -414010,24 +414010,24 @@ generalized:
       order: 30357
     - candidate: 5462
       seeds: 1
-      hits: 86
+      hits: 90
       misses: 14
-      measuredMs: 73702
-      samples: 100
+      measuredMs: 75657
+      samples: 104
       order: 35392
     - candidate: 6634
       seeds: 1
-      hits: 20
+      hits: 24
       misses: 0
-      measuredMs: 8059
-      samples: 20
+      measuredMs: 10470
+      samples: 24
       order: 82044
     - candidate: 6635
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 0
-      measuredMs: 1548
-      samples: 5
+      measuredMs: 2339
+      samples: 6
       order: 82049
   - file: crates/cargo-gamma-engine/src/ops/collect/collector.rs
     item: Collector<'a>::emit_confident
@@ -418534,10 +418534,10 @@ generalized:
     candidates:
     - candidate: 6634
       seeds: 1
-      hits: 11
+      hits: 13
       misses: 0
-      measuredMs: 3843
-      samples: 11
+      measuredMs: 4763
+      samples: 13
       order: 82040
   - file: crates/cargo-gamma-engine/src/ops/collect/collector.rs
     item: Collector<'a>::reusable_payload
@@ -419513,10 +419513,10 @@ generalized:
       order: 76902
     - candidate: 5725
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 0
-      measuredMs: 2056
-      samples: 5
+      measuredMs: 2570
+      samples: 6
       order: 82055
   - file: crates/cargo-gamma-engine/src/ops/collect/collector.rs
     item: absent_iterator_value
@@ -428282,10 +428282,10 @@ generalized:
     candidates:
     - candidate: 6634
       seeds: 1
-      hits: 17
+      hits: 20
       misses: 0
-      measuredMs: 6372
-      samples: 17
+      measuredMs: 8087
+      samples: 20
       order: 30
   - file: crates/cargo-gamma-engine/src/ops/collect/traversal.rs
     item: collect_in
@@ -439087,10 +439087,10 @@ generalized:
       order: 98
     - candidate: 8370
       seeds: 1
-      hits: 370
+      hits: 374
       misses: 5
-      measuredMs: 382273
-      samples: 375
+      measuredMs: 383787
+      samples: 379
       order: 182
     - candidate: 8368
       seeds: 1
@@ -439136,27 +439136,27 @@ generalized:
       order: 203
     - candidate: 11289
       seeds: 1
-      hits: 14
+      hits: 16
       misses: 0
-      measuredMs: 5825
-      samples: 14
+      measuredMs: 6797
+      samples: 16
       order: 356
     - candidate: 8385
       seeds: 1
-      hits: 46
+      hits: 52
       misses: 0
-      measuredMs: 17548
-      samples: 46
+      measuredMs: 20104
+      samples: 52
       order: 358
   - file: crates/cargo-gamma-lib/src/commands/cli.rs
     item: SelectArgs::shard_info
     candidates:
     - candidate: 8385
       seeds: 1
-      hits: 14
+      hits: 16
       misses: 0
-      measuredMs: 4448
-      samples: 14
+      measuredMs: 5398
+      samples: 16
       order: 364
   - file: crates/cargo-gamma-lib/src/commands/cli.rs
     item: size
@@ -441246,10 +441246,10 @@ generalized:
     candidates:
     - candidate: 8484
       seeds: 1
-      hits: 68
+      hits: 71
       misses: 1
-      measuredMs: 52941
-      samples: 69
+      measuredMs: 54222
+      samples: 72
       order: 998
   - file: crates/cargo-gamma-lib/src/commands/dispatch.rs
     item: refuse_shard
@@ -441667,10 +441667,10 @@ generalized:
       order: 75
     - candidate: 11276
       seeds: 1
-      hits: 423
+      hits: 425
       misses: 37
-      measuredMs: 489840
-      samples: 460
+      measuredMs: 491190
+      samples: 462
       order: 80
     - candidate: 8525
       seeds: 1
@@ -441695,10 +441695,10 @@ generalized:
       order: 149
     - candidate: 8514
       seeds: 1
-      hits: 143
+      hits: 149
       misses: 14
-      measuredMs: 126255
-      samples: 157
+      measuredMs: 128938
+      samples: 163
       order: 162
     - candidate: 8517
       seeds: 1
@@ -441716,41 +441716,41 @@ generalized:
       order: 235
     - candidate: 8519
       seeds: 1
-      hits: 94
+      hits: 102
       misses: 14
-      measuredMs: 62258
-      samples: 108
+      measuredMs: 65450
+      samples: 116
       order: 236
     - candidate: 11271
       seeds: 1
-      hits: 18
+      hits: 21
       misses: 4
-      measuredMs: 14708
-      samples: 22
+      measuredMs: 16837
+      samples: 25
       order: 282
     - candidate: 11288
       seeds: 1
-      hits: 10
+      hits: 12
       misses: 1
-      measuredMs: 6942
-      samples: 11
+      measuredMs: 8448
+      samples: 13
       order: 319
     - candidate: 8516
       seeds: 1
-      hits: 4
+      hits: 5
       misses: 0
-      measuredMs: 1164
-      samples: 4
+      measuredMs: 1570
+      samples: 5
       order: 358
   - file: crates/cargo-gamma-lib/src/commands/hints.rs
     item: hints
     candidates:
     - candidate: 11251
       seeds: 1
-      hits: 146
+      hits: 147
       misses: 18
-      measuredMs: 538055
-      samples: 164
+      measuredMs: 538696
+      samples: 165
       order: 37
     - candidate: 11276
       seeds: 1
@@ -441796,10 +441796,10 @@ generalized:
       order: 136
     - candidate: 8509
       seeds: 1
-      hits: 88
+      hits: 90
       misses: 15
-      measuredMs: 214691
-      samples: 103
+      measuredMs: 215611
+      samples: 105
       order: 139
     - candidate: 8511
       seeds: 1
@@ -441810,17 +441810,17 @@ generalized:
       order: 140
     - candidate: 11270
       seeds: 1
-      hits: 26
+      hits: 29
       misses: 10
-      measuredMs: 23114
-      samples: 36
+      measuredMs: 25109
+      samples: 39
       order: 243
     - candidate: 11272
       seeds: 1
-      hits: 73
+      hits: 84
       misses: 0
-      measuredMs: 47508
-      samples: 73
+      measuredMs: 55671
+      samples: 84
       order: 258
   - file: crates/cargo-gamma-lib/src/commands/hints.rs
     item: hints_with_cargo
@@ -442193,10 +442193,10 @@ generalized:
     candidates:
     - candidate: 8532
       seeds: 1
-      hits: 171
+      hits: 172
       misses: 26
-      measuredMs: 351985
-      samples: 197
+      measuredMs: 352626
+      samples: 198
       order: 512
     - candidate: 8539
       seeds: 1
@@ -442214,17 +442214,17 @@ generalized:
       order: 518
     - candidate: 8543
       seeds: 1
-      hits: 40
+      hits: 41
       misses: 12
-      measuredMs: 119405
-      samples: 52
+      measuredMs: 120199
+      samples: 53
       order: 519
     - candidate: 8546
       seeds: 1
-      hits: 200
+      hits: 201
       misses: 7
-      measuredMs: 192350
-      samples: 207
+      measuredMs: 193027
+      samples: 208
       order: 520
     - candidate: 8534
       seeds: 1
@@ -442235,17 +442235,17 @@ generalized:
       order: 525
     - candidate: 8540
       seeds: 1
-      hits: 307
+      hits: 309
       misses: 7
-      measuredMs: 3526115
-      samples: 314
+      measuredMs: 3529288
+      samples: 316
       order: 526
     - candidate: 8553
       seeds: 1
-      hits: 80
+      hits: 82
       misses: 5
-      measuredMs: 197730
-      samples: 85
+      measuredMs: 199189
+      samples: 87
       order: 535
   - file: crates/cargo-gamma-lib/src/commands/list.rs
     item: list_mutants
@@ -442674,31 +442674,31 @@ generalized:
     candidates:
     - candidate: 11286
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 3
-      measuredMs: 6031
-      samples: 10
+      measuredMs: 6454
+      samples: 11
       order: 1017
     - candidate: 11289
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 1
-      measuredMs: 5696
-      samples: 8
+      measuredMs: 6392
+      samples: 9
       order: 1018
     - candidate: 8543
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 6508
-      samples: 7
+      measuredMs: 7097
+      samples: 8
       order: 1019
     - candidate: 8546
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 3051
-      samples: 7
+      measuredMs: 3570
+      samples: 8
       order: 1020
   - file: crates/cargo-gamma-lib/src/commands/list.rs
     item: write_pretty_json
@@ -443274,10 +443274,10 @@ generalized:
       order: 218
     - candidate: 8579
       seeds: 1
-      hits: 192
+      hits: 193
       misses: 15
-      measuredMs: 209844
-      samples: 207
+      measuredMs: 210344
+      samples: 208
       order: 221
     - candidate: 8568
       seeds: 1
@@ -443316,10 +443316,10 @@ generalized:
       order: 1255
     - candidate: 8570
       seeds: 1
-      hits: 46
+      hits: 48
       misses: 1
-      measuredMs: 32673
-      samples: 47
+      measuredMs: 33709
+      samples: 49
       order: 1487
   - file: crates/cargo-gamma-lib/src/commands/merge.rs
     item: report_merge
@@ -443375,10 +443375,10 @@ generalized:
       order: 123
     - candidate: 8555
       seeds: 1
-      hits: 214
+      hits: 215
       misses: 13
-      measuredMs: 238752
-      samples: 227
+      measuredMs: 239198
+      samples: 228
       order: 301
     - candidate: 8588
       seeds: 1
@@ -443424,10 +443424,10 @@ generalized:
       order: 328
     - candidate: 8560
       seeds: 1
-      hits: 39
+      hits: 40
       misses: 1
-      measuredMs: 38278
-      samples: 40
+      measuredMs: 39201
+      samples: 41
       order: 333
     - candidate: 8585
       seeds: 1
@@ -445065,17 +445065,17 @@ generalized:
       order: 846
     - candidate: 8597
       seeds: 1
-      hits: 400
+      hits: 402
       misses: 6
-      measuredMs: 292423
-      samples: 406
+      measuredMs: 293509
+      samples: 408
       order: 912
     - candidate: 8683
       seeds: 1
-      hits: 89
+      hits: 92
       misses: 2
-      measuredMs: 55552
-      samples: 91
+      measuredMs: 56512
+      samples: 94
       order: 1973
   - file: crates/cargo-gamma-lib/src/commands/run.rs
     item: resumed_reporting_inputs
@@ -445395,31 +445395,31 @@ generalized:
       order: 813
     - candidate: 8639
       seeds: 1
-      hits: 899
+      hits: 916
       misses: 15
-      measuredMs: 807465
-      samples: 914
+      measuredMs: 813499
+      samples: 931
       order: 814
     - candidate: 8708
       seeds: 1
-      hits: 131
+      hits: 134
       misses: 4
-      measuredMs: 110331
-      samples: 135
+      measuredMs: 111374
+      samples: 138
       order: 915
     - candidate: 8384
       seeds: 1
-      hits: 8
+      hits: 9
       misses: 3
-      measuredMs: 3019
-      samples: 11
+      measuredMs: 3669
+      samples: 12
       order: 5742
     - candidate: 11283
       seeds: 1
-      hits: 6
+      hits: 7
       misses: 0
-      measuredMs: 15572
-      samples: 6
+      measuredMs: 18398
+      samples: 7
       order: 5792
   - file: crates/cargo-gamma-lib/src/commands/run.rs
     item: run_info
@@ -445457,10 +445457,10 @@ generalized:
       order: 1394
     - candidate: 8721
       seeds: 1
-      hits: 74
+      hits: 75
       misses: 11
-      measuredMs: 77857
-      samples: 85
+      measuredMs: 78369
+      samples: 86
       order: 1397
     - candidate: 8589
       seeds: 1
@@ -445478,17 +445478,17 @@ generalized:
       order: 1407
     - candidate: 8596
       seeds: 1
-      hits: 255
+      hits: 266
       misses: 4
-      measuredMs: 204821
-      samples: 259
+      measuredMs: 209289
+      samples: 270
       order: 1408
     - candidate: 8595
       seeds: 1
-      hits: 36
+      hits: 37
       misses: 4
-      measuredMs: 28551
-      samples: 40
+      measuredMs: 29194
+      samples: 41
       order: 3848
   - file: crates/cargo-gamma-lib/src/commands/run.rs
     item: run_session
@@ -448095,10 +448095,10 @@ generalized:
       order: 555
     - candidate: 8853
       seeds: 1
-      hits: 112
+      hits: 113
       misses: 2
-      measuredMs: 124390
-      samples: 114
+      measuredMs: 124590
+      samples: 115
       order: 562
     - candidate: 8866
       seeds: 1
@@ -448144,27 +448144,27 @@ generalized:
       order: 1147
     - candidate: 8872
       seeds: 1
-      hits: 28
+      hits: 32
       misses: 0
-      measuredMs: 11470
-      samples: 28
+      measuredMs: 13673
+      samples: 32
       order: 1360
   - file: crates/cargo-gamma-lib/src/config.rs
     item: Config::apply_reporting_gates
     candidates:
     - candidate: 8692
       seeds: 1
-      hits: 112
+      hits: 113
       misses: 1
-      measuredMs: 126160
-      samples: 113
+      measuredMs: 126351
+      samples: 114
       order: 672
     - candidate: 8872
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 2938
-      samples: 7
+      measuredMs: 3490
+      samples: 8
       order: 1374
   - file: crates/cargo-gamma-lib/src/config.rs
     item: Config::apply_selection
@@ -448227,10 +448227,10 @@ generalized:
       order: 261
     - candidate: 8870
       seeds: 1
-      hits: 602
+      hits: 603
       misses: 4
-      measuredMs: 665217
-      samples: 606
+      measuredMs: 665719
+      samples: 607
       order: 622
     - candidate: 8466
       seeds: 1
@@ -448269,10 +448269,10 @@ generalized:
       order: 645
     - candidate: 8872
       seeds: 1
-      hits: 28
+      hits: 32
       misses: 0
-      measuredMs: 11230
-      samples: 28
+      measuredMs: 12521
+      samples: 32
       order: 1365
   - file: crates/cargo-gamma-lib/src/config.rs
     item: Config::cargo_options
@@ -448410,10 +448410,10 @@ generalized:
     candidates:
     - candidate: 8692
       seeds: 1
-      hits: 175
+      hits: 178
       misses: 1
-      measuredMs: 197046
-      samples: 176
+      measuredMs: 198547
+      samples: 179
       order: 459
     - candidate: 8874
       seeds: 1
@@ -448431,10 +448431,10 @@ generalized:
       order: 463
     - candidate: 8876
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 2730
-      samples: 7
+      measuredMs: 3364
+      samples: 8
       order: 1373
   - file: crates/cargo-gamma-lib/src/config.rs
     item: Config::read
@@ -451942,10 +451942,10 @@ generalized:
     candidates:
     - candidate: 9041
       seeds: 1
-      hits: 41
+      hits: 45
       misses: 15
-      measuredMs: 18471
-      samples: 56
+      measuredMs: 20966
+      samples: 60
       order: 1
     - candidate: 10321
       seeds: 1
@@ -451956,170 +451956,170 @@ generalized:
       order: 11
     - candidate: 9034
       seeds: 1
-      hits: 61
+      hits: 70
       misses: 0
-      measuredMs: 23243
-      samples: 61
+      measuredMs: 27644
+      samples: 70
       order: 97
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_expr_call
     candidates:
     - candidate: 9037
       seeds: 1
-      hits: 18
+      hits: 22
       misses: 5
-      measuredMs: 8703
-      samples: 23
+      measuredMs: 10188
+      samples: 27
       order: 455
     - candidate: 9043
       seeds: 1
-      hits: 12
+      hits: 15
       misses: 1
-      measuredMs: 4939
-      samples: 13
+      measuredMs: 6163
+      samples: 16
       order: 465
     - candidate: 9033
       seeds: 1
-      hits: 3
+      hits: 4
       misses: 0
-      measuredMs: 1384
-      samples: 3
+      measuredMs: 2080
+      samples: 4
       order: 627
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_expr_path
     candidates:
     - candidate: 9043
       seeds: 1
-      hits: 29
+      hits: 35
       misses: 3
-      measuredMs: 11227
-      samples: 32
+      measuredMs: 13846
+      samples: 38
       order: 447
     - candidate: 9037
       seeds: 1
-      hits: 20
+      hits: 25
       misses: 2
-      measuredMs: 9385
-      samples: 22
+      measuredMs: 11780
+      samples: 27
       order: 449
     - candidate: 9034
       seeds: 1
-      hits: 12
+      hits: 15
       misses: 1
-      measuredMs: 6390
-      samples: 13
+      measuredMs: 7285
+      samples: 16
       order: 456
     - candidate: 9044
       seeds: 1
-      hits: 3
+      hits: 4
       misses: 0
-      measuredMs: 1500
-      samples: 3
+      measuredMs: 1765
+      samples: 4
       order: 628
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_expr_struct
     candidates:
     - candidate: 9037
       seeds: 1
-      hits: 20
+      hits: 24
       misses: 2
-      measuredMs: 9412
-      samples: 22
+      measuredMs: 10720
+      samples: 26
       order: 305
     - candidate: 9045
       seeds: 1
-      hits: 10
+      hits: 12
       misses: 0
-      measuredMs: 3982
-      samples: 10
+      measuredMs: 4572
+      samples: 12
       order: 309
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_item
     candidates:
     - candidate: 9042
       seeds: 1
-      hits: 132
+      hits: 152
       misses: 5
-      measuredMs: 51967
-      samples: 137
+      measuredMs: 60306
+      samples: 157
       order: 119
     - candidate: 9034
       seeds: 1
-      hits: 14
+      hits: 16
       misses: 4
-      measuredMs: 5942
-      samples: 18
+      measuredMs: 6951
+      samples: 20
       order: 120
     - candidate: 9037
       seeds: 1
-      hits: 32
+      hits: 38
       misses: 4
-      measuredMs: 14846
-      samples: 36
+      measuredMs: 17602
+      samples: 42
       order: 151
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_trait_bound
     candidates:
     - candidate: 9042
       seeds: 1
-      hits: 20
+      hits: 23
       misses: 0
-      measuredMs: 6623
-      samples: 20
+      measuredMs: 7770
+      samples: 23
       order: 139
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_type_path
     candidates:
     - candidate: 9037
       seeds: 1
-      hits: 77
+      hits: 87
       misses: 11
-      measuredMs: 32237
-      samples: 88
+      measuredMs: 36170
+      samples: 98
       order: 121
     - candidate: 9042
       seeds: 1
-      hits: 62
+      hits: 73
       misses: 0
-      measuredMs: 25378
-      samples: 62
+      measuredMs: 29003
+      samples: 73
       order: 171
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_use_glob
     candidates:
     - candidate: 9042
       seeds: 1
-      hits: 20
+      hits: 23
       misses: 0
-      measuredMs: 7934
-      samples: 20
+      measuredMs: 9286
+      samples: 23
       order: 112
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_use_name
     candidates:
     - candidate: 9042
       seeds: 1
-      hits: 49
+      hits: 57
       misses: 3
-      measuredMs: 19974
-      samples: 52
+      measuredMs: 24523
+      samples: 60
       order: 106
     - candidate: 9037
       seeds: 1
-      hits: 12
+      hits: 15
       misses: 0
-      measuredMs: 5826
-      samples: 12
+      measuredMs: 7220
+      samples: 15
       order: 445
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: <Conditional as Visit<'ast>>::visit_use_rename
     candidates:
     - candidate: 9042
       seeds: 1
-      hits: 34
+      hits: 39
       misses: 0
-      measuredMs: 12862
-      samples: 34
+      measuredMs: 15044
+      samples: 39
       order: 122
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: Hints::cleaned
@@ -452157,62 +452157,62 @@ generalized:
     candidates:
     - candidate: 9037
       seeds: 1
-      hits: 48
+      hits: 55
       misses: 16
-      measuredMs: 21944
-      samples: 64
+      measuredMs: 25196
+      samples: 71
       order: 116
     - candidate: 9038
       seeds: 1
-      hits: 30
+      hits: 35
       misses: 11
-      measuredMs: 16487
-      samples: 41
+      measuredMs: 18578
+      samples: 46
       order: 170
     - candidate: 9041
       seeds: 1
-      hits: 168
+      hits: 196
       misses: 10
-      measuredMs: 61324
-      samples: 178
+      measuredMs: 71092
+      samples: 206
       order: 177
     - candidate: 9035
       seeds: 1
-      hits: 30
+      hits: 36
       misses: 2
-      measuredMs: 13142
-      samples: 32
+      measuredMs: 15577
+      samples: 38
       order: 297
     - candidate: 9040
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 2
-      measuredMs: 2870
-      samples: 7
+      measuredMs: 3231
+      samples: 8
       order: 304
     - candidate: 9036
       seeds: 1
-      hits: 3
+      hits: 4
       misses: 0
-      measuredMs: 1159
-      samples: 3
+      measuredMs: 1813
+      samples: 4
       order: 626
   - file: crates/cargo-gamma-lib/src/discover/hints/cleanup.rs
     item: known_root
     candidates:
     - candidate: 9034
       seeds: 1
-      hits: 13
+      hits: 15
       misses: 1
-      measuredMs: 5721
-      samples: 14
+      measuredMs: 7234
+      samples: 16
       order: 111
     - candidate: 9042
       seeds: 1
-      hits: 6
+      hits: 7
       misses: 0
-      measuredMs: 2389
-      samples: 6
+      measuredMs: 3078
+      samples: 7
       order: 168
   - file: crates/cargo-gamma-lib/src/discover/hints/policy_tests.rs
     item: assert_cleanup_preserves_package_identities
@@ -452695,10 +452695,10 @@ generalized:
     candidates:
     - candidate: 9055
       seeds: 1
-      hits: 38
+      hits: 43
       misses: 0
-      measuredMs: 56379
-      samples: 38
+      measuredMs: 58536
+      samples: 43
       order: 2805
   - file: crates/cargo-gamma-lib/src/discover/hints.rs
     item: Hints::load_for_promotion
@@ -452740,10 +452740,10 @@ generalized:
       order: 477
     - candidate: 9030
       seeds: 1
-      hits: 111
+      hits: 112
       misses: 2
-      measuredMs: 119754
-      samples: 113
+      measuredMs: 120333
+      samples: 114
       order: 478
     - candidate: 11251
       seeds: 1
@@ -452768,27 +452768,27 @@ generalized:
       order: 1341
     - candidate: 9047
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 3158
-      samples: 7
+      measuredMs: 3794
+      samples: 8
       order: 2802
   - file: crates/cargo-gamma-lib/src/discover/hints.rs
     item: Hints::load_for_promotion_at
     candidates:
     - candidate: 11251
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 1
-      measuredMs: 6280
-      samples: 8
+      measuredMs: 7143
+      samples: 9
       order: 2804
     - candidate: 9058
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 2853
-      samples: 7
+      measuredMs: 3361
+      samples: 8
       order: 2808
   - file: crates/cargo-gamma-lib/src/discover/hints.rs
     item: Hints::merged
@@ -453842,24 +453842,24 @@ generalized:
       order: 692
     - candidate: 11251
       seeds: 1
-      hits: 95
+      hits: 97
       misses: 14
-      measuredMs: 360094
-      samples: 109
+      measuredMs: 361599
+      samples: 111
       order: 695
     - candidate: 9051
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 0
-      measuredMs: 3106
-      samples: 5
+      measuredMs: 3766
+      samples: 6
       order: 2820
     - candidate: 8519
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 0
-      measuredMs: 2422
-      samples: 5
+      measuredMs: 3253
+      samples: 6
       order: 2821
   - file: crates/cargo-gamma-lib/src/discover/hints.rs
     item: check_retained_size
@@ -458060,34 +458060,34 @@ generalized:
     candidates:
     - candidate: 8385
       seeds: 1
-      hits: 95
+      hits: 107
       misses: 9
-      measuredMs: 37891
-      samples: 104
+      measuredMs: 43576
+      samples: 116
       order: 96
     - candidate: 8555
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 6
-      measuredMs: 20774
-      samples: 13
+      measuredMs: 21120
+      samples: 14
       order: 108
     - candidate: 9242
       seeds: 1
-      hits: 104
+      hits: 118
       misses: 4
-      measuredMs: 43304
-      samples: 108
+      measuredMs: 48753
+      samples: 122
       order: 109
   - file: crates/cargo-gamma-lib/src/discover/shard.rs
     item: weighted_shard_of
     candidates:
     - candidate: 9242
       seeds: 1
-      hits: 150
+      hits: 169
       misses: 0
-      measuredMs: 55778
-      samples: 150
+      measuredMs: 63577
+      samples: 169
       order: 117
   - file: crates/cargo-gamma-lib/src/discover/survey/native_test_util.rs
     item: checked_survey
@@ -458655,10 +458655,10 @@ generalized:
     candidates:
     - candidate: 11284
       seeds: 1
-      hits: 41
+      hits: 42
       misses: 203
-      measuredMs: 796359
-      samples: 244
+      measuredMs: 797212
+      samples: 245
       order: 3378
     - candidate: 9253
       seeds: 1
@@ -458851,17 +458851,17 @@ generalized:
       order: 4242
     - candidate: 9296
       seeds: 1
-      hits: 774
+      hits: 775
       misses: 41
-      measuredMs: 693681
-      samples: 815
+      measuredMs: 694055
+      samples: 816
       order: 5643
     - candidate: 9320
       seeds: 1
-      hits: 32
+      hits: 33
       misses: 0
-      measuredMs: 28789
-      samples: 32
+      measuredMs: 29350
+      samples: 33
       order: 5756
     - candidate: 9322
       seeds: 1
@@ -459173,17 +459173,17 @@ generalized:
       order: 2201
     - candidate: 9364
       seeds: 1
-      hits: 188
+      hits: 190
       misses: 3
-      measuredMs: 356146
-      samples: 191
+      measuredMs: 357236
+      samples: 193
       order: 2203
     - candidate: 9349
       seeds: 1
-      hits: 489
+      hits: 493
       misses: 66
-      measuredMs: 1012271
-      samples: 555
+      measuredMs: 1015099
+      samples: 559
       order: 2206
     - candidate: 8604
       seeds: 1
@@ -459236,10 +459236,10 @@ generalized:
       order: 3363
     - candidate: 9994
       seeds: 1
-      hits: 79
+      hits: 80
       misses: 6
-      measuredMs: 66191
-      samples: 85
+      measuredMs: 66724
+      samples: 86
       order: 5651
     - candidate: 9324
       seeds: 1
@@ -459250,10 +459250,10 @@ generalized:
       order: 5681
     - candidate: 11350
       seeds: 1
-      hits: 188
+      hits: 189
       misses: 8
-      measuredMs: 161134
-      samples: 196
+      measuredMs: 161418
+      samples: 197
       order: 5686
     - candidate: 11349
       seeds: 1
@@ -463123,10 +463123,10 @@ generalized:
     candidates:
     - candidate: 11072
       seeds: 1
-      hits: 79
+      hits: 89
       misses: 0
-      measuredMs: 32868
-      samples: 79
+      measuredMs: 36398
+      samples: 89
       order: 3688
   - file: crates/cargo-gamma-lib/src/elements/report.rs
     item: array
@@ -469337,10 +469337,10 @@ generalized:
     candidates:
     - candidate: 9652
       seeds: 1
-      hits: 19
+      hits: 31
       misses: 5
-      measuredMs: 6941
-      samples: 24
+      measuredMs: 11607
+      samples: 36
       order: 1
   - file: crates/cargo-gamma-lib/src/exec/build/messages/source_inputs.rs
     item: <EmbeddedInputs<'_> as VisitMut>::visit_item_mod_mut
@@ -469364,10 +469364,10 @@ generalized:
     candidates:
     - candidate: 9652
       seeds: 1
-      hits: 67
+      hits: 106
       misses: 10
-      measuredMs: 20956
-      samples: 77
+      measuredMs: 36861
+      samples: 116
       order: 4
     - candidate: 9651
       seeds: 1
@@ -469381,41 +469381,41 @@ generalized:
     candidates:
     - candidate: 9651
       seeds: 1
-      hits: 12
+      hits: 19
       misses: 9
-      measuredMs: 5002
-      samples: 21
+      measuredMs: 8143
+      samples: 28
       order: 10
     - candidate: 9652
       seeds: 1
-      hits: 32
+      hits: 51
       misses: 5
-      measuredMs: 11819
-      samples: 37
+      measuredMs: 20689
+      samples: 56
       order: 16
     - candidate: 9653
       seeds: 1
-      hits: 0
+      hits: 1
       misses: 0
-      measuredMs: 0
-      samples: 0
+      measuredMs: 368
+      samples: 1
       order: 159
   - file: crates/cargo-gamma-lib/src/exec/build/messages/source_inputs.rs
     item: remove_embedded_data
     candidates:
     - candidate: 9544
       seeds: 1
-      hits: 1
+      hits: 2
       misses: 4
-      measuredMs: 1943
-      samples: 5
+      measuredMs: 2535
+      samples: 6
       order: 68
     - candidate: 9643
       seeds: 1
-      hits: 1
+      hits: 6
       misses: 0
-      measuredMs: 180
-      samples: 1
+      measuredMs: 2446
+      samples: 6
       order: 155
   - file: crates/cargo-gamma-lib/src/exec/build/messages.rs
     item: CargoTarget<'_>::label
@@ -469487,44 +469487,44 @@ generalized:
       order: 536
     - candidate: 9643
       seeds: 1
-      hits: 0
+      hits: 1
       misses: 0
-      measuredMs: 0
-      samples: 0
+      measuredMs: 297
+      samples: 1
       order: 599
   - file: crates/cargo-gamma-lib/src/exec/build/messages.rs
     item: compilation_owners_at_with
     candidates:
     - candidate: 9544
       seeds: 1
-      hits: 15
+      hits: 24
       misses: 3
-      measuredMs: 4114
-      samples: 18
+      measuredMs: 7811
+      samples: 27
       order: 557
     - candidate: 9642
       seeds: 1
-      hits: 1
+      hits: 2
       misses: 1
-      measuredMs: 811
-      samples: 2
+      measuredMs: 1402
+      samples: 3
       order: 567
     - candidate: 9643
       seeds: 1
-      hits: 0
+      hits: 1
       misses: 0
-      measuredMs: 0
-      samples: 0
+      measuredMs: 375
+      samples: 1
       order: 598
   - file: crates/cargo-gamma-lib/src/exec/build/messages.rs
     item: compilation_owners_with
     candidates:
     - candidate: 9644
       seeds: 1
-      hits: 11
+      hits: 14
       misses: 0
-      measuredMs: 4466
-      samples: 11
+      measuredMs: 5474
+      samples: 14
       order: 533
   - file: crates/cargo-gamma-lib/src/exec/build/messages.rs
     item: compiled_sources
@@ -469666,10 +469666,10 @@ generalized:
     candidates:
     - candidate: 9645
       seeds: 1
-      hits: 781
+      hits: 796
       misses: 16
-      measuredMs: 740789
-      samples: 797
+      measuredMs: 747350
+      samples: 812
       order: 273
     - candidate: 9646
       seeds: 1
@@ -469680,10 +469680,10 @@ generalized:
       order: 287
     - candidate: 9649
       seeds: 1
-      hits: 34
+      hits: 35
       misses: 10
-      measuredMs: 39324
-      samples: 44
+      measuredMs: 39918
+      samples: 45
       order: 413
     - candidate: 9650
       seeds: 1
@@ -469694,10 +469694,10 @@ generalized:
       order: 528
     - candidate: 9648
       seeds: 1
-      hits: 14
+      hits: 15
       misses: 2
-      measuredMs: 11377
-      samples: 16
+      measuredMs: 11815
+      samples: 17
       order: 532
   - file: crates/cargo-gamma-lib/src/exec/build/messages.rs
     item: dependencies
@@ -469981,10 +469981,10 @@ generalized:
       order: 281
     - candidate: 9720
       seeds: 1
-      hits: 112
+      hits: 113
       misses: 11
-      measuredMs: 145922
-      samples: 123
+      measuredMs: 146858
+      samples: 124
       order: 282
     - candidate: 9666
       seeds: 1
@@ -470030,10 +470030,10 @@ generalized:
       order: 809
     - candidate: 9543
       seeds: 1
-      hits: 6
+      hits: 7
       misses: 1
-      measuredMs: 3591
-      samples: 7
+      measuredMs: 4130
+      samples: 8
       order: 817
   - file: crates/cargo-gamma-lib/src/exec/build/splices.rs
     item: Splices::original
@@ -470531,10 +470531,10 @@ generalized:
       order: 858
     - candidate: 9778
       seeds: 1
-      hits: 226
+      hits: 229
       misses: 4
-      measuredMs: 224405
-      samples: 230
+      measuredMs: 225510
+      samples: 233
       order: 974
     - candidate: 9777
       seeds: 1
@@ -470545,17 +470545,17 @@ generalized:
       order: 2111
     - candidate: 9779
       seeds: 1
-      hits: 16
+      hits: 17
       misses: 3
-      measuredMs: 12091
-      samples: 19
+      measuredMs: 12609
+      samples: 20
       order: 2908
     - candidate: 9544
       seeds: 1
-      hits: 9
+      hits: 12
       misses: 0
-      measuredMs: 3347
-      samples: 9
+      measuredMs: 4116
+      samples: 12
       order: 2926
   - file: crates/cargo-gamma-lib/src/exec/build.rs
     item: Converger::check_verb
@@ -475290,10 +475290,10 @@ generalized:
     candidates:
     - candidate: 9543
       seeds: 1
-      hits: 21
+      hits: 24
       misses: 0
-      measuredMs: 10454
-      samples: 21
+      measuredMs: 11795
+      samples: 24
       order: 1773
   - file: crates/cargo-gamma-lib/src/exec/manifest.rs
     item: Manifest::save
@@ -475314,20 +475314,20 @@ generalized:
       order: 1008
     - candidate: 9918
       seeds: 1
-      hits: 19
+      hits: 20
       misses: 0
-      measuredMs: 14278
-      samples: 19
+      measuredMs: 14553
+      samples: 20
       order: 1769
   - file: crates/cargo-gamma-lib/src/exec/manifest.rs
     item: Manifest::save_with
     candidates:
     - candidate: 11252
       seeds: 1
-      hits: 6
+      hits: 7
       misses: 0
-      measuredMs: 58526
-      samples: 6
+      measuredMs: 68184
+      samples: 7
       order: 1776
   - file: crates/cargo-gamma-lib/src/exec/manifest.rs
     item: WorkspaceRuntimeFeatures::from_workspace
@@ -476707,10 +476707,10 @@ generalized:
     candidates:
     - candidate: 9989
       seeds: 1
-      hits: 36
+      hits: 47
       misses: 2
-      measuredMs: 24508
-      samples: 38
+      measuredMs: 31961
+      samples: 49
       order: 4267
   - file: crates/cargo-gamma-lib/src/exec/measure.rs
     item: link_package_runtimes
@@ -477146,10 +477146,10 @@ generalized:
       order: 4227
     - candidate: 9989
       seeds: 1
-      hits: 2
+      hits: 3
       misses: 0
-      measuredMs: 1949
-      samples: 2
+      measuredMs: 2867
+      samples: 3
       order: 4281
   - file: crates/cargo-gamma-lib/src/exec/measure.rs
     item: prepare_compiler_exclusions
@@ -477324,10 +477324,10 @@ generalized:
       order: 1117
     - candidate: 11264
       seeds: 1
-      hits: 71
+      hits: 72
       misses: 43
-      measuredMs: 1109982
-      samples: 114
+      measuredMs: 1110701
+      samples: 115
       order: 1118
     - candidate: 9931
       seeds: 1
@@ -477373,10 +477373,10 @@ generalized:
       order: 1623
     - candidate: 9996
       seeds: 1
-      hits: 103
+      hits: 104
       misses: 1
-      measuredMs: 100763
-      samples: 104
+      measuredMs: 101408
+      samples: 105
       order: 1628
     - candidate: 11252
       seeds: 1
@@ -496343,10 +496343,10 @@ generalized:
     candidates:
     - candidate: 9543
       seeds: 1
-      hits: 7
+      hits: 9
       misses: 0
-      measuredMs: 3344
-      samples: 7
+      measuredMs: 4510
+      samples: 9
       order: 13682
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::complete_testing
@@ -496489,58 +496489,58 @@ generalized:
       order: 1623
     - candidate: 9543
       seeds: 1
-      hits: 9
+      hits: 10
       misses: 0
-      measuredMs: 14320
-      samples: 9
+      measuredMs: 14740
+      samples: 10
       order: 13580
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::link_runtime_at
     candidates:
     - candidate: 9989
       seeds: 1
-      hits: 3
+      hits: 4
       misses: 3
-      measuredMs: 4367
-      samples: 6
+      measuredMs: 5175
+      samples: 7
       order: 13679
     - candidate: 10869
       seeds: 1
-      hits: 9
+      hits: 12
       misses: 0
-      measuredMs: 2924
-      samples: 9
+      measuredMs: 3987
+      samples: 12
       order: 13687
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::link_runtime_at_with_save
     candidates:
     - candidate: 11290
       seeds: 1
-      hits: 3
+      hits: 4
       misses: 5
-      measuredMs: 30313
-      samples: 8
+      measuredMs: 32725
+      samples: 9
       order: 13673
     - candidate: 10938
       seeds: 1
-      hits: 6
+      hits: 8
       misses: 0
-      measuredMs: 3433
-      samples: 6
+      measuredMs: 4174
+      samples: 8
       order: 13686
     - candidate: 10937
       seeds: 1
-      hits: 3
+      hits: 4
       misses: 0
-      measuredMs: 1789
-      samples: 3
+      measuredMs: 2161
+      samples: 4
       order: 13691
     - candidate: 9543
       seeds: 1
-      hits: 6
+      hits: 8
       misses: 0
-      measuredMs: 2510
-      samples: 6
+      measuredMs: 3169
+      samples: 8
       order: 13692
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::link_runtime_with_save
@@ -496561,10 +496561,10 @@ generalized:
       order: 13612
     - candidate: 9543
       seeds: 1
-      hits: 6
+      hits: 7
       misses: 0
-      measuredMs: 2155
-      samples: 6
+      measuredMs: 2494
+      samples: 7
       order: 13613
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::manifest_of
@@ -496789,10 +496789,10 @@ generalized:
     candidates:
     - candidate: 11252
       seeds: 1
-      hits: 8
+      hits: 9
       misses: 0
-      measuredMs: 6640
-      samples: 8
+      measuredMs: 7364
+      samples: 9
       order: 13568
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::prepare_with_locks
@@ -497222,10 +497222,10 @@ generalized:
     candidates:
     - candidate: 9543
       seeds: 1
-      hits: 7
+      hits: 9
       misses: 0
-      measuredMs: 3064
-      samples: 7
+      measuredMs: 4381
+      samples: 9
       order: 13680
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::report_source_root
@@ -497314,10 +497314,10 @@ generalized:
       order: 1702
     - candidate: 10936
       seeds: 1
-      hits: 250
+      hits: 251
       misses: 0
-      measuredMs: 269890
-      samples: 250
+      measuredMs: 270232
+      samples: 251
       order: 1705
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::retain_cache_locks
@@ -497341,17 +497341,17 @@ generalized:
     candidates:
     - candidate: 9543
       seeds: 1
-      hits: 13
+      hits: 18
       misses: 3
-      measuredMs: 6738
-      samples: 16
+      measuredMs: 8751
+      samples: 21
       order: 13684
     - candidate: 10873
       seeds: 1
-      hits: 3
+      hits: 6
       misses: 0
-      measuredMs: 863
-      samples: 3
+      measuredMs: 2146
+      samples: 6
       order: 13737
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::retain_initial_hints
@@ -497385,10 +497385,10 @@ generalized:
     candidates:
     - candidate: 9543
       seeds: 1
-      hits: 91
+      hits: 103
       misses: 4
-      measuredMs: 44165
-      samples: 95
+      measuredMs: 49980
+      samples: 107
       order: 13570
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: Workspace::retain_sweep_cost
@@ -498566,45 +498566,45 @@ generalized:
     candidates:
     - candidate: 11283
       seeds: 1
-      hits: 10
+      hits: 12
       misses: 10
-      measuredMs: 97649
-      samples: 20
+      measuredMs: 102644
+      samples: 22
       order: 13601
     - candidate: 9051
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 5
-      measuredMs: 3837
-      samples: 10
+      measuredMs: 4293
+      samples: 11
       order: 13615
     - candidate: 9063
       seeds: 1
-      hits: 5
+      hits: 6
       misses: 5
-      measuredMs: 12148
-      samples: 10
+      measuredMs: 12755
+      samples: 11
       order: 13616
     - candidate: 10876
       seeds: 1
-      hits: 12
+      hits: 15
       misses: 0
-      measuredMs: 6796
-      samples: 12
+      measuredMs: 8546
+      samples: 15
       order: 13640
     - candidate: 10877
       seeds: 1
-      hits: 4
+      hits: 5
       misses: 0
-      measuredMs: 1113
-      samples: 4
+      measuredMs: 1571
+      samples: 5
       order: 13642
     - candidate: 10875
       seeds: 1
-      hits: 4
+      hits: 5
       misses: 0
-      measuredMs: 1758
-      samples: 4
+      measuredMs: 1950
+      samples: 5
       order: 13643
   - file: crates/cargo-gamma-lib/src/exec/workspace.rs
     item: claim_redirected_cache
@@ -501641,10 +501641,10 @@ generalized:
     candidates:
     - candidate: 8570
       seeds: 1
-      hits: 47
+      hits: 53
       misses: 0
-      measuredMs: 19529
-      samples: 47
+      measuredMs: 21764
+      samples: 53
       order: 1
   - file: crates/cargo-gamma-lib/src/html.rs
     item: <EscapeScript<W> as io::Write>::flush
@@ -502382,17 +502382,17 @@ generalized:
       order: 111
     - candidate: 11011
       seeds: 1
-      hits: 112
+      hits: 113
       misses: 2
-      measuredMs: 120022
-      samples: 114
+      measuredMs: 120864
+      samples: 115
       order: 116
     - candidate: 11019
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 17136
-      samples: 7
+      measuredMs: 17637
+      samples: 8
       order: 192
   - file: crates/cargo-gamma-lib/src/merge/read.rs
     item: too_large
@@ -502781,17 +502781,17 @@ generalized:
       order: 701
     - candidate: 11020
       seeds: 1
-      hits: 181
+      hits: 182
       misses: 2
-      measuredMs: 199779
-      samples: 183
+      measuredMs: 200139
+      samples: 184
       order: 703
     - candidate: 8568
       seeds: 1
-      hits: 77
+      hits: 78
       misses: 6
-      measuredMs: 88989
-      samples: 83
+      measuredMs: 89352
+      samples: 84
       order: 704
     - candidate: 11034
       seeds: 1
@@ -502900,10 +502900,10 @@ generalized:
       order: 1522
     - candidate: 11051
       seeds: 1
-      hits: 64
+      hits: 68
       misses: 2
-      measuredMs: 46513
-      samples: 66
+      measuredMs: 47831
+      samples: 70
       order: 1525
     - candidate: 11022
       seeds: 1
@@ -502921,10 +502921,10 @@ generalized:
       order: 1852
     - candidate: 8585
       seeds: 1
-      hits: 153
+      hits: 155
       misses: 9
-      measuredMs: 133842
-      samples: 162
+      measuredMs: 134834
+      samples: 164
       order: 1857
     - candidate: 11045
       seeds: 1
@@ -502949,24 +502949,24 @@ generalized:
       order: 2248
     - candidate: 11068
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 2271
-      samples: 7
+      measuredMs: 2526
+      samples: 8
       order: 2907
     - candidate: 11072
       seeds: 1
-      hits: 7
+      hits: 8
       misses: 0
-      measuredMs: 2941
-      samples: 7
+      measuredMs: 3475
+      samples: 8
       order: 2908
     - candidate: 8560
       seeds: 1
-      hits: 14
+      hits: 16
       misses: 0
-      measuredMs: 10236
-      samples: 14
+      measuredMs: 11037
+      samples: 16
       order: 2909
   - file: crates/cargo-gamma-lib/src/merge/union.rs
     item: merged_dropped_test_packages
@@ -503484,17 +503484,17 @@ generalized:
       order: 241
     - candidate: 8555
       seeds: 1
-      hits: 42
+      hits: 43
       misses: 2
-      measuredMs: 46757
-      samples: 44
+      measuredMs: 47464
+      samples: 45
       order: 839
     - candidate: 11020
       seeds: 1
-      hits: 42
+      hits: 43
       misses: 1
-      measuredMs: 42007
-      samples: 43
+      measuredMs: 42392
+      samples: 44
       order: 840
     - candidate: 11068
       seeds: 1
