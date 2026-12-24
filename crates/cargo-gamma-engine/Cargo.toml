@@ -38,7 +38,7 @@ rustc-hash = { workspace = true, features = ["std"] }
 rustc_lexer = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc", "std"] }
 strsim = { workspace = true }
-syn = { workspace = true, features = ["full", "parsing", "printing", "visit", "extra-traits", "clone-impls", "proc-macro"] }
+syn = { workspace = true, features = ["full", "parsing", "printing", "visit", "visit-mut", "extra-traits", "clone-impls", "proc-macro"] }
 
 [dev-dependencies]
 bolero = { workspace = true }

@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 
 use syn::visit::{self, Visit};
+use syn::visit_mut::{self, VisitMut};
 use syn::{GenericArgument, GenericParam, Generics, Path, PathArguments, ReturnType, Type, TypeParamBound, WherePredicate};
 
 use super::super::defaults::{DefaultPaths, standard_defaulted_parameters};
@@ -17,11 +18,22 @@ use crate::{HashMap, HashSet};
 
 pub(super) const LOCAL_MODULE: &str = "<gamma-local-module>";
 
+/// The identity that frozen types are compared by.
+///
+/// Parentheses only group a type's tokens, so an identity has none and `&(T)` equals `&T`. Compare an
+/// identity, never print it: without its parentheses `&(dyn A + B)` is not a type.
 pub(super) fn frozen_type_identity(ty: &Type) -> Type {
+    struct Unparenthesized;
+    impl VisitMut for Unparenthesized {
+        fn visit_type_mut(&mut self, i: &mut Type) {
+            *i = strip(i).clone();
+            visit_mut::visit_type_mut(self, i);
+        }
+    }
     let imports = HashMap::default();
     let defaults = Defaults::default();
     let mut budget = TYPE_EXPANSION_LIMIT;
-    Types {
+    let mut identity = Types {
         abstracts: &[],
         defaulted: &[],
         imports: &imports,
@@ -37,7 +49,9 @@ pub(super) fn frozen_type_identity(ty: &Type) -> Type {
         // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The alias inventory is None above. instantiate_alias_with_budget returns None before consuming any budget, so toggling alias expansion cannot change any result.")]
         true,
         &mut budget,
-    )
+    );
+    Unparenthesized.visit_type_mut(&mut identity);
+    identity
 }
 
 pub(super) fn contains_unknown_type(ty: &Type) -> bool {

@@ -8837,6 +8837,18 @@ fn parenthesized_operand_types_keep_known_operator_results() {
             "crate::Owner",
             "fn f(owner: Owner, lhs: Left) -> u8 { lhs + owner }",
         ),
+        // The collector records the type of `&owner` as `&(crate::Owner)`, and of `&&owner` as
+        // `&(&(crate::Owner))`.
+        (
+            "&crate::Owner",
+            "crate::Owner",
+            "fn f(owner: crate::Owner, lhs: Left) -> u8 { lhs + &owner }",
+        ),
+        (
+            "&&crate::Owner",
+            "crate::Owner",
+            "fn f(owner: crate::Owner, lhs: Left) -> u8 { lhs + &&owner }",
+        ),
     ] {
         let source = format!(
             "struct Owner(u8); struct Left(u8); impl core::ops::Add<{rhs}> for Left {{ type Output = u8; fn add(self, rhs: {rhs}) -> u8 {{ rhs.0 }} }} impl {self_type} {{ {function} }}"
@@ -8845,6 +8857,61 @@ fn parenthesized_operand_types_keep_known_operator_results() {
             mutators(&source, "arith.add_to_sub", &CfgSet::parse("")),
             Vec::<&str>::new(),
             "{rhs} / {self_type}: {function}"
+        );
+    }
+}
+
+#[test]
+fn parentheses_nested_in_operand_types_keep_known_operator_results() {
+    // `Left` adds the right-hand type and has no other operator, so `-` in place of `+` cannot compile.
+    for (rhs, parameter) in [
+        ("Option<&crate::Owner>", "Option<&crate::Owner>"),
+        ("Option<&crate::Owner>", "Option<&(crate::Owner)>"),
+        ("Option<&(crate::Owner)>", "Option<&crate::Owner>"),
+        ("(&crate::Owner, bool)", "(&(crate::Owner), bool)"),
+    ] {
+        let source = format!(
+            "struct Owner(u8); struct Left(u8); impl core::ops::Add<{rhs}> for Left {{ type Output = u8; fn add(self, _: {rhs}) -> u8 {{ self.0 }} }} fn f(owner: {parameter}, lhs: Left) -> u8 {{ lhs + owner }}"
+        );
+        assert_eq!(
+            mutators(&source, "arith.add_to_sub", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{rhs} / {parameter}"
+        );
+    }
+}
+
+#[test]
+fn parenthesized_operator_outputs_are_the_type_inside() {
+    // `-` in place of `+` compiles only where both operators give the same type.
+    for (output, expected) in [
+        ("u8", vec!["arith.add_to_sub"]),
+        ("(u8)", vec!["arith.add_to_sub"]),
+        ("u16", vec![]),
+    ] {
+        let source = format!(
+            "struct Owner(u8); struct Left(u8); impl core::ops::Add<&crate::Owner> for Left {{ type Output = {output}; fn add(self, rhs: &crate::Owner) -> {output} {{ rhs.0.into() }} }} impl core::ops::Sub<&crate::Owner> for Left {{ type Output = u8; fn sub(self, rhs: &crate::Owner) -> u8 {{ rhs.0 }} }} fn f(owner: &crate::Owner, lhs: Left) -> {output} {{ lhs + owner }}"
+        );
+        assert_eq!(mutators(&source, "arith.add_to_sub", &CfgSet::parse("")), expected, "{output}");
+    }
+}
+
+#[test]
+fn parenthesized_branch_types_keep_known_method_return_types() {
+    // Deleting `continue` leaves a unit arm beside a `Result` arm, which cannot compile.
+    for (parameter, branch) in [
+        ("&Owner", "owner"),
+        ("&(Owner)", "owner"),
+        // The collector records the type of `&owner` as `&(Owner)`.
+        ("Owner", "&owner"),
+    ] {
+        let source = format!(
+            "struct Owner; impl Owner {{ fn make(&self) -> Result<u8, ()> {{ Ok(1) }} }} fn f(owner: {parameter}, other: &Owner, pick: bool, flag: bool) {{ loop {{ let _ = match flag {{ true => {{ match pick {{ true => {branch}, false => other }}.make() }}, false => {{ continue; }} }}; }} }}"
+        );
+        assert_eq!(
+            mutators(&source, "loop.delete_continue", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{parameter}: {branch}"
         );
     }
 }

@@ -1470,6 +1470,28 @@ fn comparison_identities_qualify_standard_paths_without_rebinding_nominals() {
 }
 
 #[test]
+fn comparison_identities_have_no_parentheses() {
+    for (parenthesized, plain) in [
+        ("(crate::Owner)", "crate::Owner"),
+        ("&(crate::Owner)", "&crate::Owner"),
+        ("&((crate::Owner))", "&crate::Owner"),
+        ("std::option::Option<&(crate::Owner)>", "std::option::Option<&crate::Owner>"),
+        ("(&(crate::Owner), [(u8); 2])", "(&crate::Owner, [u8; 2])"),
+    ] {
+        let plain: Type = parse_str(plain).unwrap();
+        assert_eq!(
+            frozen_type_identity(&parse_str(parenthesized).unwrap()),
+            frozen_type_identity(&plain),
+            "{parenthesized}"
+        );
+    }
+    // The success type of an `io::Result` is rebuilt from tokens, where a bounded trait object behind
+    // a reference still needs its parentheses.
+    let object: Type = parse_quote!(std::io::Result<&(dyn crate::Marker + Send)>);
+    assert!(!contains_unknown_type(&frozen_type_identity(&object)));
+}
+
+#[test]
 fn reference_wrapped_alias_cycles_stop_with_unknown_primitive_kind() {
     with_types("", |types| {
         let aliases = HashMap::from_iter([(
