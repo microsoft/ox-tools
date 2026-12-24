@@ -106,6 +106,14 @@ Real-Azure tests self-skip unless `ENABLE_AZURE=1`. When the variable is set, mi
 
 The root `justfile` defines `just aprz-test-azure` outside the `# >>> anvil-managed` block. The standalone `.github/workflows/aprz-azure-tests.yml` workflow uses path filters for `cargo-aprz*`, skips fork pull requests through `head.repo.full_name == github.repository`, requests `id-token: write`, and runs the cleanup sweep in an `if: always()` step. This setup leaves every Anvil-managed file unchanged.
 
+## External provider test harness
+
+Provider parsers and HTTP clients use local mock HTTP servers with trimmed real-world fixtures (crates.io CSVs, RustSec advisories, docs.rs rustdoc JSON, GitHub and Codeberg pagination and rate-limit headers, and Codecov JSON) plus temporary local bare Git repositories for blobless clone and `.github/workflows` inspection. These offline tests run on every `cargo test` and `just anvil-pr-test`.
+
+Live upstream contract smoke tests self-skip unless `ENABLE_UPSTREAM_TESTS=1`. Each test performs one small read-only request against a stable public crate or repository (for example `serde` and a small Codeberg-hosted crate), covering `.crate` tarball analysis, docs.rs rustdoc JSON parsing, RustSec advisory ingestion, blobless Git cloning, one page of GitHub issues and pull requests, Codeberg issues and pull requests, Codecov coverage lookup, and streaming CSV header validation on `db-dump.tar.gz`.
+
+The root `justfile` defines `just aprz-test-upstream` outside the `# >>> anvil-managed` block for local runs when changing provider code. A standalone daily scheduled workflow (`.github/workflows/aprz-upstream-smoke.yml`) runs `just aprz-test-upstream` once per day without gating pull requests or editing Anvil-managed files. Runtime health endpoints remain strictly internal (process and Azure Storage only), while dashboards monitor per-provider `ready` versus `unavailable` rates in `pre01`.
+
 ## WSL2 build and `pre01` deployment
 
 The corporate network allows the host Cargo toolchain to fetch dependencies but does not allow those downloads inside `docker build`. `scripts/Deploy-Backend.ps1` therefore builds the native Linux executable through WSL2 and performs no compilation in Docker.

@@ -158,6 +158,33 @@ Full-mode development verification uses the developer's dedicated resource
 group and public routing. A developer also starts `pre01` deployment. Normal
 validation does not deploy or mutate `pre01`.
 
+### External provider verification
+
+Third-party providers (crates.io, RustSec, docs.rs, GitHub, Codeberg, public
+Git remotes, and Codecov) can change formats or rate limits independently of
+repository changes. Verification uses a layered approach to catch both parser
+bugs and upstream drift without making pull-request validation flaky:
+
+- **Deterministic offline tests** run on every pull request inside `cargo test`
+  and `just anvil-pr-test`. Provider clients run against local mock HTTP
+  servers loaded with trimmed real-world response fixtures, and Git inspection
+  runs against temporary local bare repositories. These tests verify parsing,
+  pagination, decompression, backoff, and error-to-`unavailable` transitions
+  with zero network dependency.
+- **Live upstream contract smoke tests** run one small read-only request per
+  provider against stable public crates and repositories. They self-skip unless
+  `ENABLE_UPSTREAM_TESTS=1` is set. Developers run them locally with
+  `just aprz-test-upstream` when modifying provider code, and a standalone
+  daily scheduled CI workflow runs them to catch upstream format or API drift
+  (such as a `rustdoc-types` format bump) within one day. They do not block
+  pull requests because external outages and shared CI IP rate limits would
+  cause unrelated failures.
+- **Runtime observability in `pre01`** tracks per-provider `ready` versus
+  `unavailable` rates in dashboards so silent fail-open degradation stands out
+  immediately. Service health endpoints check only process health and Azure
+  Storage reachability; they never probe third-party providers, so an external
+  outage cannot restart healthy replicas.
+
 See [Local development and operations](../implementation/local-dev-and-operations.md)
 for the concrete scripts, Azurite configuration, Dev Tunnels supervision, and
 Bicep modules.
