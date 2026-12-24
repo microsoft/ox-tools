@@ -489,7 +489,7 @@ fn inclusion_names(ast: &syn::File, cfg: &CfgSet) -> (bool, HashSet<String>) {
     clippy::too_many_lines,
     reason = "the local visitor and both build predicates share one namespace inventory"
 )]
-fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'ast Item>, cfg: &CfgSet) -> (bool, HashSet<String>) {
+pub(crate) fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'ast Item>, cfg: &CfgSet) -> (bool, HashSet<String>) {
     #[derive(Default)]
     struct Finder {
         shadowed: bool,
@@ -856,7 +856,7 @@ pub(super) fn resolved_declarations_with(
     edges
 }
 
-fn invalidate_included_module_contexts(edges: &mut HashMap<Utf8PathBuf, Vec<Declaration>>) {
+pub(crate) fn invalidate_included_module_contexts(edges: &mut HashMap<Utf8PathBuf, Vec<Declaration>>) {
     let included_sources: HashSet<_> = edges
         .values()
         .flatten()

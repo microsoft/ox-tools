@@ -1797,17 +1797,15 @@ fn nextest_workspace_keeps_runtime_only_in_packages_with_emitted_mutants_on_repe
     }
 }
 
-#[test]
-fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_source() {
-    step_aside_if_nested!();
-    step_aside_without_nextest!();
+fn shared_guard_workspace() -> TempDir {
     let dir = workspace("");
-    let cache = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers=['a','b','both','included','alias','conditional','local','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
-    )
-    .unwrap();
+    write_fixture(
+        dir.path(),
+        &[(
+            "Cargo.toml",
+            "[workspace]\nmembers=['a','b','both','included','alias','conditional','local','include_context','block_alias','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+        )],
+    );
     for (package, source) in [
         ("a", "mod shared; pub use shared::double;"),
         ("b", "#[path=\"../../a/src/shared.rs\"] mod shared; pub use shared::double;"),
@@ -1832,6 +1830,14 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
             "pub fn double(x: u32) -> u32 { #[path=\"../../a/src/shared.rs\"] mod shared; shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
         ),
         (
+            "include_context",
+            "include!(\"../../a/src/parts.rs\"); pub fn double(x: u32) -> u32 { shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "block_alias",
+            "pub fn double(x: u32) -> u32 { mod included { use core::include as include_str; include_str!(\"../../a/src/shared.rs\"); } included::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
             "embed",
             "pub const SOURCE: &str = std::include_str!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { x }",
         ),
@@ -1847,11 +1853,24 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
     }
     write_fixture(
         &dir.path().join("a"),
-        &[(
-            "src/shared.rs",
-            "pub fn double(x: u32) -> u32 { x * 2 }\n#[cfg(test)] mod tests { #[test] fn doubles() { assert_eq!(super::double(3), 6); } }\n",
-        )],
+        &[
+            (
+                "src/shared.rs",
+                "pub fn double(x: u32) -> u32 { x * 2 }\n#[cfg(test)] mod tests { #[test] fn doubles() { assert_eq!(super::double(3), 6); } }\n",
+            ),
+            ("src/parts.rs", "mod shared;"),
+            ("src/parts/shared.rs", "pub fn different() {}"),
+        ],
     );
+    dir
+}
+
+#[test]
+fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_source() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    let dir = shared_guard_workspace();
+    let cache = TempDir::new().unwrap();
     for filter in [Vec::new(), vec!["--file", "a/src/shared.rs"]] {
         let mut args = vec![
             "--mutators",
@@ -1875,6 +1894,8 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
             "alias",
             "conditional",
             "local",
+            "include_context",
+            "block_alias",
             "embed",
             "bytes",
             "without",
@@ -1883,7 +1904,7 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
                 fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
                     .unwrap()
                     .contains("gamma_rt"),
-                matches!(package, "a" | "b" | "both" | "included" | "alias" | "conditional" | "local"),
+                !matches!(package, "embed" | "bytes" | "without"),
                 "{package}"
             );
             assert!(

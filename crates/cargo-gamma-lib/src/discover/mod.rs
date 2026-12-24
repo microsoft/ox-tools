@@ -21,7 +21,10 @@ mod survey;
 mod target_file;
 mod workspace_snapshot;
 
-pub(crate) use modules::{DeclarationKind, block_local_module, declarations, has_conditional_path, identity};
+pub(crate) use modules::{
+    DeclarationKind, block_local_module, declarations, has_conditional_path, identity, inclusion_names_in_items,
+    invalidate_included_module_contexts,
+};
 
 #[cfg(any(test, feature = "internals"))]
 #[doc(hidden)]

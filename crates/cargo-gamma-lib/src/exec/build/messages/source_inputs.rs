@@ -8,10 +8,13 @@ use camino::{Utf8Path, Utf8PathBuf};
 use syn::visit_mut::VisitMut;
 
 use super::cargo_message;
-use crate::HashSet;
 use crate::cfg::CfgSet;
-use crate::discover::{DeclarationKind, block_local_module, declarations, has_conditional_path, identity};
+use crate::discover::{
+    DeclarationKind, block_local_module, declarations, has_conditional_path, identity, inclusion_names_in_items,
+    invalidate_included_module_contexts,
+};
 use crate::parse::exceeds_nesting_limit;
+use crate::{HashMap, HashSet};
 
 pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) {
     let Some(entry) = cargo_message(stdout).and_then(|message| message.target?.src_path.map(Cow::into_owned)) else {
@@ -26,6 +29,7 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
     let mut pending = vec![identity(entry)];
     let mut compiled = HashSet::default();
     let mut data = HashSet::default();
+    let mut edges = HashMap::default();
     while let Some(path) = pending.pop() {
         if !compiled.insert(path.clone()) {
             continue;
@@ -42,20 +46,30 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
             base: path.parent()?,
             paths: HashSet::default(),
             shadowed: false,
+            aliases: HashSet::default(),
         };
         embedded.visit_file_mut(&mut ast);
         if embedded.shadowed {
             return None;
         }
         data.extend(embedded.paths);
-        for declaration in declarations(&path, &ast, &CfgSet::unconditional()) {
+        let mut found = declarations(&path, &ast, &CfgSet::unconditional());
+        for declaration in &mut found {
             if matches!(declaration.kind, DeclarationKind::MacroScope | DeclarationKind::Inclusion) && declaration.target.is_none() {
                 return None;
             }
-            if let Some(target) = declaration.target {
-                pending.push(identity(&target));
+            if let Some(target) = &mut declaration.target {
+                *target = identity(target);
+                pending.push(target.clone());
             }
         }
+        edges.insert(path, found);
+    }
+    invalidate_included_module_contexts(&mut edges);
+    if edges.values().flatten().any(|declaration| {
+        matches!(declaration.kind, DeclarationKind::Module | DeclarationKind::ShadowedModule) && declaration.target.is_none()
+    }) {
+        return None;
     }
     data.retain(|path| !compiled.contains(path));
     Some(data)
@@ -65,9 +79,24 @@ struct EmbeddedInputs<'a> {
     base: &'a Utf8Path,
     paths: HashSet<Utf8PathBuf>,
     shadowed: bool,
+    aliases: HashSet<String>,
 }
 
 impl VisitMut for EmbeddedInputs<'_> {
+    fn visit_block_mut(&mut self, i: &mut syn::Block) {
+        let (_, aliases) = inclusion_names_in_items(
+            i.stmts.iter().filter_map(|statement| match statement {
+                syn::Stmt::Item(item) => Some(item),
+                _ => None,
+            }),
+            &CfgSet::unconditional(),
+        );
+        let previous = self.aliases.clone();
+        self.aliases.extend(aliases);
+        syn::visit_mut::visit_block_mut(self, i);
+        self.aliases = previous;
+    }
+
     fn visit_item_macro_mut(&mut self, i: &mut syn::ItemMacro) {
         self.shadowed |= i
             .ident
@@ -88,6 +117,7 @@ impl VisitMut for EmbeddedInputs<'_> {
             && let Ok(paths) = i.parse_body_with(syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated)
             && paths.len() == 1
         {
+            self.shadowed |= i.path.get_ident().is_some_and(|name| self.aliases.contains(&name.to_string()));
             for path in paths {
                 self.paths.insert(identity(&self.base.join(path.value())));
             }
@@ -144,6 +174,50 @@ mod tests {
                 data_only_inputs(entry, |_| Ok(source.to_owned())).is_none_or(|paths| paths.is_empty()),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn block_scoped_include_aliases_are_not_assumed_to_embed_data() {
+        for name in ["include_str", "include_bytes"] {
+            for expression in [format!("{name}!(\"value.rs\")"), format!("{{ {name}!(\"value.rs\") }}")] {
+                let text = format!("fn value() -> u32 {{ use core::include as {name}; {expression} }}");
+                assert!(data_only_inputs(Utf8Path::new("workspace/lib.rs"), |_| Ok(text.clone())).is_none());
+            }
+        }
+        for text in [
+            "fn data() { use std::vec::Vec; let _ = include_str!(\"data.rs\"); }",
+            "fn data() { use core::include as include_str; let _ = std::include_str!(\"data.rs\"); }",
+            "fn data() { { use core::include as include_str; } let _ = include_str!(\"data.rs\"); }",
+        ] {
+            assert_eq!(
+                data_only_inputs(Utf8Path::new("workspace/lib.rs"), |_| Ok(text.to_owned())).unwrap(),
+                HashSet::from_iter([identity(Utf8Path::new("workspace/data.rs"))])
+            );
+        }
+    }
+
+    #[test]
+    fn included_module_contexts_retain_ownership_regardless_of_lexical_resolution_or_visit_order() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let entry = root.join("lib.rs");
+        fs::write(root.join("parts.rs"), "mod shared;").unwrap();
+        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
+        for lexical_target_exists in [false, true] {
+            if lexical_target_exists {
+                fs::create_dir(root.join("parts")).unwrap();
+                fs::write(root.join("parts/shared.rs"), "pub fn different() {}").unwrap();
+            }
+            for declarations in [
+                "include!(\"parts.rs\");",
+                "include!(\"./parts.rs\");",
+                "#[path=\"parts.rs\"] mod ordinary; include!(\"parts.rs\");",
+                "include!(\"parts.rs\"); #[path=\"parts.rs\"] mod ordinary;",
+            ] {
+                fs::write(&entry, format!("{declarations} const DATA: &str = include_str!(\"shared.rs\");")).unwrap();
+                assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
+            }
         }
     }
 

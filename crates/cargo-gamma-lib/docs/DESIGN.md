@@ -372,6 +372,10 @@ literal `include_str!` and `include_bytes!` data inputs. Data-only peers do not
 retain runtime links, while a file that is both compiled and embedded still does.
 Unresolved or shadowed inclusion evidence retains the compiler's ownership.
 Conditional module paths and block-local file modules also retain that ownership.
+Modules inside included files retain ownership because their paths depend on the
+include context. This applies even when the file is also an ordinary module.
+Calls through block-local aliases of data macro names retain ownership before
+macro rewriting. Qualified built-in calls and unrelated scopes remain distinct.
 Source analysis applies the existing nesting precheck before recursive parsing.
 Files past that limit retain compiler ownership instead of entering the parser.
 Each schema or isolation proof then restores the prepared manifest of every
