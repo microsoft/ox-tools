@@ -23,7 +23,7 @@ Start-DevStack.ps1
   +-- observed -> structured stdout
 ```
 
-The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio`, `arty`, and `serde` crate families quickly enough for an ordinary development loop. On first run, `Start-DevStack.ps1` creates schema-versioned JSON at `.aprz-devstack.json` with those filters, schedule timings, storage endpoints, and minimal-mode defaults. The file can override the crate-name prefixes, or disable filtering with an empty array. It also defines the fields that a future full-stack script can supply without introducing a production backend config file.
+The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio`, `arty`, and `serde` crate families quickly enough for an ordinary development loop. On first run, `Start-DevStack.ps1` creates schema-versioned JSON at `.aprz-devstack.json` with those filters, schedule timings, storage endpoints, and minimal-mode defaults. The file can override the crate-name prefixes, or disable filtering with an empty array. It also contains the fields that `Deploy-DevStack.ps1` supplies in full mode without introducing a production backend config file.
 
 The production `cargo-aprz-backend` process accepts only `clap` command-line arguments and does not read this configuration file. `Start-DevStack.ps1` translates the local file into explicit CLI flags. If parsing or schema validation fails, the script exits with a clear instruction to delete and regenerate the local configuration file.
 
@@ -40,22 +40,35 @@ The built-in default points to `pre01`; local development selects its URL explic
 
 ## Full mode
 
-Full mode runs local backend processes against a developer's Azure resource group, collector, Front Door, and Dev Tunnels. `scripts\Deploy-DevStack.ps1 -Name <name>` creates `rg-aprz-dev-<name>` and writes the local gitignored configuration with that mode and stack name. It can also tear down the developer resource group and Dev Tunnel, and then clears the local configuration. The deployment includes real Azure Storage, Key Vault, Azure Front Door Standard, and Azure Monitor.
+Full mode runs local backend processes against a developer's Entra-only Azure
+Storage account and exposes the API through a persistent anonymous Dev Tunnel.
+`scripts\Deploy-DevStack.ps1 -StackName <name> -Location <region>
+-Subscription <id>` creates the `aprz-dev-<name>` resource group, storage
+account, and Dev Tunnel. Add `-WithFrontDoor` to deploy Azure Front Door
+Standard; `-NoFrontDoor` explicitly selects the default direct-tunnel-only
+deployment.
 
-After deployment, `scripts\Start-DevStack.ps1` reads the active mode and resource group from the local configuration and runs the backend locally against that group. It starts a local collector that exports OTLP to the group's Azure Monitor resources. It exposes the local API through a persistent anonymous Microsoft Dev Tunnel and configures Front Door to use that tunnel as its origin.
+`Deploy-DevStack.ps1` writes the stack name, Storage account, Dev Tunnel ID,
+direct URL, and optional Front Door URL to `.aprz-devstack.json`. It also maps
+the configured `apiListen` port, which defaults to 8080. The signed-in Entra
+user receives Blob, Table, and Queue Data Contributor roles. The Storage
+account rejects shared-key authentication.
 
-The Dev Tunnel supervisor watches and restarts `devtunnel host` after failure or sleep.
+`scripts\Start-DevStack.ps1` sees the full-stack configuration, skips Azurite,
+and passes `--storage-account <name>` to every backend role so the Azure SDK
+uses the signed-in developer identity. It runs `devtunnel host <tunnel-id>`
+beside `serve-api` and `run-worker`, monitors each process, and terminates all
+of them on exit.
 
 ```mermaid
 sequenceDiagram
     participant API as Local serve-api
-    participant Sup as Dev Tunnel supervisor
+    participant Host as devtunnel host
     participant Tun as Microsoft Dev Tunnel
     participant AFD as Azure Front Door
     participant CLI as cargo-aprz
 
-    Sup->>Tun: user show / login if required
-    Sup->>Tun: host persistent anonymous tunnel
+    Host->>Tun: host persistent anonymous tunnel
     CLI->>Tun: direct GET with JSON accept
     Tun->>API: localhost:8080
     API-->>Tun: cacheable 200 OK envelope
@@ -67,19 +80,24 @@ sequenceDiagram
     AFD-->>CLI: edge response
 ```
 
-The supervisor polls every 2 seconds for process exit, authentication-error output, or a wall-clock gap longer than 60 seconds. On any fault it stops the tunnel process, waits 5 seconds, checks login state, and restarts the host. The pause detection recovers from laptop sleep and connection suspension.
-
-Full mode API traffic avoids the Dev Tunnels anti-phishing interstitial through `Accept: application/json`. For optional CDN verification, `frontdoor.bicep` deploys a dev-only route-level `Microsoft.Cdn/profiles/ruleSets` resource. Its rule uses the `ModifyRequestHeader` action, sets `X-Tunnel-Skip-AntiPhishing-Page: true`, and has empty `conditions`. The `Microsoft.Cdn/profiles/afdEndpoints/routes` resource attaches it through `properties.ruleSets`. The dev full-stack `Microsoft.Cdn/profiles/originGroups` resource contains one Dev Tunnel origin and omits `healthProbeSettings`, so AFD does not mark an offline tunnel degraded.
+Full mode API traffic avoids the Dev Tunnels anti-phishing interstitial through `Accept: application/json`. For optional CDN verification, `devstack.bicep` deploys a dev-only route-level `Microsoft.Cdn/profiles/ruleSets` resource. Its rule uses the `ModifyRequestHeader` action, sets `X-Tunnel-Skip-AntiPhishing-Page: true`, and has empty `conditions`. The `Microsoft.Cdn/profiles/afdEndpoints/routes` resource attaches it through `properties.ruleSets` and does not override a `Cache-Control` response header from the origin. The dev full-stack `Microsoft.Cdn/profiles/originGroups` resource contains one Dev Tunnel origin and omits `healthProbeSettings`, so AFD does not mark an offline tunnel degraded.
 
 The direct Dev Tunnel URL is the primary local full-stack endpoint. It starts immediately and does not depend on Azure Front Door control-plane propagation. Startup prints that URL first and prints the Azure Front Door URL beside it as the optional CDN-verification path:
 
 ```powershell
 Start-DevStack.ps1
+# Local URL: http://127.0.0.1:8080
 # Direct Dev Tunnel URL: https://...devtunnels.ms
 # Azure Front Door URL: https://...azurefd.net
 cargo aprz crates tokio --backend-url 'https://...devtunnels.ms'
 $env:APRZ_BACKEND_URL = 'https://...devtunnels.ms'
 ```
+
+To remove a deployed stack, run `Deploy-DevStack.ps1 -Destroy -StackName <name>
+-Subscription <id>` or use the `-Unapply` alias. The command confirms the
+deletion unless `-Force` is present, deletes the configured Dev Tunnel, deletes
+the resource group, and resets `.aprz-devstack.json` to the minimal Azurite
+defaults.
 
 ## Environment parity
 
@@ -87,7 +105,7 @@ $env:APRZ_BACKEND_URL = 'https://...devtunnels.ms'
 | --- | --- | --- | --- |
 | Storage | Azurite 3.35.0 | Developer Azure Storage | `pre01` Azure Storage |
 | API edge | Direct localhost | Direct Dev Tunnel; optional AFD verification | AFD Standard |
-| Telemetry | Structured stdout | Local collector to Azure Monitor | App Service collector to Azure Monitor |
+| Telemetry | Structured stdout | Structured stdout | App Service collector to Azure Monitor |
 | Catalog | `tokio`, `arty`, and `serde` by default; configurable or unfiltered | Filtered or full | Scheduled daily ingest |
 | GitHub API | Unauthenticated GitHub access or local PEM | Unauthenticated GitHub access or Key Vault PEM | Unauthenticated GitHub access or Key Vault PEM |
 | Azure credentials in CI | None | Not used by normal tests | Not used by normal tests |

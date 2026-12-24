@@ -19,6 +19,9 @@ function New-DefaultConfig {
     @{
         schemaVersion = 1
         mode = 'minimal'
+        fullStack = $false
+        stackName = ''
+        subscription = ''
         filterCrates = @('tokio', 'arty', 'serde')
         apiListen = '127.0.0.1:8080'
         blobPort = 10000
@@ -31,6 +34,10 @@ function New-DefaultConfig {
         storageAccount = 'devstoreaccount1'
         storageContainer = 'aprz'
         storageKey = 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=='
+        resourceGroup = ''
+        tunnelId = ''
+        directTunnelUrl = ''
+        frontDoorUrl = ''
     }
 }
 
@@ -49,21 +56,41 @@ function Read-DevConfig {
         if ($config.schemaVersion -ne 1) {
             throw "schemaVersion must be 1"
         }
-        if ($config.mode -ne 'minimal') {
-            throw "only mode 'minimal' is supported by this local stack script"
+        $hasStackName = $config.PSObject.Properties.Name -contains 'stackName' -and
+            -not [string]::IsNullOrWhiteSpace([string]$config.stackName)
+        $hasFullStackFlag = $config.PSObject.Properties.Name -contains 'fullStack' -and
+            [bool]$config.fullStack
+        $fullStack = $config.mode -eq 'full' -or $hasStackName -or $hasFullStackFlag
+        if (-not $fullStack -and $config.mode -ne 'minimal') {
+            throw "mode must be 'minimal' or 'full'"
+        }
+        if ($fullStack) {
+            $config.mode = 'full'
         }
         if (-not ($config.filterCrates -is [Array])) {
             throw 'filterCrates must be an array'
         }
-        foreach ($name in @('apiListen', 'storageAccount', 'storageContainer', 'storageKey')) {
+        foreach ($name in @('apiListen', 'storageAccount', 'storageContainer')) {
             if ([string]::IsNullOrWhiteSpace([string]$config.$name)) {
                 throw "$name must be nonempty"
             }
         }
-        foreach ($name in @('blobPort', 'queuePort', 'tablePort')) {
-            $port = [int]$config.$name
-            if ($port -lt 1 -or $port -gt 65535) {
-                throw "$name must be a TCP port"
+        if ($fullStack) {
+            foreach ($name in @('stackName', 'tunnelId', 'directTunnelUrl')) {
+                if ([string]::IsNullOrWhiteSpace([string]$config.$name)) {
+                    throw "$name must be nonempty in full-stack mode"
+                }
+            }
+        }
+        else {
+            if ([string]::IsNullOrWhiteSpace([string]$config.storageKey)) {
+                throw 'storageKey must be nonempty in minimal mode'
+            }
+            foreach ($name in @('blobPort', 'queuePort', 'tablePort')) {
+                $port = [int]$config.$name
+                if ($port -lt 1 -or $port -gt 65535) {
+                    throw "$name must be a TCP port"
+                }
             }
         }
         foreach ($pair in @(
@@ -85,12 +112,14 @@ function Read-DevConfig {
 }
 
 function Find-Azurite {
-    $configured = Get-Command azurite -CommandType Application -ErrorAction SilentlyContinue
+    $configured = Get-Command azurite -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
     if ($null -ne $configured) {
         return $configured.Source
     }
 
-    $npx = Get-Command npx.cmd -CommandType Application -ErrorAction SilentlyContinue
+    $npx = Get-Command npx.cmd -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
     $npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue
     if ($null -eq $npx -or $null -eq $npm) {
         throw 'Node.js, npm, and npx are required to install Azurite 3.35.0.'
@@ -145,14 +174,19 @@ function Wait-ForTcpPort {
 
 function StorageArguments {
     param([Parameter(Mandatory)] $Config)
-    @(
+    [string[]] $arguments = @(
         '--storage-account', $Config.storageAccount,
-        '--storage-container', $Config.storageContainer,
-        '--storage-blob-endpoint', "http://127.0.0.1:$($Config.blobPort)/$($Config.storageAccount)",
-        '--storage-table-endpoint', "http://127.0.0.1:$($Config.tablePort)/$($Config.storageAccount)",
-        '--storage-queue-endpoint', "http://127.0.0.1:$($Config.queuePort)/$($Config.storageAccount)",
-        '--storage-key', $Config.storageKey
+        '--storage-container', $Config.storageContainer
     )
+    if ($Config.mode -eq 'minimal') {
+        $arguments += @(
+            '--storage-blob-endpoint', "http://127.0.0.1:$($Config.blobPort)/$($Config.storageAccount)",
+            '--storage-table-endpoint', "http://127.0.0.1:$($Config.tablePort)/$($Config.storageAccount)",
+            '--storage-queue-endpoint', "http://127.0.0.1:$($Config.queuePort)/$($Config.storageAccount)",
+            '--storage-key', $Config.storageKey
+        )
+    }
+    return $arguments
 }
 
 function Invoke-BackendOnce {
@@ -188,28 +222,30 @@ try {
         throw "Built backend executable was not found at '$backend'."
     }
 
-    $azurite = Find-Azurite
-    $azuriteFile = if ($azurite.EndsWith('.cmd') -or $azurite.EndsWith('.exe')) { $azurite } else {
-        (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
+    if ($config.mode -eq 'minimal') {
+        $azurite = Find-Azurite
+        $azuriteFile = if ($azurite.EndsWith('.cmd') -or $azurite.EndsWith('.exe')) { $azurite } else {
+            (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
+        }
+        [string[]] $azuriteArguments = if ($azuriteFile -ne $azurite) {
+            @($azurite, '--inMemoryPersistence')
+        }
+        else {
+            @('--inMemoryPersistence')
+        }
+        $azuriteArguments += @(
+            '--skipApiVersionCheck',
+            '--silent',
+            '--loose',
+            '--blobPort', [string]$config.blobPort,
+            '--queuePort', [string]$config.queuePort,
+            '--tablePort', [string]$config.tablePort
+        )
+        Start-ManagedProcess -FilePath $azuriteFile -ArgumentList $azuriteArguments | Out-Null
+        Wait-ForTcpPort -Port $config.blobPort
+        Wait-ForTcpPort -Port $config.queuePort
+        Wait-ForTcpPort -Port $config.tablePort
     }
-    [string[]] $azuriteArguments = if ($azuriteFile -ne $azurite) {
-        @($azurite, '--inMemoryPersistence')
-    }
-    else {
-        @('--inMemoryPersistence')
-    }
-    $azuriteArguments += @(
-        '--skipApiVersionCheck',
-        '--silent',
-        '--loose',
-        '--blobPort', [string]$config.blobPort,
-        '--queuePort', [string]$config.queuePort,
-        '--tablePort', [string]$config.tablePort
-    )
-    Start-ManagedProcess -FilePath $azuriteFile -ArgumentList $azuriteArguments | Out-Null
-    Wait-ForTcpPort -Port $config.blobPort
-    Wait-ForTcpPort -Port $config.queuePort
-    Wait-ForTcpPort -Port $config.tablePort
 
     $ingestArguments = @('run-ingest') + (StorageArguments -Config $config)
     foreach ($prefix in @($config.filterCrates)) {
@@ -226,11 +262,29 @@ try {
     Wait-ForTcpPort -Port $apiPort
     Start-ManagedProcess -FilePath $backend -ArgumentList (@('run-worker') + (StorageArguments -Config $config)) | Out-Null
 
+    if ($config.mode -eq 'full') {
+        $devTunnel = Get-Command devtunnel -CommandType Application -ErrorAction Stop |
+            Select-Object -First 1
+        $tunnelUser = & $devTunnel.Source user show --json | ConvertFrom-Json -ErrorAction Stop
+        if ($tunnelUser.PSObject.Properties.Name -contains 'status' -and
+            [string]$tunnelUser.status -ieq 'Not logged in'
+        ) {
+            throw "Microsoft Dev Tunnels is not logged in. Run 'devtunnel user login' interactively, then rerun Start-DevStack.ps1."
+        }
+        Start-ManagedProcess -FilePath $devTunnel.Source -ArgumentList @('host', [string]$config.tunnelId) | Out-Null
+    }
+
     if ($RefreshNow) {
         Invoke-BackendOnce -Backend $backend -Role @('run-refresh-sweep') -Config $config
     }
 
-    Write-Output "Fact Service: http://$($config.apiListen)"
+    Write-Output "Local URL: http://$($config.apiListen)"
+    if ($config.mode -eq 'full') {
+        Write-Output "Direct Dev Tunnel URL: $($config.directTunnelUrl)"
+        if (-not [string]::IsNullOrWhiteSpace([string]$config.frontDoorUrl)) {
+            Write-Output "Azure Front Door URL: $($config.frontDoorUrl)"
+        }
+    }
     Write-Output 'Press Ctrl+C to stop the local development stack.'
     $ingestTime = [TimeSpan]::new([int]$config.ingestHour, [int]$config.ingestMinute, 0)
     $refreshTime = [TimeSpan]::new([int]$config.refreshHour, [int]$config.refreshMinute, 0)

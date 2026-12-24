@@ -25,7 +25,7 @@ deploys it manually, without a complex CI/CD system.
 | Storage | Local storage emulator. | Dedicated per-developer cloud storage. | Shared `pre01` cloud storage. |
 | Public edge routing | Direct local HTTP requests. | Public cloud edge routes to the developer's machine through a secure developer tunnel. | Public cloud edge routes to cloud-hosted service roles. |
 | Public names | Localhost address. | Direct Dev Tunnel URL, with an optional Front Door URL. | Default cloud DNS names. |
-| Telemetry | Console and standard output. | Cloud telemetry ingestion and per-developer dashboards. | Cloud telemetry ingestion and full shared dashboards. |
+| Telemetry | Console and standard output. | Console and standard output. | Cloud telemetry ingestion and full shared dashboards. |
 | Catalog | Catalog filtered to crate name prefixes `tokio`, `arty`, and `serde`. | The configured development filter or an unfiltered catalog. | Full catalog refreshed daily. |
 | GitHub authentication | Gentle unauthenticated access, with optional local GitHub App credentials. | Gentle unauthenticated access, with optional developer GitHub App credentials. | Optional GitHub App credentials from cloud configuration. |
 | Required cloud account | No. | Yes, with a dedicated developer resource group. | Yes, with access to the shared environment. |
@@ -44,7 +44,7 @@ flowchart LR
         FE --> FT
         FT --> FS[Local Fact Service]
         FS --> FST[Cloud storage]
-        FS --> FM[Cloud telemetry]
+        FS --> FM[Console telemetry]
     end
 
     subgraph Pre01["Cloud pre01"]
@@ -75,8 +75,8 @@ the local configuration file into those flags. If a schema change makes the
 local file incompatible, the script instructs the developer to delete it and
 run again to generate a current file.
 
-Full local mode uses the same local settings while writing telemetry to cloud
-ingestion and routing public requests through a secure developer tunnel.
+Full local mode uses the same local settings, writes telemetry to standard
+output, and routes public requests through a secure developer tunnel.
 `pre01` analyzes the full daily catalog and serves public traffic through the
 edge cache with default cloud DNS names.
 
@@ -88,15 +88,22 @@ provider credentials.
 
 ## Local development workflow
 
-`scripts/Deploy-DevStack.ps1` manages the full local environment. It
-provisions or tears down the Dev Tunnel and the developer's dedicated Azure
-resource group. After provisioning, it updates the gitignored local
-configuration file with the mode and resource settings. Teardown clears the
-settings that no longer apply.
+`scripts/Deploy-DevStack.ps1` manages the full local environment. Deploy with
+`-StackName <name> -Location <region> -Subscription <id>` and add
+`-WithFrontDoor` when Front Door verification is needed; `-NoFrontDoor` keeps
+the deployment on the direct Dev Tunnel path. The script provisions or reuses a
+persistent anonymous Dev Tunnel and creates `aprz-dev-<name>`. Use
+`-Destroy` (also accepted as `-Unapply`) with the same name and subscription to
+remove both resources; `-Force` bypasses the confirmation prompt.
+
+After provisioning, the script updates the gitignored repository-root
+`.aprz-devstack.json` file with the stack name, Azure Storage account, Dev
+Tunnel ID and URL, and optional Front Door URL. Teardown restores that file to
+minimal Azurite mode.
 
 `scripts/Start-DevStack.ps1` reads the active mode and settings directly from
-the repository-root `.aprz-devstack.json` file. The script uses the configured storage, telemetry, and routing
-environment automatically.
+the repository-root `.aprz-devstack.json` file. The script uses the configured
+storage and routing environment automatically.
 When the environment has no active catalog, it runs an immediate initial
 ingest before starting normal operation. It then follows the daily schedule by
 default, while the local configuration can customize its timings.
@@ -107,10 +114,11 @@ These options run the requested operation in the configured environment.
 
 In full local mode, the direct Dev Tunnel URL is the primary URL for normal
 development. The Azure Front Door URL stays available beside it when a
-developer wants to verify CDN behavior. The Front Door origin group contains
-one Dev Tunnel origin and disables health probes. A route-level header rule
-injects `X-Tunnel-Skip-AntiPhishing-Page: true` for requests that Front Door
-forwards to that origin.
+developer wants to verify CDN behavior. The Front Door origin group contains one Dev Tunnel origin and disables health
+probes. A route-level header rule injects
+`X-Tunnel-Skip-AntiPhishing-Page: true` for requests that Front Door forwards
+to that origin, and the route honors the origin's `Cache-Control` response
+header.
 
 ## Manual deployment model
 

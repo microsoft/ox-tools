@@ -1151,6 +1151,7 @@ unanalyzed
 unanchored
 unannotated
 unapplied
+unapply
 unary
 unasserted
 unassessed
