@@ -111,6 +111,7 @@ impl VisitMut for EmbeddedInputs<'_> {
             .ident
             .as_ref()
             .is_some_and(|name| name == "include_str" || name == "include_bytes");
+        syn::visit_mut::visit_item_macro_mut(self, i);
     }
 
     fn visit_macro_mut(&mut self, i: &mut syn::Macro) {
@@ -240,13 +241,15 @@ mod tests {
         let directory = tempfile::tempdir_in(".").unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
         let entry = root.join("lib.rs");
-        fs::write(&entry, "#[doc = include_str!(\"docs.rs\")] mod shared;").unwrap();
         fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
         fs::write(root.join("docs.rs"), "pub fn embedded() {}").unwrap();
-        assert_eq!(
-            data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap(),
-            HashSet::from_iter([root.join("docs.rs")])
-        );
+        for item in ["mod shared;", "macro_rules! noop { () => {} }"] {
+            fs::write(&entry, format!("#[doc = include_str!(\"docs.rs\")] {item}")).unwrap();
+            assert_eq!(
+                data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap(),
+                HashSet::from_iter([root.join("docs.rs")])
+            );
+        }
     }
 
     #[test]

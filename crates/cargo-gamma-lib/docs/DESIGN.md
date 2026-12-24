@@ -370,6 +370,7 @@ after validation, including packages with no files in the mutation selection.
 Source declarations distinguish compiled modules and `include!` inputs from
 literal `include_str!` and `include_bytes!` data inputs. Data-only peers do not
 retain runtime links, while a file that is both compiled and embedded still does.
+Data macros in item attributes, including macro definitions, follow that same rule.
 Unresolved or shadowed inclusion evidence retains the compiler's ownership.
 Conditional module paths and block-local file modules also retain that ownership.
 Modules inside included files retain ownership because their paths depend on the
