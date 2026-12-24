@@ -8963,6 +8963,24 @@ fn parenthesized_reference_types_keep_dereferenced_method_return_types() {
 }
 
 #[test]
+fn parenthesized_reference_types_keep_dereferenced_assignment_defaults() {
+    // The place assigned to is a `u8`, so the default of `u8` can stand in for the value.
+    for (parameter, body) in [
+        ("r: &mut u8", "*r = 5;"),
+        ("r: (&mut u8)", "*r = 5;"),
+        // The collector records the type of `&mut r` as `&mut (&mut u8)`.
+        ("mut r: &mut u8", "let again = &mut r; **again = 5;"),
+    ] {
+        let source = format!("fn f({parameter}) {{ {body} }}");
+        assert_eq!(
+            mutators(&source, "assign_value.default", &CfgSet::parse("")),
+            ["assign_value.default"],
+            "{parameter}: {body}"
+        );
+    }
+}
+
+#[test]
 fn parenthesized_reference_types_keep_reference_pattern_bindings() {
     // Deleting `continue` leaves a unit arm beside a `Result` arm, which cannot compile.
     for (parameter, binding) in [
