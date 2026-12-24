@@ -8794,6 +8794,15 @@ fn parenthesized_receiver_types_keep_known_method_return_types() {
             "Owner",
             "fn f(owner: &(Owner), flag: bool) { loop { let _ = match flag { true => { owner.make() }, false => { continue; } }; } }",
         ),
+        // The collector records the type of `&owner` as `&(Owner)`.
+        (
+            "Owner",
+            "fn f(owner: Owner, flag: bool) { let again = &owner; loop { let _ = match flag { true => { again.make() }, false => { continue; } }; } }",
+        ),
+        (
+            "Owner",
+            "fn f(owner: Owner, flag: bool) { loop { let _ = match flag { true => { (&owner).make() }, false => { continue; } }; } }",
+        ),
     ] {
         let source = format!("struct Owner; impl {self_type} {{ fn make(&self) -> Result<u8, ()> {{ Ok(1) }} {function} }}");
         assert_eq!(
