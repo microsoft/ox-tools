@@ -950,7 +950,7 @@ impl<'a> Collector<'a> {
             ) || matches!(
                 kind,
                 resource::Binding::Vec | resource::Binding::VecChar | resource::Binding::VecString
-            ) && matches!(&binding.ty, Type::Reference(reference) if reference.mutability.is_none())
+            ) && matches!(values::strip(&binding.ty), Type::Reference(reference) if reference.mutability.is_none())
             {
                 let _prior = bindings.insert(name, kind);
             }

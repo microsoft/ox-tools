@@ -549,6 +549,19 @@ fn parenthesized_collection_types_keep_cursor_progress_proofs() {
 }
 
 #[test]
+fn parenthesized_shared_receiver_types_keep_collection_field_cursor_proofs() {
+    // Deleting the advancing assignment leaves a loop that never ends. A collection field enters the proof
+    // only through a shared reference, so the mutable forms keep the mutant.
+    for (parameter, deletions) in [("&Text", 0), ("&(Text)", 0), ("(&Text)", 0), ("&mut Text", 1), ("(&mut Text)", 1)] {
+        let source = format!(
+            "struct Text {{ values: Vec<char> }} fn scan(text: {parameter}, mut index: usize, end: usize) -> usize {{ while index < end && text.values[index] == 'x' {{ index += 1; }} index }}"
+        );
+        let found = candidates(&source, "stmt.delete_assign");
+        assert_eq!(found.len(), deletions, "{parameter}: {found:?}");
+    }
+}
+
+#[test]
 fn borrowed_slice_zero_steps_and_owned_output_fields_are_proven_stationary() {
     let source = "struct Writer{buf:String}impl Writer{fn scan(&mut self,mut rest:&str){while let Some(index)=rest.find(\"?>\"){self.buf.push_str(&rest[..=index]);self.buf.push(' ');rest=&rest[0..];}}}";
     let found = candidates(source, "stmt.delete_assign");
