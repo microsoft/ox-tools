@@ -67,6 +67,7 @@ pub fn with_workspace_resolver<T>(resolve: impl FnMut(&Utf8Path) -> Utf8PathBuf 
 }
 
 #[cfg(any(test, feature = "internals"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn with_cache_metadata<T>(inspect: impl FnMut(&Utf8Path) -> io::Result<fs::Metadata> + 'static, body: impl FnOnce() -> T) -> T {
     struct Reset(Option<CacheMetadataProvider>);
     impl Drop for Reset {

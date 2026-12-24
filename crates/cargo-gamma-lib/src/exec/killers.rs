@@ -52,6 +52,7 @@ impl Killers {
     /// the time it would have saved, which is what lets either file be deleted, truncated or
     /// written by another version without anyone having to care.
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn load(base: &Utf8Path, root: &Utf8Path) -> Self {
         Self::load_files(base, root, &[])
     }
