@@ -209,11 +209,17 @@ struct Azurite {
 
 impl Azurite {
     fn start() -> Self {
-        let blob = reserve_port();
-        let queue = reserve_port();
-        let table = reserve_port();
         let location = tempfile::tempdir().expect("Azurite location");
         let entry = cached_azurite();
+        let blob_listener = reserve_port_listener();
+        let queue_listener = reserve_port_listener();
+        let table_listener = reserve_port_listener();
+        let blob = blob_listener.local_addr().expect("blob listener address").port();
+        let queue = queue_listener.local_addr().expect("queue listener address").port();
+        let table = table_listener.local_addr().expect("table listener address").port();
+        drop(blob_listener);
+        drop(queue_listener);
+        drop(table_listener);
         let child = Command::new(if cfg!(windows) { "node.exe" } else { "node" })
             .arg(entry)
             .args([
@@ -257,12 +263,9 @@ impl Drop for Azurite {
     }
 }
 
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("reserved port")
-        .local_addr()
-        .expect("local address")
-        .port()
+/// Holds a local port so later listeners cannot select it before Azurite starts.
+fn reserve_port_listener() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserved port")
 }
 
 fn wait_for_ports(child: &mut Child, blob: u16, queue: u16, table: u16) {

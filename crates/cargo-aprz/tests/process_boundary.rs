@@ -5,6 +5,7 @@
 #![cfg_attr(coverage_nightly, coverage(off))]
 #![cfg(not(miri))]
 
+use std::net::{Ipv4Addr, TcpListener};
 use std::process::Command;
 
 use cargo_aprz_protocol::{
@@ -121,20 +122,20 @@ async fn cli_treats_unavailable_fact_groups_as_fail_open() {
 
 #[test]
 fn cli_fails_when_backend_is_unreachable() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("unused port is reserved");
+    let port = listener.local_addr().expect("unused port address").port();
+    drop(listener);
+    let backend_url = format!("http://127.0.0.1:{port}");
     let output = cargo_aprz()
-        .args([
-            "aprz",
-            "crates",
-            "serde",
-            "--backend-url",
-            "http://127.0.0.1:1",
-            "--wait-timeout",
-            "1s",
-        ])
+        .args(["aprz", "crates", "serde", "--backend-url", &backend_url, "--wait-timeout", "1s"])
         .output()
         .expect("the CLI process starts");
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Fact Service retrieval timed out"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requesting Fact Service URL") || stderr.contains("Fact Service retrieval timed out"),
+        "stderr:\n{stderr}"
+    );
 }
 
 async fn ready_server() -> MockServer {

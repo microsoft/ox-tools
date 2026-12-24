@@ -95,7 +95,7 @@ function Find-Azurite {
     if ($null -eq $npx -or $null -eq $npm) {
         throw 'Node.js, npm, and npx are required to install Azurite 3.35.0.'
     }
-    & $npx.Source --yes 'azurite@3.35.0' --version
+    & $npx.Source --yes 'azurite@3.35.0' --version | Out-Null
     $cache = (& $npm.Source config get cache).Trim()
     $packageFiles = Get-ChildItem -LiteralPath (Join-Path $cache '_npx') -Recurse -Filter package.json -ErrorAction Stop
     foreach ($packageFile in $packageFiles) {
@@ -192,7 +192,7 @@ try {
     $azuriteFile = if ($azurite.EndsWith('.cmd') -or $azurite.EndsWith('.exe')) { $azurite } else {
         (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
     }
-    $azuriteArguments = if ($azuriteFile -ne $azurite) {
+    [string[]] $azuriteArguments = if ($azuriteFile -ne $azurite) {
         @($azurite, '--inMemoryPersistence')
     }
     else {
@@ -232,16 +232,25 @@ try {
 
     Write-Output "Fact Service: http://$($config.apiListen)"
     Write-Output 'Press Ctrl+C to stop the local development stack.'
-    $lastIngestDate = [DateOnly]::FromDateTime([DateTime]::Now)
-    $lastRefreshDate = $lastIngestDate
+    $ingestTime = [TimeSpan]::new([int]$config.ingestHour, [int]$config.ingestMinute, 0)
+    $refreshTime = [TimeSpan]::new([int]$config.refreshHour, [int]$config.refreshMinute, 0)
+    $now = [DateTime]::Now
+    $today = [DateOnly]::FromDateTime($now)
+    $lastIngestDate = $today
+    $lastRefreshDate = if ($RefreshNow -or $now.TimeOfDay -ge $refreshTime) {
+        $today
+    }
+    else {
+        $today.AddDays(-1)
+    }
     while ($true) {
         $now = [DateTime]::Now
         $today = [DateOnly]::FromDateTime($now)
-        if ($now.Hour -eq [int]$config.ingestHour -and $now.Minute -eq [int]$config.ingestMinute -and $today -ne $lastIngestDate) {
+        if ($now.TimeOfDay -ge $ingestTime -and $today -ne $lastIngestDate) {
             & $backend @ingestArguments
             $lastIngestDate = $today
         }
-        if ($now.Hour -eq [int]$config.refreshHour -and $now.Minute -eq [int]$config.refreshMinute -and $today -ne $lastRefreshDate) {
+        if ($now.TimeOfDay -ge $refreshTime -and $today -ne $lastRefreshDate) {
             Invoke-BackendOnce -Backend $backend -Role @('run-refresh-sweep') -Config $config
             $lastRefreshDate = $today
         }

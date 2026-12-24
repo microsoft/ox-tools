@@ -331,6 +331,12 @@ impl Collector {
             if response.status() != fetch::StatusCode::OK {
                 return Err(app_err!("Fact Service URL '{url}' returned HTTP {}", response.status().as_u16()));
             }
+            let remaining = self.wait_timeout.checked_sub(stopwatch.elapsed()).ok_or_else(|| {
+                app_err!(
+                    "Fact Service retrieval timed out after {} seconds while waiting for pending data",
+                    self.wait_timeout.as_secs()
+                )
+            })?;
             let bytes = response
                 .into_body()
                 .into_bytes()
