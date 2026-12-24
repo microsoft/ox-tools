@@ -375,6 +375,8 @@ Unresolved or shadowed inclusion evidence retains the compiler's ownership.
 Conditional module paths and block-local file modules also retain that ownership.
 Modules inside included files retain ownership because their paths depend on the
 include context. This applies even when the file is also an ordinary module.
+Crate-root modules resolve beside the root file, regardless of its filename.
+Ordinary module files continue to resolve their children under their own stems.
 Calls through block-local aliases of data macro names retain ownership before
 macro rewriting. Qualified built-in calls and unrelated scopes remain distinct.
 Passive import inventories alone do not prevent data-only filtering. Existing

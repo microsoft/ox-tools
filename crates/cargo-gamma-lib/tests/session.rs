@@ -1803,7 +1803,7 @@ fn shared_guard_workspace() -> TempDir {
         dir.path(),
         &[(
             "Cargo.toml",
-            "[workspace]\nmembers=['a','b','both','included','alias','conditional','local','include_context','block_alias','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+            "[workspace]\nmembers=['a','b','both','included','alias','conditional','local','include_context','block_alias','custom_root','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
         )],
     );
     for (package, source) in [
@@ -1862,6 +1862,21 @@ fn shared_guard_workspace() -> TempDir {
             ("src/parts/shared.rs", "pub fn different() {}"),
         ],
     );
+    write_fixture(
+        &dir.path().join("custom_root"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='custom_root'\nversion='0.0.0'\nedition='2024'\n[lib]\npath='src/entry.rs'\n[lints]\nworkspace=true\n",
+            ),
+            (
+                "src/entry.rs",
+                "#![deny(unused_crate_dependencies)]\nmod shared; pub fn double(x: u32) -> u32 { shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+            ),
+            ("src/shared.rs", "include!(\"../../a/src/shared.rs\");"),
+            ("src/entry/shared.rs", "pub fn unrelated() {}"),
+        ],
+    );
     dir
 }
 
@@ -1896,6 +1911,7 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
             "local",
             "include_context",
             "block_alias",
+            "custom_root",
             "embed",
             "bytes",
             "without",

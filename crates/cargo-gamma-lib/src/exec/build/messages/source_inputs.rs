@@ -25,7 +25,8 @@ pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut 
 }
 
 fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>) -> Option<HashSet<Utf8PathBuf>> {
-    let mut pending = vec![identity(entry)];
+    let entry = identity(entry);
+    let mut pending = vec![entry.clone()];
     let mut compiled = HashSet::default();
     let mut data = HashSet::default();
     let mut edges = Vec::new();
@@ -53,7 +54,13 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
             return None;
         }
         data.extend(embedded.paths);
-        let found = declarations(&path, &ast, &CfgSet::unconditional());
+        // Crate roots own their containing directory, independent of their filename.
+        let declaration_path = if path == entry {
+            path.with_file_name("lib.rs")
+        } else {
+            path.clone()
+        };
+        let found = declarations(&declaration_path, &ast, &CfgSet::unconditional());
         for declaration in &found {
             if let Some(target) = &declaration.target {
                 pending.push(identity(target));
@@ -234,6 +241,25 @@ mod tests {
                 assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
             }
         }
+    }
+
+    #[test]
+    fn custom_crate_roots_do_not_follow_a_misleading_stem_directory() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let entry = root.join("entry.rs");
+        fs::write(&entry, "mod shared; const DATA: &str = include_str!(\"shared.rs\");").unwrap();
+        fs::write(root.join("shared.rs"), "pub fn guarded() {}").unwrap();
+        fs::create_dir(root.join("entry")).unwrap();
+        fs::write(root.join("entry/shared.rs"), "pub fn unrelated() {}").unwrap();
+        assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap().is_empty());
+        fs::write(&entry, "mod shared;").unwrap();
+        let conventional_root = root.join("lib.rs");
+        fs::write(&conventional_root, "mod entry; const DATA: &str = include_str!(\"shared.rs\");").unwrap();
+        assert_eq!(
+            data_only_inputs(&conventional_root, |path| fs::read_to_string(path)).unwrap(),
+            HashSet::from_iter([root.join("shared.rs")])
+        );
     }
 
     #[test]
