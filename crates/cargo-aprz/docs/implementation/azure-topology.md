@@ -31,7 +31,7 @@ flowchart TB
     JOC --> Monitor
 ```
 
-Azure Front Door Standard ends public HTTPS connections, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. In full mode, a rule adds `X-Tunnel-Skip-AntiPhishing-Page` when the origin is Microsoft Dev Tunnels. The API remains anonymous. Callers do not provide Azure or backend credentials.
+Azure Front Door Standard ends public HTTPS connections, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. `frontdoor.bicep` defines the dev full-stack anti-phishing override as a route-level Rule Set. A `Microsoft.Cdn/profiles/ruleSets` resource contains a `rules` entry with an `ModifyRequestHeader` action that sets `X-Tunnel-Skip-AntiPhishing-Page: true` and leaves `conditions` empty. `frontdoor.bicep` attaches that Rule Set to `Microsoft.Cdn/profiles/afdEndpoints/routes` through `properties.ruleSets`. Deployment enables this resource only for dev full-stack; the `pre01` deployment omits it. The API remains anonymous. Callers do not provide Azure or backend credentials.
 
 The API App Service runs the Axum `serve-api` role on its own Linux plan. It enables HTTP/2, exposes `/healthz`, and runs an OTel Collector in a sitecontainer sidecar. Access Restrictions accept only `AzureFrontDoor.Backend` traffic with this environment's `X-Azure-FDID` value. A direct request to the default `azurewebsites.net` name cannot bypass Front Door.
 
@@ -42,7 +42,7 @@ Scheduled Azure Container Apps Jobs consume the same image:
 | Job | Allocation and schedule | Reason |
 | --- | --- | --- |
 | `run-ingest` | Daily; 4 vCPU and 8 GiB RAM | Catalog parsing is CPU and memory intensive but brief; isolation avoids starving the API and Worker. |
-| `run-refresh-sweep` | Hourly; 0.25 vCPU and 0.5 GiB RAM | The paginated Table scan is small and scales naturally to zero between runs. |
+| `run-refresh-sweep` | Daily at `0 3 * * *`; 0.25 vCPU and 0.5 GiB RAM | The paginated Table scan is small and scales naturally to zero between runs. |
 
 Consumption billing fits the short run times. Separate job identities also make it clear which job loaded the catalog or added queue work.
 
@@ -71,7 +71,7 @@ cargo-aprz-backend Linux ELF
         |
         v
 +--------------------------------------+
-| thin Debian slim / Ubuntu image      |
+| thin Ubuntu image                    |
 |  tini (PID 1)                        |
 |  git + cargo + ca-certificates       |
 |  non-root runtime user               |
@@ -79,7 +79,7 @@ cargo-aprz-backend Linux ELF
 +--------------------------------------+
 ```
 
-The Dockerfile does not download Cargo dependencies or compile code. It copies the host-built Linux executable and installs only runtime packages. An exec-form entry point starts the selected backend subcommand under `tini`. `tini` forwards termination signals and removes finished child processes that `offspring` terminates.
+The Dockerfile uses Ubuntu as the base image. It does not download Cargo dependencies or compile code. It copies the host-built Linux executable and installs only runtime packages. An exec-form entry point starts the selected backend subcommand under `tini`. `tini` forwards termination signals and removes finished child processes that `offspring` terminates.
 
 A dedicated ACR Basic stores the image. Deployment tooling saves the image digest, which cannot change, and uses that digest in `main.bicep`. App Service and Container Apps Jobs pull with `AcrPull`. Registry credentials never become application secrets.
 
@@ -106,6 +106,16 @@ infra/
     dev-full.bicepparam
 ```
 
-`main.bicep` creates these modules at resource-group scope. Parameter files select behavior without copying templates. The same templates create `pre01` and a developer resource group for full mode. The developer version uses the Dev Tunnel endpoint as the Front Door origin.
+`main.bicep` creates these modules at resource-group scope. Parameter files select behavior without copying templates. The same templates create `pre01` and a developer resource group for full mode. Every deployment sets `--storage-container` to `aprz`; the single Blob container holds the catalog, generations, and worker artifacts.
+
+The dev full-stack Origin Group at `Microsoft.Cdn/profiles/originGroups` contains one Dev Tunnel origin and omits `healthProbeSettings`. Azure Front Door therefore disables health probing for that group and does not mark a temporarily offline Dev Tunnel degraded. The direct Dev Tunnel URL remains the primary local full-stack endpoint; the Azure Front Door URL remains available for explicit CDN verification.
 
 The Bicep dependency graph passes resource identifiers and identity principal IDs instead of generated secrets. Reviewers can therefore check each application permission next to the workload that uses it.
+
+## Real-Azure validation environment
+
+The `aprz-validation` resource group uses Entra ID authentication for Storage, disables shared Storage keys, and disables soft delete. A user-assigned Managed Identity uses GitHub OIDC federated credentials for `main` and `pull_request`. The repository commits only non-secret identifiers for this environment in a small environment file.
+
+Real-Azure tests run only when `ENABLE_AZURE=1`. Without that variable, they self-skip. When it is set, missing environment configuration fails the test run. Every test creates isolated `aprz-it-<uuid>` Blob container, Table, and Queue names, deletes them on exit, and relies on a cleanup sweep for interrupted runs.
+
+The root `justfile` owns a `just aprz-test-azure` recipe outside the `# >>> anvil-managed` section. A standalone `.github/workflows/aprz-azure-tests.yml` workflow runs it for paths matching `cargo-aprz*`, skips fork pull requests with `head.repo.full_name == github.repository`, requests `id-token: write`, and runs the cleanup sweep through an `if: always()` step. This Azure test setup does not modify Anvil-managed files.

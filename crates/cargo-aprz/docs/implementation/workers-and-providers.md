@@ -27,7 +27,7 @@ static.crates.io: db-dump.tar.gz     RustSec advisory archive
 
 `run-ingest` streams the crates.io dump instead of loading the full archive into memory. Compact interned IDs and indexes written during ingest keep peak memory around 1–3 GiB, below the 8 GiB scheduled-job limit. The parser calculates reverse dependents and rolling download windows. For each `users.csv` row, it prefers `username` over the legacy `gh_login` identity. It rejects the row when both columns are missing.
 
-Local development accepts `--filter-crates`, whose default includes the `tokio` and `serde` crate families. The filter selects a useful small catalog without introducing a separate ingestion algorithm. The production schedule runs without the filter.
+Local development accepts `--filter-crates`, whose default includes the `tokio`, `arty`, and `serde` crate families. The local configuration can override that list or disable filtering. The filter selects a useful small catalog without introducing a separate ingestion algorithm. The production schedule runs without the filter.
 
 The RustSec provider downloads a `.tar.gz` archive. It accepts the `crates/` root or one enclosing directory and validates the entire compressed stream. Limits cap the entry count and expanded size. The extractor accepts only regular files and directories. It rejects links and unexpected entry types, then parses the extracted data before saving it. A BLAKE3 fingerprint ties the parsed result to the downloaded archive. This path does not need Git.
 
@@ -90,7 +90,7 @@ The `hosting` artifact stores each label string once and separates issues from p
 
 The `coverage` job reads Codecov coverage metrics. It does not consult GitHub API quota. Repository jobs do not run `cargo metadata`; package-level metadata belongs to the published `.crate` path.
 
-The refresh sweep schedules `git`, `hosting`, and `coverage` independently for active repositories after the seven-day refresh interval. A failure in one job leaves that URL's last-known-good `ready` artifact intact and does not affect another job.
+The daily `run-refresh-sweep` schedules `git`, `hosting`, and `coverage` independently for active repositories after the seven-day refresh interval. A failure in one job leaves that URL's last-known-good `ready` artifact intact and does not affect another job.
 
 ## Subprocess lifecycle
 

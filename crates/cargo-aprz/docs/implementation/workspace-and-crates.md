@@ -33,9 +33,11 @@ flowchart TD
 | `serve-api` | Axum Origin for the public status-envelope URLs and `/healthz`. |
 | `run-worker` | Queue consumer for focused `code`, `docs`, `git`, `hosting`, and `coverage` jobs. |
 | `run-ingest` | Creates and publishes daily crates.io and RustSec Catalog Generations. |
-| `run-refresh-sweep` | Hourly scanner that independently enqueues due repository URLs. |
+| `run-refresh-sweep` | Daily scanner that independently enqueues due repository URLs. |
 
 The CLI and `cargo-aprz-backend` depend on a dedicated shared protocol crate or module. The protocol contains canonical identifiers, wire envelopes, URL payloads, and compact raw-hosting records. It contains no backend-only analysis dependencies or CLI-only command, evaluation, and report modules.
+
+Every backend production role takes `clap` command-line arguments. `cargo-aprz-fact-service` does not load a production configuration file. Local scripts translate a gitignored developer configuration into those command-line arguments.
 
 Every URL has its own payload and one status: `ready`, `pending`, or `unavailable`. The protocol never combines URL responses. A worker-backed response maps directly to one artifact blob and one tracked claim.
 
@@ -52,7 +54,7 @@ cargo-aprz-backend
     ingest/              -> crates.io and RustSec stream processing and saving
     workers/             -> focused job dispatch, Claims, providers, idempotence
     telemetry/           -> observed and OpenTelemetry setup
-    config/              -> validated role settings
+    config/              -> validated clap arguments and role settings
 ```
 
 This boundary keeps role startup and tests close to the behavior they verify. Storage adapters expose domain operations instead of Azure SDK request builders. API, ingest, and worker code share lifecycle rules without sharing state across the container.

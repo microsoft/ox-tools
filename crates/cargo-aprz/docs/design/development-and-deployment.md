@@ -4,13 +4,18 @@
 
 Developers can run and test the complete `cargo-aprz` client and Fact Service on
 a Windows workstation with WSL2. The minimal local environment needs no cloud
-account or cloud resources and supports a fast development loop.
+account or cloud resources and supports a fast development loop. Its Azurite
+integration tests run in the normal test workflow alongside real-Azure tests
+that developers and CI can opt into when the required identity and credentials
+are available.
 
-Full local mode connects local Fact Service processes to a developer's cloud
-resources. This mode supports tests that need real storage, telemetry,
-dashboards, or public edge routing. The shared `pre01` environment runs the
-complete service in the cloud. A developer deploys it manually, without a
-complex CI/CD system.
+Full local mode connects local Fact Service processes to a developer's
+dedicated cloud resources. It supports tests that need real storage,
+telemetry, dashboards, or public edge routing. The direct Dev Tunnel URL is
+the primary development URL because it starts without CDN propagation delay.
+An Azure Front Door URL remains available for optional CDN verification. The
+shared `pre01` environment runs the complete service in the cloud. A developer
+deploys it manually, without a complex CI/CD system.
 
 ## Environment comparison
 
@@ -19,9 +24,9 @@ complex CI/CD system.
 | Compute | Fact Service processes run on the developer's machine. | Fact Service processes run on the developer's machine. | All Fact Service roles run in the cloud. |
 | Storage | Local storage emulator. | Dedicated per-developer cloud storage. | Shared `pre01` cloud storage. |
 | Public edge routing | Direct local HTTP requests. | Public cloud edge routes to the developer's machine through a secure developer tunnel. | Public cloud edge routes to cloud-hosted service roles. |
-| Public names | Localhost address. | Per-developer cloud edge name. | Default cloud DNS names. |
+| Public names | Localhost address. | Direct Dev Tunnel URL, with an optional Front Door URL. | Default cloud DNS names. |
 | Telemetry | Console and standard output. | Cloud telemetry ingestion and per-developer dashboards. | Cloud telemetry ingestion and full shared dashboards. |
-| Catalog | Small filtered catalog, such as the `tokio` and `serde` crate families. | Filtered catalog for development, with the option to run a larger catalog. | Full catalog refreshed daily. |
+| Catalog | Catalog filtered to crate name prefixes `tokio`, `arty`, and `serde`. | The configured development filter or an unfiltered catalog. | Full catalog refreshed daily. |
 | GitHub authentication | Gentle unauthenticated access, with optional local GitHub App credentials. | Gentle unauthenticated access, with optional developer GitHub App credentials. | Optional GitHub App credentials from cloud configuration. |
 | Required cloud account | No. | Yes, with a dedicated developer resource group. | Yes, with access to the shared environment. |
 
@@ -34,8 +39,9 @@ flowchart LR
     end
 
     subgraph Full["Full local"]
-        FC[Client] --> FE[Public edge]
-        FE --> FT[Secure developer tunnel]
+        FC[Client] --> FT[Secure developer tunnel]
+        FC -. CDN verification .-> FE[Optional public edge]
+        FE --> FT
         FT --> FS[Local Fact Service]
         FS --> FST[Cloud storage]
         FS --> FM[Cloud telemetry]
@@ -56,18 +62,55 @@ same API contract. They use the same storage model, resource states, and Fact
 formats. Catalog filtering, telemetry routing, public routing, and GitHub
 authentication are environment settings, not application behavior.
 
-Minimal local mode filters the catalog to keep initial analysis fast and sends
-telemetry to the console. It sends client requests directly to local HTTP
-endpoints. Full local mode can use the same filters while writing telemetry to
-cloud ingestion and routing public requests through the edge and a secure
-developer tunnel. `pre01` analyzes the full daily catalog and serves public
-traffic through the edge cache with default cloud DNS names.
+Minimal local mode filters the catalog to crate name prefixes `tokio`, `arty`,
+and `serde` to keep initial analysis fast and sends telemetry to the console.
+It sends client requests directly to local HTTP endpoints. A gitignored local
+configuration file, generated on first run, holds the developer's filter and
+other local settings. The developer can replace the default prefixes,
+override the filter, or select an unfiltered catalog.
+
+The production `cargo-aprz-fact-service` binary has no configuration file; it
+accepts settings only through CLI flags. The local startup script translates
+the local configuration file into those flags. If a schema change makes the
+local file incompatible, the script instructs the developer to delete it and
+run again to generate a current file.
+
+Full local mode uses the same local settings while writing telemetry to cloud
+ingestion and routing public requests through a secure developer tunnel.
+`pre01` analyzes the full daily catalog and serves public traffic through the
+edge cache with default cloud DNS names.
 
 Both local and cloud operation support gentle, unauthenticated GitHub access
 subject to rate limits. Developers can opt into GitHub App credentials when
 they need higher request limits or tests that require authenticated access.
 Cloud credentials remain environment settings; the client never receives
 provider credentials.
+
+## Local development workflow
+
+`scripts/Deploy-DevStack.ps1` manages the full local environment. It
+provisions or tears down the Dev Tunnel and the developer's dedicated Azure
+resource group. After provisioning, it updates the gitignored local
+configuration file with the mode and resource settings. Teardown clears the
+settings that no longer apply.
+
+`scripts/Start-DevStack.ps1` reads the active mode and settings directly from
+that file. The script uses the configured storage, telemetry, and routing
+environment automatically.
+When the environment has no active catalog, it runs an immediate initial
+ingest before starting normal operation. It then follows the daily schedule by
+default, while the local configuration can customize its timings.
+
+Developers use `--ingest-now` to request an immediate ingest without waiting
+for the schedule and `--refresh-now` to request an immediate refresh sweep.
+These options run the requested operation in the configured environment.
+
+In full local mode, the direct Dev Tunnel URL is the primary URL for normal
+development. The Azure Front Door URL stays available beside it when a
+developer wants to verify CDN behavior. The Front Door origin group contains
+one Dev Tunnel origin and disables health probes. A route-level header rule
+injects `X-Tunnel-Skip-AntiPhishing-Page: true` for requests that Front Door
+forwards to that origin.
 
 ## Manual deployment model
 
@@ -86,15 +129,34 @@ processes that work when the replacement roles become available.
 
 ## Testing and CI boundary
 
-Automated unit and integration tests use minimal local mode in developer
-workstations and CI. They connect to the local storage emulator and require no
-cloud deployment credentials. This boundary lets the repository verify the
-client, service API, storage behavior, and application roles with the same
-binary and data model used by full local mode and `pre01`.
+Cloud integration testing is part of local and CI verification at the same
+level as the local emulator tests. Each test chooses the narrowest backend
+that exercises its contract.
 
-A developer starts full-mode verification because it uses a dedicated cloud
-resource group and public routing. A developer also starts `pre01` deployment.
-CI does not create or deploy cloud environments.
+Fast local integration tests use Azurite for Blob, Queue, and Table storage.
+They run inside normal `cargo test` and `just anvil-pr-test`, so the standard
+test path verifies storage and service behavior without Azure deployment
+credentials. Test isolation uses per-test resources in the shared emulator.
+
+Realistic Azure integration tests run against a dedicated `aprz-validation`
+Azure resource group. They use Entra ID authentication only and create
+isolated resources named `aprz-it-<uuid>` for each test. An automatic cleanup
+sweep removes expired test resources, including resources left after an
+interrupted test run.
+
+Developers run the realistic Azure tests with `just aprz-test-azure` and
+`ENABLE_AZURE=1` after authenticating with an identity that can access
+`aprz-validation`. CI runs the same tests in a standalone workflow whose path
+filters select changes that can affect `cargo-aprz` cloud integration. The
+workflow obtains Azure access through GitHub OIDC and skips fork pull requests
+because GitHub cannot provide OIDC tokens to those pull requests. Plain
+`cargo test` detects that realistic Azure testing is disabled and self-skips
+those tests, which keeps fork and offline test runs green without changes to
+Anvil-managed files.
+
+Full-mode development verification uses the developer's dedicated resource
+group and public routing. A developer also starts `pre01` deployment. Normal
+validation does not deploy or mutate `pre01`.
 
 See [Local development and operations](../implementation/local-dev-and-operations.md)
 for the concrete scripts, Azurite configuration, Dev Tunnels supervision, and

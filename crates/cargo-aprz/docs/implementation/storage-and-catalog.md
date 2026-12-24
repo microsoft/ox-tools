@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The backend uses Blob, Table, and Queue services from one Azure Storage account. Blob holds immutable Catalog Generations and one artifact for each worker-backed URL. Table holds activity, refresh, and Claim state. Queue carries small, at-least-once jobs.
+The backend uses Blob, Table, and Queue services from one Azure Storage account. All blobs use one Blob container, selected by the `--storage-container` command-line argument. The container holds the catalog manifest, immutable Catalog Generations, and worker-backed URL artifacts. The `pre01`, dev, and minimal local environments use `aprz`; each real-Azure test uses its own `aprz-it-<uuid>` container. Table holds activity, refresh, and Claim state. Queue carries small, at-least-once jobs.
 
 ## URL and Blob mapping
 
@@ -40,15 +40,15 @@ worker-artifacts/
   coverage/<encoded-host>/<encoded-owner>/<encoded-repo>.json
 ```
 
-The daily ingest job builds a Catalog Generation in a new path and validates every file. It then replaces `catalog-manifest.json` in one atomic operation. Readers resolve the manifest once and use that Catalog Generation for the rest of the operation. They see either the previous complete generation or the next complete generation.
+The daily ingest job builds a Catalog Generation in a new path and validates every file. Each Catalog Generation contains exactly the five blobs shown above: four data snapshots and `generation.json`. The job then replaces `catalog-manifest.json` in one atomic operation. Readers resolve the manifest once and use that Catalog Generation for the rest of the operation. They see either the previous complete generation or the next complete generation.
 
-Published Catalog Generations cannot change. Operators can retain old generations for diagnosis according to the configured retention policy. Each generation includes a canonical `RepoSpec` index.
+After the atomic manifest update succeeds, the ingest job prunes the oldest Catalog Generations until fewer than 10 remain. Published Catalog Generations cannot change, and every generation includes a canonical `RepoSpec` index.
 
 Each worker-backed URL owns one blob. The blob has exactly one `status`, `schema_version`, and `collected_at`. An `unavailable` blob also has `expires_at`. A `ready` blob contains only the data promised by that URL.
 
 `code` and `docs` blobs do not change after `ready`. `git`, `hosting`, and `coverage` blobs refresh while the repository remains active. A failed refresh never replaces an existing `ready` blob with `unavailable`. The last-known-good blob remains available until a later refresh succeeds.
 
-If a cold-miss job fails, the worker writes an `unavailable` blob with a one-hour `expires_at`. The Origin serves that state with `Cache-Control: public, max-age=min(300, remaining_expiry)`. After expiry, the next Origin request creates a Claim, enqueues the job, and returns `pending` with `max-age=30`.
+If a cold-miss job fails, the worker writes an `unavailable` blob with a one-hour `expires_at`. The Origin always serves that state with `Cache-Control: public, max-age=300`. This edge-relative lifetime is intentionally independent of the origin's retry expiry. After the origin expiry, the next Origin request creates a Claim, enqueues the job, and returns `pending` with `max-age=30`.
 
 An unindexed worker-backed repository or version never enters the queue. The Origin returns `unavailable` until the next Catalog Generation publishes the target. This response uses `max-age=300`.
 
@@ -106,7 +106,7 @@ Table stores timestamps as `Int64` Unix seconds. This avoids serializer-specific
 
 The Origin writes `last_requested_at` at most once every 24 hours. It updates the value only when the stored value is older than that interval. A fresh CDN response does not reach the Origin, so the value records requests that reached the Origin rather than every client request. The value only prevents automatic refresh of inactive repositories.
 
-The refresh sweep paginates the tracking table and selects:
+The daily `run-refresh-sweep` schedule runs at `0 3 * * *` or an equivalent daily time in local configuration. It paginates the tracking table and selects:
 
 ```text
 last_requested_at >= now - 30 days
@@ -160,13 +160,13 @@ flowchart TD
     Catalog -->|yes, catalog URL| C[read daily generation and return ready]
     Catalog -->|yes, worker URL| Blob{Artifact state}
     Blob -->|ready| R[serve ready]
-    Blob -->|unavailable and unexpired| U2[serve unavailable with remaining TTL]
+    Blob -->|unavailable and unexpired| U2[serve unavailable; edge max-age 300]
     Blob -->|missing or unavailable expired| Claim[claim and enqueue focused job]
     Claim --> Pending[pending; max-age 30]
 ```
 
 For each worker-backed repository URL, the Origin authorizes the canonical repository against the active generation's `RepoSpec` index before reading a blob, creating a Claim, or enqueuing work. The version catalog checks the crate and version before `code` or `docs` work.
 
-`ready` catalog and version responses use `max-age=3600`. Ready worker artifacts use a long edge lifetime appropriate to their refresh interval. `pending` uses `max-age=30`. `unavailable` uses `max-age=300`; for an unexpired worker blob, the Origin clamps that value to the artifact's remaining expiry. The Origin sets `Last-Modified` from the catalog or URL artifact timestamp. Front Door does not need to revalidate the response with that header.
+`ready` catalog and version responses use `max-age=3600`. Ready worker artifacts use a long edge lifetime appropriate to their refresh interval. `pending` uses `max-age=30`. `unavailable` always uses the edge-relative `max-age=300`, independent of the artifact's one-hour origin retry expiry. The Origin sets `Last-Modified` from the catalog or URL artifact timestamp. Front Door does not need to revalidate the response with that header.
 
 The client launches repository requests as soon as `/v1/crates/{name}/{version}` supplies `repo_spec`. It does not wait for `/code` or `/docs`. It polls only URLs that return `pending`.

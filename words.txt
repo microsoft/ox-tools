@@ -271,6 +271,7 @@ destructured
 Destructuring
 desugared
 desync
+desynchronized
 desynchronizes
 detections
 deterministically
@@ -322,6 +323,7 @@ encodings
 endian
 enqueueing
 enqueuing
+Entra
 enum
 enums
 env
@@ -401,6 +403,7 @@ gitdir
 Gitea
 github
 gitignore
+gitignored
 GitLab
 Gitpod
 glibc

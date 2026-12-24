@@ -6,24 +6,28 @@ Local development provides a fast loop that does not require Azure and an option
 
 ## Minimal mode
 
-Minimal mode runs host-native Azurite, local backend processes, direct CLI requests, and stdout telemetry. `scripts/dev-stack.ps1` selects it by default:
+Minimal mode runs host-native Azurite, local backend processes, direct CLI requests, and stdout telemetry. `scripts\Start-DevStack.ps1` reads the active mode and stack name from the local gitignored configuration file:
 
 ```text
-dev-stack.ps1
+Start-DevStack.ps1
   |
   +-- Azurite 3.35.0
   |     Blob :10000  Queue :10001  Table :10002
   |     --inMemoryPersistence --skipApiVersionCheck --silent --loose
   |
-  +-- run-ingest --filter-crates tokio,serde
+  +-- run-ingest --filter-crates tokio,arty,serde
   +-- serve-api  -> http://localhost:8080
   +-- run-worker
-  +-- periodic run-refresh-sweep
+  +-- daily run-refresh-sweep
   |
   +-- observed -> structured stdout
 ```
 
-The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio` and `serde` families quickly enough for an ordinary development loop.
+The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio`, `arty`, and `serde` crate families quickly enough for an ordinary development loop. On first run, `Start-DevStack.ps1` creates the local gitignored configuration file with those filters, schedule timings, and minimal-mode defaults. The file can override the crate-name prefixes, or disable filtering for an unfiltered ingest. It also stores the optional full-stack settings.
+
+The production `cargo-aprz-fact-service` process accepts only `clap` command-line arguments and does not read this configuration file. `Start-DevStack.ps1` translates the local file into explicit CLI flags. If parsing or schema validation fails, the script exits with a clear instruction to delete and regenerate the local configuration file.
+
+`Start-DevStack.ps1` checks for the active `catalog-manifest.json` during startup. If a fresh minimal or full environment has no active manifest, the script runs an immediate initial ingest before entering its scheduling loop. `--ingest-now` and `--refresh-now` force immediate runs. The local configuration controls their normal daily ingest and refresh timings. The default daily refresh timing is equivalent to `0 3 * * *`.
 
 The CLI bypasses Front Door with either command-line or environment selection:
 
@@ -36,9 +40,9 @@ The built-in default points to `pre01`; local development selects its URL explic
 
 ## Full mode
 
-Full mode runs local backend processes against a developer's Azure resource group, collector, Front Door, and Dev Tunnels. A developer runs `scripts/Deploy-DevStack.ps1 <name>` once to create `rg-aprz-dev-<name>`. The deployment includes real Azure Storage, Key Vault, Azure Front Door Standard, and Azure Monitor.
+Full mode runs local backend processes against a developer's Azure resource group, collector, Front Door, and Dev Tunnels. `scripts\Deploy-DevStack.ps1 -Name <name>` creates `rg-aprz-dev-<name>` and writes the local gitignored configuration with that mode and stack name. It can also tear down the developer resource group and Dev Tunnel, and then clears the local configuration. The deployment includes real Azure Storage, Key Vault, Azure Front Door Standard, and Azure Monitor.
 
-`scripts/dev-stack.ps1 --full-stack <name>` then runs the backend locally against that resource group. It starts a local collector that exports OTLP to the group's Azure Monitor resources. It exposes the local API through a persistent anonymous Microsoft Dev Tunnel and configures Front Door to use that tunnel as its origin.
+After deployment, `scripts\Start-DevStack.ps1` reads the active mode and resource group from the local configuration and runs the backend locally against that group. It starts a local collector that exports OTLP to the group's Azure Monitor resources. It exposes the local API through a persistent anonymous Microsoft Dev Tunnel and configures Front Door to use that tunnel as its origin.
 
 The Dev Tunnel supervisor watches and restarts `devtunnel host` after failure or sleep.
 
@@ -52,7 +56,11 @@ sequenceDiagram
 
     Sup->>Tun: user show / login if required
     Sup->>Tun: host persistent anonymous tunnel
-    CLI->>AFD: GET with JSON accept
+    CLI->>Tun: direct GET with JSON accept
+    Tun->>API: localhost:8080
+    API-->>Tun: cacheable 200 OK envelope
+    Tun-->>CLI: direct response
+    CLI->>AFD: optional CDN verification GET
     AFD->>Tun: X-Tunnel-Skip-AntiPhishing-Page
     Tun->>API: localhost:8080
     API-->>AFD: cacheable 200 OK envelope
@@ -61,13 +69,16 @@ sequenceDiagram
 
 The supervisor polls every 2 seconds for process exit, authentication-error output, or a wall-clock gap longer than 60 seconds. On any fault it stops the tunnel process, waits 5 seconds, checks login state, and restarts the host. The pause detection recovers from laptop sleep and connection suspension.
 
-Full mode API traffic avoids the Dev Tunnels anti-phishing interstitial through `Accept: application/json`. Front Door also sends `X-Tunnel-Skip-AntiPhishing-Page: true` for the Dev Tunnel origin.
+Full mode API traffic avoids the Dev Tunnels anti-phishing interstitial through `Accept: application/json`. For optional CDN verification, `frontdoor.bicep` deploys a dev-only route-level `Microsoft.Cdn/profiles/ruleSets` resource. Its rule uses the `ModifyRequestHeader` action, sets `X-Tunnel-Skip-AntiPhishing-Page: true`, and has empty `conditions`. The `Microsoft.Cdn/profiles/afdEndpoints/routes` resource attaches it through `properties.ruleSets`. The dev full-stack `Microsoft.Cdn/profiles/originGroups` resource contains one Dev Tunnel origin and omits `healthProbeSettings`, so AFD does not mark an offline tunnel degraded.
 
-The CLI targets the Front Door endpoint whose origin is the Dev Tunnel:
+The direct Dev Tunnel URL is the primary local full-stack endpoint. It starts immediately and does not depend on Azure Front Door control-plane propagation. Startup prints that URL first and prints the Azure Front Door URL beside it as the optional CDN-verification path:
 
 ```powershell
-cargo aprz crates tokio --backend-url https://aprz-dev-name.azurefd.net
-$env:APRZ_BACKEND_URL = 'https://aprz-dev-name.azurefd.net'
+Start-DevStack.ps1
+# Direct Dev Tunnel URL: https://...devtunnels.ms
+# Azure Front Door URL: https://...azurefd.net
+cargo aprz crates tokio --backend-url 'https://...devtunnels.ms'
+$env:APRZ_BACKEND_URL = 'https://...devtunnels.ms'
 ```
 
 ## Environment parity
@@ -75,17 +86,25 @@ $env:APRZ_BACKEND_URL = 'https://aprz-dev-name.azurefd.net'
 | Area | Minimal mode | Full mode | `pre01` |
 | --- | --- | --- | --- |
 | Storage | Azurite 3.35.0 | Developer Azure Storage | `pre01` Azure Storage |
-| API edge | Direct localhost | AFD through Dev Tunnels | AFD Standard |
+| API edge | Direct localhost | Direct Dev Tunnel; optional AFD verification | AFD Standard |
 | Telemetry | Structured stdout | Local collector to Azure Monitor | App Service collector to Azure Monitor |
-| Catalog | `--filter-crates tokio,serde` | Filtered or full | Scheduled daily ingest |
+| Catalog | `tokio`, `arty`, and `serde` by default; configurable or unfiltered | Filtered or full | Scheduled daily ingest |
 | GitHub API | Unauthenticated GitHub access or local PEM | Unauthenticated GitHub access or Key Vault PEM | Unauthenticated GitHub access or Key Vault PEM |
 | Azure credentials in CI | None | Not used by normal tests | Not used by normal tests |
 
 ## Azurite test harness
 
-The test recipe that runs `cargo nextest` manages the Azurite process. It reuses a listening instance when one is available. Otherwise, it starts Azurite, checks each TCP endpoint for readiness for 30 seconds, and terminates the process tree it created in a `finally` path. Rust tests never start an Azurite process. They connect to the recipe's endpoints and clean up only the UUID-v4 containers, tables, and queues they create. Concurrent `cargo nextest` processes can therefore share endpoints without sharing state.
+The test recipe that runs normal `cargo test` and `just anvil-pr-test` manages the Azurite process without editing any Anvil-owned file. It reuses a listening instance when one is available. Otherwise, it starts Azurite, checks each TCP endpoint for readiness for 30 seconds, and terminates the process tree it created in a `finally` path. Rust tests never start an Azurite process. They connect to the recipe's endpoints and clean up only the UUID-v4 containers, tables, and queues they create. Concurrent test processes can therefore share endpoints without sharing state.
 
-CI installs Azurite, starts it, performs the readiness check, and sets `APRZ_REQUIRE_AZURITE=1`. With that variable, storage integration tests fail when Azurite is unavailable instead of silently skipping. CI receives no Azure deployment credentials.
+CI installs Azurite, starts it, performs the readiness check, and sets `APRZ_REQUIRE_AZURITE=1`. With that variable, storage integration tests fail when Azurite is unavailable instead of silently skipping. Normal `cargo test` and `just anvil-pr-test` receive no Azure deployment credentials.
+
+## Real-Azure test harness
+
+The `aprz-validation` resource group uses Entra ID only, has shared Storage keys disabled, and keeps soft delete off. A user-assigned Managed Identity has GitHub OIDC federated credentials for `main` and `pull_request`. A small committed environment file contains only non-secret identifiers.
+
+Real-Azure tests self-skip unless `ENABLE_AZURE=1`. When the variable is set, missing configuration fails loudly. Each test uses isolated `aprz-it-<uuid>` Blob container, Table, and Queue names and deletes them on exit. A cleanup sweep removes resources left by interrupted runs.
+
+The root `justfile` defines `just aprz-test-azure` outside the `# >>> anvil-managed` block. The standalone `.github/workflows/aprz-azure-tests.yml` workflow uses path filters for `cargo-aprz*`, skips fork pull requests through `head.repo.full_name == github.repository`, requests `id-token: write`, and runs the cleanup sweep in an `if: always()` step. This setup leaves every Anvil-managed file unchanged.
 
 ## WSL2 build and `pre01` deployment
 
@@ -94,7 +113,7 @@ The corporate network allows the host Cargo toolchain to fetch dependencies but 
 The deployment sequence performs these operations:
 
 1. Build `cargo-aprz-backend` as a Linux release binary in the default WSL2 environment.
-2. Build the thin image that contains `tini`, `git`, `cargo`, `ca-certificates`, a non-root user, and the prebuilt executable.
+2. Build the thin Ubuntu image that contains `tini`, `git`, `cargo`, `ca-certificates`, a non-root user, and the prebuilt executable.
 3. Deploy `modules/acr.bicep` first when the dedicated ACR does not yet exist.
 4. Run `az acr login`, authenticate with the current Azure CLI session, and push the Git-SHA tag.
 5. Resolve the image's `@sha256:...` digest.

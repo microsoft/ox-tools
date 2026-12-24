@@ -176,12 +176,15 @@ catalog-indexed target, the Origin caches the result for one hour. After that
 expiry, the next Origin request transitions the URL to `pending` and starts a
 new attempt. For a target absent from the Catalog, the Origin enqueues no work
 and keeps returning `unavailable` until the next daily Catalog generation.
-The CDN never serves an expired origin failure as stale. The Edge TTL is
-clamped to the remaining Origin expiry when that interval is shorter than 300
-seconds.
+The CDN never serves an expired origin failure as stale.
 
-The Edge TTL and Origin state serve different purposes. A ready analyzed
-URL's Edge TTL does not shorten the lifetime of its Artifact.
+Origin status expiration and CDN content expiration are intentionally
+independent. Edge TTL is always edge-relative: `max-age=300` for
+`unavailable`, `max-age=30` for `pending`, `max-age=3600` for catalog `ready`,
+and `max-age=86400` for worker `ready`. It is never tied to Origin expiry
+timestamps. This keeps edge nodes desynchronized so they do not poll the
+Origin again in a single burst. A ready analyzed URL's Edge TTL also does not
+shorten the lifetime of its Artifact.
 
 `Last-Modified` identifies the timestamp of the fact data in a response.
 Clients may use that timestamp as information, but freshness does not depend on
@@ -200,7 +203,9 @@ Successful `/code` and `/docs` facts are immutable version Artifacts. A ready
 result remains cacheable without re-analysis.
 
 Active `/git`, `/hosting`, and `/coverage` Artifacts use stale-while-refresh
-with a seven-day refresh interval:
+with a seven-day refresh interval. A daily active-repository refresh sweep
+finds the Artifacts whose interval has elapsed and schedules their independent
+refreshes:
 
 ```text
 ready artifact
