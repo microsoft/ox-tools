@@ -77,6 +77,8 @@ It refuses an unrelated dependency that occupies the required crate name.
 Runtime links are validated before instrumentation. Packages without emitted
 mutation guards retain their prepared manifests without an injected dependency,
 including after compiler withdrawals.
+For each guarded file, compiler ownership takes precedence over reporting ownership.
+A reporting package only provides fallback ownership when compiler evidence is unavailable for that file.
 
 The implementation crates for the executable form one versioned unit, not a reusable
 library API.

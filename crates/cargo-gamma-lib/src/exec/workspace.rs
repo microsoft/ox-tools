@@ -561,23 +561,33 @@ impl Workspace {
             .collect()
     }
 
-    pub(super) fn retain_guard_runtime_links<'a>(
-        &self,
-        packages: &crate::HashSet<&str>,
-        guards: impl Iterator<Item = &'a Utf8Path>,
-    ) -> Result<()> {
+    pub(super) fn retain_guard_runtime_links<'a>(&self, guards: impl Iterator<Item = (&'a Utf8Path, &'a str)>) -> Result<()> {
         let owners = self.compilation_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut packages = packages.clone();
-        let mut seen = crate::HashSet::default();
-        for path in guards {
-            if !seen.insert(path) {
-                continue;
-            }
-            if let Some(compiled) = owners.get(&physical(&self.root.join(path))) {
-                packages.extend(compiled.iter().map(String::as_str));
+        let packages = Self::guard_runtime_packages(&owners, guards, |path| physical(&self.root.join(path)));
+        self.retain_runtime_links(&packages)
+    }
+
+    fn guard_runtime_packages<'a, 'b: 'a>(
+        owners: &'a crate::HashMap<Utf8PathBuf, crate::HashSet<String>>,
+        guards: impl Iterator<Item = (&'b Utf8Path, &'b str)>,
+        mut identify: impl FnMut(&Utf8Path) -> Utf8PathBuf,
+    ) -> crate::HashSet<&'a str> {
+        let mut packages = crate::HashSet::default();
+        let mut seen = crate::HashMap::default();
+        for (path, reporting) in guards {
+            let known = *seen.entry(path).or_insert_with(|| {
+                if let Some(compiled) = owners.get(&identify(path)) {
+                    packages.extend(compiled.iter().map(String::as_str));
+                    true
+                } else {
+                    false
+                }
+            });
+            if !known {
+                packages.insert(reporting);
             }
         }
-        self.retain_runtime_links(&packages)
+        packages
     }
 
     pub(super) fn retain_runtime_links(&self, packages: &crate::HashSet<&str>) -> Result<()> {
@@ -5409,6 +5419,10 @@ pub(super) mod tests {
         use std::rc::Rc;
 
         let work = Workspace::adopt("workspace".into(), "target".into());
+        work.compilation_owners
+            .lock()
+            .unwrap()
+            .insert(work.root.join("one.rs"), crate::HashSet::from_iter(["compiled".to_owned()]));
         let calls = Rc::new(RefCell::new(Vec::new()));
         let observed = Rc::clone(&calls);
         let previous = WORKSPACE_RESOLVER.with_borrow_mut(|provider| {
@@ -5418,14 +5432,39 @@ pub(super) mod tests {
             }))
         });
         let result = work.retain_guard_runtime_links(
-            &crate::HashSet::default(),
-            ["one.rs", "one.rs", "two.rs", "one.rs"].into_iter().map(Utf8Path::new),
+            ["one.rs", "one.rs", "two.rs", "one.rs"]
+                .into_iter()
+                .map(|path| (Utf8Path::new(path), "reporting")),
         );
         WORKSPACE_RESOLVER.with_borrow_mut(|provider| *provider = previous);
         result.unwrap();
         let mut calls = calls.borrow().clone();
         calls.sort();
         assert_eq!(calls, [work.root.join("one.rs"), work.root.join("two.rs")]);
+    }
+
+    #[test]
+    fn guard_ownership_uses_compiler_evidence_and_falls_back_per_file() {
+        let owners = crate::HashMap::from_iter([
+            (
+                Utf8PathBuf::from("shared.rs"),
+                crate::HashSet::from_iter(["b".to_owned(), "c".to_owned()]),
+            ),
+            (Utf8PathBuf::from("unguarded.rs"), crate::HashSet::from_iter(["a".to_owned()])),
+        ]);
+        for (guards, expected) in [
+            (vec![("shared.rs", "a"), ("shared.rs", "other")], vec!["b", "c"]),
+            (vec![("shared.rs", "a"), ("missing.rs", "a")], vec!["a", "b", "c"]),
+            (vec![("missing.rs", "a"), ("missing.rs", "other")], vec!["a", "other"]),
+            (Vec::new(), Vec::new()),
+        ] {
+            let packages = Workspace::guard_runtime_packages(
+                &owners,
+                guards.into_iter().map(|(path, package)| (Utf8Path::new(path), package)),
+                Utf8Path::to_owned,
+            );
+            assert_eq!(packages, crate::HashSet::from_iter(expected));
+        }
     }
 
     #[test]

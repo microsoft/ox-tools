@@ -1933,6 +1933,50 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
 }
 
 #[test]
+fn nextest_workspace_drops_runtime_for_a_data_only_reporting_package() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    let dir = shared_guard_workspace();
+    fs::write(
+        dir.path().join("a/src/lib.rs"),
+        "#![deny(unused_crate_dependencies)]\npub const SOURCE: &str = include_str!(\"shared.rs\");",
+    )
+    .unwrap();
+    let cache = TempDir::new().unwrap();
+    let (code, output) = session(
+        &dir,
+        &[
+            "--mutators",
+            "arith",
+            "--nextest",
+            "--test-workspace",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--file",
+            "a/src/shared.rs",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{output}");
+    for (package, retained) in [("a", false), ("b", true)] {
+        assert_eq!(
+            fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
+                .unwrap()
+                .contains("gamma_rt"),
+            retained,
+            "{package}"
+        );
+        assert!(
+            !fs::read_to_string(dir.path().join(format!("{package}/Cargo.toml")))
+                .unwrap()
+                .contains("gamma_rt")
+        );
+    }
+}
+
+#[test]
 fn nextest_enumeration_failure_caused_only_by_a_mutant_kills_it() {
     step_aside_if_nested!();
     step_aside_without_nextest!();
