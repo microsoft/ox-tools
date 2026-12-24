@@ -1,16 +1,22 @@
 # Facts and metrics
 
 Facts contain observations collected independently about a crate, its
-published version, and its public repository. The client converts these facts
-into one typed map. Checks and every Report generator use this map.
+published version, and its public repository. Each public URL owns one fact
+source and reports its own top-level availability. The client converts the
+available facts into one typed map. Checks and every Report generator use this
+map.
 
-## Fact domains and immutability
+## Independent fact sources
 
-| Domain | Ownership and contents |
+| URL | Facts |
 | --- | --- |
-| Catalog and advisories | Crates.io metadata, owners, downloads, dependents, release windows, yanked state, and RustSec advisory counts. |
-| Immutable version facts | Docs.rs API metrics and static metrics collected from the exact published `.crate` tarball. |
-| Evolving repository facts | Raw issues and pull requests, repository counters, coverage, git history, and CI workflow signals. |
+| `/v1/crates/{name}` | Crate catalog metadata, overall RustSec advisory counts, and latest version. |
+| `/v1/crates/{name}/{version}` | Version catalog metadata, version-specific RustSec advisories, and optional `repo_spec`. |
+| `/v1/crates/{name}/{version}/code` | Static source metrics from the exact published `.crate` tarball, including `example_count`. |
+| `/v1/crates/{name}/{version}/docs` | Docs.rs rustdoc JSON metrics. |
+| `/v1/repos/{host}/{owner}/{repo}/git` | Repository git history and CI workflow metrics. |
+| `/v1/repos/{host}/{owner}/{repo}/hosting` | Raw label-interned GitHub or Codeberg issues and pull requests. |
+| `/v1/repos/{host}/{owner}/{repo}/coverage` | Codecov coverage metrics. |
 
 Version code analysis reads the published artifact. It reports
 `source_files_analyzed`, `source_files_with_errors`, `production_lines`,
@@ -28,9 +34,21 @@ first and last commit timestamps, and detected CI, Miri, and Clippy workflows.
 This split keeps historical version code metrics attached to the exact artifact
 while allowing repository activity to evolve.
 
-Each part of the analysis can succeed or fail on its own. A missing docs result
-does not discard catalog facts. An unavailable hosting result does not discard
-version code metrics.
+Each URL can return `ready` or `unavailable` independently. The analyzed URLs
+can also return `pending` while work is queued or running. An `unavailable`
+docs URL leaves documentation metrics absent without affecting code metrics.
+An `unavailable` coverage URL leaves coverage metrics absent without affecting
+git history or hosting metrics. The client never uses a status from one URL to
+replace the fact data from another URL.
+
+Catalog and version URLs return `unavailable` when the requested item is absent
+from the active daily Catalog. An analyzed URL returns `unavailable` when the
+target is absent from the Catalog, the upstream source has no data, or
+collection fails. The client treats that URL's metrics as missing under
+fail-open Policy and does not poll the terminal result.
+
+Successful code and docs results are immutable. Repository results refresh on
+a seven-day cycle for active repositories.
 
 ## Metric representation and missing data
 

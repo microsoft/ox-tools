@@ -81,9 +81,9 @@ crate and version identifiers to the Fact Service. It applies Policy and
 renders reports on the caller's machine.
 
 The Fact Service gathers package metadata, advisories, source quality,
-documentation, repository health, and maintenance activity. Each data source
-can succeed or fail on its own, so one failure does not discard data from
-another source.
+documentation, repository health, and maintenance activity. It exposes each
+independent fact source through its own URL with one top-level availability
+status. An unavailable source does not discard facts from another URL.
 
 ## End-to-end pipeline
 
@@ -121,8 +121,8 @@ The client owns:
 The Fact Service owns:
 
 - daily crates.io and RustSec catalog ingestion;
-- version-level `.crate` tarball and documentation analysis;
-- repository-level git, CI, coverage, and public hosting collection;
+- separate version-level `.crate` tarball and documentation URLs;
+- separate repository-level git, CI, coverage, and public hosting URLs;
 - facts that can be available independently, background refresh, and
   failure expiry;
 - public facts shared by all callers.

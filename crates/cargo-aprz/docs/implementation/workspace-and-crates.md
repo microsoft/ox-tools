@@ -30,12 +30,14 @@ flowchart TD
 
 | Subcommand | Runtime role |
 | --- | --- |
-| `serve-api` | Axum Origin for the public status-envelope resources and `/healthz`. |
-| `run-worker` | Queue consumer for version facts that do not change after collection and repository facts that can change. |
+| `serve-api` | Axum Origin for the public status-envelope URLs and `/healthz`. |
+| `run-worker` | Queue consumer for focused `code`, `docs`, `git`, `hosting`, and `coverage` jobs. |
 | `run-ingest` | Creates and publishes daily crates.io and RustSec Catalog Generations. |
-| `run-refresh-sweep` | Hourly scanner that enqueues due activity-tracked targets. |
+| `run-refresh-sweep` | Hourly scanner that independently enqueues due repository URLs. |
 
-The CLI and `cargo-aprz-backend` depend on a dedicated shared protocol crate or module. Its dependency graph contains schema and canonical identifier code but no backend-only analysis dependencies or CLI-only command, evaluation, and report modules.
+The CLI and `cargo-aprz-backend` depend on a dedicated shared protocol crate or module. The protocol contains canonical identifiers, wire envelopes, URL payloads, and compact raw-hosting records. It contains no backend-only analysis dependencies or CLI-only command, evaluation, and report modules.
+
+Every URL has its own payload and one status: `ready`, `pending`, or `unavailable`. The protocol never combines URL responses. A worker-backed response maps directly to one artifact blob and one tracked claim.
 
 ## Module ownership
 
@@ -45,19 +47,19 @@ The backend groups code by runtime responsibility:
 cargo-aprz-backend
   src/
     main.rs              -> clap dispatcher and role startup
-    api/                 -> Axum routes, caching headers, response assembly
+    api/                 -> Axum routes, caching headers, URL response assembly
     storage/             -> Blob, Table, Queue adapters and key encoding
     ingest/              -> crates.io and RustSec stream processing and saving
-    workers/             -> job dispatch, Claims, providers, idempotence
+    workers/             -> focused job dispatch, Claims, providers, idempotence
     telemetry/           -> observed and OpenTelemetry setup
     config/              -> validated role settings
 ```
 
-This boundary keeps role startup and tests close to the behavior they verify. Storage adapters expose domain operations instead of Azure SDK request builders. API, ingest, and worker code can share lifecycle rules without sharing state across the container.
+This boundary keeps role startup and tests close to the behavior they verify. Storage adapters expose domain operations instead of Azure SDK request builders. API, ingest, and worker code share lifecycle rules without sharing state across the container.
 
 ## Toolchain and dependency constraints
 
-The workspace MSRV is Rust 1.97. The backend pins `ra_ap_syntax` 0.0.349 because later compatible releases require a newer compiler. Toolchain changes therefore remain explicit workspace decisions rather than incidental dependency updates.
+The workspace MSRV is Rust 1.97. The backend pins `ra_ap_syntax` 0.0.349 because later compatible releases require a newer compiler. Toolchain changes remain explicit workspace decisions rather than incidental dependency updates.
 
 The backend uses these dependency roles:
 
@@ -69,6 +71,12 @@ The backend uses these dependency roles:
 - `tar`, `flate2`, `ra_ap_syntax`, and `cargo_metadata` analyze the published `.crate` archive, which does not change.
 
 The backend reads individual records, updates records only when the stored value has not changed, scans Table data one page at a time, and sends tiny Queue messages.
+
+## Client request pipeline
+
+The CLI uses HTTP/2 multiplexing to request independent URLs in Wave 1 and Wave 2. Wave 1 requests crate and exact-version catalog URLs. It launches Wave 2 immediately when the version URL returns: `/code` and `/docs` always start, while `/git`, `/hosting`, and `/coverage` start when the version URL supplies `repo_spec`.
+
+Each request stays independent through deduplication, polling, and aggregation. The client polls only `pending` responses. It treats `unavailable` as terminal for that run and applies fail-open policy to the missing metrics.
 
 ## Canonical identifiers
 

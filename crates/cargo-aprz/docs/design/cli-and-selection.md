@@ -34,14 +34,16 @@ prevents that crate from making the command exit with an error.
 
 `cargo aprz crates` accepts crate names and exact `name@version` identifiers.
 The Fact Service never searches private identities or offers typo suggestions.
-An unknown crate name or version produces a terminal `not_found` result because
-the active Catalog cannot appraise that crate version.
+An unknown crate name or version produces a terminal `unavailable` result
+because the active Catalog cannot appraise that crate version. The command
+warns that a newly published crate or version can take up to a day to appear.
 
-A missing or unindexed repository resource also produces `not_found`. The
-client still appraises the crate from the available crate and version facts. It
-omits repository metrics and evaluates Policy without the missing repository
-data. The command prints a warning to standard error for each crate it cannot
-appraise. It also reports every remaining target it can appraise.
+A repository URL returns terminal `unavailable` when the repository is absent
+from the active Catalog or its fact source cannot provide data. The client
+still appraises the crate from other available facts. It omits the affected
+repository metrics and evaluates Policy without that missing data. The command
+prints a warning to standard error for each crate it cannot appraise. It also
+reports every remaining target it can appraise.
 
 A request with some valid and some missing targets exits with status `0`
 unless another command or risk condition fails. A request where every target is
@@ -132,47 +134,69 @@ use the shared cached service; there is no `--ignore-cached` mode.
 
 ## Waiting and progress
 
-The CLI starts the required requests in two waves. It always waits for
-`pending` resources. `--wait-timeout` sets one overall deadline. The deadline
-starts with the first request and continues across both waves and every
-polling attempt. A `not_found` result is terminal in either wave and is never
-polled.
+The CLI starts requests in Wave 1 and Wave 2. It always waits for `pending`
+resources. `--wait-timeout` sets one overall deadline. The deadline starts
+with the first request and continues across the waves and every polling
+attempt.
 
-The client polls according to the pending cache interval. A pending resource
-does not reset the deadline. If the deadline expires, the command fails with a
-single diagnostic that identifies the retrieval timeout. Ready data received
-before expiry remains available for the current operation. The command does not
-evaluate Policy or select an error exit for an incomplete target set.
+The CLI starts the required Wave 1 requests in parallel:
+`/v1/crates/{name}`, `/v1/crates/{name}/{version}`,
+`/v1/crates/{name}/{version}/code`, and
+`/v1/crates/{name}/{version}/docs`. For a target that omits its version, the
+crate URL first supplies `latest_version`; the client starts the version,
+code, and docs requests once it knows that version.
+
+When the version URL returns `repo_spec`, the client deduplicates that
+identifier and immediately starts Wave 2 for `/git`, `/hosting`, and
+`/coverage`. It does not wait for `/code` or `/docs` to leave `pending`.
+
+Catalog URL states are terminal immediately. The analyzed URLs can return
+`pending`; the client polls each pending URL according to the pending cache
+interval. A pending URL does not reset the deadline. `unavailable` is terminal
+for the current run and is never polled. The client treats the affected metrics
+as missing under fail-open Policy.
+
+If the deadline expires, the command fails with a single diagnostic that
+identifies the retrieval timeout. Ready data received before expiry remains
+available for the current operation. The command does not evaluate Policy or
+select an error exit for an incomplete target set.
 
 ```mermaid
 sequenceDiagram
     participant C as cargo-aprz
     participant S as Fact Service
     C->>C: Start one wait deadline
-    C->>S: Wave 1: retrieve crate and version facts
-    alt ready
-        S-->>C: Ready facts
-    else not_found
-        S-->>C: Terminal not_found
-    else pending
-        S-->>C: Analysis pending
-        loop until terminal result or deadline
-            C->>S: Retrieve pending resource
-            S-->>C: Ready, not_found, or pending
+    par Wave 1 requests
+        C->>S: GET /v1/crates/{name}
+        S-->>C: ready or unavailable
+    and
+        C->>S: GET /v1/crates/{name}/{version}
+        S-->>C: ready with repo_spec, or unavailable
+    and
+        C->>S: GET /v1/crates/{name}/{version}/code
+        S-->>C: ready, pending, or unavailable
+    and
+        C->>S: GET /v1/crates/{name}/{version}/docs
+        S-->>C: ready, pending, or unavailable
+    end
+    par Wave 2 starts when version URL returns repo_spec
+        C->>S: GET /v1/repos/{host}/{owner}/{repo}/git
+        S-->>C: ready, pending, or unavailable
+    and
+        C->>S: GET /v1/repos/{host}/{owner}/{repo}/hosting
+        S-->>C: ready, pending, or unavailable
+    and
+        C->>S: GET /v1/repos/{host}/{owner}/{repo}/coverage
+        S-->>C: ready, pending, or unavailable
+    and
+        loop while Wave 1 analysis remains pending
+            C->>S: Poll /code or /docs
+            S-->>C: ready, pending, or unavailable
         end
     end
-    C->>C: Deduplicate repository identifiers
-    C->>S: Wave 2: retrieve repository facts
-    alt ready
-        S-->>C: Ready repository facts
-    else not_found
-        S-->>C: Terminal not_found
-    else pending
-        S-->>C: Analysis pending
-        loop until terminal result or deadline
-            C->>S: Retrieve pending resource
-            S-->>C: Ready, not_found, or pending
-        end
+    loop while Wave 2 analysis remains pending
+        C->>S: Poll /git, /hosting, or /coverage
+        S-->>C: ready, pending, or unavailable
     end
     C->>C: Aggregate, evaluate, and report
 ```
@@ -186,7 +210,7 @@ are bold cyan. Plain mode emits no ANSI styling.
 | --- | --- |
 | Retrieval, configuration, report, or command failure | `1` |
 | `pending` data reaches the overall wait deadline | `1` |
-| Every requested target returns `not_found` | `1` |
-| Some targets return `not_found` while others remain reportable | `0`, with warnings to standard error, unless another failure applies |
+| Every requested target is `unavailable` from the crate or version URL | `1` |
+| Some targets are `unavailable` from the crate or version URL while others remain reportable | `0`, with warnings to standard error, unless another failure applies |
 | Selected high- or medium-risk error condition | `1` unless the target is allow-listed |
 | Otherwise successful completion | `0` |

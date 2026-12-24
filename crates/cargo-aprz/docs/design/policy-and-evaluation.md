@@ -100,6 +100,7 @@ cause of an error exit.
 Inconclusive Policy checks do not fail an Appraisal. A failure to run the tool,
 such as a connectivity error or timeout, is still a fatal error. An
 unreachable Fact Service, an expired `--wait-timeout`, or a request where all
-targets return `not_found` makes the command exit with a non-zero status. If
-only some targets return `not_found`, the client writes warnings to standard
-error and reports the remaining targets.
+targets return `unavailable` for their crate or version catalog URL makes the
+command exit with a non-zero status. If only some targets return `unavailable`
+from the catalog, the client writes warnings to standard error and reports the
+remaining targets.

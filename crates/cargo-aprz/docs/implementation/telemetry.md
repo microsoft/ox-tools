@@ -38,15 +38,17 @@ Each Low-Cardinality Metric uses labels from a small, fixed set:
 
 | Metric | Label set |
 | --- | --- |
-| `aprz_job_duration_seconds` | `job_kind`, `outcome` |
+| `aprz_job_duration_seconds` | `job_kind`, `result` |
 | `aprz_queue_depth` | `queue` |
-| `aprz_origin_requests_total` | `endpoint_tier`, `status_class` |
+| `aprz_origin_requests_total` | `route`, `status` |
 | `aprz_github_quota_remaining` | no target-specific label |
 | `aprz_worker_active_jobs` | `job_kind` |
 
+`job_kind` contains only `code`, `docs`, `git`, `hosting`, or `coverage`. `route` contains the route template, not target values. `status` contains only `ready`, `pending`, or `unavailable`.
+
 `repo_spec`, crate name, and version never appear as metric labels. Each identifier has many possible values, which would create expensive time-series growth in Managed Prometheus.
 
-Events and Spans carry those identifiers where they support diagnosis. A worker completion span records `repo_spec`, `crate_name`, `version`, `git_clone_ms`, `tarball_ms`, `hosting_api_ms`, `bytes_downloaded`, and `outcome`. Event payloads omit secrets, request authorization values, GitHub App keys, raw archive content, and private local dependency names.
+Events and Spans carry target identifiers when they support diagnosis. A worker completion span records `job_kind`, `repo_spec`, `crate_name`, `version`, and stage timings such as `git_clone_ms`, `tarball_ms`, `hosting_api_ms`, `coverage_api_ms`, and `rustdoc_ms`, together with `bytes_downloaded` and `result`. Event payloads omit secrets, request authorization values, GitHub App keys, raw archive content, and private local dependency names.
 
 ```mermaid
 flowchart LR
@@ -56,6 +58,8 @@ flowchart LR
     Metric --> Grafana[PromQL dashboard]
     Trace --> KQL[KQL table, Workbook, query pack]
 ```
+
+Only `hosting` jobs emit GitHub quota checks and quota-related delays. The `git` and `coverage` job telemetry records no GitHub API quota wait because those jobs do not use that quota.
 
 ## Collector and Azure Monitor
 
@@ -84,14 +88,16 @@ Dashboard JSON uses `loadTextContent('../dashboards/aprz-overview.json')`. Bicep
 ```kql
 dependencies
 | where timestamp > ago(7d)
-| where name == "worker.repo_analysis"
+| where name == "worker.fact_job"
+| where customDimensions.job_kind in ("git", "hosting", "coverage")
 | summarize
     runs = count(),
     p50_ms = percentile(duration, 50),
     p95_ms = percentile(duration, 95),
     max_ms = max(duration)
-  by repo_spec = tostring(customDimensions.repo_spec)
+  by job_kind = tostring(customDimensions.job_kind),
+     repo_spec = tostring(customDimensions.repo_spec)
 | top 10 by p95_ms desc
 ```
 
-The Workbook includes operational tables for slow repository processing, recently active targets, queue behavior, and time since the latest successful ingest. The integrated Grafana dashboard combines PromQL panels for Low-Cardinality Metrics with KQL panels for target-specific diagnosis.
+The Workbook includes operational tables for slow repository URL jobs, recently active targets, queue behavior, and time since the latest successful ingest. The integrated Grafana dashboard combines PromQL panels for Low-Cardinality Metrics with KQL panels for target-specific diagnosis.
