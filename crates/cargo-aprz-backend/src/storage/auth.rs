@@ -11,6 +11,7 @@ use fetch::tokio::TokioDeps;
 use fetch::{HttpClient, Method};
 use jiff::Timestamp;
 use ohno::app_err;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -215,18 +216,30 @@ async fn acquire_app_service_token(client: &HttpClient) -> Result<CachedToken, o
         .or_else(|_| std::env::var("MSI_SECRET"))
         .map_err(|cause| app_err!("managed identity secret environment variable is invalid: {cause}"))?;
     let separator = if endpoint.contains('?') { '&' } else { '?' };
-    let url = format!("{endpoint}{separator}resource=https%3A%2F%2Fstorage.azure.com%2F&api-version=2019-08-01");
+    let url = append_client_id(format!(
+        "{endpoint}{separator}resource=https%3A%2F%2Fstorage.azure.com%2F&api-version=2019-08-01"
+    ));
     let response = client.get(url).header("X-IDENTITY-HEADER", secret).fetch().await?;
     parse_token_response(response).await
 }
 
 async fn acquire_imds_token(client: &HttpClient) -> Result<CachedToken, ohno::AppError> {
-    let response = client
-        .get("http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F")
-        .header("Metadata", "true")
-        .fetch()
-        .await?;
+    let url = append_client_id(
+        "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F"
+            .to_owned(),
+    );
+    let response = client.get(url).header("Metadata", "true").fetch().await?;
     parse_token_response(response).await
+}
+
+/// Adds the configured user-assigned identity to a managed identity token URL.
+fn append_client_id(mut url: String) -> String {
+    if let Ok(client_id) = std::env::var("AZURE_CLIENT_ID")
+        && !client_id.is_empty()
+    {
+        _ = write!(url, "&client_id={}", utf8_percent_encode(&client_id, NON_ALPHANUMERIC));
+    }
+    url
 }
 
 async fn parse_token_response(response: fetch::HttpResponse) -> Result<CachedToken, ohno::AppError> {

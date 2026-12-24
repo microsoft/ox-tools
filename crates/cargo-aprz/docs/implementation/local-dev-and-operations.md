@@ -105,7 +105,7 @@ defaults.
 | --- | --- | --- | --- |
 | Storage | Azurite 3.35.0 | Developer Azure Storage | `pre01` Azure Storage |
 | API edge | Direct localhost | Direct Dev Tunnel; optional AFD verification | AFD Standard |
-| Telemetry | Structured stdout | Structured stdout | App Service collector to Azure Monitor |
+| Telemetry | Structured stdout | Structured stdout | Container Apps logs in Log Analytics |
 | Catalog | `tokio`, `arty`, and `serde` by default; configurable or unfiltered | Filtered or full | Scheduled daily ingest |
 | GitHub API | Unauthenticated GitHub access or local PEM | Unauthenticated GitHub access or Key Vault PEM | Unauthenticated GitHub access or Key Vault PEM |
 | Azure credentials in CI | None | Not used by normal tests | Not used by normal tests |
@@ -144,19 +144,44 @@ Live upstream contract smoke tests self-skip unless `ENABLE_UPSTREAM_TESTS=1`. E
 
 The root `justfile` defines `just aprz-test-upstream` outside the `# >>> anvil-managed` block for local runs when changing provider code. A standalone daily scheduled workflow (`.github/workflows/aprz-upstream-smoke.yml`) runs `just aprz-test-upstream` once per day without gating pull requests or editing Anvil-managed files. Runtime health endpoints remain strictly internal (process and Azure Storage only), while dashboards monitor per-provider `ready` versus `unavailable` rates in `pre01`.
 
-## WSL2 build and `pre01` deployment
+## `pre01` deployment
 
-The corporate network allows the host Cargo toolchain to fetch dependencies but does not allow those downloads inside `docker build`. `scripts/Deploy-Backend.ps1` therefore builds the native Linux executable through WSL2 and performs no compilation in Docker.
+`scripts/Deploy-FactService.ps1` performs the production and pre-production
+deployment. It requires an environment suffix, Azure region, and immutable image
+tag:
 
-The deployment sequence performs these operations:
+```powershell
+.\scripts\Deploy-FactService.ps1 `
+    -Environment pre01 `
+    -Location westus2 `
+    -ImageTag 20261225.1
+```
 
-1. Build `cargo-aprz-backend` as a Linux release binary in the default WSL2 environment.
-2. Build the thin Ubuntu image that contains `tini`, `git`, `cargo`, `ca-certificates`, a non-root user, and the prebuilt executable.
-3. Deploy `modules/acr.bicep` first when the dedicated ACR does not yet exist.
-4. Run `az acr login`, authenticate with the current Azure CLI session, and push the Git-SHA tag.
-5. Resolve the image's `@sha256:...` digest.
-6. Run `az deployment group create` for `rg-aprz-pre01`, using `main.bicep`, `pre01.bicepparam`, and the immutable digest.
+The default `Acr` build mode needs no local Docker daemon. It first deploys
+`infra/bicep/main.bicep` with `deployCompute=false`, which creates the
+`aprz-pre01` resource group dependencies and the dedicated ACR. It then runs
+`az acr build` for
+`crates/cargo-aprz-backend/Dockerfile` and deploys the API, worker, Jobs, and
+Front Door with `deployCompute=true`. The Dockerfile uses a multi-stage Ubuntu
+24.04 build, creates a locked release binary, copies that toolchain's `cargo`
+executable, and runs as the non-root `aprz` user. Use `-BuildMode Docker` to
+build the `linux/amd64` image locally, log in to ACR, and push instead.
 
-`pre01` restarts App Service containers directly and has no deployment slots. During the short restart, Azure Front Door continues to serve cached `200 OK` responses. Interrupted worker jobs become visible after their queue visibility timeout expires. `offspring` terminates active child process trees before cleanup.
+Use `-SkipImageBuild` when the selected tag already exists in ACR. Use
+`-RunIngestNow` after deployment to start the scheduled ingest Job manually.
+`-FilterCrates <prefix>,<prefix>` supplies optional ingest smoke filters; omit
+it for the full crates.io catalog. `-Subscription <id>` selects an Azure
+subscription before deployment. The script uses `infra/bicep/main.bicep` so it
+can also bootstrap environments other than `pre01`;
+`infra/bicep/params/pre01.bicepparam` records the standard `pre01` parameters
+for parameter-file deployments.
 
-The environment uses default Azure DNS names. Front Door remains public while origin access stays limited to the `AzureFrontDoor.Backend` service tag and the environment's Front Door identifier.
+Container Apps creates a new revision for the immutable image tag. During the
+short transition, Azure Front Door continues to serve cacheable `200 OK`
+responses. Interrupted worker jobs become visible after their queue visibility
+timeout expires. `offspring` terminates active child process trees before
+replica cleanup.
+
+The environment uses the API Container App and Azure Front Door default DNS
+names. Front Door remains public, and the API Container App exposes only its
+documented `/v1` resources and `/healthz` endpoint.

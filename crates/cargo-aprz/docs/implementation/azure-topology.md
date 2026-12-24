@@ -9,33 +9,29 @@ The Azure topology separates public reads, long-running analysis, short runs tha
 ```mermaid
 flowchart TB
     Client[Developer and CI client] -->|HTTPS| AFD[Azure Front Door Standard]
-    AFD -->|HTTPS requests<br/>service tag plus X-Azure-FDID| API[API App Service for Linux]
+    AFD -->|HTTPS| API[API Container App]
     API --> Storage[(Azure Storage)]
-    API -->|OTLP localhost:4318| AIC[API OTel sidecar]
 
-    Storage --> Worker[Worker App Service for Linux]
+    Storage -->|queue scale| Worker[Worker Container App]
     Worker --> Storage
     Worker --> Upstream[GitHub, Codeberg, crates.io,<br/>docs.rs, Codecov, git hosts]
-    Worker -->|optional PEM| KV[Key Vault]
-    Worker -->|OTLP localhost:4318| WIC[Worker OTel sidecar]
+    Worker -->|stdout and platform logs| Monitor
 
     Jobs[Scheduled Container Apps Jobs] --> Storage
     Jobs --> Upstream
-    Jobs -->|OTLP configured endpoint| JOC[Job OTel collector]
+    Jobs -->|stdout and platform logs| Monitor
     API ~~~ Worker
     Images[(Dedicated ACR Basic)] --> API
     Images --> Worker
     Images --> Jobs
-    AIC --> Monitor[Application Insights<br/>Log Analytics<br/>Managed Prometheus]
-    WIC --> Monitor
-    JOC --> Monitor
+    API -->|stdout and platform logs| Monitor[Log Analytics]
 ```
 
 Azure Front Door Standard ends public HTTPS connections, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. `devstack.bicep` defines the dev full-stack anti-phishing override as a route-level Rule Set. A `Microsoft.Cdn/profiles/ruleSets/rules` resource uses the `ModifyRequestHeader` action to set `X-Tunnel-Skip-AntiPhishing-Page: true` with no conditions. `devstack.bicep` attaches that Rule Set to `Microsoft.Cdn/profiles/afdEndpoints/routes` through `properties.ruleSets`. Deployment enables this resource only for dev full-stack; the `pre01` deployment omits it. The API remains anonymous. Callers do not provide Azure or backend credentials.
 
-The API App Service runs the Axum `serve-api` role on its own Linux plan. It enables HTTP/2, exposes `/healthz`, and runs an OTel Collector in a sitecontainer sidecar. Access Restrictions accept only `AzureFrontDoor.Backend` traffic with this environment's `X-Azure-FDID` value. A direct request to the default `azurewebsites.net` name cannot bypass Front Door.
+The API Container App runs the Axum `serve-api` role with external ingress on port 8080. It enables automatic HTTP protocol selection and exposes `/healthz` for liveness, readiness, and Azure Front Door health probes. Container Apps HTTP scaling keeps at least one API replica available and scales out to ten replicas as concurrent requests increase.
 
-The Worker App Service runs `run-worker` on a separate Linux plan with `Always On = true`, a health endpoint, queue-depth scale-out, and a collector sidecar. Separate plans prevent API traffic and worker CPU or memory demand from competing on the same host. The Worker reserves processing slots for `jobs-ondemand`, so a busy refresh queue cannot block interactive requests. A process that receives `SIGTERM` stops claiming work. It also terminates active child process trees before the App Service shutdown window closes.
+The Worker Container App has no ingress. Managed-identity Azure Queue scale rules monitor `jobs-ondemand` and `jobs-refresh`; the worker scales from zero to ten replicas. The Worker reserves processing slots for `jobs-ondemand`, so a busy refresh queue cannot block interactive requests. A process that receives `SIGTERM` stops claiming work and terminates active child process trees before its replica exits.
 
 Scheduled Azure Container Apps Jobs consume the same image:
 
@@ -52,19 +48,17 @@ A Managed Identity gives an Azure resource an identity for authorization without
 
 | Resource and operation | Identity | Azure role |
 | --- | --- | --- |
-| API reads and writes Azure Storage | API Managed Identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
-| Worker reads and writes Azure Storage | Worker Managed Identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
-| Ingest and refresh Jobs access Azure Storage | Job Managed Identities | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
-| Worker reads the optional GitHub App key | Worker Managed Identity | Key Vault Secrets User |
-| App Service and Jobs pull the backend image | Workload Managed Identities | `AcrPull` |
-| Collector exports telemetry | Collector's workload identity | Monitoring Metrics Publisher plus the Azure Monitor ingestion assignment |
+| API reads and writes Azure Storage | Fact Service workload identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
+| Worker reads and writes Azure Storage | Fact Service workload identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
+| Ingest and refresh Jobs access Azure Storage | Fact Service workload identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
+| Apps and Jobs pull the backend image | Fact Service workload identity | `AcrPull` |
 
-App settings do not contain connection strings or personal access tokens. Only the Worker uses a versionless Key Vault reference for GitHub App authentication. The OTel sidecar receives no Worker secret settings.
+The deployment creates one user-assigned workload identity that all Fact Service roles use. Each Container App and Job receives that identity's client ID through `AZURE_CLIENT_ID`, allowing the backend token provider to select it explicitly from the Container Apps and IMDS identity endpoints. Application settings and container commands contain no connection strings or registry credentials.
 
 ## Container packaging
 
 ```text
-WSL2 release build
+Ubuntu 24.04 builder
         |
         v
 cargo-aprz-backend Linux ELF
@@ -72,41 +66,27 @@ cargo-aprz-backend Linux ELF
         v
 +--------------------------------------+
 | thin Ubuntu image                    |
-|  tini (PID 1)                        |
 |  git + cargo + ca-certificates       |
 |  non-root runtime user               |
 |  prebuilt cargo-aprz-backend         |
 +--------------------------------------+
 ```
 
-The Dockerfile uses Ubuntu as the base image. It does not download Cargo dependencies or compile code. It copies the host-built Linux executable and installs only runtime packages. An exec-form entry point starts the selected backend subcommand under `tini`. `tini` forwards termination signals and removes finished child processes that `offspring` terminates.
+`crates/cargo-aprz-backend/Dockerfile` uses multi-stage Ubuntu 24.04 builds. The builder installs the pinned Rust 1.99.1 toolchain and creates a locked release build. The runtime stage installs only `ca-certificates` and `git`, then copies the matching `cargo` executable because the code provider runs `cargo metadata --offline --no-deps`. The process runs as the non-root `aprz` user and uses an exec-form entry point to launch the selected backend subcommand. Platform SIGTERM handling remains in the backend process.
 
-A dedicated ACR Basic stores the image. Deployment tooling saves the image digest, which cannot change, and uses that digest in `main.bicep`. App Service and Container Apps Jobs pull with `AcrPull`. Registry credentials never become application secrets.
-
-The API and Worker launch a stock `otel/opentelemetry-collector-contrib` image at version 0.148.0 or later through `sitecontainers`. The container starts with `--config=env:OTEL_CONFIG`, so the backend image does not embed collector configuration or a forked collector binary.
+A dedicated ACR Basic stores the image. The Container Apps and Jobs pull it with `AcrPull`; registry credentials never become application secrets.
 
 ## Infrastructure as code
 
 ```text
 infra/
-  main.bicep
-  modules/
-    acr.bicep
-    storage.bicep
-    keyvault.bicep
-    monitoring.bicep
-    app-service.bicep
-    jobs.bicep
-    frontdoor.bicep
-  dashboards/
-    aprz-overview.json
-    aprz-workbook.json
-  params/
-    pre01.bicepparam
-    dev-full.bicepparam
+  bicep/
+    main.bicep
+    params/
+      pre01.bicepparam
 ```
 
-`main.bicep` creates these modules at resource-group scope. Parameter files select behavior without copying templates. The same templates create `pre01` and a developer resource group for full mode. Every deployment sets `--storage-container` to `aprz`; the single Blob container holds the catalog, generations, and worker artifacts.
+`infra/bicep/main.bicep` creates the registry, Storage account, workload identity, Log Analytics workspace, Container Apps environment, API and worker Container Apps, scheduled Jobs, and Azure Front Door. `deployCompute=false` supports a registry-only first pass before the image exists. `infra/bicep/params/pre01.bicepparam` selects the `pre01` environment and its daily schedules. `filterCrates` stays empty for the full catalog; smoke deployments can supply one or more crate-name prefixes. Every workload sets `--storage-container aprz`; the single namespace holds the catalog, generations, and worker artifacts.
 
 The dev full-stack Origin Group at `Microsoft.Cdn/profiles/originGroups` contains one Dev Tunnel origin and omits `healthProbeSettings`. Azure Front Door therefore disables health probing for that group and does not mark a temporarily offline Dev Tunnel degraded. The direct Dev Tunnel URL remains the primary local full-stack endpoint; the Azure Front Door URL remains available for explicit CDN verification.
 
