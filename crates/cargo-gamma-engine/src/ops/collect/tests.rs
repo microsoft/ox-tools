@@ -27,11 +27,10 @@ fn candidates(source: &str, ops: &str) -> Vec<Candidate> {
     collect_with(&file, &selection, &CfgSet::unconditional(), &defaults)
 }
 
-fn default_population(source: &str) -> usize {
-    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+fn default_population(file: &SourceFile) -> usize {
     let defaults = Defaults::of(&file.ast);
 
-    collect_with(&file, &Selection::default_preset(), &CfgSet::unconditional(), &defaults).len()
+    collect_with(file, &Selection::default_preset(), &CfgSet::unconditional(), &defaults).len()
 }
 
 #[test]
@@ -47,7 +46,12 @@ fn bounded_trait_object_substitutions_in_explicit_self_tuples() {
         }";
     let control = source.replace("impl B for dyn A + '_", "impl B for (dyn A + '_)");
 
-    assert_eq!((default_population(source), default_population(&control)), (8, 8));
+    let populations = [source, &control].map(|source| {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        default_population(&file)
+    });
+
+    assert_eq!(populations, [8, 8]);
 }
 
 #[test]
@@ -61,7 +65,12 @@ fn bounded_trait_object_substitutions_in_alias_tuples() {
         }";
     let control = source.replace("x: &Obj", "x: &(dyn A + Send)");
 
-    assert_eq!((default_population(source), default_population(&control)), (8, 8));
+    let populations = [source, &control].map(|source| {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        default_population(&file)
+    });
+
+    assert_eq!(populations, [8, 8]);
 }
 
 #[test]
@@ -78,7 +87,12 @@ fn bounded_trait_object_substitutions_in_alias_iterators() {
         }";
     let control = source.replace("items: &[&Obj]", "items: &[&(dyn A + Send)]");
 
-    assert_eq!((default_population(source), default_population(&control)), (8, 8));
+    let populations = [source, &control].map(|source| {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        default_population(&file)
+    });
+
+    assert_eq!(populations, [8, 8]);
 }
 
 #[test]
