@@ -64,25 +64,35 @@ mod final_survivor_tests {
     use super::*;
 
     #[test]
-    fn runtime_link_save_refusal_preserves_the_initial_manifest_and_allows_retry() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
-        let path = root.join("Cargo.toml");
+    fn runtime_link_save_refusal_keeps_the_same_document_for_retry() {
+        let path = Utf8PathBuf::from("workspace/Cargo.toml");
         let original = "[package]\nname='subject'\nversion='0.0.0'\n# retained\n";
-        fs::write(&path, original).unwrap();
-        let mut manifest = Manifest::read(&path).unwrap();
-        manifest.link_runtime(&root.join("runtime")).unwrap();
+        let mut manifest = Manifest {
+            path: path.clone(),
+            document: original.parse().unwrap(),
+            changed: false,
+            within: Utf8PathBuf::new(),
+        };
+        manifest.link_runtime(Utf8Path::new("runtime")).unwrap();
+        let mut attempts = Vec::new();
         let error = manifest
             .save_with(|actual_path, text| {
-                assert_eq!(actual_path, path);
-                assert!(text.contains("gamma_rt"));
+                attempts.push((actual_path.to_owned(), text.to_owned()));
                 Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
             })
             .unwrap_err();
         assert_eq!(error.message(), format!("could not update `{path}`"));
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-        manifest.save().unwrap();
-        assert!(fs::read_to_string(&path).unwrap().contains("gamma_rt"));
+        manifest
+            .save_with(|actual_path, text| {
+                attempts.push((actual_path.to_owned(), text.to_owned()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_eq!(attempts[0].0, path);
+        assert!(attempts[0].1.contains("gamma_rt"));
+        assert!(attempts[0].1.contains("# retained"));
     }
 
     #[test]

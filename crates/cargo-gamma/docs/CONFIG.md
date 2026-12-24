@@ -72,6 +72,10 @@ Without an output destination, Gamma writes `gamma-hints.yaml`.
 `run --resume-testing --update-hints` uses the current output destination without reloading hints inputs.
 Reading a hints file never selects it for writing.
 
+Explicit and automatic publication lock the physical output filename through
+verification and recovery. Independent workspaces that share an output cannot
+publish concurrently. A conflicting publisher stops without waiting.
+
 `cargo gamma hints --cleanup` removes stale entries without requiring a campaign record.
 Add `--dry-run` to preview removals.
 Cleanup examines current source files, not the last filtered run.
@@ -80,12 +84,14 @@ It removes obsolete identities and entries for deleted files.
 It preserves entries in unparseable files and files with conditional compilation
 other than `#[cfg(test)]`, because their identities can depend on another build configuration.
 Cleanup also removes obsolete generalized entries and unused reaching-test sets.
-It retains files with nonstandard type annotations, trait bounds, or imports
+It retains files with nonstandard type annotations, inferred struct types, trait bounds, or imports
 and declarations that can shadow standard names. Package-wide
 declarations can change their eligible mutants, so a file-local scan cannot prove
 those hints stale. Primitive and explicitly qualified standard-library types
 remain cleanable when the file has no such uncertainty.
 Cleanup also collects fallback return mutations with stated-value hints disabled.
+It retains identities for identical edits from different mutators, so narrower
+campaign selections do not lose live hints.
 Unused test-set compaction is published even when no logical hint record changes.
 Unsupported artifacts remain untouched.
 

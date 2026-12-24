@@ -96,11 +96,22 @@ impl<'ast> Visit<'ast> for Conditional {
     fn visit_trait_bound(&mut self, _: &'ast syn::TraitBound) {
         self.uncertain = true;
     }
+
+    fn visit_expr_struct(&mut self, i: &'ast syn::ExprStruct) {
+        self.uncertain |= !i
+            .path
+            .segments
+            .first()
+            .is_some_and(|segment| matches!(segment.ident.to_string().as_str(), "std" | "core" | "alloc"));
+        syn::visit::visit_expr_struct(self, i);
+    }
 }
 
 impl Hints {
     pub(crate) fn cleaned(&self, root: &Utf8Path, errors: &[String]) -> Result<Self> {
-        self.cleaned_with(root, errors, crate::paths::require_within)
+        self.cleaned_with(root, errors, crate::paths::require_within, |path| {
+            File::open(path).and_then(crate::discover::input::text)
+        })
     }
 
     pub(super) fn cleaned_with(
@@ -108,6 +119,7 @@ impl Hints {
         root: &Utf8Path,
         errors: &[String],
         mut require_within: impl FnMut(&Utf8Path, &Utf8Path, &str) -> Result<Utf8PathBuf>,
+        mut read_source: impl FnMut(&Utf8Path) -> std::io::Result<Option<String>>,
     ) -> Result<Self> {
         let mut files = HashSet::default();
         let mut ids = HashSet::default();
@@ -133,7 +145,7 @@ impl Hints {
                 continue;
             }
             require_within(&root.join(path), root, "a hints source file")?;
-            let text = match File::open(root.join(path)).and_then(crate::discover::input::text) {
+            let text = match read_source(&root.join(path)) {
                 Ok(Some(text)) => text,
                 Ok(None) => return Err(error!("`{path}` exceeds the source size limit while cleaning hints")),
                 Err(cause) if cause.kind() == ErrorKind::NotFound => continue,
@@ -151,8 +163,9 @@ impl Hints {
                 // #[gamma::skip(loop.delete_continue, tag = "equivalent", reason = "Uncertain files retain every exact hint and every referenced item/site below. Collecting their candidates cannot change cleanup results.")]
                 continue;
             }
+            // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Each pass is converted independently, and only its IDs, items and sites enter HashSet unions. Reversing these pure passes cannot change any retained hints.")]
             for selection in [&selection, &fallback] {
-                let candidates = collect::collect(&source, selection);
+                let candidates = collect::collect_identities(&source, selection);
                 // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "Cleanup consumes only mutant IDs, item paths and site identities. None includes the package name assigned by into_mutants.")]
                 for mutant in collect::into_mutants(&source, "", candidates) {
                     ids.insert((path.clone(), mutant.id.clone()));

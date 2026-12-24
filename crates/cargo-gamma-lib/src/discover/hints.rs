@@ -901,7 +901,11 @@ impl Hints {
 
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn write_from_with_lock(&self, path: &Utf8Path, before: Option<&str>, locked: bool) -> Result<Promotion> {
-        self.write_from_with_limit(path, before, locked, input::MAX_BYTES)
+        let destination = crate::paths::physical(path).map_err(|cause| error!("could not write `{path}`").caused_by(cause))?;
+        // File identities are distinct from workspace-directory identities. The nonblocking lock
+        // spans verification and rollback without introducing a blocking cross-workspace lock order.
+        let _destination_lock = crate::exec::claim_hints_destination(&destination)?;
+        self.write_from_with_limit(&destination, before, locked, input::MAX_BYTES)
     }
 
     /// Supplies a testable size bound without changing validation-before-publication ordering.
@@ -1501,31 +1505,45 @@ mod tests {
 
     #[test]
     fn cleanup_preserves_cross_file_default_and_selection_dependent_return_identities() {
-        let (_directory, root) = workspace("cleanup-return-context-");
+        let root = Utf8Path::new("workspace");
         let cfg = crate::cfg::CfgSet::unconditional();
-        for (text, selected, module) in [
+        let unit = "#[derive(Default)] pub struct Widget;\n";
+        let fields = "#[derive(Default)] pub struct Widget { pub value: u8 }\n";
+        for (text, selected, module, model_text) in [
             (
                 "mod model; pub fn widget() -> model::Widget { model::Widget }\n",
                 "fn_value.default",
                 "model",
+                unit,
             ),
             (
                 "mod std; pub fn widget() -> std::Widget { std::Widget }\n",
                 "fn_value.default",
                 "std",
+                unit,
             ),
             (
                 "mod model; pub fn set(value: &mut model::Widget) { *value = model::Widget; }\n",
                 "assign_value.default",
                 "model",
+                unit,
             ),
-            ("#[gamma::value(9)] pub fn value(a: u8) -> u8 { a + 1 }\n", "fn_value.zero", "model"),
+            (
+                "mod model; pub fn set() { let mut value = model::Widget { value: 1 }; value = model::Widget { value: 2 }; }\n",
+                "assign_value.default",
+                "model",
+                fields,
+            ),
+            (
+                "#[gamma::value(9)] pub fn value(a: u8) -> u8 { a + 1 }\n",
+                "fn_value.zero",
+                "model",
+                unit,
+            ),
         ] {
             let model_path = format!("src/{module}.rs");
-            let model = crate::parse::SourceFile::parse(model_path.clone(), "#[derive(Default)] pub struct Widget;\n".into()).unwrap();
-            fs::write(root.join(&model_path), model.text()).unwrap();
+            let model = crate::parse::SourceFile::parse(model_path.clone(), model_text.into()).unwrap();
             let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).unwrap();
-            fs::write(root.join("src/lib.rs"), text).unwrap();
             let mut defaults = crate::ops::collect::Defaults::of_source_in(source.ast(), &cfg, "src/lib.rs");
             defaults.absorb(crate::ops::collect::Defaults::of_source_in(model.ast(), &cfg, &model_path));
             defaults.bind_sources(&[
@@ -1546,9 +1564,99 @@ mod tests {
                 killer: Some(killer("retained")),
                 unviable: false,
             }];
-            assert_eq!(hints.cleaned(&root, &[]).unwrap().mutants, hints.mutants, "{selected}");
-            fs::write(root.join("src/lib.rs"), "pub const VALUE: u8 = 7;\n").unwrap();
-            assert_eq!(hints.cleaned(&root, &[]).unwrap().mutants, [] as [Hint; 0]);
+            let clean = |text: &str| {
+                hints
+                    .cleaned_with(
+                        root,
+                        &[],
+                        |path, _, _| Ok(path.to_owned()),
+                        |path| {
+                            assert_eq!(path, root.join("src/lib.rs"));
+                            Ok(Some(text.to_owned()))
+                        },
+                    )
+                    .unwrap()
+            };
+            assert_eq!(clean(text).mutants, hints.mutants, "{selected}");
+            assert_eq!(clean("pub const VALUE: u8 = 7;\n").mutants, [] as [Hint; 0]);
+        }
+    }
+
+    #[test]
+    fn cleanup_preserves_colliding_narrow_selection_exact_and_reach_identities() {
+        let root = Utf8Path::new("workspace");
+        let text = "pub fn value() -> i32 { 0 }\n";
+        let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).unwrap();
+        let selection = crate::ops::Selection::parse("literal.int_to_one").unwrap();
+        let mutants = crate::ops::collect::into_mutants(&source, "subject", crate::ops::collect::collect(&source, &selection));
+        assert_eq!(mutants.len(), 1);
+        let mut hints = survivor_hints();
+        hints.mutants[0].id = mutants[0].id.clone();
+        hints.generalized = record::GeneralizedHints::empty_supported();
+        hints.generalized.test_sets = vec![vec![killer("retained")]];
+        hints.generalized.reach = vec![record::ReachCluster {
+            site: record::SiteIdentity::from_mutant(&mutants[0]),
+            test_set: 0,
+        }];
+        let cleaned = hints
+            .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.to_owned())))
+            .unwrap();
+        assert_eq!(cleaned.mutants, hints.mutants);
+        assert_eq!(cleaned.generalized, hints.generalized);
+    }
+
+    #[test]
+    fn cleanup_traverses_standard_struct_fields_for_inferred_type_uncertainty() {
+        let root = Utf8Path::new("workspace");
+        for namespace in ["std", "core"] {
+            for (value, retain) in [("model::Widget { value: 1 }", true), ("1", false)] {
+                let text =
+                    format!("mod model; pub fn value() -> i32 {{ let _ = {namespace}::ops::Range {{ start: {value}, end: {value} }}; 0 }}");
+                let hints = survivor_hints();
+                let cleaned = hints
+                    .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
+                    .unwrap();
+                if retain {
+                    assert_eq!(cleaned.mutants, hints.mutants);
+                } else {
+                    assert_eq!(cleaned.mutants, [] as [Hint; 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_returns_scripted_source_failures_and_removes_missing_sources() {
+        let root = Utf8Path::new("workspace");
+        for (outcome, expected) in [
+            (Ok(None), Some("`src/lib.rs` exceeds the source size limit while cleaning hints")),
+            (Err(std::io::Error::from(std::io::ErrorKind::NotFound)), None),
+            (
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unreadable")),
+                Some("could not read `src/lib.rs` while cleaning hints: unreadable"),
+            ),
+        ] {
+            let hints = survivor_hints();
+            let mut outcome = Some(outcome);
+            let result = hints.cleaned_with(
+                root,
+                &[],
+                |path, _, _| Ok(path.to_owned()),
+                |path| {
+                    assert_eq!(path, root.join("src/lib.rs"));
+                    outcome.take().expect("the fixture references one source file")
+                },
+            );
+            match expected {
+                Some(expected) => {
+                    let failure = result.unwrap_err();
+                    assert!(!failure.is_usage());
+                    assert_eq!(failure.to_string(), expected);
+                }
+                None => assert_eq!(result.unwrap().mutants, [] as [Hint; 0]),
+            }
+            assert!(outcome.is_none());
+            assert_eq!(hints.mutants.len(), 1);
         }
     }
 
@@ -1563,6 +1671,9 @@ mod tests {
             ("<model::Widget as Factory>::Value", "", true),
             ("<u8 as core::ops::Add>::Output", "", true),
             ("u8", "type u8 = model::Widget;", true),
+            ("u8", "type u8 = u16;", true),
+            ("Widget", "use model::Widget;", true),
+            ("u8::Associated", "", true),
             ("u8", "struct std;", true),
             ("u8", "enum core { Value }", true),
             ("u8", "union alloc { value: u8 }", true),
@@ -1808,11 +1919,16 @@ mod tests {
         let boundary = crate::paths::physical(&root).unwrap();
         let hints = survivor_hints();
         let error = hints
-            .cleaned_with(&root, &[], |path, actual_root, purpose| {
-                assert_eq!(path, root.join("src/lib.rs"));
-                assert_eq!(actual_root, root);
-                crate::paths::require_within(&outside, actual_root, purpose)
-            })
+            .cleaned_with(
+                &root,
+                &[],
+                |path, actual_root, purpose| {
+                    assert_eq!(path, root.join("src/lib.rs"));
+                    assert_eq!(actual_root, root);
+                    crate::paths::require_within(&outside, actual_root, purpose)
+                },
+                |_| panic!("a containment refusal must precede reading source"),
+            )
             .unwrap_err();
         assert_eq!(
             error.message(),
@@ -2084,6 +2200,65 @@ mod tests {
             publication_workspace(Utf8Path::new("workspace").join("artifact.yaml").as_path()),
             Utf8Path::new("workspace")
         );
+    }
+
+    #[test]
+    fn hints_destination_lock_setup_failure_preserves_the_existing_generation() {
+        let (_directory, root) = workspace("hints-publication-refusal-");
+        let destination = root.join("shared.yaml");
+        fs::write(&destination, "original").unwrap();
+        fs::write(root.join("target"), "blocked cache parent").unwrap();
+        let failure = survivor_hints().write(&destination).unwrap_err();
+        assert!(!failure.is_usage());
+        assert!(
+            failure.message().starts_with("could not create the hints publication cache at `"),
+            "{failure}"
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.join("target")).unwrap(), "blocked cache parent");
+    }
+
+    #[test]
+    fn physical_hints_destination_lock_spans_verification_across_independent_workspaces() {
+        let (_directory, root) = workspace("hints-shared-publication-");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let _first_lock = crate::exec::claim_workspace(&first).unwrap();
+        let _second_lock = crate::exec::claim_workspace(&second).unwrap();
+        for (first_locked, second_locked) in [(true, true), (true, false), (false, true), (false, false)] {
+            let destination = root.join(format!("shared-{first_locked}-{second_locked}.yaml"));
+            let competing_path = destination.clone();
+            #[cfg(unix)]
+            let competing_path = {
+                let alias = second.join(format!("shared-{first_locked}-{second_locked}.yaml"));
+                std::os::unix::fs::symlink(&competing_path, &alias).unwrap();
+                alias
+            };
+            let hints = survivor_hints();
+            let expected = hints.rendered().unwrap();
+            let mut competing = hints.clone();
+            competing.mutants[0].killer = Some(killer("competing"));
+            after_next_publication(move |path| {
+                let failure = competing
+                    .write_from_with_lock(&competing_path, Some(&expected), second_locked)
+                    .expect_err("another workspace cannot enter this destination's unfinished publication");
+                assert!(failure.is_usage(), "{failure}");
+                assert!(failure.to_string().contains("another `cargo gamma` run"), "{failure}");
+                assert_eq!(fs::read_to_string(path).unwrap(), expected);
+            });
+            assert!(hints.write_from_with_lock(&destination, None, first_locked).unwrap().changed);
+            let mut competing = hints.clone();
+            competing.mutants[0].killer = Some(killer("after-verification"));
+            assert!(
+                competing
+                    .write_from_with_lock(&destination, Some(&hints.rendered().unwrap()), second_locked)
+                    .unwrap()
+                    .changed,
+                "the destination lock must be released after verification"
+            );
+        }
     }
 
     #[test]
@@ -3759,11 +3934,10 @@ mod tests {
         assert_eq!(Hints::load(&root), hints, "the published hints must still be readable");
     }
 
-    /// The first writer publishes, then a second writer completes before the first can read back.
-    /// The first must report its failed verification without restoring or removing the second
-    /// writer's generation.
+    /// A writer that bypasses the hints lock can still publish during verification.
+    /// Recovery must preserve that writer's generation.
     #[test]
-    fn a_failed_hints_rollback_leaves_a_later_successful_promotion_intact() {
+    fn a_failed_hints_rollback_preserves_a_noncooperating_writers_generation() {
         let (_dir, root) = workspace("hints-rollback-generation-");
         let record = recorded(&root);
         let first = Hints::promoted(&record, &[mutant("unviable", "src/lib.rs")]);
@@ -3773,7 +3947,7 @@ mod tests {
 
         let later = second.clone();
         after_next_publication(move |destination| {
-            assert!(later.write(destination).expect("the later promotion").changed);
+            crate::elements::write(destination, &later.rendered().unwrap()).unwrap();
         });
 
         let error = first.write(&path(&root)).expect_err("the later generation changes read-back");

@@ -1090,6 +1090,31 @@ fn hints_cleanup_needs_no_campaign_and_previews_then_atomically_removes_stale_en
 }
 
 #[test]
+fn unchanged_promotion_and_cleanup_preserve_artifact_formatting_and_context() {
+    let dir = workspace(SUBJECT);
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let output = dir.path().join("local.yaml");
+    let (code, host) = invoke(&dir, &["hints", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    for cleanup in [false, true] {
+        let mut artifact: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+        artifact["context"]["generated_on"] = "2000-01-01".into();
+        let original = format!("# retained formatting\n{}", yaml_serde::to_string(&artifact).unwrap());
+        fs::write(&output, &original).unwrap();
+        let args = if cleanup {
+            vec!["hints", "--cleanup", "--output", "local.yaml"]
+        } else {
+            vec!["hints", "--output", "local.yaml"]
+        };
+        let (code, host) = invoke(&dir, &args);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+        assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    }
+}
+
+#[test]
 fn hints_cleanup_publishes_unused_test_set_compaction_without_logical_record_changes() {
     let dir = workspace(SUBJECT);
     let population = population(&dir);

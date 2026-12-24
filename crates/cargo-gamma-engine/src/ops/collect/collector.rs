@@ -474,6 +474,7 @@ pub(super) struct Collector<'a> {
     /// end of collection. A span carries one or two candidates in almost every case, so the scan is
     /// shorter than hashing the string would be.
     seen: HashMap<(usize, usize), Vec<u32>>,
+    retain_mutator_identities: bool,
 
     /// Enclosing loops, used to reject a valueless `break` when its target requires a value.
     loops: Vec<LoopContext>,
@@ -602,12 +603,18 @@ impl<'a> Collector<'a> {
             errors,
             cfg,
             seen: HashMap::default(),
+            retain_mutator_identities: false,
             loops: Vec::new(),
             resource_transparent: super::resource_namespaces::declaration_attributes(&file.ast.attrs),
             resource_iterators: HashMap::default(),
             resource_callers: defaults.resource_sources().complete_single_source(file.path.as_ref()).then(Vec::new),
             infallible_tries: HashSet::default(),
         }
+    }
+
+    pub(super) fn retaining_mutator_identities(mut self) -> Self {
+        self.retain_mutator_identities = true;
+        self
     }
 
     /// Consumes the collector, returning what it found.
@@ -808,15 +815,16 @@ impl<'a> Collector<'a> {
             return;
         }
 
-        // Whichever mutator reached this edit first keeps it. Selection is consulted before this
-        // point, so a run that asks for only one of a colliding pair still gets the mutant.
+        // Ordinary collection keeps the first mutator for an edit. Identity discovery retains
+        // every name a narrower selection can emit while still deduplicating within each mutator.
         let span_key = (range.start, range.end);
 
-        if self
-            .seen
-            .get(&span_key)
-            .is_some_and(|emitted| emitted.iter().any(|&at| self.replacement_at(at) == replacement))
-        {
+        if self.seen.get(&span_key).is_some_and(|emitted| {
+            emitted.iter().any(|&at| {
+                (!self.retain_mutator_identities || self.candidates[at as usize].mutator == mutator)
+                    && self.replacement_at(at) == replacement
+            })
+        }) {
             return;
         }
 

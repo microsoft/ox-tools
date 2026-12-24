@@ -514,6 +514,10 @@ impl Workspace {
     ///
     /// Links are validated with pristine sources, then retained only where guards are emitted.
     pub(super) fn link_runtime(&self, package: &str, files: &[TargetFile]) -> Result<()> {
+        self.link_runtime_with_save(package, files, Manifest::save)
+    }
+
+    fn link_runtime_with_save(&self, package: &str, files: &[TargetFile], save: impl FnOnce(&Manifest) -> Result<()>) -> Result<()> {
         let runtime = &self.runtime;
         let Some(path) = self.manifest_of(package, files) else {
             return Ok(());
@@ -522,7 +526,7 @@ impl Workspace {
         let mut manifest = Manifest::read(&path)?;
         let original = manifest.clone();
         manifest.link_runtime(runtime)?;
-        manifest.save()?;
+        save(&manifest)?;
         self.runtime_links
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2910,6 +2914,20 @@ pub(crate) fn claim_workspace(root: &Utf8Path) -> Result<File> {
     claim_workspace_at(root, &base)
 }
 
+/// Claims a physical hints filename in a separate, nonblocking publication lock domain.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn claim_hints_destination(destination: &Utf8Path) -> Result<File> {
+    let parent = destination.parent().unwrap_or(destination);
+    let base = default_cache_home(parent).join("hints").join(workspace_identity(destination));
+    create_private_dir_all(&base).map_err(|cause| error!("could not create the hints publication cache at `{base}`").caused_by(cause))?;
+    reject_linked_cache(&base)?;
+    #[cfg(unix)]
+    reject_foreign_writers(&base)?;
+    let lock = claim(&base)?;
+    validate_cache_owner(destination, &base, CacheKind::Default)?;
+    Ok(lock)
+}
+
 /// Claims an already-derived default base after checking its production shape.
 fn claim_workspace_at(root: &Utf8Path, base: &Utf8Path) -> Result<File> {
     validate_default_cache_base(root, base)?;
@@ -5227,6 +5245,42 @@ pub(super) mod tests {
         });
         assert!(!root.join("private").exists());
         assert!(!root.join("target").exists());
+    }
+
+    #[test]
+    fn runtime_link_save_refusal_preserves_bytes_and_ownership_until_a_successful_retry() {
+        let directory = crate::testing::workdir("workspace-runtime-write-refusal-");
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        fs::create_dir(root.join("src")).unwrap();
+        let path = root.join("Cargo.toml");
+        let original = "[package]\nname='subject'\nversion='0.0.0'\n";
+        fs::write(&path, original).unwrap();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let files = [TargetFile {
+            path: "src/lib.rs".into(),
+            absolute: root.join("src/lib.rs"),
+            package: "subject".into(),
+            source: None,
+        }];
+        let failure = work
+            .link_runtime_with_save("subject", &files, |manifest| {
+                manifest.save_with(|actual_path, text| {
+                    assert_eq!(actual_path, path);
+                    assert!(text.contains("gamma_rt"));
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "scripted manifest write refusal"))
+                })
+            })
+            .unwrap_err();
+        assert!(!failure.is_usage());
+        assert_eq!(
+            failure.to_string(),
+            format!("could not update `{path}`: scripted manifest write refusal")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(work.runtime_links.lock().unwrap().len(), 0);
+        work.link_runtime("subject", &files).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("gamma_rt"));
+        assert!(work.runtime_links.lock().unwrap().contains_key("subject"));
     }
 
     #[test]

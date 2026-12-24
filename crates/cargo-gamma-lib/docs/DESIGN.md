@@ -929,11 +929,19 @@ Conditionally compiled files other than ordinary test modules and unparseable
 files retain their entries. Their absence from one discovery cannot prove staleness.
 Cleanup supports `--dry-run`, refuses unsupported generations, and reuses promotion
 locking and compare-before-publication safeguards.
-Nonstandard type annotations, trait bounds, and shadowed standard names preserve
+Nonstandard type annotations, inferred struct types, trait bounds, and shadowed standard names preserve
 their files' entries. File-local declaration
 evidence is incomplete for return and assignment mutations.
 Cleanup unions separately converted stated-value and fallback mutation passes.
+These passes retain distinct mutator identities for identical edits, including
+identities emitted by narrower campaign selections.
 Structural test-set compaction is published even when logical record counts are unchanged.
+
+Explicit and automatic hints publication also hold a lock keyed by the physical
+destination filename through verification and rollback. This lock uses a
+separate cache namespace, so independent workspaces sharing an output cannot
+overwrite each other's unfinished publication. Contention fails without waiting.
+Publication resolves the physical filename once and preserves output symlinks.
 
 Checked-in hints use grouped YAML schema version 4. Ordinary `cargo gamma hints` reads
 the persisted campaign record directly: after resolving and validating the

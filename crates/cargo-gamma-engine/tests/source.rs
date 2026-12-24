@@ -5,11 +5,56 @@
 #![cfg_attr(coverage_nightly, coverage(off))]
 
 use cargo_gamma_engine::cfg::CfgSet;
-use cargo_gamma_engine::ops::collect::{Defaults, Shape, check_stated_and_collect_with, collect, collect_with, into_definitions};
+use cargo_gamma_engine::ops::collect::{
+    Candidate, Defaults, Shape, check_stated_and_collect_with, collect, collect_identities, collect_with, into_definitions,
+};
 use cargo_gamma_engine::ops::registry::Selection;
 use cargo_gamma_engine::parse::nesting::{CHAIN_FACTOR, NESTING_LIMIT};
 use cargo_gamma_engine::parse::{SourceFile, exceeds_nesting_limit};
 use cargo_gamma_engine::schema::{AssignedMutant, Ordinal, instrument, instrument_with_guards};
+
+#[test]
+fn identity_discovery_retains_narrow_selection_ids_without_changing_campaign_deduplication() {
+    let file = SourceFile::parse("src/lib.rs", "pub fn value() -> i32 { 0 }".into()).unwrap();
+    let narrow = collect(&file, &Selection::parse("literal.int_to_one").unwrap());
+    assert_eq!(narrow.len(), 1);
+    let all = Selection::parse("all").unwrap();
+    let ordinary = collect(&file, &all);
+    let same_edit = |candidate: &&Candidate| candidate.span == narrow[0].span && candidate.replacement == narrow[0].replacement;
+    assert_eq!(ordinary.iter().filter(same_edit).count(), 1);
+    let identities = collect_identities(&file, &all);
+    assert!(identities.iter().filter(same_edit).count() > 1);
+    let expected = into_definitions(&file, narrow)[0].id.clone();
+    let actual = into_definitions(&file, identities)
+        .into_iter()
+        .find(|candidate| candidate.mutator.as_ref() == "literal.int_to_one")
+        .unwrap();
+    assert_eq!(actual.id, expected);
+}
+
+#[test]
+fn identity_discovery_still_deduplicates_replacements_within_each_mutator() {
+    let file = SourceFile::parse("src/lib.rs", "pub fn value() -> core::result::Result<u8, u8> { Ok(1) }".into()).unwrap();
+    let mut all = Selection::parse("all").unwrap();
+    all.set_errors(vec!["7".into(), "7".into()]);
+    let identities = collect_identities(&file, &all);
+    let errors = identities
+        .iter()
+        .filter(|candidate| candidate.replacement.contains("Err(7)"))
+        .collect::<Vec<_>>();
+    assert!(!errors.is_empty());
+    for candidate in &errors {
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|other| {
+                    other.span == candidate.span && other.mutator == candidate.mutator && other.replacement == candidate.replacement
+                })
+                .count(),
+            1
+        );
+    }
+}
 
 #[test]
 fn infallible_try_integer_ranges_and_adjacent_guards() {
