@@ -222,6 +222,21 @@ mod tests {
     }
 
     #[test]
+    fn conditional_paths_do_not_trust_a_resolved_default_module() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let entry = root.join("lib.rs");
+        fs::write(root.join("shared.rs"), "pub fn unrelated() {}").unwrap();
+        fs::write(root.join("alternate.rs"), "pub fn guarded() {}").unwrap();
+        fs::write(
+            &entry,
+            "#[cfg_attr(all(), path=\"alternate.rs\")] mod shared; const DATA: &str = include_str!(\"alternate.rs\");",
+        )
+        .unwrap();
+        assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
+    }
+
+    #[test]
     fn deeply_nested_source_retains_compiler_ownership_without_recursive_parsing() {
         let depth = crate::parse::nesting::NESTING_LIMIT + 1;
         let text = format!("fn nested() {{ {} () {} }}", "{".repeat(depth), "}".repeat(depth));
@@ -235,9 +250,12 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
         let entry = root.join("lib.rs");
         fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
         for declaration in [
             "mod shared;",
             "include!(\"shared.rs\");",
+            "#[path=\"nested/../shared.rs\"] mod shared;",
+            "include!(\"nested/../shared.rs\");",
             "#[path=\"shared.rs\"] mod first; #[path=\"shared.rs\"] mod second;",
         ] {
             fs::write(&entry, format!("{declaration} const DATA: &str = include_str!(\"shared.rs\");")).unwrap();
