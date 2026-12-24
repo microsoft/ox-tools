@@ -1526,7 +1526,7 @@ mod tests {
 
     #[test]
     fn cleanup_retains_uncertain_return_types_and_shadowed_type_names_but_cleans_known_types() {
-        let (_directory, root) = workspace("cleanup-type-context-");
+        let root = Utf8Path::new("cleanup-type-context");
         for (output, declaration, retained) in [
             ("model::Widget", "mod model;", true),
             ("core::option::Option<model::Widget>", "", true),
@@ -1564,12 +1564,24 @@ mod tests {
         ] {
             let text = format!("{declaration}\npub fn value() -> {output} {{ loop {{}} }}\n");
             crate::parse::SourceFile::parse("src/lib.rs", text.clone()).unwrap();
-            fs::write(root.join("src/lib.rs"), &text).unwrap();
             let hints = survivor_hints();
-            assert_eq!(hints.cleaned(&root, &[]).unwrap().mutants.len(), usize::from(retained), "{text}");
+            let cleaned = hints
+                .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
+                .unwrap();
+            assert_eq!(cleaned.mutants.len(), usize::from(retained), "{text}");
         }
-        fs::write(root.join("src/lib.rs"), "pub fn value() {}\n").unwrap();
-        assert_eq!(survivor_hints().cleaned(&root, &[]).unwrap().mutants, [] as [Hint; 0]);
+        assert_eq!(
+            survivor_hints()
+                .cleaned_with(
+                    root,
+                    &[],
+                    |path, _, _| Ok(path.to_owned()),
+                    |_| Ok(Some("pub fn value() {}".into()))
+                )
+                .unwrap()
+                .mutants,
+            [] as [Hint; 0]
+        );
         for output in [
             "bool",
             "char",
@@ -1591,8 +1603,15 @@ mod tests {
             "std::vec::Vec<u8>",
             "alloc::vec::Vec<u8>",
         ] {
-            fs::write(root.join("src/lib.rs"), format!("pub fn value() -> {output} {{ loop {{}} }}\n")).unwrap();
-            assert_eq!(survivor_hints().cleaned(&root, &[]).unwrap().mutants, [] as [Hint; 0], "{output}");
+            let cleaned = survivor_hints()
+                .cleaned_with(
+                    root,
+                    &[],
+                    |path, _, _| Ok(path.to_owned()),
+                    |_| Ok(Some(format!("pub fn value() -> {output} {{ loop {{}} }}\n"))),
+                )
+                .unwrap();
+            assert!(cleaned.mutants.is_empty(), "{output}");
         }
     }
 

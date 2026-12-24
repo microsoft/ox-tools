@@ -71,7 +71,12 @@ pub fn declarations(path: &Utf8Path, ast: &syn::File, cfg: &CfgSet) -> Vec<Decla
     declarations_with(path, ast, cfg, |target| target.as_std_path().is_file())
 }
 
-fn declarations_with(path: &Utf8Path, ast: &syn::File, cfg: &CfgSet, is_file: impl FnMut(&Utf8Path) -> bool) -> Vec<Declaration> {
+pub(crate) fn declarations_with(
+    path: &Utf8Path,
+    ast: &syn::File,
+    cfg: &CfgSet,
+    is_file: impl FnMut(&Utf8Path) -> bool,
+) -> Vec<Declaration> {
     let mut is_file = is_file;
     let mut found = Vec::new();
     let (Some(directory), Some(beside)) = (owned_directory(path), path.parent()) else {

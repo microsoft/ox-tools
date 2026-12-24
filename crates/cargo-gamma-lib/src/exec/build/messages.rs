@@ -241,12 +241,18 @@ pub(super) fn compilation_owners(
     root: &Utf8Path,
     packages: &HashMap<Utf8PathBuf, &str>,
 ) -> HashMap<Utf8PathBuf, HashSet<String>> {
-    compilation_owners_at_with(stdout, root, packages, |directory| {
-        Ok(fs::read_dir(directory)?
-            .flatten()
-            .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
-            .collect())
-    })
+    compilation_owners_at_with(
+        stdout,
+        root,
+        packages,
+        |directory| {
+            Ok(fs::read_dir(directory)?
+                .flatten()
+                .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+                .collect())
+        },
+        |path| fs::read_to_string(path.as_std_path()),
+    )
 }
 
 fn compilation_owners_at_with(
@@ -254,6 +260,7 @@ fn compilation_owners_at_with(
     root: &Utf8Path,
     packages: &HashMap<Utf8PathBuf, &str>,
     entries: impl FnMut(&Utf8Path) -> std::io::Result<Vec<Utf8PathBuf>>,
+    mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
 ) -> HashMap<Utf8PathBuf, HashSet<String>> {
     let mut indexed: HashMap<(Utf8PathBuf, String), Vec<Utf8PathBuf>> = HashMap::default();
     for path in dep_files_with(stdout, entries) {
@@ -272,7 +279,7 @@ fn compilation_owners_at_with(
                 }
             }
         }
-        let mut found = compiled_sources_with(line, root, |_| files, |path| fs::read_to_string(path.as_std_path()))?;
+        let mut found = compiled_sources_with(line, root, |_| files, &mut read)?;
         source_inputs::remove_embedded_data(line, root, &mut found);
         Some(found)
     })
@@ -504,12 +511,9 @@ mod final_survivor_tests {
 
     #[test]
     fn compilation_ownership_indexes_each_artifact_directory_once() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let deps = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let deps = Utf8PathBuf::from("scripted/deps");
         let first = deps.join("a-aaaaaaaaaaaaaaaa.d");
         let second = deps.join("b-bbbbbbbbbbbbbbbb.d");
-        fs::write(&first, "artifact: a/src/lib.rs shared.rs\n").unwrap();
-        fs::write(&second, "artifact: b/src/lib.rs shared.rs\n").unwrap();
         let root = Utf8Path::new("workspace");
         let packages = HashMap::from_iter([(root.join("a/Cargo.toml"), "a"), (root.join("b/Cargo.toml"), "b")]);
         let stdout = [
@@ -525,14 +529,28 @@ mod final_survivor_tests {
         .map(|message| message.to_string())
         .join("\n");
         let mut scans = Vec::new();
-        let owners = compilation_owners_at_with(&stdout, root, &packages, |path| {
-            scans.push(path.to_owned());
-            if path == deps {
-                Ok(vec![first.clone(), second.clone(), deps.join("stale-eeeeeeeeeeeeeeee.d")])
-            } else {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            }
-        });
+        let owners = compilation_owners_at_with(
+            &stdout,
+            root,
+            &packages,
+            |path| {
+                scans.push(path.to_owned());
+                if path == deps {
+                    Ok(vec![first.clone(), second.clone(), deps.join("stale-eeeeeeeeeeeeeeee.d")])
+                } else {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                }
+            },
+            |path| {
+                if path == first {
+                    Ok("artifact: a/src/lib.rs shared.rs\n".into())
+                } else if path == second {
+                    Ok("artifact: b/src/lib.rs shared.rs\n".into())
+                } else {
+                    panic!("only the two current unit hashes can read dependency information: {path}");
+                }
+            },
+        );
         scans.sort();
         assert_eq!(scans, [deps.clone(), deps.join("missing")]);
         assert_eq!(

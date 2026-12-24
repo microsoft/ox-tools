@@ -22,7 +22,7 @@ mod target_file;
 mod workspace_snapshot;
 
 pub(crate) use modules::{
-    block_local_module, declarations, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
+    block_local_module, declarations_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
 };
 
 #[cfg(any(test, feature = "internals"))]

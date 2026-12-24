@@ -11,7 +11,7 @@ use super::cargo_message;
 use crate::HashSet;
 use crate::cfg::CfgSet;
 use crate::discover::{
-    block_local_module, declarations, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
+    block_local_module, declarations_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
 };
 use crate::parse::exceeds_nesting_limit;
 
@@ -24,8 +24,17 @@ pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut 
     }
 }
 
-fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>) -> Option<HashSet<Utf8PathBuf>> {
-    let entry = identity(entry);
+fn data_only_inputs(entry: &Utf8Path, read: impl FnMut(&Utf8Path) -> std::io::Result<String>) -> Option<HashSet<Utf8PathBuf>> {
+    data_only_inputs_with(entry, read, identity, Utf8Path::is_file)
+}
+
+fn data_only_inputs_with(
+    entry: &Utf8Path,
+    mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
+    mut identify: impl FnMut(&Utf8Path) -> Utf8PathBuf,
+    mut is_file: impl FnMut(&Utf8Path) -> bool,
+) -> Option<HashSet<Utf8PathBuf>> {
+    let entry = identify(entry);
     let mut pending = vec![entry.clone()];
     let mut compiled = HashSet::default();
     let mut data = HashSet::default();
@@ -53,22 +62,22 @@ fn data_only_inputs(entry: &Utf8Path, mut read: impl FnMut(&Utf8Path) -> std::io
         if embedded.shadowed {
             return None;
         }
-        data.extend(embedded.paths);
+        data.extend(embedded.paths.iter().map(|path| identify(path)));
         // Crate roots own their containing directory, independent of their filename.
         let declaration_path = if path == entry {
             path.with_file_name("lib.rs")
         } else {
             path.clone()
         };
-        let found = declarations(&declaration_path, &ast, &CfgSet::unconditional());
+        let found = declarations_with(&declaration_path, &ast, &CfgSet::unconditional(), &mut is_file);
         for declaration in &found {
             if let Some(target) = &declaration.target {
-                pending.push(identity(target));
+                pending.push(identify(target));
             }
         }
         edges.push((path, found));
     }
-    let edges = resolved_declarations_with(&edges, identity);
+    let edges = resolved_declarations_with(&edges, identify);
     if edges.values().flatten().any(|declaration| declaration.target.is_none()) {
         return None;
     }
@@ -136,7 +145,7 @@ impl VisitMut for EmbeddedInputs<'_> {
         {
             self.shadowed |= i.path.get_ident().is_some_and(|name| self.aliases.contains(&name.to_string()));
             for path in paths {
-                self.paths.insert(identity(&self.base.join(path.value())));
+                self.paths.insert(self.base.join(path.value()));
             }
             // Data macros must not become unresolved source-inclusion edges.
             i.path = syn::parse_quote!(gamma_embedded_data);
@@ -149,9 +158,38 @@ impl VisitMut for EmbeddedInputs<'_> {
 mod tests {
     use super::*;
 
+    fn lexical_identity(path: &Utf8Path) -> Utf8PathBuf {
+        let mut normalized = Utf8PathBuf::new();
+        for component in path.components() {
+            match component {
+                camino::Utf8Component::CurDir => {}
+                camino::Utf8Component::ParentDir => {
+                    normalized.pop();
+                }
+                _ => normalized.push(component.as_str()),
+            }
+        }
+        normalized
+    }
+
+    fn graph(entry: &str, files: &[(&str, &str)]) -> Option<HashSet<Utf8PathBuf>> {
+        let root = Utf8Path::new("source-policy");
+        let sources: crate::HashMap<_, _> = files.iter().map(|(path, text)| (root.join(path), *text)).collect();
+        data_only_inputs_with(
+            &root.join(entry),
+            |path| {
+                sources
+                    .get(path)
+                    .map(|text| (*text).to_owned())
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            },
+            lexical_identity,
+            |path| sources.contains_key(&lexical_identity(path)),
+        )
+    }
+
     #[test]
     fn literal_data_inputs_are_excluded_but_unresolved_or_shadowed_inputs_are_not_guessed() {
-        let entry = Utf8Path::new("workspace/lib.rs");
         for source in [
             "const DATA: &str = include_str!(\"data.rs\");",
             "const DATA: &[u8] = include_bytes!(\"data.rs\");",
@@ -161,8 +199,8 @@ mod tests {
             "use core::marker::PhantomData; const DATA: &str = include_str!(\"data.rs\");",
             "mod outer { use core::marker::PhantomData; const DATA: &str = include_str!(\"data.rs\"); }",
         ] {
-            let found = data_only_inputs(entry, |_| Ok(source.to_owned())).unwrap();
-            assert_eq!(found, HashSet::from_iter([identity(&entry.parent().unwrap().join("data.rs"))]));
+            let found = graph("lib.rs", &[("lib.rs", source)]).unwrap();
+            assert_eq!(found, HashSet::from_iter(["source-policy/data.rs".into()]));
         }
         for source in [
             "mod std {} const DATA: &str = std::include_str!(\"data.rs\");",
@@ -183,17 +221,17 @@ mod tests {
             "const DATA: &str = vendor::std::include_str!(\"data.rs\");",
             "not valid Rust",
         ] {
-            assert!(data_only_inputs(entry, |_| Ok(source.to_owned())).is_none(), "{source}");
+            assert!(graph("lib.rs", &[("lib.rs", source)]).is_none(), "{source}");
         }
-        assert!(data_only_inputs(entry, |_| Err(std::io::ErrorKind::PermissionDenied.into())).is_none());
-        assert!(data_only_inputs(Utf8Path::new("/"), |_| Ok(String::new())).is_none());
+        assert!(graph("lib.rs", &[]).is_none());
+        assert!(graph("/", &[("/", "")]).is_none());
         for source in [
             "const DATA: &str = concat!(\"data.rs\");",
             "fn data() { std::println!(\"data.rs\"); }",
             "fn data() { core::panic!(\"data.rs\"); }",
         ] {
             assert!(
-                data_only_inputs(entry, |_| Ok(source.to_owned())).is_none_or(|paths| paths.is_empty()),
+                graph("lib.rs", &[("lib.rs", source)]).is_none_or(|paths| paths.is_empty()),
                 "{source}"
             );
         }
@@ -204,7 +242,7 @@ mod tests {
         for name in ["include_str", "include_bytes"] {
             for expression in [format!("{name}!(\"value.rs\")"), format!("{{ {name}!(\"value.rs\") }}")] {
                 let text = format!("fn value() -> u32 {{ use core::include as {name}; {expression} }}");
-                assert!(data_only_inputs(Utf8Path::new("workspace/lib.rs"), |_| Ok(text.clone())).is_none());
+                assert!(graph("lib.rs", &[("lib.rs", &text)]).is_none());
             }
         }
         for text in [
@@ -213,99 +251,104 @@ mod tests {
             "fn data() { { use core::include as include_str; } let _ = include_str!(\"data.rs\"); }",
         ] {
             assert_eq!(
-                data_only_inputs(Utf8Path::new("workspace/lib.rs"), |_| Ok(text.to_owned())).unwrap(),
-                HashSet::from_iter([identity(Utf8Path::new("workspace/data.rs"))])
+                graph("lib.rs", &[("lib.rs", text)]).unwrap(),
+                HashSet::from_iter(["source-policy/data.rs".into()])
             );
         }
     }
 
     #[test]
     fn included_module_contexts_retain_ownership_regardless_of_lexical_resolution_or_visit_order() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("lib.rs");
-        fs::write(root.join("parts.rs"), "mod shared;").unwrap();
-        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
         for lexical_target_exists in [false, true] {
-            if lexical_target_exists {
-                fs::create_dir(root.join("parts")).unwrap();
-                fs::write(root.join("parts/shared.rs"), "pub fn different() {}").unwrap();
-            }
             for declarations in [
                 "include!(\"parts.rs\");",
                 "include!(\"./parts.rs\");",
                 "#[path=\"parts.rs\"] mod ordinary; include!(\"parts.rs\");",
                 "include!(\"parts.rs\"); #[path=\"parts.rs\"] mod ordinary;",
             ] {
-                fs::write(&entry, format!("{declarations} const DATA: &str = include_str!(\"shared.rs\");")).unwrap();
-                assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
+                let source = format!("{declarations} const DATA: &str = include_str!(\"shared.rs\");");
+                let mut files = vec![
+                    ("lib.rs", source.as_str()),
+                    ("parts.rs", "mod shared;"),
+                    ("shared.rs", "pub fn shared() {}"),
+                ];
+                if lexical_target_exists {
+                    files.push(("parts/shared.rs", "pub fn different() {}"));
+                }
+                assert!(graph("lib.rs", &files).is_none());
             }
         }
     }
 
     #[test]
     fn custom_crate_roots_do_not_follow_a_misleading_stem_directory() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("entry.rs");
-        fs::write(&entry, "mod shared; const DATA: &str = include_str!(\"shared.rs\");").unwrap();
-        fs::write(root.join("shared.rs"), "pub fn guarded() {}").unwrap();
-        fs::create_dir(root.join("entry")).unwrap();
-        fs::write(root.join("entry/shared.rs"), "pub fn unrelated() {}").unwrap();
-        assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap().is_empty());
-        fs::write(&entry, "mod shared;").unwrap();
-        let conventional_root = root.join("lib.rs");
-        fs::write(&conventional_root, "mod entry; const DATA: &str = include_str!(\"shared.rs\");").unwrap();
+        let mut files = [
+            ("entry.rs", "mod shared; const DATA: &str = include_str!(\"shared.rs\");"),
+            ("shared.rs", "pub fn guarded() {}"),
+            ("entry/shared.rs", "pub fn unrelated() {}"),
+            ("lib.rs", "mod entry; const DATA: &str = include_str!(\"shared.rs\");"),
+        ];
+        assert!(graph("entry.rs", &files).unwrap().is_empty());
+        files[0].1 = "mod shared;";
         assert_eq!(
-            data_only_inputs(&conventional_root, |path| fs::read_to_string(path)).unwrap(),
-            HashSet::from_iter([root.join("shared.rs")])
+            graph("lib.rs", &files).unwrap(),
+            HashSet::from_iter(["source-policy/shared.rs".into()])
         );
     }
 
     #[test]
     fn file_module_attributes_can_embed_data_without_compiling_it() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("lib.rs");
-        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
-        fs::write(root.join("docs.rs"), "pub fn embedded() {}").unwrap();
         for item in ["mod shared;", "macro_rules! noop { () => {} }"] {
-            fs::write(&entry, format!("#[doc = include_str!(\"docs.rs\")] {item}")).unwrap();
+            let source = format!("#[doc = include_str!(\"docs.rs\")] {item}");
             assert_eq!(
-                data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap(),
-                HashSet::from_iter([root.join("docs.rs")])
+                graph(
+                    "lib.rs",
+                    &[
+                        ("lib.rs", &source),
+                        ("shared.rs", "pub fn shared() {}"),
+                        ("docs.rs", "pub fn embedded() {}")
+                    ]
+                )
+                .unwrap(),
+                HashSet::from_iter(["source-policy/docs.rs".into()])
             );
         }
     }
 
     #[test]
     fn imported_macro_scopes_remain_unresolved_across_included_files() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("lib.rs");
-        fs::write(
-            &entry,
-            "use core::include as payload; include!(\"parts.rs\"); const DATA: &str = include_str!(\"shared.rs\");",
-        )
-        .unwrap();
-        fs::write(root.join("parts.rs"), "payload!(\"shared.rs\");").unwrap();
-        fs::write(root.join("shared.rs"), "pub fn guarded() {}").unwrap();
-        assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
+        assert!(
+            graph(
+                "lib.rs",
+                &[
+                    (
+                        "lib.rs",
+                        "use core::include as payload; include!(\"parts.rs\"); const DATA: &str = include_str!(\"shared.rs\");"
+                    ),
+                    ("parts.rs", "payload!(\"shared.rs\");"),
+                    ("shared.rs", "pub fn guarded() {}"),
+                ]
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn conditional_paths_do_not_trust_a_resolved_default_module() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("lib.rs");
-        fs::write(root.join("shared.rs"), "pub fn unrelated() {}").unwrap();
-        fs::write(root.join("alternate.rs"), "pub fn guarded() {}").unwrap();
-        fs::write(
-            &entry,
-            "#[cfg_attr(all(), path=\"alternate.rs\")] mod shared; const DATA: &str = include_str!(\"alternate.rs\");",
-        )
-        .unwrap();
-        assert!(data_only_inputs(&entry, |path| fs::read_to_string(path)).is_none());
+        assert!(
+            graph(
+                "lib.rs",
+                &[
+                    (
+                        "lib.rs",
+                        "#[cfg_attr(all(), path=\"alternate.rs\")] mod shared; const DATA: &str = include_str!(\"alternate.rs\");"
+                    ),
+                    ("shared.rs", "pub fn unrelated() {}"),
+                    ("alternate.rs", "pub fn guarded() {}"),
+                ]
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -313,16 +356,13 @@ mod tests {
         let depth = crate::parse::nesting::NESTING_LIMIT + 1;
         let text = format!("fn nested() {{ {} () {} }}", "{".repeat(depth), "}".repeat(depth));
         assert!(exceeds_nesting_limit(&text));
-        assert!(data_only_inputs(Utf8Path::new("workspace/lib.rs"), |_| Ok(text.clone())).is_none());
+        assert!(graph("lib.rs", &[("lib.rs", &text)]).is_none());
     }
 
     #[test]
     fn compiled_module_and_include_paths_override_data_only_classification() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("lib.rs");
-        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
-        fs::create_dir(root.join("nested")).unwrap();
+        let entry = Utf8PathBuf::from("source-policy/lib.rs");
+        let shared = Utf8PathBuf::from("source-policy/shared.rs");
         for declaration in [
             "mod shared;",
             "include!(\"shared.rs\");",
@@ -330,36 +370,43 @@ mod tests {
             "include!(\"nested/../shared.rs\");",
             "#[path=\"shared.rs\"] mod first; #[path=\"shared.rs\"] mod second;",
         ] {
-            fs::write(&entry, format!("{declaration} const DATA: &str = include_str!(\"shared.rs\");")).unwrap();
+            let source = format!("{declaration} const DATA: &str = include_str!(\"shared.rs\");");
+            let sources = crate::HashMap::from_iter([(entry.clone(), source), (shared.clone(), "pub fn shared() {}".into())]);
             let mut reads = Vec::new();
             assert!(
-                data_only_inputs(&entry, |path| {
-                    reads.push(path.to_owned());
-                    fs::read_to_string(path)
-                })
+                data_only_inputs_with(
+                    &entry,
+                    |path| {
+                        reads.push(path.to_owned());
+                        sources.get(path).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                    },
+                    lexical_identity,
+                    |path| sources.contains_key(&lexical_identity(path)),
+                )
                 .unwrap()
                 .is_empty()
             );
             reads.sort();
-            assert_eq!(reads, [entry.clone(), root.join("shared.rs")]);
+            assert_eq!(reads, [entry.clone(), shared.clone()]);
         }
     }
 
     #[test]
     fn repeated_module_targets_leave_other_pending_modules_to_be_read() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let entry = root.join("lib.rs");
-        fs::write(
-            &entry,
-            "mod other; #[path=\"shared.rs\"] mod first; #[path=\"shared.rs\"] mod second;",
-        )
-        .unwrap();
-        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
-        fs::write(root.join("other.rs"), "const DATA: &str = include_str!(\"other-data.rs\");").unwrap();
         assert_eq!(
-            data_only_inputs(&entry, |path| fs::read_to_string(path)).unwrap(),
-            HashSet::from_iter([root.join("other-data.rs")])
+            graph(
+                "lib.rs",
+                &[
+                    (
+                        "lib.rs",
+                        "mod other; #[path=\"shared.rs\"] mod first; #[path=\"shared.rs\"] mod second;"
+                    ),
+                    ("shared.rs", "pub fn shared() {}"),
+                    ("other.rs", "const DATA: &str = include_str!(\"other-data.rs\");"),
+                ]
+            )
+            .unwrap(),
+            HashSet::from_iter(["source-policy/other-data.rs".into()])
         );
     }
 }
