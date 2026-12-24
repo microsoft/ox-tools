@@ -70,8 +70,7 @@ pub struct DepsArgs {
 pub async fn process_dependencies<H: Host>(host: &mut H, args: &DepsArgs) -> Result<()> {
     let (mut common, metadata) = Common::new_with_metadata(host, &args.common, |metadata_cmd| {
         configure_metadata_features(metadata_cmd, args);
-    })
-    .await?;
+    })?;
     let all_packages: HashMap<_, _> = metadata.packages.iter().map(|p| (&p.id, p)).collect();
     let resolve_index: HashMap<&PackageId, &Node> = metadata
         .resolve
@@ -326,7 +325,9 @@ fn build_transitive_deps<'a>(
         let all_features = entry.clone();
 
         if let Some(pkg) = all_packages.get(pkg_id) {
-            _ = result.insert((CrateRef::new(&pkg.name, Some(pkg.version.clone())), dependency_type));
+            if pkg.source.as_ref().is_some_and(cargo_metadata::Source::is_crates_io) {
+                _ = result.insert((CrateRef::new(&pkg.name, Some(pkg.version.clone())), dependency_type));
+            }
 
             let expanded = expand_features(pkg, &all_features);
 
@@ -459,6 +460,24 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn dependency_traversal_sends_only_crates_io_packages_to_evaluation() {
+        let mut root = package("root", &plain_dep("private"), "{}");
+        let mut private = package("private", &plain_dep("public"), "{}");
+        let public = package("public", "", "{}");
+        root.source = None;
+        private.source = None;
+        let packages = [&root, &private, &public];
+        let all_packages = packages.iter().map(|package| (&package.id, *package)).collect();
+        let nodes = [node("root", &["private"]), node("private", &["public"]), node("public", &[])];
+        let index = nodes.iter().map(|node| (&node.id, node)).collect();
+
+        let dependencies = build_transitive_deps(&all_packages, &index, &root.id, DependencyType::Standard);
+        let names: Vec<_> = dependencies.iter().map(|(reference, _)| reference.name()).collect();
+
+        assert_eq!(names, ["public"]);
     }
 
     fn make_package(json: &str) -> Package {
@@ -827,7 +846,7 @@ mod tests {
         make_package(&format!(
             r#"{{
                 "name": "{name}", "version": "1.0.0",
-                "id": "{name} 1.0.0 (path+file:///{name})", "source": null,
+                "id": "{name} 1.0.0 (path+file:///{name})", "source": "registry+https://github.com/rust-lang/crates.io-index",
                 "dependencies": [{dependencies}], "targets": [],
                 "features": {features},
                 "manifest_path": "/{name}/Cargo.toml", "categories": [], "keywords": [],

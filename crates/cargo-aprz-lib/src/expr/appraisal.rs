@@ -12,6 +12,10 @@ enum AppraisalState {
         score: f64,
     },
     RequiredCheckFailure,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "serialized report compatibility retains the legacy unavailable-score state")
+    )]
     WeightedEvaluationFailure,
 }
 
@@ -93,6 +97,10 @@ impl Appraisal {
     }
 
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "report-compatibility tests exercise the legacy unavailable-score state")
+    )]
     pub(crate) fn weighted_evaluation_failure(expression_outcomes: Vec<ExpressionOutcome>) -> Self {
         debug_assert!(
             expression_outcomes

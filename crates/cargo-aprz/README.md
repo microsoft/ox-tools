@@ -22,7 +22,6 @@ A cargo tool to appraise the quality of Rust dependencies.
 * [Crates and Dependencies](#crates-and-dependencies)
   * [Dependency Types](#dependency-types)
   * [Package & Feature Selection](#package--feature-selection)
-  * [Tokens](#tokens)
 * [Reports](#reports)
 * [Configuration and Expressions](#configuration-and-expressions)
   * [Expression Checks in CI](#expression-checks-in-ci)
@@ -83,9 +82,8 @@ cargo install --locked cargo-aprz
    cargo aprz crates tokio
    ```
    
-   The first time you run this command, it will take a while as it needs to download
-   a large database from crates.io along with the `RustSec` advisory database. This
-   data is cached such that subsequent runs will be much faster.
+   `cargo-aprz` retrieves shared facts from the Fact Service. Pending analysis is
+   polled until `--wait-timeout` expires.
 
 1. Get the metrics associated with the dependencies of a Rust project:
    
@@ -110,7 +108,7 @@ cargo install --locked cargo-aprz
 
 ### Data Sources
 
-`cargo-aprz` collects data from these sources:
+The Fact Service collects data from these sources:
 
 * **crates.io**: Provides metadata and download statistics for each crate.
 
@@ -160,36 +158,6 @@ When using the `deps` command, you can use the usual cargo options to control pr
 * `--package`: Appraise the dependencies of a specific package in a workspace.
 * `--workspace`: Appraise the dependencies of all packages in a workspace.
 
-#### Tokens
-
-`cargo-aprz` accesses the GitHub or Codeberg API to collect data about a crate. Although these APIs can be used without any form of authentication, this
-results in very low rate limits. If `cargo-aprz` detects it is being throttled by the API, it will enter a retry loop where it will wait until it is safe
-to try the operation again.
-
-When using the `deps` command on a large project, it’s likely you’ll hit these rate limits, which can make the process take hours to complete fully.
-In such a case, you can provide a GitHub or Codeberg token on the command line or through environment variables, which gives you substantially higher
-rate limits.
-
-```bash
-cargo aprz deps --github-token <GITHUB_TOKEN> --codeberg-token <CODEBERG_TOKEN>
-```
-
-GitHub credentials are discovered in this order:
-
-1. `--github-token`
-1. `GITHUB_TOKEN`
-1. when `--github-token-from-gh` is present, the token reported by
-   `gh auth token --hostname <host>`
-1. anonymous access
-
-The host passed to `gh` comes from the effective GitHub service URL, including
-`--github-url` or `APRZ_GITHUB_URL` overrides for GitHub Enterprise. Missing,
-blank, or non-UTF-8 credentials and a `gh` lookup that exceeds its finite
-deadline are ignored and retain the existing anonymous rate-limit behavior.
-Without `--github-token-from-gh`, `cargo-aprz` never searches for or invokes
-`gh`. Codeberg credentials continue to use `--codeberg-token` or
-`CODEBERG_TOKEN`.
-
 ### Reports
 
 When you run `cargo-aprz`, it collects the many metrics listed below and then proceeds to generate a report
@@ -217,8 +185,8 @@ language that allows you to write potentially complex boolean expressions that o
 * `high_risk`: All expressions must evaluate to `true`. If any evaluates to `false`, the crate is flagged as high risk.
 
 * eval: Each expression has a point value (default 1). All expressions are evaluated and a score is
-  computed as `granted_points / configured_points * 100`. A check that cannot be evaluated remains
-  in the configured-points denominator but earns no points. The score is compared against configurable
+  computed as `granted_points / available_points * 100`. A check that cannot be evaluated is excluded
+  from both point totals. The score is compared against configurable
   thresholds (`medium_risk_threshold` and `low_risk_threshold`) to determine whether the crate is
   low, medium, or high risk.
 
@@ -227,8 +195,8 @@ When a `high_risk` check fails, weighted expressions are skipped and the report 
 score was not calculated rather than displaying a misleading zero-out-of-zero score. Expression
 output includes descriptions for failed or inconclusive checks to explain the policy requirement;
 passing checks remain name-only.
-If every positive-weight `eval` check is inconclusive, evaluation also fails closed as high risk
-without a score. Empty weighted policies and policies containing only zero-weight checks retain
+If every positive-weight `eval` check is inconclusive, evaluation remains low risk with the
+neutral score of 100. Empty weighted policies and policies containing only zero-weight checks retain
 the neutral low-risk score of 100.
 
 Within these expressions, you can refer to any of the collected metrics. For example, you could write an expression that says
@@ -395,6 +363,9 @@ while lowering the bar to something you will actually act on.
 
 The `crates` and `deps` commands both let you specify a logging level using the `--log-level` option. Turning on logging can be useful
 to troubleshooting connectivity problems. When logging is enabled, then normal console output is suspended.
+
+Select the Fact Service with `--backend-url`, `APRZ_BACKEND_URL`, or `backend_url`
+in `aprz.toml`, in that order. Use `--wait-timeout` to bound all pending-data polling.
 
 ### Collected Metrics
 

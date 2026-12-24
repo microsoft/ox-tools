@@ -9,6 +9,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use super::RepoSpec;
+#[cfg(test)]
 use crate::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ impl CrateSpec {
 
 /// Group crate by their repos
 #[must_use]
+#[cfg(test)]
 pub fn by_repo(specs: impl IntoIterator<Item = CrateSpec>) -> HashMap<RepoSpec, Vec<CrateSpec>> {
     let mut repo_crates: HashMap<RepoSpec, Vec<CrateSpec>> = HashMap::default();
     for crate_spec in specs {

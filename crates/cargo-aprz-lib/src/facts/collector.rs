@@ -1,1329 +1,511 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Two-wave HTTP client for the public cargo-aprz Fact Service.
+
 use core::time::Duration;
-use std::fs;
-#[cfg(windows)]
-use std::mem::MaybeUninit;
-use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::ptr::addr_of;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use cargo_aprz_protocol::{
+    CodePayload, CoveragePayload, CrateCatalogPayload, DocsPayload, GitPayload, HostingPayload, OwnerPayloadKind, RepoSpec, StatusEnvelope,
+    VersionCatalogPayload, code_url_path, coverage_url_path, crate_url_path, docs_url_path, git_url_path, hosting_url_path,
+    version_url_path,
+};
+use compact_str::CompactString;
+use fetch::HttpClient;
+use fetch::http::header::ACCEPT;
+use fetch::tokio::TokioDeps;
+use futures_util::future::join_all;
 use jiff::Timestamp;
-use ohno::IntoAppError;
+use jiff::civil::Date;
+use ohno::{IntoAppError, app_err};
+use semver::Version;
+use tick::{Clock, FutureExt, Stopwatch};
+use tokio::sync::OnceCell;
+use url::Url;
 
-use super::cache::Cache;
-use super::cache_lock::{CacheLockGuard, acquire_cache_lock};
-use super::crate_facts::CrateFacts;
-use super::crate_spec::CrateSpec;
+use super::advisories::{AdvisoryCounts, AdvisoryData};
+use super::codebase::{CodeData, GitData};
+use super::coverage::CoverageData;
+use super::crates::{CrateOverallData, CrateVersionData, CratesData, Owner, OwnerKind, RustEdition};
+use super::docs::{DocsData, DocsMetrics};
+use super::hosting::{HostingData, hosting_data_from_payload_at};
 use super::progress::Progress;
-use super::request_tracker::RequestTracker;
-use super::{BugLabelMatcher, CrateRef, CratesData, Endpoints, ProviderResult};
+use super::{BugLabelMatcher, CrateFacts, CrateRef, CrateSpec, ProviderResult};
 use crate::{HashMap, HashSet, Result};
 
-/// Collector for gathering crate information from different sources
+const POLL_INTERVAL_MIN: Duration = Duration::from_secs(1);
+const POLL_INTERVAL_MAX: Duration = Duration::from_secs(30);
+
+type RepositoryMemo = Arc<Mutex<HashMap<RepoSpec, Arc<OnceCell<Result<Arc<RepositoryFacts>>>>>>>;
+type CatalogMemo = Arc<Mutex<HashMap<Arc<str>, Arc<OnceCell<Result<Arc<StatusEnvelope<CrateCatalogPayload>>>>>>>>;
+
+/// Retrieves all shared facts through independent, multiplexed HTTP resources.
 pub struct Collector {
-    crates_provider: super::crates::Provider,
-    hosting_provider: super::hosting::Provider,
-    advisories_provider: super::advisories::Provider,
-    codebase_provider: super::codebase::Provider,
-    coverage_provider: super::coverage::Provider,
-    docs_provider: super::docs::Provider,
+    backend_url: Url,
+    wait_timeout: Duration,
+    http: HttpClient,
+    clock: Clock,
+    bug_labels: Arc<BugLabelMatcher>,
     progress: Arc<dyn Progress>,
-    _cache_lock: CacheLockGuard,
 }
 
 impl core::fmt::Debug for Collector {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Collector")
-            .field("crates_provider", &self.crates_provider)
-            .field("hosting_provider", &self.hosting_provider)
-            .field("advisories_provider", &self.advisories_provider)
-            .field("codebase_provider", &self.codebase_provider)
-            .field("coverage_provider", &self.coverage_provider)
-            .field("docs_provider", &self.docs_provider)
-            .field("progress", &"<dyn Progress>")
+            .field("backend_url", &self.backend_url)
+            .field("wait_timeout", &self.wait_timeout)
             .finish_non_exhaustive()
     }
 }
 
 impl Collector {
-    #[expect(clippy::too_many_arguments, reason = "all cache TTL parameters are necessary for configuration")]
-    pub async fn new(
-        github_token: Option<&str>,
-        codeberg_token: Option<&str>,
-        cache_dir: impl AsRef<Path>,
-        crates_cache_ttl: Duration,
-        hosting_cache_ttl: Duration,
-        codebase_cache_ttl: Duration,
-        coverage_cache_ttl: Duration,
-        advisories_cache_ttl: Duration,
-        ignore_cached: bool,
-        bug_labels: Arc<BugLabelMatcher>,
-        progress: impl Progress + 'static,
-        endpoints: &Endpoints,
-    ) -> Result<Self> {
-        let progress: Arc<dyn Progress> = Arc::new(progress);
-        progress.set_phase("Preparing");
-
-        let crates_cache_dir = create_cache_dir(&cache_dir, "crates")?;
-        let hosting_cache_dir = create_cache_dir(&cache_dir, "hosting")?;
-        let codebase_cache_dir = create_cache_dir(&cache_dir, "codebase")?;
-        let coverage_cache_dir = create_cache_dir(&cache_dir, "coverage")?;
-        let advisories_cache_dir = create_cache_dir(&cache_dir, "advisories")?;
-        let docs_cache_dir = create_cache_dir(&cache_dir, "docs")?;
-
-        // Acquire cache lock to prevent concurrent access
-        let cache_lock = acquire_cache_lock(cache_dir.as_ref()).await?;
-
-        let hosting_cache = Cache::new(hosting_cache_dir, hosting_cache_ttl, ignore_cached);
-        let codebase_cache = Cache::new(codebase_cache_dir, codebase_cache_ttl, ignore_cached);
-        let coverage_cache = Cache::new(coverage_cache_dir, coverage_cache_ttl, ignore_cached);
-        let advisories_cache = Cache::new(advisories_cache_dir, advisories_cache_ttl, ignore_cached);
-        let docs_cache = Cache::new(docs_cache_dir, Duration::MAX, ignore_cached);
-
-        Ok(Self {
-            crates_provider: super::crates::Provider::new(
-                &crates_cache_dir,
-                crates_cache_ttl,
-                Arc::clone(&progress),
-                Timestamp::now(),
-                ignore_cached,
-                // #[gamma::skip(option.some_to_none, tag = "timeout", reason = "dropping the configured dump endpoint sends tests to the production crates.io download")]
-                Some(endpoints.dump_url()),
-            )
-            .await?,
-
-            advisories_provider: super::advisories::Provider::new(
-                &advisories_cache,
-                Arc::clone(&progress),
-                endpoints.advisory_archive_url(),
-            )
-            .await?,
-
-            hosting_provider: super::hosting::Provider::new(github_token, codeberg_token, hosting_cache, bug_labels, endpoints)?,
-            codebase_provider: super::codebase::Provider::new(codebase_cache),
-            coverage_provider: super::coverage::Provider::new(coverage_cache, Some(endpoints.coverage_url())),
-            docs_provider: super::docs::Provider::new(docs_cache, Some(endpoints.docs_url())),
-            progress,
-            _cache_lock: cache_lock,
-        })
+    /// Builds a direct Fact Service client.
+    #[must_use]
+    pub fn new(backend_url: Url, wait_timeout: Duration, bug_labels: Arc<BugLabelMatcher>, progress: impl Progress + 'static) -> Self {
+        Self::new_with_clock(backend_url, wait_timeout, bug_labels, progress, Clock::new_tokio())
     }
 
-    /// Collect facts for multiple crates
-    pub async fn collect(&self, crate_refs: &[CrateRef], suggestions: bool) -> Result<impl Iterator<Item = CrateFacts>> {
+    fn new_with_clock(
+        backend_url: Url,
+        wait_timeout: Duration,
+        bug_labels: Arc<BugLabelMatcher>,
+        progress: impl Progress + 'static,
+        clock: Clock,
+    ) -> Self {
+        let http = HttpClient::builder_tokio(TokioDeps::default())
+            .tls_options(fetch::tls::TlsOptions::new_rustls())
+            .insecure_allow_http()
+            .build();
+        Self {
+            backend_url,
+            wait_timeout,
+            http,
+            clock,
+            bug_labels,
+            progress: Arc::new(progress),
+        }
+    }
+
+    /// Collects each requested crate through Wave 1 and deduplicated Wave 2 requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for transport, protocol, server, or overall wait-timeout failures.
+    pub async fn collect(&self, crate_refs: &[CrateRef], _include_suggestions: bool) -> Result<impl Iterator<Item = CrateFacts>> {
         if crate_refs.is_empty() {
             return Ok(Vec::new().into_iter());
         }
 
-        // Deduplicate crate refs before processing, preserving insertion order
-        let crate_refs = deduplicate_crate_refs(crate_refs);
-
-        // Step 1: Start identification phase - query crates provider
-        self.progress.set_phase("Identifying");
-        let crate_data = self
-            .crates_provider
-            .get_crates_data(&crate_refs, self.progress.as_ref(), suggestions)
-            .await;
-
-        // Deduplicate CrateSpecs to prevent concurrent processing of the same crate
-        let crate_data: Vec<_> = crate_data
-            .fold(HashMap::default(), |mut map, (crate_spec, provider_result)| {
-                let _ = map.entry(crate_spec).or_insert(provider_result);
-                map
-            })
-            .into_iter()
-            .collect();
-
-        // Step 2: Query phase - parallel data gathering
-        self.progress.set_phase("Querying");
-        let collected_facts = self.query_providers(crate_data).await;
-
+        self.progress.set_phase("Retrieving facts");
+        let stopwatch = self.clock.stopwatch();
+        let repository_requests: RepositoryMemo = Arc::new(Mutex::new(HashMap::default()));
+        let catalog_requests: CatalogMemo = Arc::new(Mutex::new(HashMap::default()));
+        let references = deduplicate(crate_refs);
+        let references = references.iter().map(|reference| {
+            self.collect_one(
+                reference,
+                &stopwatch,
+                Arc::clone(&repository_requests),
+                Arc::clone(&catalog_requests),
+            )
+        });
+        let facts = join_all(references).await.into_iter().collect::<Result<Vec<_>>>()?;
         self.progress.done();
-
-        Ok(collected_facts.into_iter())
+        Ok(facts.into_iter())
     }
 
-    async fn query_providers(&self, crates_data: Vec<(CrateSpec, ProviderResult<CratesData>)>) -> Vec<CrateFacts> {
-        query_providers_with(crates_data, |facts, specs| self.query_found(facts, specs)).await
-    }
+    async fn collect_one(
+        &self,
+        reference: &CrateRef,
+        stopwatch: &Stopwatch,
+        repository_requests: RepositoryMemo,
+        catalog_requests: CatalogMemo,
+    ) -> Result<CrateFacts> {
+        let crate_envelope = self.crate_catalog(reference.name(), stopwatch, catalog_requests).await?;
+        let Some(crate_data) = crate_envelope.data().cloned() else {
+            return Ok(missing_crate(reference, ProviderResult::CrateNotFound));
+        };
 
-    async fn query_found(&self, mut facts_map: HashMap<CrateSpec, CrateFacts>, all_queryable_specs: Arc<[CrateSpec]>) -> Vec<CrateFacts> {
-        let request_tracker = RequestTracker::new(&self.progress);
+        let version = match reference.version_arc() {
+            Some(version) => version,
+            None => Arc::new(
+                Version::parse(&crate_data.latest_version)
+                    .into_app_err_with(|| format!("parsing latest version for crate '{}'", reference.name()))?,
+            ),
+        };
+        let spec = CrateSpec::from_arcs(reference.name_arc(), Arc::clone(&version));
+        let version_text = version.to_string();
 
-        // Phase 1: Run advisory, hosting, codebase, and coverage providers in parallel.
-        let (advisory_iter, hosting_iter, codebase_iter, coverage_iter) = tokio::join!(
-            self.advisories_provider.get_advisory_data(Arc::clone(&all_queryable_specs)),
-            self.hosting_provider
-                .get_hosting_data(Arc::clone(&all_queryable_specs), &request_tracker),
-            self.codebase_provider
-                .get_codebase_data(Arc::clone(&all_queryable_specs), &request_tracker),
-            self.coverage_provider
-                .get_coverage_data(Arc::clone(&all_queryable_specs), &request_tracker),
-        );
-
-        macro_rules! update_facts {
-            ($iter:expr, $field:ident) => {
-                for (crate_spec, result) in $iter {
-                    if let Some(facts) = facts_map.get_mut(&crate_spec) {
-                        facts.$field = result;
-                    }
-                }
+        let version_path = version_url_path(reference.name(), &version_text);
+        let code_path = code_url_path(reference.name(), &version_text);
+        let docs_path = docs_url_path(reference.name(), &version_text);
+        let version_request = self.fetch_terminal::<VersionCatalogPayload>(&version_path, stopwatch);
+        let code_request = self.fetch::<CodePayload>(&code_path, stopwatch);
+        let docs_request = self.fetch::<DocsPayload>(&docs_path, stopwatch);
+        let version_and_repository = async {
+            let version_result = version_request.await?;
+            let repository = match version_result.data().and_then(|data| data.repo_spec.as_ref()) {
+                Some(repo) => Some(self.repository_facts(repo, stopwatch, Arc::clone(&repository_requests)).await?),
+                None => None,
             };
-        }
+            Ok::<_, ohno::AppError>((version_result, repository))
+        };
+        let ((version_result, repo_facts), code_result, docs_result) =
+            tokio::try_join!(version_and_repository, code_request, docs_request)?;
 
-        update_facts!(advisory_iter, advisory_data);
-        update_facts!(hosting_iter, hosting_data);
-        update_facts!(codebase_iter, codebase_data);
-        update_facts!(coverage_iter, coverage_data);
-
-        // Phase 2: Run docs provider separately so its memory-intensive rustdoc JSON
-        // parsing doesn't overlap with the codebase provider's source analysis.
-        let docs_iter = self.docs_provider.get_docs_data(all_queryable_specs, &request_tracker).await;
-        update_facts!(docs_iter, docs_data);
-
-        facts_map.into_values().collect()
-    }
-}
-
-async fn query_providers_with<F: core::future::Future<Output = Vec<CrateFacts>>>(
-    crates_data: Vec<(CrateSpec, ProviderResult<CratesData>)>,
-    query: impl FnOnce(HashMap<CrateSpec, CrateFacts>, Arc<[CrateSpec]>) -> F,
-) -> Vec<CrateFacts> {
-    let facts_map: HashMap<CrateSpec, CrateFacts> = crates_data
-        .into_iter()
-        .map(|(crate_spec, crates_result)| {
-            let facts = CrateFacts {
-                crate_spec: crate_spec.clone(),
-                crates_data: crates_result,
-                hosting_data: ProviderResult::Unavailable("not queried".into()),
-                advisory_data: ProviderResult::Unavailable("not queried".into()),
-                codebase_data: ProviderResult::Unavailable("not queried".into()),
-                coverage_data: ProviderResult::Unavailable("not queried".into()),
-                docs_data: ProviderResult::Unavailable("not queried".into()),
-            };
-            (crate_spec, facts)
-        })
-        .collect();
-    let specs: Arc<[CrateSpec]> = facts_map
-        .iter()
-        .filter(|(_, facts)| facts.crates_data.is_found())
-        .map(|(spec, _)| spec.clone())
-        .collect();
-    if specs.is_empty() {
-        facts_map.into_values().collect()
-    } else {
-        query(facts_map, specs).await
-    }
-}
-
-fn deduplicate_crate_refs(crate_refs: &[CrateRef]) -> Vec<CrateRef> {
-    let mut seen = HashSet::default();
-    crate_refs.iter().filter(|crate_ref| seen.insert(*crate_ref)).cloned().collect()
-}
-
-/// Create a cache directory by joining a base path with a name
-fn create_cache_dir(base_path: impl AsRef<Path>, name: impl AsRef<str>) -> Result<PathBuf> {
-    create_cache_dir_with(
-        base_path.as_ref(),
-        name.as_ref(),
-        |path| {
-            #[cfg(windows)]
-            {
-                path.exists()
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = path;
-                false
-            }
-        },
-        |path| fs::create_dir_all(path),
-        |path, name, needs_creation| {
-            #[cfg(windows)]
-            configure_windows_cache_directory(path, name, needs_creation);
-            #[cfg(not(windows))]
-            let _ = (path, name, needs_creation);
-        },
-    )
-}
-
-fn create_cache_dir_with(
-    base_path: &Path,
-    name: &str,
-    exists: impl FnOnce(&Path) -> bool,
-    create: impl FnOnce(&Path) -> std::io::Result<()>,
-    configure: impl FnOnce(&Path, &str, bool),
-) -> Result<PathBuf> {
-    let cache_path = base_path.join(name);
-    let needs_creation = !exists(&cache_path);
-    create(&cache_path).into_app_err_with(|| format!("creating `{name}` cache directory"))?;
-    configure(&cache_path, name, needs_creation);
-
-    Ok(cache_path)
-}
-
-/// Disable NTFS compression for a newly created crates cache.
-#[cfg(windows)]
-// #[gamma::skip(all, reason = "NTFS compression is an opportunistic Windows filesystem optimization whose success depends on the host volume and privileges")]
-fn configure_windows_cache_directory(cache_path: &Path, name: &str, needs_creation: bool) {
-    #[cfg(all(test, not(miri)))]
-    if tests::record_configuration_request(cache_path, name, needs_creation) {
-        return;
-    }
-    configure_cache_compression(cache_path, name, needs_creation, |path| disable_directory_compression(path));
-}
-
-#[cfg(any(windows, test))]
-fn configure_cache_compression(cache_path: &Path, name: &str, needs_creation: bool, disable: impl FnOnce(&Path) -> bool) {
-    if should_disable_cache_compression(name, needs_creation) {
-        let _ = disable(cache_path);
-    }
-}
-
-#[cfg(any(windows, test))]
-fn should_disable_cache_compression(name: &str, needs_creation: bool) -> bool {
-    needs_creation && name == "crates"
-}
-
-/// Disables NTFS compression on a directory to improve memory-mapped file performance.
-///
-/// This prevents the approximately 26 second "streaming" lag that occurs when Windows decompresses
-/// data on the fly during memory mapping operations.
-///
-/// This function is completely opportunistic - if it fails for any reason, it fails silently.
-#[cfg(windows)]
-// #[gamma::skip(all, reason = "raw Windows handle and DeviceIoControl behavior is an OS adapter whose results depend on the filesystem, volume policy, and process privileges")]
-fn disable_directory_compression(path: impl AsRef<Path>) -> bool {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
-    use windows::Win32::Storage::FileSystem::{
-        COMPRESSION_FORMAT_NONE, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows::Win32::System::IO::DeviceIoControl;
-    use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
-    use windows::core::HSTRING;
-
-    /// RAII wrapper for Windows HANDLE that ensures it's closed when dropped
-    struct HandleGuard(HANDLE);
-
-    impl Drop for HandleGuard {
-        // #[gamma::skip(fn_value.unit, reason = "closing an owned raw Windows handle is an OS adapter side effect that cannot be asserted without replacing the operating-system API")]
-        fn drop(&mut self) {
-            // SAFETY: handle is valid and we're done using it
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
-    let path = path.as_ref();
-
-    // Convert path to Windows HSTRING via wide string
-    let path: Vec<_> = OsStr::new(path).encode_wide().collect();
-    let path = HSTRING::from_wide(&path);
-
-    // Open the directory with FILE_WRITE_DATA access and FILE_FLAG_BACKUP_SEMANTICS
-    // SAFETY: Calling Windows API with valid path
-    let handle = unsafe {
-        CreateFileW(
-            &path,
-            GENERIC_READ.0 | GENERIC_WRITE.0,   // Read/write access is required for FSCTL_SET_COMPRESSION
-            FILE_SHARE_READ | FILE_SHARE_WRITE, // Allow concurrent access
-            None,                               // No security attributes
-            OPEN_EXISTING,                      // Directory must exist
-            FILE_FLAG_BACKUP_SEMANTICS,         // Required to open directories
-            None,                               // No template file
-        )
-    };
-
-    let Ok(handle) = handle else {
-        return false; // Silently fail if we can't open the directory
-    };
-
-    let _guard = HandleGuard(handle); // Auto-closes handle on drop
-
-    let compression_format = COMPRESSION_FORMAT_NONE;
-    let mut bytes_returned = MaybeUninit::<u32>::uninit();
-
-    // SAFETY: Calling DeviceIoControl with valid handle and compression format
-    unsafe {
-        DeviceIoControl(
-            handle,
-            FSCTL_SET_COMPRESSION,
-            Some(addr_of!(compression_format).cast()),
-            u32::try_from(size_of::<u16>()).expect("the compression-format size always fits the control API input-length field"),
-            None,
-            0,
-            Some(bytes_returned.as_mut_ptr()),
-            None,
-        )
-    }
-    .is_ok()
-}
-
-#[cfg(all(test, windows))]
-#[cfg(not(miri))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use std::fs;
-    use std::mem::MaybeUninit;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-
-    use tempfile::TempDir;
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
-    use windows::Win32::Storage::FileSystem::{
-        COMPRESSION_FORMAT_NONE, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows::Win32::System::IO::DeviceIoControl;
-    use windows::Win32::System::Ioctl::FSCTL_GET_COMPRESSION;
-    use windows::core::HSTRING;
-
-    use super::{
-        configure_windows_cache_directory, create_cache_dir_with, disable_directory_compression, should_disable_cache_compression,
-    };
-
-    type ConfigurationRequests = Vec<(std::path::PathBuf, String, bool)>;
-
-    thread_local! {
-        static CONFIGURATION_REQUESTS: std::cell::RefCell<Option<ConfigurationRequests>> = const { std::cell::RefCell::new(None) };
-    }
-
-    pub(super) fn record_configuration_request(path: &Path, name: &str, needs_creation: bool) -> bool {
-        CONFIGURATION_REQUESTS.with_borrow_mut(|requests| {
-            requests.as_mut().is_some_and(|requests| {
-                requests.push((path.to_path_buf(), name.to_owned(), needs_creation));
-                true
+        let StatusEnvelope::Ready { data: version_data, .. } = version_result else {
+            return Ok(missing_version(spec));
+        };
+        let code_data = code_result
+            .data()
+            .map(|payload| CodeData {
+                source_files_analyzed: payload.source_files_analyzed,
+                source_files_with_errors: payload.source_files_with_errors,
+                production_lines: payload.production_lines,
+                test_lines: payload.test_lines,
+                comment_lines: payload.comment_lines,
+                unsafe_count: payload.unsafe_count,
+                example_count: payload.example_count,
             })
+            .map_or_else(unavailable, ProviderResult::Found);
+        let docs_data = docs_result
+            .data()
+            .map(|payload| DocsData {
+                metrics: DocsMetrics {
+                    doc_coverage_percentage: payload.doc_coverage_percentage,
+                    public_api_elements: payload.public_api_elements,
+                    undocumented_elements: payload.undocumented_elements,
+                    examples_in_docs: payload.examples_in_docs,
+                    has_crate_level_docs: payload.has_crate_level_docs,
+                    broken_doc_links: payload.broken_doc_links,
+                },
+            })
+            .map_or_else(unavailable, ProviderResult::Found);
+
+        let (git_data, hosting_data, coverage_data) = repo_facts.map_or_else(
+            || (unavailable(), unavailable(), unavailable()),
+            |facts| (facts.git.clone(), facts.hosting.clone(), facts.coverage.clone()),
+        );
+
+        let total_advisories = AdvisoryCounts::from(crate_data.total_advisories.clone());
+        Ok(CrateFacts {
+            crate_spec: match version_data.repo_spec {
+                Some(ref repo) => CrateSpec::from_arcs_with_repo(reference.name_arc(), version, repo.clone()),
+                None => spec,
+            },
+            crates_data: ProviderResult::Found(combine_catalog(crate_data, &version_data)?),
+            hosting_data,
+            advisory_data: ProviderResult::Found(AdvisoryData {
+                per_version: AdvisoryCounts::from(version_data.advisories),
+                total: total_advisories,
+            }),
+            code_data,
+            git_data,
+            coverage_data,
+            docs_data,
         })
     }
 
-    #[test]
-    fn survivor_existing_cache_directory_forwards_the_exact_native_configuration_request() {
-        struct Restore;
-
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CONFIGURATION_REQUESTS.with_borrow_mut(|requests| *requests = None);
-            }
-        }
-
-        let _restore = Restore;
-        CONFIGURATION_REQUESTS.with_borrow_mut(|requests| {
-            assert!(requests.is_none());
-            *requests = Some(Vec::new());
-        });
-        let root = Path::new("synthetic-cache");
-        let expected = root.join("crates");
-        let created = std::cell::Cell::new(false);
-        let actual = create_cache_dir_with(
-            root,
-            "crates",
-            |path| {
-                assert_eq!(path, expected);
-                true
-            },
-            |path| {
-                assert_eq!(path, expected);
-                created.set(true);
-                Ok(())
-            },
-            configure_windows_cache_directory,
-        )
-        .unwrap();
-        assert_eq!(actual, expected);
-        assert!(created.get());
-        CONFIGURATION_REQUESTS.with_borrow(|requests| {
-            assert_eq!(requests.as_ref().unwrap(), &[(expected, "crates".to_owned(), false)]);
-        });
-    }
-
-    #[test]
-    fn native_cache_wrapper_forwards_creation_and_existing_directory_requests() {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CONFIGURATION_REQUESTS.with_borrow_mut(|requests| *requests = None);
-            }
-        }
-        let _restore = Restore;
-        CONFIGURATION_REQUESTS.with_borrow_mut(|requests| {
-            assert!(requests.is_none());
-            *requests = Some(Vec::new());
-        });
-        let directory = TempDir::new().unwrap();
-        let root = directory.path();
-        let expected = root.join("src");
-        assert_eq!(super::create_cache_dir(root, "src").unwrap(), expected);
-        assert!(expected.is_dir());
-        assert_eq!(super::create_cache_dir(root, "src").unwrap(), expected);
-        CONFIGURATION_REQUESTS.with_borrow(|requests| {
-            assert_eq!(
-                requests.as_ref().unwrap(),
-                &[(expected.clone(), "src".to_owned(), true), (expected, "src".to_owned(), false)]
-            );
-        });
-    }
-
-    /// Owns a directory handle opened by a Windows-only test and closes it on drop.
-    struct HandleGuard(HANDLE);
-
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            // SAFETY: The test owns the valid handle returned by CreateFileW.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
-    fn open_directory(path: &Path) -> HandleGuard {
-        let wide_chars: Vec<_> = path.as_os_str().encode_wide().collect();
-        let path_wide = HSTRING::from_wide(&wide_chars);
-        // SAFETY: The path points at a live temporary directory.
-        let handle = unsafe {
-            CreateFileW(
-                &path_wide,
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-        }
-        .expect("opening temporary directory");
-        HandleGuard(handle)
-    }
-
-    fn compression_format(handle: HANDLE) -> u16 {
-        let mut format = MaybeUninit::<u16>::uninit();
-        let mut bytes_returned = MaybeUninit::<u32>::uninit();
-        // SAFETY: The handle is valid and the output buffer has the declared size.
-        unsafe {
-            DeviceIoControl(
-                handle,
-                FSCTL_GET_COMPRESSION,
-                None,
-                0,
-                Some(format.as_mut_ptr().cast()),
-                u32::try_from(size_of::<u16>()).expect("the compression-format size always fits the control API input-length field"),
-                Some(bytes_returned.as_mut_ptr()),
-                None,
-            )
-        }
-        .expect("reading directory compression");
-        // SAFETY: A successful DeviceIoControl initialized the output buffer.
-        unsafe { format.assume_init() }
-    }
-
-    #[test]
-    fn disabling_compression_is_opportunistic_for_an_existing_directory() {
-        let dir = TempDir::new().expect("creating a temporary directory");
-        let cache_dir = dir.path().join("cache");
-        fs::create_dir(&cache_dir).expect("creating the cache directory");
-        let handle = open_directory(&cache_dir);
-
-        if disable_directory_compression(&cache_dir) {
-            assert_eq!(compression_format(handle.0), COMPRESSION_FORMAT_NONE.0);
-        }
-        assert!(cache_dir.is_dir(), "the opportunistic operation must leave the directory alone");
-    }
-
-    #[test]
-    fn a_directory_that_cannot_be_opened_is_ignored() {
-        let dir = TempDir::new().expect("creating a temporary directory");
-        let missing = dir.path().join("no-such-directory");
-
-        // `CreateFileW` is called with `OPEN_EXISTING`, so a path that was never created makes it
-        // fail and the function bails out silently.
-        assert!(!disable_directory_compression(&missing));
-
-        assert!(!missing.exists(), "the directory must not be created as a side effect");
-    }
-
-    #[test]
-    fn only_new_crates_cache_directories_disable_compression() {
-        assert!(should_disable_cache_compression("crates", true));
-        assert!(!should_disable_cache_compression("crates", false));
-        assert!(!should_disable_cache_compression("hosting", true));
-        assert!(!should_disable_cache_compression("", true));
-        assert!(!should_disable_cache_compression("xyzzy", true));
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod pure_tests {
-    use std::cell::RefCell;
-    use std::path::Path;
-
-    use super::{configure_cache_compression, create_cache_dir_with, deduplicate_crate_refs};
-    use crate::facts::CrateRef;
-
-    #[test]
-    fn cache_creation_disables_compression_only_for_a_new_crates_directory() {
-        for (name, exists, disabled) in [
-            ("crates", false, true),
-            ("crates", true, false),
-            ("hosting", false, false),
-            ("hosting", true, false),
-        ] {
-            for compression_succeeds in [false, true] {
-                let calls = RefCell::new(Vec::new());
-                let expected_path = Path::new("cache").join(name);
-                let path = create_cache_dir_with(
-                    Path::new("cache"),
-                    name,
-                    |path| {
-                        assert_eq!(path, expected_path);
-                        calls.borrow_mut().push("exists");
-                        exists
-                    },
-                    |path| {
-                        assert_eq!(path, expected_path);
-                        calls.borrow_mut().push("create");
-                        Ok(())
-                    },
-                    |path, name, needs_creation| {
-                        configure_cache_compression(path, name, needs_creation, |path| {
-                            assert_eq!(path, expected_path);
-                            calls.borrow_mut().push("disable");
-                            compression_succeeds
-                        });
-                    },
-                )
-                .unwrap();
-                assert_eq!(path, expected_path);
-                assert_eq!(
-                    *calls.borrow(),
-                    if disabled {
-                        vec!["exists", "create", "disable"]
-                    } else {
-                        vec!["exists", "create"]
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn failed_cache_creation_does_not_attempt_compression() {
-        let error = create_cache_dir_with(
-            Path::new("cache"),
-            "crates",
-            |_| false,
-            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "creation denied")),
-            |_, _, _| panic!("compression must not run after failed creation"),
-        )
-        .unwrap_err();
-        assert_eq!(error.message(), "creation denied");
-        assert_eq!(
-            error.find_source::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn crate_references_are_deduplicated_in_insertion_order() {
-        let first = CrateRef::new("first", None);
-        let second = CrateRef::new("second", None);
-
-        assert_eq!(
-            deduplicate_crate_refs(&[first.clone(), second.clone(), first.clone()]),
-            [first, second]
-        );
-    }
-}
-
-#[cfg(test)]
-#[cfg(not(miri))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod portable_tests {
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use jiff::Timestamp;
-    use semver::Version;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use super::{Collector, CrateSpec, create_cache_dir, query_providers_with};
-    use crate::facts::cache::Cache;
-    use crate::facts::crates::{CrateOverallData, CrateVersionData};
-    use crate::facts::progress::Progress;
-    use crate::facts::{BugLabelMatcher, CrateRef, CratesData, Endpoints, ProviderResult};
-
-    #[derive(Debug)]
-    struct NoOpProgress;
-
-    impl Progress for NoOpProgress {
-        fn set_phase(&self, _phase: &str) {}
-        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
-        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
-        fn println(&self, _msg: &str) {}
-        fn done(&self) {}
-    }
-
-    /// Records collector phase and completion notifications for orchestration assertions.
-    #[derive(Clone, Debug, Default)]
-    struct RecordingProgress {
-        phases: Arc<Mutex<Vec<String>>>,
-        done_calls: Arc<AtomicUsize>,
-    }
-
-    impl RecordingProgress {
-        fn phases(&self) -> Vec<String> {
-            self.phases.lock().expect("recording progress mutex must not be poisoned").clone()
-        }
-
-        fn done_calls(&self) -> usize {
-            self.done_calls.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Progress for RecordingProgress {
-        fn set_phase(&self, phase: &str) {
-            self.phases
-                .lock()
-                .expect("recording progress mutex must not be poisoned")
-                .push(phase.to_owned());
-        }
-
-        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
-        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
-        fn println(&self, _msg: &str) {}
-
-        fn done(&self) {
-            let _ = self.done_calls.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
-    fn create_cache_dir_creates_and_returns_named_child() {
-        let dir = tempfile::tempdir().expect("creating a temporary directory");
-
-        let created = create_cache_dir(dir.path(), "crates").expect("creating the cache child succeeds");
-
-        assert_eq!(created, dir.path().join("crates"));
-        assert!(created.is_dir());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
-    fn create_cache_dir_reports_directory_creation_errors() {
-        let dir = tempfile::tempdir().expect("creating a temporary directory");
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"not a directory").expect("creating blocker file");
-
-        let err = create_cache_dir(&blocker, "nested").expect_err("a file cannot contain a cache directory");
-
-        assert!(err.to_string().contains("creating `nested` cache directory"), "{err}");
-    }
-
-    fn csv(headers: &[&str], rows: Vec<Vec<String>>) -> String {
-        let mut writer = csv::Writer::from_writer(Vec::new());
-        writer
-            .write_record(headers)
-            .expect("writing headers to an in-memory CSV must not fail");
-        for row in rows {
-            writer.write_record(row).expect("writing a row to an in-memory CSV must not fail");
-        }
-
-        String::from_utf8(writer.into_inner().expect("flushing an in-memory CSV must not fail"))
-            .expect("CSV data written by the test is valid UTF-8")
-    }
-
-    fn tar_gz(files: &[(&str, String)]) -> Vec<u8> {
-        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        let mut builder = tar::Builder::new(encoder);
-
-        for (name, contents) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(contents.len() as u64);
-            header.set_mode(0o644);
-            header.set_mtime(0);
-            header.set_cksum();
-
-            builder
-                .append_data(&mut header, format!("2026-01-15-020017/data/{name}"), contents.as_bytes())
-                .expect("writing to an in-memory tar must not fail");
-        }
-
-        builder
-            .into_inner()
-            .expect("finishing an in-memory tar must not fail")
-            .finish()
-            .expect("finishing an in-memory gzip stream must not fail")
-    }
-
-    fn minimal_dump() -> Vec<u8> {
-        tar_gz(&[
-            (
-                "crates.csv",
-                csv(
-                    &[
-                        "id",
-                        "name",
-                        "created_at",
-                        "updated_at",
-                        "description",
-                        "homepage",
-                        "documentation",
-                        "repository",
-                        "readme",
-                        "max_upload_size",
-                    ],
-                    Vec::new(),
-                ),
-            ),
-            (
-                "versions.csv",
-                csv(
-                    &[
-                        "id",
-                        "crate_id",
-                        "num",
-                        "created_at",
-                        "updated_at",
-                        "downloads",
-                        "features",
-                        "yanked",
-                        "license",
-                        "crate_size",
-                        "checksum",
-                        "links",
-                        "rust_version",
-                        "has_lib",
-                        "bin_names",
-                        "edition",
-                        "description",
-                        "homepage",
-                        "documentation",
-                    ],
-                    Vec::new(),
-                ),
-            ),
-            ("version_downloads.csv", csv(&["version_id", "downloads", "date"], Vec::new())),
-            (
-                "dependencies.csv",
-                csv(
-                    &[
-                        "id",
-                        "version_id",
-                        "crate_id",
-                        "req",
-                        "optional",
-                        "default_features",
-                        "features",
-                        "target",
-                        "kind",
-                        "explicit_name",
-                    ],
-                    Vec::new(),
-                ),
-            ),
-            ("crate_downloads.csv", csv(&["crate_id", "downloads"], Vec::new())),
-            ("crates_categories.csv", csv(&["crate_id", "category_id"], Vec::new())),
-            ("crates_keywords.csv", csv(&["crate_id", "keyword_id"], Vec::new())),
-            (
-                "categories.csv",
-                csv(
-                    &["id", "category", "slug", "description", "crates_cnt", "created_at", "path"],
-                    Vec::new(),
-                ),
-            ),
-            ("keywords.csv", csv(&["id", "keyword", "crates_cnt", "created_at"], Vec::new())),
-            (
-                "teams.csv",
-                csv(&["id", "login", "github_id", "name", "avatar", "org_id"], Vec::new()),
-            ),
-            ("users.csv", csv(&["id", "gh_login", "name", "gh_avatar", "gh_id"], Vec::new())),
-            (
-                "crate_owners.csv",
-                csv(&["crate_id", "owner_id", "created_at", "created_by", "owner_kind"], Vec::new()),
-            ),
-        ])
-    }
-
-    fn write_advisory(root: &std::path::Path, package: &str, id: &str) {
-        let dir = root.join("crates").join(package);
-        std::fs::create_dir_all(&dir).expect("creating advisory fixture directory");
-        std::fs::write(
-            dir.join(format!("{id}.md")),
-            format!(
-                "```toml\n\
-                 [advisory]\n\
-                 id = \"{id}\"\n\
-                 package = \"{package}\"\n\
-                 date = \"2020-01-01\"\n\
-                 informational = \"unmaintained\"\n\
-                 \n\
-                 [versions]\n\
-                 patched = []\n\
-                 ```\n\
-                 \n\
-                 # advisory\n\
-                 \n\
-                 Body.\n"
-            ),
-        )
-        .expect("writing advisory fixture");
-    }
-
-    fn mark_advisory_cache_fresh(cache_dir: &std::path::Path) {
-        mark_advisory_cache_fresh_for(cache_dir, "https://example.invalid/advisories.tar.gz");
-    }
-
-    fn mark_advisory_cache_fresh_for(cache_dir: &std::path::Path, archive_url: &str) {
-        let advisories_dir = cache_dir.join("advisories");
-        write_advisory(&advisories_dir.join("repo"), "fixture-crate", "RUSTSEC-2020-0001");
-        Cache::new(&advisories_dir, core::time::Duration::from_hours(1), false)
-            .save("last_synced.bin", &(blake3::hash(archive_url.as_bytes()).to_hex().as_str(), "repo"))
-            .expect("writing advisory sync marker");
-    }
-
-    async fn mount_minimal_dump(server: &MockServer) {
-        Mock::given(method("GET"))
-            .and(path("/db-dump.tar.gz"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(minimal_dump()))
-            .mount(server)
-            .await;
-    }
-
-    fn local_endpoints(server: &MockServer) -> Endpoints {
-        let server_uri = server.uri();
-        Endpoints::default()
-            .with_dump_url(format!("{server_uri}/db-dump.tar.gz"))
-            .with_docs_url(&server_uri)
-            .with_coverage_url(&server_uri)
-            .with_github_url(&server_uri)
-            .with_codeberg_url(&server_uri)
-            .with_advisory_archive_url("https://example.invalid/advisories.tar.gz")
-    }
-
-    async fn new_fixture_collector(cache_dir: &std::path::Path, progress: impl Progress + 'static, server: &MockServer) -> Collector {
-        mount_minimal_dump(server).await;
-        mark_advisory_cache_fresh(cache_dir);
-        Collector::new(
-            None,
-            None,
-            cache_dir,
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(BugLabelMatcher::default()),
-            progress,
-            &local_endpoints(server),
-        )
-        .await
-        .expect("collector should initialize from local fixtures")
-    }
-
-    fn found_crates_data() -> CratesData {
-        let now = Timestamp::now();
-        CratesData::new(
-            CrateVersionData {
-                description: "fixture".into(),
-                homepage: None,
-                documentation: None,
-                license: "MIT".into(),
-                rust_version: "1.70.0".into(),
-                edition: None,
-                features: BTreeMap::new(),
-                created_at: now,
-                updated_at: now,
-                yanked: false,
-                downloads: 1,
-                monthly_downloads: Vec::new(),
-            },
-            CrateOverallData {
-                created_at: now,
-                updated_at: now,
-                repository: None,
-                categories: Vec::new(),
-                keywords: Vec::new(),
-                owners: Vec::new(),
-                monthly_downloads: Vec::new(),
-                downloads: 1,
-                dependents: 0,
-                versions_last_90_days: 0,
-                versions_last_180_days: 0,
-                versions_last_365_days: 0,
-            },
-        )
-    }
-
-    fn is_not_queried<T>(result: &ProviderResult<T>) -> bool {
-        matches!(result, ProviderResult::Unavailable(reason) if reason == "not queried")
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_creates_each_named_cache_directory() {
-        let server = MockServer::start().await;
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        let _collector = new_fixture_collector(cache_dir.path(), NoOpProgress, &server).await;
-
-        for name in ["crates", "hosting", "codebase", "coverage", "advisories", "docs"] {
-            assert!(cache_dir.path().join(name).is_dir(), "missing `{name}` cache directory");
-        }
-        assert!(!cache_dir.path().join("xyzzy").exists());
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_propagates_each_cache_directory_error() {
-        for name in ["crates", "hosting", "codebase", "coverage", "advisories", "docs"] {
-            let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-            std::fs::write(cache_dir.path().join(name), b"block directory creation").expect("creating blocker file");
-
-            let result = Collector::new(
-                None,
-                None,
-                cache_dir.path(),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                false,
-                Arc::new(BugLabelMatcher::default()),
-                NoOpProgress,
-                &Endpoints::default(),
-            )
-            .await;
-
-            let error = result.expect_err("cache directory creation errors must be returned, not panicked");
-            assert!(error.to_string().contains(&format!("creating `{name}` cache directory")), "{error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn collector_new_propagates_cache_lock_errors_before_contacting_providers() {
-        let cache_dir = tempfile::tempdir_in(".").unwrap();
-        std::fs::create_dir(cache_dir.path().join("cache.lock")).unwrap();
-        let result = Collector::new(
-            None,
-            None,
-            cache_dir.path(),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(BugLabelMatcher::default()),
-            NoOpProgress,
-            &Endpoints::default(),
-        )
-        .await;
-        let error = result.expect_err("a directory cannot be opened as a writable cache-lock file");
-        assert!(format!("{error:#}").contains("opening cache lock file"), "{error:#}");
-    }
-
-    #[tokio::test]
-    async fn collector_initialization_retains_distinct_coverage_and_documentation_endpoints() {
-        let cache_dir = tempfile::tempdir_in(".").unwrap();
-        let server = MockServer::start().await;
-        mount_minimal_dump(&server).await;
-        mark_advisory_cache_fresh(cache_dir.path());
-        let coverage = "http://coverage.example.invalid/custom";
-        let docs = "http://docs.example.invalid/custom";
-        let endpoints = local_endpoints(&server).with_coverage_url(coverage).with_docs_url(docs);
-        let collector = Collector::new(
-            None,
-            None,
-            cache_dir.path(),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(BugLabelMatcher::default()),
-            NoOpProgress,
-            &endpoints,
-        )
-        .await
-        .unwrap();
-        assert!(format!("{:?}", collector.coverage_provider).contains(&format!("base_url: {coverage:?}")));
-        assert!(format!("{:?}", collector.docs_provider).contains(&format!("base_url: {docs:?}")));
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_propagates_crates_provider_errors() {
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        let endpoints = Endpoints::default().with_dump_url("not a valid URL");
-
-        let result = Collector::new(
-            None,
-            None,
-            cache_dir.path(),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(BugLabelMatcher::default()),
-            NoOpProgress,
-            &endpoints,
-        )
-        .await;
-
-        assert!(result.is_err(), "invalid dump URLs must be returned as collector errors");
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_propagates_advisory_provider_errors() {
-        let server = MockServer::start().await;
-        mount_minimal_dump(&server).await;
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        let endpoints = local_endpoints(&server).with_advisory_archive_url("not a valid archive URL");
-
-        let result = Collector::new(
-            None,
-            None,
-            cache_dir.path(),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(BugLabelMatcher::default()),
-            NoOpProgress,
-            &endpoints,
-        )
-        .await;
-
-        assert!(result.is_err(), "advisory initialization errors must be returned, not panicked");
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_uses_each_host_token_and_propagates_hosting_errors() {
-        for (github_token, codeberg_token) in [(Some("invalid\n"), None), (None, Some("invalid\n"))] {
-            let server = MockServer::start().await;
-            mount_minimal_dump(&server).await;
-            let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-            mark_advisory_cache_fresh(cache_dir.path());
-
-            let result = Collector::new(
-                github_token,
-                codeberg_token,
-                cache_dir.path(),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                false,
-                Arc::new(BugLabelMatcher::default()),
-                NoOpProgress,
-                &local_endpoints(&server),
-            )
-            .await;
-
-            assert!(result.is_err(), "invalid host tokens must be returned as collector errors");
-        }
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_honors_ignore_cached() {
-        let server = MockServer::start().await;
-        mount_minimal_dump(&server).await;
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        let endpoints = local_endpoints(&server).with_advisory_archive_url("not a valid archive URL");
-        mark_advisory_cache_fresh_for(cache_dir.path(), endpoints.advisory_archive_url());
-
-        for ignore_cached in [false, true] {
-            let result = Collector::new(
-                None,
-                None,
-                cache_dir.path(),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                core::time::Duration::from_hours(1),
-                ignore_cached,
-                Arc::new(BugLabelMatcher::default()),
-                NoOpProgress,
-                &endpoints,
-            )
-            .await;
-
-            assert_eq!(
-                result.is_err(),
-                ignore_cached,
-                "only cache bypass must force a fetch of the configured invalid endpoint"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collector_new_preserves_custom_bug_labels() {
-        let server = MockServer::start().await;
-        mount_minimal_dump(&server).await;
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        mark_advisory_cache_fresh(cache_dir.path());
-        let matcher = BugLabelMatcher::new(&["collector-specific-label".to_owned()]).expect("valid bug label pattern");
-
-        let collector = Collector::new(
-            None,
-            None,
-            cache_dir.path(),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(matcher),
-            NoOpProgress,
-            &local_endpoints(&server),
-        )
-        .await
-        .expect("collector should initialize from local fixtures");
-
-        assert!(format!("{collector:?}").contains("collector-specific-label"));
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn collect_reports_exact_phase_transitions() {
-        let server = MockServer::start().await;
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        let progress = RecordingProgress::default();
-        let collector = new_fixture_collector(cache_dir.path(), progress.clone(), &server).await;
-        assert_eq!(progress.phases(), ["Preparing"]);
-
-        assert_eq!(collector.collect(&[], false).await.expect("empty collection succeeds").count(), 0);
-        assert_eq!(progress.phases(), ["Preparing"]);
-        assert_eq!(progress.done_calls(), 0);
-
-        assert_eq!(
-            collector
-                .collect(&[CrateRef::new("missing-crate", None)], false)
-                .await
-                .expect("collection succeeds")
-                .count(),
-            1
-        );
-        assert_eq!(progress.phases(), ["Preparing", "Identifying", "Querying"]);
-        assert_eq!(progress.done_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn query_providers_leaves_unavailable_crates_unqueried() {
-        let spec = CrateSpec::from_arcs(Arc::from("unavailable-crate"), Arc::new(Version::new(1, 0, 0)));
-
-        let facts = query_providers_with(
-            vec![(spec.clone(), ProviderResult::Unavailable("crate was unavailable".into()))],
-            |_, _| async { panic!("unavailable crates must not query any provider") },
-        )
-        .await
-        .pop()
-        .expect("one fact is returned for the one input crate");
-
-        assert!(is_not_queried(&facts.hosting_data));
-        assert!(is_not_queried(&facts.advisory_data));
-        assert!(is_not_queried(&facts.codebase_data));
-        assert!(is_not_queried(&facts.coverage_data));
-        assert!(is_not_queried(&facts.docs_data));
-        assert_eq!(facts.crate_spec, spec);
-        assert!(matches!(facts.crates_data, ProviderResult::Unavailable(ref reason) if reason == "crate was unavailable"));
-    }
-
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    async fn query_providers_runs_for_found_crates() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/db-dump.tar.gz"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(minimal_dump()))
-            .mount(&server)
-            .await;
-
-        let cache_dir = tempfile::tempdir().expect("creating collector cache directory");
-        let advisories_dir = cache_dir.path().join("advisories");
-        write_advisory(&advisories_dir.join("repo"), "queried-crate", "RUSTSEC-2020-0200");
-        Cache::new(&advisories_dir, core::time::Duration::from_hours(1), false)
-            .save(
-                "last_synced.bin",
-                &(blake3::hash(b"https://example.invalid/advisories.tar.gz").to_hex().as_str(), "repo"),
-            )
-            .expect("writing advisory sync marker");
-
-        let server_uri = server.uri();
-        let dump_url = format!("{server_uri}/db-dump.tar.gz");
-        let endpoints = Endpoints::default()
-            .with_dump_url(&dump_url)
-            .with_docs_url(&server_uri)
-            .with_coverage_url(&server_uri)
-            .with_github_url(&server_uri)
-            .with_codeberg_url(&server_uri)
-            .with_advisory_archive_url("https://example.invalid/advisories.tar.gz");
-        assert_eq!(endpoints.dump_url(), dump_url);
-        assert_eq!(endpoints.docs_url(), server_uri);
-        assert_eq!(endpoints.coverage_url(), server_uri);
-        assert_eq!(endpoints.host_url("github.com"), Some(server_uri.as_str()));
-        assert_eq!(endpoints.host_url("codeberg.org"), Some(server_uri.as_str()));
-        assert_eq!(endpoints.advisory_archive_url(), "https://example.invalid/advisories.tar.gz");
-        let collector = Collector::new(
-            None,
-            None,
-            cache_dir.path(),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            core::time::Duration::from_hours(1),
-            false,
-            Arc::new(BugLabelMatcher::default()),
-            NoOpProgress,
-            &endpoints,
-        )
-        .await
-        .expect("collector should initialize from local fixtures");
-
-        let spec = CrateSpec::from_arcs(Arc::from("queried-crate"), Arc::new(Version::new(1, 0, 0)));
-        let facts = collector
-            .query_providers(vec![(spec, ProviderResult::Found(found_crates_data()))])
+    async fn repository_facts(&self, repo: &RepoSpec, stopwatch: &Stopwatch, requests: RepositoryMemo) -> Result<Arc<RepositoryFacts>> {
+        let cell = {
+            let mut requests = requests.lock().expect("repository memo lock is not poisoned");
+            Arc::clone(requests.entry(repo.clone()).or_default())
+        };
+        match cell
+            .get_or_init(|| async {
+                let git_path = git_url_path(repo);
+                let hosting_path = hosting_url_path(repo);
+                let coverage_path = coverage_url_path(repo);
+                let (git, hosting, coverage) = tokio::try_join!(
+                    self.fetch::<GitPayload>(&git_path, stopwatch),
+                    self.fetch::<HostingPayload>(&hosting_path, stopwatch),
+                    self.fetch::<CoveragePayload>(&coverage_path, stopwatch),
+                )?;
+
+                Ok(Arc::new(RepositoryFacts {
+                    git: git
+                        .data()
+                        .map(|payload| -> Result<GitData> {
+                            Ok(GitData {
+                                workflows_detected: payload.workflows_detected,
+                                miri_detected: payload.miri_detected,
+                                clippy_detected: payload.clippy_detected,
+                                contributors: payload.contributors,
+                                commits_last_90_days: payload.commits_last_90_days,
+                                commits_last_180_days: payload.commits_last_180_days,
+                                commits_last_365_days: payload.commits_last_365_days,
+                                commit_count: payload.commit_count,
+                                first_commit_at: timestamp(payload.first_commit_at, "git first_commit_at")?,
+                                last_commit_at: timestamp(payload.last_commit_at, "git last_commit_at")?,
+                            })
+                        })
+                        .transpose()?
+                        .map_or_else(unavailable, ProviderResult::Found),
+                    hosting: hosting
+                        .data()
+                        .map(|payload| -> Result<HostingData> {
+                            hosting_data_from_payload_at(
+                                payload,
+                                &self.bug_labels,
+                                timestamp(payload.collected_at, "hosting collected_at")?,
+                            )
+                        })
+                        .transpose()?
+                        .map_or_else(unavailable, ProviderResult::Found),
+                    coverage: coverage
+                        .data()
+                        .map(|payload| CoverageData {
+                            code_coverage_percentage: payload.code_coverage_percentage,
+                        })
+                        .map_or_else(unavailable, ProviderResult::Found),
+                }))
+            })
             .await
-            .pop()
-            .expect("one fact is returned for the one input crate");
-
-        assert!(!is_not_queried(&facts.advisory_data), "advisory provider must run for found crates");
-        assert!(!is_not_queried(&facts.docs_data), "docs provider must run for found crates");
-        assert!(
-            is_not_queried(&facts.hosting_data),
-            "without a repository, hosting has no result to update"
-        );
-        assert!(
-            is_not_queried(&facts.codebase_data),
-            "without a repository, codebase has no result to update"
-        );
-        assert!(
-            is_not_queried(&facts.coverage_data),
-            "without a repository, coverage has no result to update"
-        );
+        {
+            Ok(facts) => Ok(Arc::clone(facts)),
+            Err(error) => Err(app_err!("{error:#}")),
+        }
     }
+
+    async fn crate_catalog(
+        &self,
+        name: &str,
+        stopwatch: &Stopwatch,
+        requests: CatalogMemo,
+    ) -> Result<Arc<StatusEnvelope<CrateCatalogPayload>>> {
+        let cell = {
+            let mut requests = requests.lock().expect("catalog memo lock is not poisoned");
+            Arc::clone(requests.entry(Arc::from(name)).or_default())
+        };
+        match cell
+            .get_or_init(|| async {
+                let path = crate_url_path(name);
+                self.fetch_terminal(&path, stopwatch).await.map(Arc::new)
+            })
+            .await
+        {
+            Ok(envelope) => Ok(Arc::clone(envelope)),
+            Err(error) => Err(app_err!("{error:#}")),
+        }
+    }
+
+    async fn fetch<T>(&self, path: &str, stopwatch: &Stopwatch) -> Result<StatusEnvelope<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        self.fetch_with_polling(path, stopwatch, true).await
+    }
+
+    async fn fetch_terminal<T>(&self, path: &str, stopwatch: &Stopwatch) -> Result<StatusEnvelope<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        self.fetch_with_polling(path, stopwatch, false).await
+    }
+
+    async fn fetch_with_polling<T>(&self, path: &str, stopwatch: &Stopwatch, poll_pending: bool) -> Result<StatusEnvelope<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let url = self
+            .backend_url
+            .join(path)
+            .into_app_err_with(|| format!("building Fact Service URL for '{path}'"))?;
+        loop {
+            let remaining = self.wait_timeout.checked_sub(stopwatch.elapsed()).ok_or_else(|| {
+                app_err!(
+                    "Fact Service retrieval timed out after {} seconds while waiting for pending data",
+                    self.wait_timeout.as_secs()
+                )
+            })?;
+            let response = self
+                .http
+                .request(fetch::Method::GET, url.as_str())
+                .header(ACCEPT.as_str(), "application/json")
+                .fetch()
+                .timeout(&self.clock, remaining)
+                .await
+                .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?
+                .into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?;
+            if response.status() != fetch::StatusCode::OK {
+                return Err(app_err!("Fact Service URL '{url}' returned HTTP {}", response.status().as_u16()));
+            }
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .timeout(&self.clock, remaining)
+                .await
+                .map_err(|cause| app_err!("Fact Service response timed out for '{url}': {cause}"))?
+                .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?
+                .to_bytes();
+            let envelope: StatusEnvelope<T> =
+                serde_json::from_slice(&bytes).into_app_err_with(|| format!("decoding Fact Service response from '{url}'"))?;
+            if let StatusEnvelope::Pending { retry_after_seconds, .. } = envelope {
+                if !poll_pending {
+                    return Err(app_err!("catalog Fact Service URL '{url}' returned an invalid pending response"));
+                }
+                let retry_after = Duration::from_secs(u64::from(retry_after_seconds)).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX);
+                let remaining = self.wait_timeout.checked_sub(stopwatch.elapsed()).ok_or_else(|| {
+                    app_err!(
+                        "Fact Service retrieval timed out after {} seconds while waiting for pending data",
+                        self.wait_timeout.as_secs()
+                    )
+                })?;
+                if retry_after >= remaining {
+                    return Err(app_err!(
+                        "Fact Service retrieval timed out after {} seconds while waiting for pending data",
+                        self.wait_timeout.as_secs()
+                    ));
+                }
+                self.clock.delay(retry_after).await;
+            } else {
+                return Ok(envelope);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RepositoryFacts {
+    git: ProviderResult<GitData>,
+    hosting: ProviderResult<HostingData>,
+    coverage: ProviderResult<CoverageData>,
+}
+
+fn combine_catalog(crate_data: CrateCatalogPayload, version_data: &VersionCatalogPayload) -> Result<CratesData> {
+    let overall = CrateOverallData {
+        created_at: timestamp(crate_data.created_at, "crate created_at")?,
+        updated_at: timestamp(crate_data.updated_at, "crate updated_at")?,
+        repository: crate_data
+            .repository
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
+            .into_app_err("parsing catalog repository URL")?,
+        categories: crate_data.categories.into_iter().map(CompactString::from).collect(),
+        keywords: crate_data.keywords.into_iter().map(CompactString::from).collect(),
+        owners: crate_data
+            .owners
+            .into_iter()
+            .map(|owner| Owner {
+                login: CompactString::from(owner.login),
+                kind: match owner.kind {
+                    OwnerPayloadKind::User => OwnerKind::User,
+                    OwnerPayloadKind::Team => OwnerKind::Team,
+                },
+                name: owner.name.map(CompactString::from),
+            })
+            .collect(),
+        monthly_downloads: monthly_downloads(crate_data.monthly_downloads)?,
+        downloads: crate_data.downloads,
+        dependents: crate_data.dependents,
+        versions_last_90_days: crate_data.versions_last_90_days,
+        versions_last_180_days: crate_data.versions_last_180_days,
+        versions_last_365_days: crate_data.versions_last_365_days,
+    };
+    let version = CrateVersionData {
+        description: CompactString::from(version_data.description.clone()),
+        homepage: version_data
+            .homepage
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
+            .into_app_err("parsing catalog homepage URL")?,
+        documentation: version_data
+            .documentation
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
+            .into_app_err("parsing catalog documentation URL")?,
+        license: CompactString::from(version_data.license.clone()),
+        rust_version: CompactString::from(version_data.rust_version.clone()),
+        edition: version_data.edition.as_deref().map(parse_edition).transpose()?.flatten(),
+        features: version_data
+            .features
+            .iter()
+            .map(|(name, values)| {
+                (
+                    CompactString::from(name.clone()),
+                    values.iter().cloned().map(CompactString::from).collect(),
+                )
+            })
+            .collect(),
+        created_at: timestamp(version_data.created_at, "version created_at")?,
+        updated_at: timestamp(version_data.updated_at, "version updated_at")?,
+        yanked: version_data.yanked,
+        downloads: version_data.downloads,
+        monthly_downloads: monthly_downloads(version_data.monthly_downloads.clone())?,
+    };
+    Ok(CratesData::new(version, overall))
+}
+
+fn monthly_downloads(values: Vec<cargo_aprz_protocol::MonthlyDownloadsPayload>) -> Result<Vec<(Date, u64)>> {
+    values
+        .into_iter()
+        .map(|value| {
+            let date = value
+                .month
+                .parse::<Date>()
+                .into_app_err_with(|| format!("parsing catalog download month '{}'", value.month))?;
+            Ok((date, value.downloads))
+        })
+        .collect()
+}
+
+fn timestamp(seconds: i64, field: &'static str) -> Result<Timestamp> {
+    Timestamp::from_second(seconds).into_app_err_with(|| format!("parsing catalog {field}"))
+}
+
+fn parse_edition(value: &str) -> Result<Option<RustEdition>> {
+    Ok(Some(match value {
+        "2015" => RustEdition::Edition2015,
+        "2018" => RustEdition::Edition2018,
+        "2021" => RustEdition::Edition2021,
+        "2024" => RustEdition::Edition2024,
+        "unknown" => RustEdition::Unknown,
+        _ => return Err(app_err!("catalog edition '{value}' is not supported")),
+    }))
+}
+
+fn unavailable<T>() -> ProviderResult<T> {
+    ProviderResult::Unavailable("Fact Service reported unavailable".into())
+}
+
+fn missing_crate(reference: &CrateRef, result: ProviderResult<CratesData>) -> CrateFacts {
+    let spec = reference
+        .to_spec()
+        .unwrap_or_else(|| CrateSpec::from_arcs(reference.name_arc(), Arc::new(Version::new(0, 0, 0))));
+    CrateFacts {
+        crate_spec: spec,
+        crates_data: result,
+        hosting_data: unavailable(),
+        advisory_data: unavailable(),
+        code_data: unavailable(),
+        git_data: unavailable(),
+        coverage_data: unavailable(),
+        docs_data: unavailable(),
+    }
+}
+
+fn missing_version(spec: CrateSpec) -> CrateFacts {
+    CrateFacts {
+        crate_spec: spec,
+        crates_data: ProviderResult::VersionNotFound,
+        hosting_data: unavailable(),
+        advisory_data: unavailable(),
+        code_data: unavailable(),
+        git_data: unavailable(),
+        coverage_data: unavailable(),
+        docs_data: unavailable(),
+    }
+}
+
+fn deduplicate(crate_refs: &[CrateRef]) -> Vec<CrateRef> {
+    let mut seen = HashSet::default();
+    crate_refs
+        .iter()
+        .filter(|reference| seen.insert((*reference).clone()))
+        .cloned()
+        .collect()
 }

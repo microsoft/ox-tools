@@ -32,7 +32,15 @@ fn refresh_interval() -> Duration {
     Duration::from_millis(1_000 / u64::from(REFRESHES_PER_SECOND.get()))
 }
 
+#[cfg_attr(
+    not(any(test, feature = "internals")),
+    expect(dead_code, reason = "progress style tests exercise determinate rendering")
+)]
 const DETERMINATE_TEMPLATE: &str = "{prefix:>12} [{bar:25}] {msg}";
+#[cfg_attr(
+    not(any(test, feature = "internals")),
+    expect(dead_code, reason = "progress style tests exercise indeterminate rendering")
+)]
 const INDETERMINATE_TEMPLATE: &str = "{prefix:>12} [{spinner}] {msg}";
 
 struct DelayedProgressState {
@@ -65,21 +73,24 @@ impl Debug for DelayedProgressState {
 pub struct ProgressReporter {
     bar: ProgressBar,
     state: Arc<DelayedProgressState>,
+    #[cfg_attr(
+        not(any(test, feature = "internals")),
+        expect(dead_code, reason = "progress callback rendering remains covered by dedicated tests")
+    )]
     message_callback: Arc<Mutex<ProgressCallback>>,
     refresh_task: Option<Arc<JoinHandle<()>>>,
     #[cfg(test)]
     make_draw_target: Arc<dyn Fn() -> ProgressDrawTarget + Send + Sync>,
     clock: Clock,
+    #[cfg_attr(
+        not(any(test, feature = "internals")),
+        expect(dead_code, reason = "progress-line rendering remains covered by dedicated tests")
+    )]
     line_sink: LineSink,
     use_colors: bool,
 }
 
 impl ProgressReporter {
-    #[cfg(test)]
-    pub(super) fn rendered_prefix(&self) -> String {
-        self.bar.prefix()
-    }
-
     /// Create a new progress reporter.
     ///
     /// The progress bar will only become visible if operations continue beyond the delay threshold.
@@ -216,6 +227,10 @@ fn phase_prefix(phase: &str, use_colors: bool) -> String {
     }
 }
 
+#[cfg_attr(
+    not(any(test, feature = "internals")),
+    expect(dead_code, reason = "progress style tests exercise determinate rendering")
+)]
 fn determinate_style() -> ProgressStyle {
     ProgressStyle::default_bar()
         .template(DETERMINATE_TEMPLATE)
@@ -223,6 +238,10 @@ fn determinate_style() -> ProgressStyle {
         .progress_chars("=> ")
 }
 
+#[cfg_attr(
+    not(any(test, feature = "internals")),
+    expect(dead_code, reason = "progress style tests exercise indeterminate rendering")
+)]
 fn indeterminate_style() -> ProgressStyle {
     ProgressStyle::default_spinner()
         .template(INDETERMINATE_TEMPLATE)

@@ -95,14 +95,14 @@ configuration file with the mode and resource settings. Teardown clears the
 settings that no longer apply.
 
 `scripts/Start-DevStack.ps1` reads the active mode and settings directly from
-that file. The script uses the configured storage, telemetry, and routing
+the repository-root `.aprz-devstack.json` file. The script uses the configured storage, telemetry, and routing
 environment automatically.
 When the environment has no active catalog, it runs an immediate initial
 ingest before starting normal operation. It then follows the daily schedule by
 default, while the local configuration can customize its timings.
 
-Developers use `--ingest-now` to request an immediate ingest without waiting
-for the schedule and `--refresh-now` to request an immediate refresh sweep.
+Developers use `-IngestNow` to request an immediate ingest without waiting
+for the schedule and `-RefreshNow` to request an immediate refresh sweep.
 These options run the requested operation in the configured environment.
 
 In full local mode, the direct Dev Tunnel URL is the primary URL for normal

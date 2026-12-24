@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct CodebaseData {
+pub struct CodeData {
     pub source_files_analyzed: u64,
     pub source_files_with_errors: u64,
     pub production_lines: u64,
@@ -13,6 +13,10 @@ pub struct CodebaseData {
     pub comment_lines: u64,
     pub unsafe_count: u64,
     pub example_count: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GitData {
     pub workflows_detected: bool,
     pub miri_detected: bool,
     pub clippy_detected: bool,

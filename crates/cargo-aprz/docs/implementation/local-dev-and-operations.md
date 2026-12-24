@@ -6,7 +6,7 @@ Local development provides a fast loop that does not require Azure and an option
 
 ## Minimal mode
 
-Minimal mode runs host-native Azurite, local backend processes, direct CLI requests, and stdout telemetry. `scripts\Start-DevStack.ps1` reads the active mode and stack name from the local gitignored configuration file:
+Minimal mode runs host-native Azurite, local backend processes, direct CLI requests, and stdout telemetry. `scripts\Start-DevStack.ps1` reads the active mode and stack name from the repository-root gitignored `.aprz-devstack.json` configuration file:
 
 ```text
 Start-DevStack.ps1
@@ -23,11 +23,11 @@ Start-DevStack.ps1
   +-- observed -> structured stdout
 ```
 
-The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio`, `arty`, and `serde` crate families quickly enough for an ordinary development loop. On first run, `Start-DevStack.ps1` creates the local gitignored configuration file with those filters, schedule timings, and minimal-mode defaults. The file can override the crate-name prefixes, or disable filtering for an unfiltered ingest. It also stores the optional full-stack settings.
+The script installs or discovers the pinned `azurite@3.35.0` command and starts all Blob, Queue, and Table endpoints. The in-memory persistence option gives each run a clean process-local store. The filtered ingest seeds the `tokio`, `arty`, and `serde` crate families quickly enough for an ordinary development loop. On first run, `Start-DevStack.ps1` creates schema-versioned JSON at `.aprz-devstack.json` with those filters, schedule timings, storage endpoints, and minimal-mode defaults. The file can override the crate-name prefixes, or disable filtering with an empty array. It also defines the fields that a future full-stack script can supply without introducing a production backend config file.
 
 The production `cargo-aprz-backend` process accepts only `clap` command-line arguments and does not read this configuration file. `Start-DevStack.ps1` translates the local file into explicit CLI flags. If parsing or schema validation fails, the script exits with a clear instruction to delete and regenerate the local configuration file.
 
-`Start-DevStack.ps1` checks for the active `catalog-manifest.json` during startup. If a fresh minimal or full environment has no active manifest, the script runs an immediate initial ingest before entering its scheduling loop. `--ingest-now` and `--refresh-now` force immediate runs. The local configuration controls their normal daily ingest and refresh timings. The default daily refresh timing is equivalent to `0 3 * * *`.
+Because minimal Azurite uses in-memory persistence, every invocation starts with an empty catalog and runs the initial ingest before serving requests. `-IngestNow` explicitly requests that immediate ingest, and `-RefreshNow` requests an immediate refresh sweep after startup. The local configuration controls normal daily ingest and refresh timings. The default daily refresh timing is equivalent to `0 3 * * *`.
 
 The CLI bypasses Front Door with either command-line or environment selection:
 

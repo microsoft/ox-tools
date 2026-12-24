@@ -17,25 +17,17 @@ use ohno::app_err;
 use super::{Appraisal, Expression, ExpressionDisposition, ExpressionOutcome, Risk};
 use crate::metrics::{METRIC_DEFINITIONS, Metric, MetricValue};
 
-#[derive(Clone, Copy)]
-enum PositiveWeightProgress {
-    NoneConfigured,
-    AllInconclusive,
-    SomeConclusive,
-}
-
 /// Evaluate expressions against metrics and determine risk level
 ///
 /// # Evaluation order:
 ///
 /// 1. First, evaluate ALL `high_risk` expressions, collecting outcomes
-/// 2. If ANY high-risk expression is false or fails to evaluate, return HIGH RISK with all outcomes
+/// 2. If ANY high-risk expression is false, return HIGH RISK with all outcomes
 /// 3. If no high-risk expressions or all are true, continue to eval expressions
 /// 4. Evaluate ALL `eval` expressions, summing granted vs possible points
-/// 5. Count inconclusive positive-weight checks as available but unawarded points
-/// 6. If every positive-weight expression fails to evaluate, return HIGH RISK without a score
-/// 7. Compute score `=` granted / configured points * 100, compare against thresholds
-/// 8. If no expressions defined, returns LOW RISK with score 100
+/// 5. Exclude inconclusive positive-weight checks from granted and available points
+/// 6. Compute score `=` granted / available points * 100, compare against thresholds
+/// 7. If no conclusive points exist, returns LOW RISK with score 100
 ///
 /// Expression evaluation failures are captured as [`ExpressionDisposition::Failed`]
 /// rather than causing the function to fail.
@@ -66,10 +58,7 @@ pub fn evaluate(
                 high_risk_triggered = true;
                 ExpressionDisposition::False
             }
-            Err(e) => {
-                high_risk_triggered = true;
-                ExpressionDisposition::Failed(e)
-            }
+            Err(e) => ExpressionDisposition::Failed(e),
         };
         high_risk_outcomes.push(ExpressionOutcome::new(
             expr.name_arc(),
@@ -88,30 +77,20 @@ pub fn evaluate(
 
     let mut available_points: u32 = 0;
     let mut awarded_points: u32 = 0;
-    let mut positive_weight_progress = PositiveWeightProgress::NoneConfigured;
     let mut outcomes = high_risk_outcomes;
     // #[gamma::skip(stmt.delete_call, tag = "trivial", reason = "reserve changes allocation behavior only and cannot affect the returned appraisal")]
     outcomes.reserve(eval.len());
 
     for expr in eval {
         let points = expr.points().unwrap_or(1);
-        available_points += points;
-        if points > 0 && matches!(positive_weight_progress, PositiveWeightProgress::NoneConfigured) {
-            positive_weight_progress = PositiveWeightProgress::AllInconclusive;
-        }
-
         let disposition = match evaluate_expression(expr.program(), expr.name(), &context) {
             Ok(true) => {
+                available_points += points;
                 awarded_points += points;
-                if points > 0 {
-                    positive_weight_progress = PositiveWeightProgress::SomeConclusive;
-                }
                 ExpressionDisposition::True
             }
             Ok(false) => {
-                if points > 0 {
-                    positive_weight_progress = PositiveWeightProgress::SomeConclusive;
-                }
+                available_points += points;
                 ExpressionDisposition::False
             }
             Err(e) => ExpressionDisposition::Failed(e),
@@ -121,10 +100,6 @@ pub fn evaluate(
             expr.description_or_expression_arc(),
             disposition,
         ));
-    }
-
-    if matches!(positive_weight_progress, PositiveWeightProgress::AllInconclusive) {
-        return Ok(Appraisal::weighted_evaluation_failure(outcomes));
     }
 
     // Empty or zero-weight policies have nothing weighted to fail.
@@ -373,7 +348,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn implicit_one_point_checks_preserve_weight_and_failure_semantics() {
+    fn implicit_one_point_checks_preserve_fail_open_semantics() {
         let passed = Expression::new("passed", None, "true", None).unwrap();
         let outcome = evaluate(
             &[],
@@ -395,8 +370,10 @@ mod tests {
             MEDIUM_THRESHOLD,
             LOW_THRESHOLD,
         );
-        assert!(outcome.is_weighted_evaluation_failure());
-        assert_eq!(outcome.point_totals(), None);
+        assert!(!outcome.is_weighted_evaluation_failure());
+        assert_eq!(outcome.point_totals(), Some((0, 0)));
+        assert_eq!(outcome.weighted_score(), Some(100.0));
+        assert_eq!(outcome.risk(), Risk::Low);
     }
 
     #[test]
@@ -636,8 +613,8 @@ mod tests {
             appraisal.expression_outcomes[0].disposition,
             ExpressionDisposition::Failed(_)
         ));
-        assert_eq!(appraisal.risk(), Risk::High);
-        assert!(appraisal.is_required_check_failure());
+        assert_eq!(appraisal.risk(), Risk::Low);
+        assert!(!appraisal.is_required_check_failure());
     }
 
     #[test]
@@ -986,15 +963,15 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_points_failed_expression_counts_as_unawarded_configured_points() {
+    fn test_points_failed_expression_is_excluded_from_configured_points() {
         let e1 = Expression::new("e1", None, "stars > 100", Some(5)).unwrap();
         let e2 = Expression::new("e2", None, "undefined_var > 0", Some(5)).unwrap();
         let metrics = vec![Metric::with_value(&STARS_DEF, MetricValue::UInt(150))];
         let outcome = evaluate(&[], &[e1, e2], &metrics, &test_timestamp(), MEDIUM_THRESHOLD, LOW_THRESHOLD);
-        assert_eq!(outcome.available_points, 10);
+        assert_eq!(outcome.available_points, 5);
         assert_eq!(outcome.awarded_points, 5);
-        assert!((outcome.score - 50.0).abs() < 0.001);
-        assert_eq!(outcome.risk, Risk::Medium);
+        assert!((outcome.score - 100.0).abs() < 0.001);
+        assert_eq!(outcome.risk, Risk::Low);
         assert!(matches!(
             outcome.expression_outcomes[1].disposition,
             ExpressionDisposition::Failed(_)
@@ -1003,7 +980,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_mostly_inconclusive_policy_cannot_report_a_perfect_score() {
+    fn test_mostly_inconclusive_policy_scores_conclusive_checks_only() {
         let mut expressions = vec![Expression::new("passing", None, "stars > 100", Some(10)).unwrap()];
         for index in 0..9 {
             let name = format!("inconclusive-{index}");
@@ -1014,15 +991,15 @@ mod tests {
 
         let outcome = evaluate(&[], &expressions, &metrics, &test_timestamp(), MEDIUM_THRESHOLD, LOW_THRESHOLD);
 
-        assert_eq!(outcome.point_totals(), Some((10, 100)));
-        assert_eq!(outcome.weighted_score(), Some(10.0));
-        assert_eq!(outcome.risk(), Risk::High);
+        assert_eq!(outcome.point_totals(), Some((10, 10)));
+        assert_eq!(outcome.weighted_score(), Some(100.0));
+        assert_eq!(outcome.risk(), Risk::Low);
         assert!(!outcome.is_weighted_evaluation_failure());
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_points_all_expressions_fail_closed_without_a_score() {
+    fn test_points_all_expressions_inconclusive_uses_neutral_score() {
         let e1 = Expression::new("e1", None, "undefined_a > 0", Some(3)).unwrap();
         let e2 = Expression::new("e2", None, "undefined_b > 0", Some(7)).unwrap();
         let outcome = evaluate(
@@ -1035,9 +1012,9 @@ mod tests {
         );
         assert_eq!(outcome.available_points, 0);
         assert_eq!(outcome.awarded_points, 0);
-        assert_eq!(outcome.weighted_score(), None);
-        assert!(outcome.is_weighted_evaluation_failure());
-        assert_eq!(outcome.risk, Risk::High);
+        assert_eq!(outcome.weighted_score(), Some(100.0));
+        assert!(!outcome.is_weighted_evaluation_failure());
+        assert_eq!(outcome.risk, Risk::Low);
     }
 
     #[test]
@@ -1055,7 +1032,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_zero_weight_success_does_not_make_positive_failures_conclusive() {
+    fn test_zero_weight_success_keeps_all_inconclusive_policy_neutral() {
         let zero_weight_success = Expression::new("zero", None, "stars > 100", Some(0)).unwrap();
         let positive_failure = Expression::new("failed", None, "undefined > 0", Some(5)).unwrap();
         let metrics = vec![Metric::with_value(&STARS_DEF, MetricValue::UInt(150))];
@@ -1069,13 +1046,14 @@ mod tests {
             LOW_THRESHOLD,
         );
 
-        assert!(outcome.is_weighted_evaluation_failure());
-        assert_eq!(outcome.weighted_score(), None);
+        assert!(!outcome.is_weighted_evaluation_failure());
+        assert_eq!(outcome.weighted_score(), Some(100.0));
+        assert_eq!(outcome.risk(), Risk::Low);
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_zero_weight_false_does_not_make_positive_failures_conclusive() {
+    fn test_zero_weight_false_keeps_all_inconclusive_policy_neutral() {
         let zero_weight_false = Expression::new("zero", None, "stars > 200", Some(0)).unwrap();
         let positive_failure = Expression::new("failed", None, "undefined > 0", Some(5)).unwrap();
         let metrics = vec![Metric::with_value(&STARS_DEF, MetricValue::UInt(150))];
@@ -1089,8 +1067,9 @@ mod tests {
             LOW_THRESHOLD,
         );
 
-        assert!(outcome.is_weighted_evaluation_failure());
-        assert_eq!(outcome.weighted_score(), None);
+        assert!(!outcome.is_weighted_evaluation_failure());
+        assert_eq!(outcome.weighted_score(), Some(100.0));
+        assert_eq!(outcome.risk(), Risk::Low);
     }
 
     #[test]
@@ -1109,7 +1088,7 @@ mod tests {
             LOW_THRESHOLD,
         );
 
-        assert_eq!(outcome.point_totals(), Some((0, 10)));
+        assert_eq!(outcome.point_totals(), Some((0, 5)));
         assert_eq!(outcome.weighted_score(), Some(0.0));
         assert_eq!(outcome.risk(), Risk::High);
         assert!(!outcome.is_weighted_evaluation_failure());

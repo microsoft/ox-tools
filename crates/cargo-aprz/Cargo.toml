@@ -33,7 +33,21 @@ mimalloc = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
-cargo-gamma-attrs = { workspace = true }
+axum = { workspace = true }
+cargo-aprz-backend = { path = "../cargo-aprz-backend" }
+cargo-aprz-protocol = { path = "../cargo-aprz-protocol" }
+cargo-gamma-attrs = { path = "../cargo-gamma-attrs" }
+fetch = { workspace = true, features = ["json", "rustls", "tokio"] }
+flate2 = { workspace = true, features = ["zlib-rs"] }
+jiff = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net", "process", "sync", "time"] }
+url = { workspace = true, features = ["serde"] }
+wiremock = { workspace = true }
+zstd = { workspace = true }
 
 # >>> anvil-managed: anvil-lints
 [lints]

@@ -46,8 +46,6 @@ exclude = true
 internals = []
 
 [dependencies]
-blake3 = { workspace = true }
-bytes = { workspace = true }
 camino = { workspace = true }
 cargo-aprz-protocol = { workspace = true }
 cargo_metadata = { workspace = true }
@@ -65,13 +63,9 @@ clap = { workspace = true, features = [
     "wrap_help",
 ] }
 compact_str = { workspace = true, features = ["std", "serde"] }
-csv = { workspace = true }
 env_logger = { workspace = true }
 fetch = { workspace = true, features = ["json", "rustls", "tokio"] }
-flate2 = { workspace = true, features = ["zlib-rs"] }
-futures = { workspace = true }
 futures-util = { workspace = true }
-http-body-util = { workspace = true }
 indicatif = { workspace = true }
 jiff = { workspace = true, features = [
     "serde",
@@ -82,130 +76,43 @@ jiff = { workspace = true, features = [
     "tzdb-zoneinfo",
     "tzdb-concatenated",
 ] }
-layered = { workspace = true }
-log = { workspace = true }
-mmap-rs = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
 owo-colors = { workspace = true }
-pastey = { workspace = true }
 percent-encoding = { workspace = true, features = ["alloc"] }
-ra_ap_syntax = { workspace = true }
 regex = { workspace = true, features = ["std", "unicode-case", "unicode-perl"] }
-rmp-serde = { workspace = true }
 rust_xlsxwriter = { workspace = true, features = ["zlib"] }
 rustc-hash = { workspace = true, features = ["std"] }
-rustdoc-types-v50 = { workspace = true }
-rustdoc-types-v51 = { workspace = true }
-rustdoc-types-v52 = { workspace = true }
-rustdoc-types-v53 = { workspace = true }
-rustdoc-types-v54 = { workspace = true }
-rustdoc-types-v55 = { workspace = true }
-rustdoc-types-v56 = { workspace = true }
-rustdoc-types-v57 = { workspace = true }
-rustsec = { workspace = true }
-seatbelt = { workspace = true, features = ["retry", "timeout"] }
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive", "rc", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 strum = { workspace = true, features = ["derive"] }
-tar = { workspace = true }
-tempfile = { workspace = true }
 terminal_size = { workspace = true }
 tick = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "process", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 toml = { workspace = true, features = ["parse", "serde", "display"] }
 unicode-width = { workspace = true }
-url = { workspace = true }
-vu128 = { workspace = true }
-walkdir = { workspace = true }
-zstd = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
-    "Win32_Storage_FileSystem",
-    "Win32_Foundation",
-    "Win32_System_IO",
-    "Win32_System_Ioctl",
-    "Win32_Security",
-] }
+url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-cargo-gamma-attrs = { workspace = true }
-fakeable = { workspace = true }
+cargo-gamma-attrs = { path = "../cargo-gamma-attrs" }
 fetch = { workspace = true, features = ["test-util"] }
-future_assert = { workspace = true }
+flate2 = { workspace = true, features = ["zlib-rs"] }
 insta = { workspace = true }
+rmp-serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tick = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
-tracing = { workspace = true, features = ["std"] }
 wiremock = { workspace = true }
 
 # Every integration test reaches into the crate through the `internals` facade, directly or
 # through `tests/support`, so they are all gated on that feature.
 [[test]]
-name = "advisory_provider_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "archive_integration"
-required-features = ["internals"]
-
-[[test]]
 name = "collector_integration"
 required-features = ["internals"]
 
 [[test]]
-name = "color_mode_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "config_expressions_test"
-required-features = ["internals"]
-
-[[test]]
-name = "coverage_provider_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "crates_command_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "crates_provider_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "deps_command_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "docs_provider_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "github_credentials_process_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "hosting_provider_integration"
-required-features = ["internals"]
-
-[[test]]
 name = "hosting_protocol_adapter_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "init_command_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "process_globals_integration"
-required-features = ["internals"]
-
-[[test]]
-name = "validate_command_integration"
 required-features = ["internals"]
 
 # >>> anvil-managed: anvil-lints

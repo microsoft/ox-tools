@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use rustsec::advisory::{Informational, Severity};
+use cargo_aprz_protocol::AdvisoryCountsPayload;
 use serde::{Deserialize, Serialize};
 
 /// Advisory counts for vulnerabilities and warnings.
@@ -29,40 +29,17 @@ pub struct AdvisoryData {
     pub total: AdvisoryCounts,
 }
 
-impl AdvisoryCounts {
-    /// Apply an advisory to the counts.
-    fn count_advisory(&mut self, advisory: &rustsec::Advisory) {
-        if let Some(informational) = &advisory.metadata.informational {
-            match informational {
-                Informational::Notice => self.notice_warning_count += 1,
-                Informational::Unmaintained => self.unmaintained_warning_count += 1,
-                Informational::Unsound => self.unsound_warning_count += 1,
-                // Note: yanked_warning_count is not used as rustsec doesn't provide yanked as an Informational type
-                _ => {}
-            }
-            return;
+impl From<AdvisoryCountsPayload> for AdvisoryCounts {
+    fn from(value: AdvisoryCountsPayload) -> Self {
+        Self {
+            low_vulnerability_count: value.low_vulnerability_count,
+            medium_vulnerability_count: value.medium_vulnerability_count,
+            high_vulnerability_count: value.high_vulnerability_count,
+            critical_vulnerability_count: value.critical_vulnerability_count,
+            notice_warning_count: value.notice_warning_count,
+            unmaintained_warning_count: value.unmaintained_warning_count,
+            unsound_warning_count: value.unsound_warning_count,
+            yanked_warning_count: value.yanked_warning_count,
         }
-
-        if let Some(cvss) = &advisory.metadata.cvss {
-            match cvss.severity() {
-                Severity::None => {}
-                Severity::Low => self.low_vulnerability_count += 1,
-                Severity::Medium => self.medium_vulnerability_count += 1,
-                Severity::High => self.high_vulnerability_count += 1,
-                Severity::Critical => self.critical_vulnerability_count += 1,
-            }
-        }
-    }
-}
-
-impl AdvisoryData {
-    /// Count an advisory affecting the specific version being queried.
-    pub(super) fn count_advisory_for_version(&mut self, advisory: &rustsec::Advisory) {
-        self.per_version.count_advisory(advisory);
-    }
-
-    /// Count an advisory across all versions (historical).
-    pub(super) fn count_advisory_historical(&mut self, advisory: &rustsec::Advisory) {
-        self.total.count_advisory(advisory);
     }
 }

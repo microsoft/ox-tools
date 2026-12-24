@@ -4,12 +4,13 @@
 use cargo_aprz_protocol::HostingPayload;
 use jiff::Timestamp;
 
+use super::aggregation::compute_hosting_data_at;
 use super::cached_repo::{CachedIssue, CachedRepo};
-use super::provider::compute_hosting_data_at;
 use super::{BugLabelMatcher, HostingData};
 use crate::Result;
 
 /// Converts raw protocol records into local metrics using the caller's current time.
+#[cfg(feature = "internals")]
 pub fn hosting_data_from_payload(payload: &HostingPayload, bug_labels: &BugLabelMatcher) -> Result<HostingData> {
     hosting_data_from_payload_at(payload, bug_labels, Timestamp::now())
 }
