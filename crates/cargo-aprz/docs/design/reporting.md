@@ -100,7 +100,7 @@ and contributes to neither `awarded_points` nor `available_points`.
 ## HTML report
 
 HTML is a self-contained local report. It renders the shared metrics and
-appraisal state without fetching assets from the Appraisal Service. The report
+appraisal state without fetching assets from the Fact Service. The report
 header uses the caller's local time.
 
 ## CSV and Excel reports

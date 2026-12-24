@@ -24,7 +24,7 @@ consume upstream rate limits.
   risk level, score, point totals, and check outcomes.
 - A **Report** is a rendered output in console, JSON, HTML, CSV, or Excel form
   that presents metrics and appraisals for selected crates.
-- The **Appraisal Service** is the shared public service that collects and
+- The **Fact Service** is the shared public service that collects and
   caches caller-independent facts.
 - The **Catalog** is the daily snapshot of public crates.io packages and
   RustSec advisories.
@@ -34,7 +34,7 @@ consume upstream rate limits.
 ### Cheap and efficient at great scale
 
 Collect each public crate's facts once and reuse them globally across all
-users. The Appraisal Service therefore exposes caller-independent static
+users. The Fact Service therefore exposes caller-independent static
 resources: many `cargo-aprz` runs share the expensive public analysis instead
 of repeating it.
 
@@ -58,7 +58,9 @@ Missing or temporarily unavailable metrics never make policy evaluation
 falsely block a build. Only an explicit `false` result from a required check
 triggers a required-gate failure. An inconclusive check remains visible in
 reports, and scoring excludes inconclusive weighted checks from both point
-totals. Fail-open policy evaluation does not mask retrieval failures.
+totals. Inconclusive policy checks do not fail an appraisal, whereas a failure
+to run the tool (such as a connectivity error or timeout) is still a fatal
+error.
 
 ### Local privacy and local policy
 
@@ -76,10 +78,10 @@ appraisal model in every report format.
 For `cargo aprz deps`, the client traverses the complete Cargo dependency graph
 to discover public crates.io dependencies. Commands with explicit crate
 targets do not traverse a Cargo graph. The client sends only canonical public
-crate and version identifiers to the Appraisal Service. It evaluates policy and
+crate and version identifiers to the Fact Service. It evaluates policy and
 renders reports on the caller's machine.
 
-The Appraisal Service gathers package metadata, advisories, source quality,
+The Fact Service gathers package metadata, advisories, source quality,
 documentation, repository health, and maintenance activity. Independent
 providers can be unavailable without discarding facts from other providers.
 
@@ -95,7 +97,7 @@ flowchart LR
         D --> F[Choose process exit status]
     end
 
-    subgraph Service["Appraisal Service"]
+    subgraph Service["Fact Service"]
         G[Refresh daily catalog] --> H[Collect crate facts]
         H --> I[Analyze versions asynchronously]
         H --> J[Analyze repositories asynchronously]
@@ -110,14 +112,13 @@ flowchart LR
 
 The client owns:
 
-- argument parsing, command routing, and Cargo metadata traversal;
-- public crates.io package filtering;
-- bounded waiting for shared facts;
-- local bug classification with configured `bug_labels` and local `now`;
-- metric normalization, check evaluation, allow-list matching, reports, and
-  exit status.
+- parsing command-line arguments and reading Cargo workspace metadata;
+- choosing which packages to analyze;
+- classifying issues with configured `bug_labels` and the local clock;
+- computing metrics, evaluating checks, applying the allow-list, rendering
+  reports, and choosing the exit status.
 
-The Appraisal Service owns:
+The Fact Service owns:
 
 - daily crates.io and RustSec catalog ingestion;
 - version-level `.crate` tarball and documentation analysis;
@@ -126,7 +127,7 @@ The Appraisal Service owns:
 - shared, caller-independent public facts.
 
 The client never sends manifests, private package names, local source, policy
-checks, or caller-specific issue classifications to the Appraisal Service.
+checks, or caller-specific issue classifications to the Fact Service.
 
 ## Design chapters
 
@@ -137,3 +138,4 @@ checks, or caller-specific issue classifications to the Appraisal Service.
 | [Policy and evaluation](design/policy-and-evaluation.md) | Required and weighted checks, inconclusive behavior, appraisal states, and rejection. |
 | [Reporting](design/reporting.md) | Console, JSON, HTML, CSV, and Excel output contracts. |
 | [Backend API](design/backend-api.md) | Service protocol, resources, caching, freshness, and compact hosting payloads. |
+| [Development and deployment](design/development-and-deployment.md) | Local development modes, cloud deployment, testing, and operator experience. |

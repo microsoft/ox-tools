@@ -1,17 +1,17 @@
 # Backend API
 
-The Appraisal Service exposes anonymous, caller-independent resources. A public
+The Fact Service exposes anonymous, caller-independent resources. A public
 CDN caches these resources by URL, so users share analysis work and the Origin
 primarily handles cache misses and freshness transitions.
 
 ## Terminology
 
-- The **Appraisal Service** exposes public data through its **Origin**, which
+- The **Fact Service** exposes public data through its **Origin**, which
   reads stored artifacts, starts analysis, and supplies responses to the CDN.
 - A **CDN** is the public cache layer in front of the Origin.
 - The **Edge TTL** controls how long the CDN may serve a response without
   contacting the Origin.
-- An **Artifact** is a cached Appraisal Service analysis result that contributes
+- An **Artifact** is a cached Fact Service analysis result that contributes
   to one public data resource.
 - A **Component Outcome** is `found`, `unavailable`, or `error` and describes
   one independent fact provider inside a ready resource.
@@ -87,7 +87,7 @@ canonical resource keys rather than silently dropping `+build` data.
 The request is authorized against the active catalog's canonical repository
 index. Canonicalization uses one normalized spelling in endpoint URLs, storage
 keys, and cross-resource references. A repository that does not appear in that
-index returns `not_found`; the Appraisal Service neither claims the repository
+index returns `not_found`; the Fact Service neither claims the repository
 nor enqueues analysis for it.
 
 Repository canonicalization respects host, owner, and repository boundaries.

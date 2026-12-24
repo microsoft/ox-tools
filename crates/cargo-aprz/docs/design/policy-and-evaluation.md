@@ -2,7 +2,7 @@
 
 The client evaluates each target crate after it receives all requested facts.
 Policy runs locally, so callers can choose thresholds, labels, checks, and
-allow-list values without changing the Appraisal Service.
+allow-list values without changing the Fact Service.
 
 ## Two-phase evaluation
 
@@ -96,8 +96,9 @@ cause of a rejection.
 
 ## Policy-only fail-open behavior
 
-Fail-open behavior applies only to policy checks, not fact retrieval. An
-unreachable Appraisal Service, an expired `--wait-timeout`, or a request where
-all targets return `not_found` exits with a non-zero status. If only some
-targets return `not_found`, the client writes warnings to standard error and
-reports the remaining targets.
+Inconclusive policy checks do not fail an appraisal, whereas a failure to run
+the tool (such as a connectivity error or timeout) is still a fatal error. An
+unreachable Fact Service, an expired `--wait-timeout`, or a request where all
+targets return `not_found` exits with a non-zero status. If only some targets
+return `not_found`, the client writes warnings to standard error and reports
+the remaining targets.

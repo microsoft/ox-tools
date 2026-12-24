@@ -32,7 +32,7 @@ rejection.
 ## Target selection and crates.io scope
 
 `cargo aprz crates` accepts crate names and exact `name@version` identifiers.
-The Appraisal Service never searches private identities or offers typo
+The Fact Service never searches private identities or offers typo
 suggestions. An unknown crate name or version produces a terminal `not_found`
 result because the active catalog cannot appraise that crate version. A
 missing or unindexed repository resource also produces `not_found`, but the
@@ -45,7 +45,7 @@ condition fails. A request where every target is missing exits with a non-zero
 status after its diagnostics.
 
 A recently published crate can remain absent until the next daily catalog
-snapshot. The Appraisal Service then recognizes the crate during a later
+snapshot. The Fact Service then recognizes the crate during a later
 analysis request.
 
 For a name without a version, the client obtains `latest_version` from the crate
@@ -78,7 +78,7 @@ workspace root
          |
          +-- public crates.io crate -> send canonical name + version
 
-                nothing else crosses to the Appraisal Service
+                nothing else crosses to the Fact Service
 ```
 
 ## Configuration
@@ -99,12 +99,12 @@ The configuration controls:
 - `medium_risk_threshold` and `low_risk_threshold`;
 - `bug_labels` regular-expression patterns;
 - `allow_list` crate-and-version requirements;
-- the Appraisal Service base URL for local or alternate endpoints.
+- the Fact Service base URL for local or alternate endpoints.
 
-The client selects the Appraisal Service base URL from `--backend-url URL`,
+The client selects the Fact Service base URL from `--backend-url URL`,
 `APRZ_BACKEND_URL`, the `backend_url` setting in `aprz.toml`, or the built-in
 default URL, in that order. The built-in default points to the `pre01`
-Appraisal Service endpoint.
+Fact Service endpoint.
 
 ```text
 cargo aprz crates tokio --backend-url http://localhost:8080
@@ -114,14 +114,14 @@ APRZ_BACKEND_URL=https://aprz-pre01.azurefd.net cargo aprz deps
 
 The client does not expose upstream provider URLs, GitHub or Codeberg tokens,
 cache bypass controls, or local advisory and database dump controls. The
-Appraisal Service owns those relationships and credentials. All client reads
+Fact Service owns those relationships and credentials. All client reads
 use the shared cached service; there is no `--ignore-cached` mode.
 
 | Option | Role |
 | --- | --- |
 | `--manifest-path PATH` | Selects the `Cargo.toml` used for metadata and workspace discovery. |
 | `-c, --config PATH` | Selects the policy file instead of the workspace `aprz.toml`. |
-| `--backend-url URL` | Selects the Appraisal Service base URL with highest precedence. |
+| `--backend-url URL` | Selects the Fact Service base URL with highest precedence. |
 | `--wait-timeout DURATION` | Bounds the complete pending-data operation across both request waves. |
 | `--console[=SECTIONS]` | Selects terminal appraisal, reason, and metric output. |
 | `--html`, `--json`, `--csv`, `--excel` | Select one or more file reports. |
@@ -144,7 +144,7 @@ does not evaluate or reject an incomplete target set.
 ```mermaid
 sequenceDiagram
     participant C as cargo-aprz
-    participant S as Appraisal Service
+    participant S as Fact Service
     C->>C: Start one wait deadline
     C->>S: Wave 1: retrieve crate and version facts
     alt ready
