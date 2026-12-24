@@ -362,8 +362,9 @@ resource ingestJob 'Microsoft.App/jobs@2025-02-02-preview' = if (deployCompute) 
             }
           ]
           resources: {
-            cpu: json('4')
-            memory: '8Gi'
+            // Maximum Consumption workload profile allocation for streaming crates.io dump ingestion.
+            cpu: json('2')
+            memory: '4Gi'
           }
         }
       ]

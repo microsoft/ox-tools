@@ -47,6 +47,8 @@ async fn ingest_streams_full_and_filtered_catalogs() {
     );
     assert_eq!(full.crate_payload("alpha").expect("alpha catalog").downloads, 17);
     assert_eq!(full.crate_payload("alpha").expect("alpha catalog").owners[0].login, "new-name");
+    assert_eq!(full.crate_payload("alpha").expect("alpha catalog").dependents, 1);
+    assert_eq!(full.crate_payload("Beta").expect("Beta catalog").dependents, 1);
     assert_eq!(
         full.version_payload("fixture-crate", "1.0.0")
             .expect("build version remains distinct")
@@ -501,7 +503,7 @@ fn crates_archive_entries() -> Vec<(&'static str, &'static str)> {
         ("dump/data/crate_owners.csv", "crate_id,owner_kind,owner_id\n1,0,7\n"),
         ("dump/data/crates_categories.csv", "crate_id,category_id\n"),
         ("dump/data/crates_keywords.csv", "crate_id,keyword_id\n"),
-        ("dump/data/dependencies.csv", "version_id,crate_id\n20,1\n"),
+        ("dump/data/dependencies.csv", "version_id,crate_id\n10,2\n11,2\n20,1\n"),
         (
             "dump/data/version_downloads.csv",
             "version_id,downloads,date\n10,9,2026-01-01\n11,2,2026-01-02\n20,5,2026-01-02\n",

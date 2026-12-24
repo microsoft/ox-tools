@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
+use std::mem;
 use std::path::Path;
 
 use cargo_aprz_protocol::{AdvisoryCountsPayload, CrateCatalogPayload, OwnerPayload, OwnerPayloadKind, RepoSpec, VersionCatalogPayload};
@@ -82,6 +83,9 @@ impl CratesSource {
             return Err(app_err!("crates.io catalog is empty"));
         }
         source.scan_relations(archive_path)?;
+        // Dependency rows now retain dependent crate identities, so the complete
+        // version lookup is no longer needed after relation scanning.
+        drop(mem::take(&mut source.version_to_crate));
         Ok(source)
     }
 
@@ -91,124 +95,140 @@ impl CratesSource {
         reason = "the assembly keeps all catalog joins in one visible pass while preserving their shared source lifetime"
     )]
     pub(crate) fn assemble(
-        mut self,
+        self,
         generation_id: String,
         crates_fingerprint: String,
         rustsec_fingerprint: String,
         advisories: &RustSecCounts,
     ) -> Result<CatalogGeneration, ohno::AppError> {
-        let cutoff_90 = cutoff_timestamp(self.published_at, 90)?.as_second();
-        let cutoff_180 = cutoff_timestamp(self.published_at, 180)?.as_second();
-        let cutoff_365 = cutoff_timestamp(self.published_at, 365)?.as_second();
-        let mut versions = Vec::with_capacity(self.versions.len());
-        let mut version_summaries: HashMap<u64, CrateVersionSummary> = HashMap::new();
-        for (&version_id, version) in &self.versions {
-            let Some(crate_row) = self.crates.get(&version.crate_id) else {
-                return Err(app_err!("versions.csv references missing filtered crate {}", version.crate_id));
+        let Self {
+            published_at,
+            crates: crate_rows,
+            versions: version_rows,
+            users,
+            teams,
+            categories,
+            keywords,
+            mut crate_owners,
+            mut crate_categories,
+            mut crate_keywords,
+            mut dependencies,
+            mut version_downloads,
+            mut crate_downloads,
+            ..
+        } = self;
+        let cutoff_90 = cutoff_timestamp(published_at, 90)?.as_second();
+        let cutoff_180 = cutoff_timestamp(published_at, 180)?.as_second();
+        let cutoff_365 = cutoff_timestamp(published_at, 365)?.as_second();
+        let mut versions = Vec::with_capacity(version_rows.len());
+        let mut version_summaries: HashMap<u64, CrateVersionSummary> = HashMap::with_capacity(crate_rows.len());
+        for (version_id, version) in version_rows {
+            let VersionRow {
+                crate_id,
+                num,
+                downloads,
+                created_at,
+                updated_at,
+                description,
+                features,
+                license,
+                rust_version,
+                edition,
+                yanked,
+                documentation,
+                homepage,
+            } = version;
+            let Some(crate_row) = crate_rows.get(&crate_id) else {
+                return Err(app_err!("versions.csv references missing filtered crate {}", crate_id));
             };
-            let summary = version_summaries.entry(version.crate_id).or_default();
-            summary.versions.push((version.num.clone(), version.yanked));
-            summary.versions_last_90_days += usize::from(version.created_at >= cutoff_90);
-            summary.versions_last_180_days += usize::from(version.created_at >= cutoff_180);
-            summary.versions_last_365_days += usize::from(version.created_at >= cutoff_365);
-            let semver = version.num.to_string();
+            let semver = num.to_string();
+            let summary = version_summaries.entry(crate_id).or_default();
+            summary.add_version(num, yanked);
+            summary.versions_last_90_days += usize::from(created_at >= cutoff_90);
+            summary.versions_last_180_days += usize::from(created_at >= cutoff_180);
+            summary.versions_last_365_days += usize::from(created_at >= cutoff_365);
             let counts = advisories
                 .versions
                 .get(&(crate_row.name.clone(), semver.clone()))
                 .cloned()
                 .unwrap_or_default();
-            let monthly_downloads = self.version_downloads.remove(&version_id).unwrap_or_default().into_payload();
-            for month in &monthly_downloads {
-                *summary.monthly_downloads.entry(month.month.clone()).or_default() += month.downloads;
-            }
+            let monthly_downloads = version_downloads.remove(&version_id).unwrap_or_default();
+            summary.monthly_downloads.merge(&monthly_downloads);
             versions.push(VersionCatalogPayload {
                 name: crate_row.name.clone(),
                 version: semver,
-                description: version.description.clone(),
-                homepage: version.homepage.clone(),
-                documentation: version.documentation.clone(),
-                license: version.license.clone(),
-                rust_version: version.rust_version.clone(),
-                edition: version.edition.clone(),
-                features: version.features.clone(),
-                created_at: version.created_at,
-                updated_at: version.updated_at,
-                yanked: version.yanked,
-                downloads: version.downloads,
-                monthly_downloads,
+                description,
+                homepage,
+                documentation,
+                license,
+                rust_version,
+                edition,
+                features,
+                created_at,
+                updated_at,
+                yanked,
+                downloads,
+                monthly_downloads: monthly_downloads.into_payload(),
                 advisories: counts,
                 repo_spec: parse_repo_spec(&crate_row.repository),
             });
         }
-        let mut crates = Vec::with_capacity(self.crates.len());
-        for (&crate_id, crate_row) in &self.crates {
+        drop(version_downloads);
+        let mut crates = Vec::with_capacity(crate_rows.len());
+        for (crate_id, crate_row) in crate_rows {
             let summary = version_summaries
                 .remove(&crate_id)
                 .ok_or_else(|| app_err!("catalog crate {} has no versions", crate_row.name))?;
-            let latest_version = Self::latest_version(&summary.versions)
+            let latest_version = summary
+                .latest_version()
                 .ok_or_else(|| app_err!("catalog crate {} has no versions", crate_row.name))?
                 .to_string();
-            let dependents = self
-                .dependencies
-                .get(&crate_id)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(|version_id| self.version_to_crate.get(version_id))
-                        .copied()
-                        .collect::<HashSet<_>>()
-                        .len()
-                })
-                .unwrap_or_default();
-            let owners = self
-                .crate_owners
-                .get(&crate_id)
+            let dependents = dependencies.remove(&crate_id).map(|ids| ids.len()).unwrap_or_default();
+            let owners = crate_owners
+                .remove(&crate_id)
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .filter_map(|(kind, owner_id)| self.owner_payload(*kind, *owner_id))
+                .filter_map(|(kind, owner_id)| owner_payload(&users, &teams, kind, owner_id))
                 .collect();
-            let categories = self
-                .crate_categories
-                .get(&crate_id)
+            let categories = crate_categories
+                .remove(&crate_id)
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .filter_map(|id| self.categories.get(id))
+                .filter_map(|id| categories.get(&id))
                 .cloned()
                 .collect();
-            let keywords = self
-                .crate_keywords
-                .get(&crate_id)
+            let keywords = crate_keywords
+                .remove(&crate_id)
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .filter_map(|id| self.keywords.get(id))
+                .filter_map(|id| keywords.get(&id))
                 .cloned()
                 .collect();
             let total_advisories = advisories.crates.get(&crate_row.name).cloned().unwrap_or_default();
             crates.push(CrateCatalogPayload {
-                name: crate_row.name.clone(),
+                name: crate_row.name,
                 created_at: crate_row.created_at,
                 updated_at: crate_row.updated_at,
-                repository: (!crate_row.repository.is_empty()).then_some(crate_row.repository.clone()),
+                repository: (!crate_row.repository.is_empty()).then_some(crate_row.repository),
                 categories,
                 keywords,
                 owners,
-                monthly_downloads: summary
-                    .monthly_downloads
-                    .into_iter()
-                    .map(|(month, downloads)| cargo_aprz_protocol::MonthlyDownloadsPayload { month, downloads })
-                    .collect(),
-                downloads: self.crate_downloads.get(&crate_id).copied().unwrap_or_default(),
+                monthly_downloads: summary.monthly_downloads.into_payload(),
+                downloads: crate_downloads.remove(&crate_id).unwrap_or_default(),
                 dependents: dependents.try_into().unwrap_or(u64::MAX),
                 versions_last_90_days: summary.versions_last_90_days as u64,
                 versions_last_180_days: summary.versions_last_180_days as u64,
                 versions_last_365_days: summary.versions_last_365_days as u64,
                 total_advisories,
                 latest_version,
-                catalog_updated_at: self.published_at,
+                catalog_updated_at: published_at,
             });
         }
+        drop((dependencies, crate_owners, crate_categories, crate_keywords, crate_downloads));
+        drop((users, teams, categories, keywords));
         CatalogGeneration::new(
             generation_id,
-            self.published_at,
+            published_at,
             crates_fingerprint,
             rustsec_fingerprint,
             crates,
@@ -253,7 +273,6 @@ impl CratesSource {
     }
 
     fn scan_versions(&mut self, archive_path: &Path) -> Result<(), ohno::AppError> {
-        let selected_crate_ids: HashSet<_> = self.crates.keys().copied().collect();
         visit_csv(archive_path, |name, entry| {
             if name == "versions.csv" {
                 for record in csv::Reader::from_reader(entry).deserialize::<CsvVersionRow>() {
@@ -261,7 +280,7 @@ impl CratesSource {
                     let version_id = parse_id(&record.id, "version id")?;
                     let crate_id = parse_id(&record.crate_id, "crate id")?;
                     _ = self.version_to_crate.insert(version_id, crate_id);
-                    if !selected_crate_ids.contains(&crate_id) {
+                    if !self.crates.contains_key(&crate_id) {
                         continue;
                     }
                     let num = Version::parse(&record.num).into_app_err_with(|| format!("parsing crate version {}", record.num))?;
@@ -296,7 +315,7 @@ impl CratesSource {
         reason = "one archive pass dispatches the independent crates.io CSV relations"
     )]
     fn scan_relations(&mut self, archive_path: &Path) -> Result<(), ohno::AppError> {
-        let selected_crate_ids: HashSet<_> = self.crates.keys().copied().collect();
+        let downloads_cutoff = cutoff_date(self.published_at, 90)?;
         visit_csv(archive_path, |name, entry| {
             match name {
                 "users.csv" => {
@@ -342,7 +361,7 @@ impl CratesSource {
                     for record in csv::Reader::from_reader(entry).deserialize::<CsvCrateOwnerRow>() {
                         let record = record.into_app_err("parsing crate_owners.csv row")?;
                         let crate_id = parse_id(&record.crate_id, "crate id")?;
-                        if selected_crate_ids.contains(&crate_id) {
+                        if self.crates.contains_key(&crate_id) {
                             let kind = match record.owner_kind.as_str() {
                                 "0" => OwnerPayloadKind::User,
                                 "1" => OwnerPayloadKind::Team,
@@ -359,7 +378,7 @@ impl CratesSource {
                     for record in csv::Reader::from_reader(entry).deserialize::<CsvCrateJoinRow>() {
                         let record = record.into_app_err("parsing crates_categories.csv row")?;
                         let crate_id = parse_id(&record.crate_id, "crate id")?;
-                        if selected_crate_ids.contains(&crate_id) {
+                        if self.crates.contains_key(&crate_id) {
                             self.crate_categories
                                 .entry(crate_id)
                                 .or_default()
@@ -371,7 +390,7 @@ impl CratesSource {
                     for record in csv::Reader::from_reader(entry).deserialize::<CsvCrateJoinRow>() {
                         let record = record.into_app_err("parsing crates_keywords.csv row")?;
                         let crate_id = parse_id(&record.crate_id, "crate id")?;
-                        if selected_crate_ids.contains(&crate_id) {
+                        if self.crates.contains_key(&crate_id) {
                             self.crate_keywords
                                 .entry(crate_id)
                                 .or_default()
@@ -383,12 +402,12 @@ impl CratesSource {
                     for record in csv::Reader::from_reader(entry).deserialize::<CsvDependencyRow>() {
                         let record = record.into_app_err("parsing dependencies.csv row")?;
                         let crate_id = parse_id(&record.crate_id, "dependency crate id")?;
-                        if selected_crate_ids.contains(&crate_id) {
-                            _ = self
-                                .dependencies
-                                .entry(crate_id)
-                                .or_default()
-                                .insert(parse_id(&record.version_id, "dependent version id")?);
+                        if self.crates.contains_key(&crate_id) {
+                            let version_id = parse_id(&record.version_id, "dependent version id")?;
+                            let Some(&dependent_crate_id) = self.version_to_crate.get(&version_id) else {
+                                continue;
+                            };
+                            _ = self.dependencies.entry(crate_id).or_default().insert(dependent_crate_id);
                         }
                     }
                 }
@@ -401,11 +420,11 @@ impl CratesSource {
                                 .date
                                 .parse::<Date>()
                                 .into_app_err_with(|| format!("parsing download date {}", record.date))?;
-                            if date >= cutoff_date(self.published_at, 90)? {
+                            if date >= downloads_cutoff {
                                 self.version_downloads
                                     .entry(version_id)
                                     .or_default()
-                                    .add(date.strftime("%Y-%m").to_string(), parse_u64(&record.downloads, "downloads")?);
+                                    .add(date, parse_u64(&record.downloads, "downloads")?);
                             }
                         }
                     }
@@ -414,7 +433,7 @@ impl CratesSource {
                     for record in csv::Reader::from_reader(entry).deserialize::<CsvCrateDownloadRow>() {
                         let record = record.into_app_err("parsing crate_downloads.csv row")?;
                         let crate_id = parse_id(&record.crate_id, "crate id")?;
-                        if selected_crate_ids.contains(&crate_id) {
+                        if self.crates.contains_key(&crate_id) {
                             _ = self
                                 .crate_downloads
                                 .insert(crate_id, parse_u64(&record.downloads, "crate downloads")?);
@@ -436,27 +455,6 @@ impl CratesSource {
 
     fn matches_filter(&self, name: &str) -> bool {
         self.filters.is_empty() || self.filters.iter().any(|prefix| name.to_ascii_lowercase().starts_with(prefix))
-    }
-
-    fn owner_payload(&self, kind: OwnerPayloadKind, id: u64) -> Option<OwnerPayload> {
-        let identity = match kind {
-            OwnerPayloadKind::User => self.users.get(&id),
-            OwnerPayloadKind::Team => self.teams.get(&id),
-        }?;
-        Some(OwnerPayload {
-            login: identity.login.clone(),
-            kind,
-            name: identity.name.clone(),
-        })
-    }
-
-    fn latest_version(versions: &[(Version, bool)]) -> Option<&Version> {
-        versions
-            .iter()
-            .filter(|(version, yanked)| !yanked && version.pre.is_empty())
-            .map(|(version, _)| version)
-            .max()
-            .or_else(|| versions.iter().map(|(version, _)| version).max())
     }
 }
 
@@ -497,8 +495,10 @@ struct VersionRow {
 /// Version-level values aggregated while the selected versions are assembled.
 #[derive(Default)]
 struct CrateVersionSummary {
-    /// Candidates used to select the latest stable or fallback version.
-    versions: Vec<(Version, bool)>,
+    /// Highest non-yanked stable version selected for the crate.
+    latest_stable: Option<Version>,
+    /// Highest version retained as the fallback when no stable version exists.
+    latest: Option<Version>,
     /// Selected release count within each supported activity window.
     versions_last_90_days: usize,
     /// Selected release count within the half-year activity window.
@@ -506,7 +506,24 @@ struct CrateVersionSummary {
     /// Selected release count within the annual activity window.
     versions_last_365_days: usize,
     /// Download totals grouped by month across all selected versions.
-    monthly_downloads: BTreeMap<String, u64>,
+    monthly_downloads: MonthlyDownloads,
+}
+
+impl CrateVersionSummary {
+    /// Retains only the version candidates needed by the crate-level output.
+    fn add_version(&mut self, version: Version, yanked: bool) {
+        if !yanked && version.pre.is_empty() && self.latest_stable.as_ref().is_none_or(|latest| version > *latest) {
+            self.latest_stable = Some(version.clone());
+        }
+        if self.latest.as_ref().is_none_or(|latest| version > *latest) {
+            self.latest = Some(version);
+        }
+    }
+
+    /// Selects the same stable-first version as the full candidate set.
+    fn latest_version(&self) -> Option<&Version> {
+        self.latest_stable.as_ref().or(self.latest.as_ref())
+    }
 }
 
 #[derive(Debug)]
@@ -679,4 +696,22 @@ fn parse_repo_spec(value: &str) -> Option<RepoSpec> {
 
 fn optional_nonempty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
+}
+
+/// Resolves the wire owner payload from one of the retained identity tables.
+fn owner_payload(
+    users: &HashMap<u64, UserIdentity>,
+    teams: &HashMap<u64, UserIdentity>,
+    kind: OwnerPayloadKind,
+    id: u64,
+) -> Option<OwnerPayload> {
+    let identity = match kind {
+        OwnerPayloadKind::User => users.get(&id),
+        OwnerPayloadKind::Team => teams.get(&id),
+    }?;
+    Some(OwnerPayload {
+        login: identity.login.clone(),
+        kind,
+        name: identity.name.clone(),
+    })
 }
