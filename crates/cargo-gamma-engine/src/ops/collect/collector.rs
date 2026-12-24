@@ -2759,7 +2759,7 @@ impl<'a> Collector<'a> {
             Expr::Group(group) => self.indexed_place_type(&group.expr, scope),
             Expr::Unary(unary) if matches!(unary.op, UnOp::Deref(_)) => {
                 let (ty, origin) = self.indexed_place_type(&unary.expr, scope)?;
-                let element = ty.and_then(|ty| match ty {
+                let element = ty.and_then(|ty| match values::strip(ty) {
                     Type::Reference(reference) => Some(reference.elem.as_ref()),
                     _ => None,
                 });

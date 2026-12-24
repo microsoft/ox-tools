@@ -8944,6 +8944,22 @@ fn parenthesized_reference_types_keep_dereferenced_method_return_types() {
             "{parameter}: {binding} {receiver}"
         );
     }
+    // The type of a static or a constant comes from the file's index, by its own lookup.
+    for (item, receiver) in [
+        ("static SHARED: &Owner = &OWNER;", "*SHARED"),
+        ("static SHARED: (&Owner) = &OWNER;", "*SHARED"),
+        ("static SHARED: &(&Owner) = &&OWNER;", "**SHARED"),
+        ("const SHARED: (&Owner) = &Owner;", "*SHARED"),
+    ] {
+        let source = format!(
+            "struct Owner; impl Owner {{ fn make(&self) -> Result<u8, ()> {{ Ok(1) }} }} static OWNER: Owner = Owner; {item} fn f(flag: bool) {{ loop {{ let _ = match flag {{ true => ({receiver}).make(), false => {{ continue; }} }}; }} }}"
+        );
+        assert_eq!(
+            mutators(&source, "loop.delete_continue", &CfgSet::parse("")),
+            Vec::<&str>::new(),
+            "{item} {receiver}"
+        );
+    }
 }
 
 #[test]
