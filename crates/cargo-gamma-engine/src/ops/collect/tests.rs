@@ -96,6 +96,35 @@ fn bounded_trait_object_substitutions_in_alias_iterators() {
 }
 
 #[test]
+fn bounded_trait_object_substitutions_preserve_callable_iterator_rendering() {
+    let source = "
+        type Callback = dyn core::ops::Fn() -> char + Send;
+        fn passthrough(cb: &Callback) -> &Callback { cb }
+        pub fn f(input: &Callback) -> String {
+            let cb = passthrough(input);
+            cb().to_uppercase().collect()
+        }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let found = candidates(source, "string.upper_to_lower");
+
+    assert_eq!(found.iter().map(|candidate| candidate.shape).collect::<Vec<_>>(), [Shape::IterExpr]);
+
+    let definitions = into_definitions(&file, found);
+    let assigned = definitions
+        .iter()
+        .map(|definition| AssignedMutant::new(Ordinal::new(1), definition))
+        .collect::<Vec<_>>();
+    let rendered = instrument(source, &assigned).unwrap();
+
+    assert!(
+        rendered.contains(
+            "(if ::gamma_rt::a(1u32) { ::gamma_rt::Either::L(cb().to_lowercase()) } else { ::gamma_rt::Either::R(cb().to_uppercase()) })"
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn doc_heavy_attributes_preserve_the_collected_population() {
     let plain = "fn f(value: u8) -> u8 { value + 7 }";
     let documented = format!("{}{}", "/// a line of documentation\n".repeat(256), plain);

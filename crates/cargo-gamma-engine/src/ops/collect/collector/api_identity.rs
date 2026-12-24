@@ -74,7 +74,7 @@ impl Collector<'_> {
     pub(super) fn callable_output(&self, ty: &Type, scope: &ScopePath) -> Option<Type> {
         let types = self.types_in_scope(scope);
         let ty = types.resolve_alias(ty);
-        let bounds = match ty {
+        let bounds = match strip(ty) {
             Type::ImplTrait(implementation) => &implementation.bounds,
             Type::TraitObject(object) => &object.bounds,
             Type::Reference(reference) => return self.callable_output(&reference.elem, scope),

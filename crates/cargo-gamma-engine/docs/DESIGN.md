@@ -168,7 +168,8 @@ When `Self` substitution or alias expansion places a multiply bounded trait
 object beneath a reference, normalization groups the referent with parentheses.
 The resulting type remains valid when reconstructed inside tuples or iterator
 arguments; nominal, single-bound, and already parenthesized referents retain
-their existing shapes.
+their existing shapes. Callable-output inference sees through this grouping,
+retaining iterator unification for character casing on callback results.
 
 Standard-library recognition requires genuine external provenance. A local
 lookalike or a foreign crate renamed to `std`, `core`, or another recognized
