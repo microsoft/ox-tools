@@ -322,7 +322,9 @@ impl Hints {
                         .map(|hint| ((hint.file.clone(), hint.id.clone()), hint)),
                 );
                 output.mutants = exact.into_values().collect();
-                output.generalized.merge_from(incoming.generalized);
+                if let Ok(merged) = merge_generalized(&output.generalized, &incoming.generalized) {
+                    output.generalized = merged;
+                }
             }
         }
         output
@@ -1442,6 +1444,180 @@ mod tests {
     }
 
     #[test]
+    fn layered_inputs_preserve_disjoint_reach_and_replace_only_matching_sites() {
+        let (_directory, root) = workspace("layered-reach-");
+        let mut site = record::SiteIdentity::from_mutant(&fixtures::mutant());
+        site.item = "first".into();
+        let mut other = site.clone();
+        other.item = "second".into();
+        for (name, identity, test) in [
+            ("ci.yaml", &site, "ci"),
+            ("local.yaml", &other, "local"),
+            ("override.yaml", &site, "override"),
+        ] {
+            let mut hints = survivor_hints();
+            hints.generalized.test_sets = vec![vec![killer(test)]];
+            hints.generalized.reach = vec![record::ReachCluster {
+                site: identity.clone(),
+                test_set: 0,
+            }];
+            fs::write(root.join(name), hints.rendered().unwrap()).unwrap();
+        }
+        for (inputs, expected) in [
+            (vec!["ci.yaml".into(), "local.yaml".into()], "ci"),
+            (vec!["ci.yaml".into(), "local.yaml".into(), "override.yaml".into()], "override"),
+        ] {
+            let loaded = Hints::load_files(&root, &inputs);
+            assert_eq!(loaded.generalized.reach.len(), 2);
+            for (identity, test) in [(&site, expected), (&other, "local")] {
+                let cluster = loaded.generalized.reach.iter().find(|cluster| &cluster.site == identity).unwrap();
+                let index = usize::try_from(cluster.test_set).unwrap();
+                assert_eq!(loaded.generalized.test_sets[index], [killer(test)]);
+            }
+        }
+    }
+
+    #[test]
+    fn layered_inputs_ignore_unsupported_generalized_data_without_losing_exact_overrides() {
+        let (_directory, root) = workspace("layered-unsupported-");
+        let site = record::SiteIdentity::from_mutant(&fixtures::mutant());
+        let mut first = survivor_hints();
+        first.generalized.test_sets = vec![vec![killer("retained")]];
+        first.generalized.reach = vec![record::ReachCluster { site, test_set: 0 }];
+        fs::write(root.join("first.yaml"), first.rendered().unwrap()).unwrap();
+        let mut incoming = first.clone();
+        let id = incoming.mutants[0].id.clone();
+        incoming.mutants[0].killer = Some(killer("override"));
+        for (version, index) in [(999, 0), (record::GENERALIZED_HINTS_VERSION, 99)] {
+            let mut artifact: yaml_serde::Value = yaml_serde::from_str(&incoming.rendered().unwrap()).unwrap();
+            artifact["generalized"]["version"] = version.into();
+            artifact["generalized"]["reach"][0]["testSet"] = index.into();
+            fs::write(root.join("unsupported.yaml"), yaml_serde::to_string(&artifact).unwrap()).unwrap();
+            let loaded = Hints::load_files(&root, &["first.yaml".into(), "unsupported.yaml".into()]);
+            assert_eq!(loaded.probes()[&id].test, "override");
+            assert_eq!(loaded.generalized, first.generalized);
+        }
+    }
+
+    #[test]
+    fn cleanup_preserves_cross_file_default_and_selection_dependent_return_identities() {
+        let (_directory, root) = workspace("cleanup-return-context-");
+        let cfg = crate::cfg::CfgSet::unconditional();
+        for (text, selected, module) in [
+            (
+                "mod model; pub fn widget() -> model::Widget { model::Widget }\n",
+                "fn_value.default",
+                "model",
+            ),
+            (
+                "mod std; pub fn widget() -> std::Widget { std::Widget }\n",
+                "fn_value.default",
+                "std",
+            ),
+            (
+                "mod model; pub fn set(value: &mut model::Widget) { *value = model::Widget; }\n",
+                "assign_value.default",
+                "model",
+            ),
+            ("#[gamma::value(9)] pub fn value(a: u8) -> u8 { a + 1 }\n", "fn_value.zero", "model"),
+        ] {
+            let model_path = format!("src/{module}.rs");
+            let model = crate::parse::SourceFile::parse(model_path.clone(), "#[derive(Default)] pub struct Widget;\n".into()).unwrap();
+            fs::write(root.join(&model_path), model.text()).unwrap();
+            let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).unwrap();
+            fs::write(root.join("src/lib.rs"), text).unwrap();
+            let mut defaults = crate::ops::collect::Defaults::of_source_in(source.ast(), &cfg, "src/lib.rs");
+            defaults.absorb(crate::ops::collect::Defaults::of_source_in(model.ast(), &cfg, &model_path));
+            defaults.bind_sources(&[
+                ("src/lib.rs".into(), "src/lib.rs".into(), Vec::new()),
+                (model_path, "src/lib.rs".into(), vec![module.into()]),
+            ]);
+            let selection = crate::ops::Selection::parse(selected).unwrap();
+            let mutants = crate::ops::collect::into_mutants(
+                &source,
+                "subject",
+                crate::ops::collect::collect_with(&source, &selection, &cfg, &defaults),
+            );
+            assert_eq!(mutants.len(), 1, "{text}");
+            let mut hints = survivor_hints();
+            hints.mutants = vec![Hint {
+                file: mutants[0].file.to_path_buf(),
+                id: mutants[0].id.clone(),
+                killer: Some(killer("retained")),
+                unviable: false,
+            }];
+            assert_eq!(hints.cleaned(&root, &[]).unwrap().mutants, hints.mutants, "{selected}");
+            fs::write(root.join("src/lib.rs"), "pub const VALUE: u8 = 7;\n").unwrap();
+            assert_eq!(hints.cleaned(&root, &[]).unwrap().mutants, [] as [Hint; 0]);
+        }
+    }
+
+    #[test]
+    fn cleanup_retains_uncertain_return_types_and_shadowed_type_names_but_cleans_known_types() {
+        let (_directory, root) = workspace("cleanup-type-context-");
+        for (output, declaration, retained) in [
+            ("model::Widget", "mod model;", true),
+            ("core::option::Option<model::Widget>", "", true),
+            ("impl Iterator<Item = model::Widget>", "", true),
+            ("impl core::iter::Iterator<Item = u8>", "", true),
+            ("<model::Widget as Factory>::Value", "", true),
+            ("<u8 as core::ops::Add>::Output", "", true),
+            ("u8", "type u8 = model::Widget;", true),
+            ("u8", "struct std;", true),
+            ("u8", "enum core { Value }", true),
+            ("u8", "union alloc { value: u8 }", true),
+            ("u8", "trait std {}", true),
+            ("u8", "extern crate model as std;", true),
+            ("u8", "extern crate model;", false),
+            ("u8", "use model::u8;", true),
+            ("u8", "use model::Widget;", false),
+            ("u8", "use model::Widget as u8;", true),
+            ("u8", "use model::Widget as Other;", false),
+            ("u8", "use model::*;", true),
+            ("u8", "use core::primitive::u8 as Other;", false),
+            ("u8", "use core::primitive::u8;", true),
+            ("u8", "use core::primitive::u8 as u8;", true),
+            ("u8", "#[cfg(test)] mod tests { use super::*; }", false),
+            ("u8", "#[test] fn test_only() -> model::Widget { loop {} }", false),
+            ("u8", "", false),
+            ("core::option::Option<u8>", "", false),
+            ("()", "", false),
+        ] {
+            let text = format!("{declaration}\npub fn value() -> {output} {{ loop {{}} }}\n");
+            crate::parse::SourceFile::parse("src/lib.rs", text.clone()).unwrap();
+            fs::write(root.join("src/lib.rs"), &text).unwrap();
+            let hints = survivor_hints();
+            assert_eq!(hints.cleaned(&root, &[]).unwrap().mutants.len(), usize::from(retained), "{text}");
+        }
+        fs::write(root.join("src/lib.rs"), "pub fn value() {}\n").unwrap();
+        assert_eq!(survivor_hints().cleaned(&root, &[]).unwrap().mutants, [] as [Hint; 0]);
+        for output in [
+            "bool",
+            "char",
+            "&str",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "u128",
+            "usize",
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "i128",
+            "isize",
+            "f32",
+            "f64",
+            "std::vec::Vec<u8>",
+            "alloc::vec::Vec<u8>",
+        ] {
+            fs::write(root.join("src/lib.rs"), format!("pub fn value() -> {output} {{ loop {{}} }}\n")).unwrap();
+            assert_eq!(survivor_hints().cleaned(&root, &[]).unwrap().mutants, [] as [Hint; 0], "{output}");
+        }
+    }
+
+    #[test]
     fn cleanup_removes_obsolete_ids_and_paths_but_retains_conditional_or_unparseable_sources() {
         let (_directory, root) = workspace("cleanup-hints-");
         let selection = crate::ops::Selection::parse("all").unwrap();
@@ -1569,9 +1745,9 @@ mod tests {
     #[test]
     fn cleanup_preserves_configured_error_mutants_and_external_file_hints_without_skipping_local_files() {
         let (_directory, root) = workspace("cleanup-errors-");
-        let text = "pub fn value() -> Result<u8, Fault> { Ok(7) }\n";
+        let text = "pub fn value() -> core::result::Result<u8, u8> { Ok(1) }\n";
         fs::write(root.join("src/lib.rs"), text).unwrap();
-        let errors = vec!["Fault::Busy".to_owned()];
+        let errors = vec!["7".to_owned()];
         let mut selection = crate::ops::Selection::parse("all").unwrap();
         selection.set_errors(errors.clone());
         let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).unwrap();
@@ -1579,7 +1755,7 @@ mod tests {
         let mut hints = survivor_hints();
         hints.mutants = mutants
             .iter()
-            .filter(|mutant| mutant.replacement.contains("Fault::Busy"))
+            .filter(|mutant| mutant.replacement.contains("Err(7)"))
             .map(|mutant| Hint {
                 file: mutant.file.to_path_buf(),
                 id: mutant.id.clone(),
@@ -1602,7 +1778,7 @@ mod tests {
                 unviable: false,
             });
             let local = Utf8PathBuf::from(format!("src/local-{index}.rs"));
-            fs::write(root.join(&local), text).unwrap();
+            fs::write(root.join(&local), "pub fn value(x: u8) -> u8 { x + 7 }\n").unwrap();
             hints.mutants.push(Hint {
                 file: local,
                 id: expected[0].id.clone(),
@@ -1622,6 +1798,29 @@ mod tests {
         );
         assert_eq!(cleaned.mutants.len(), expected.len() + 8);
         assert_eq!(cleaned.generalized.binaries, hints.generalized.binaries);
+    }
+
+    #[test]
+    fn cleanup_propagates_containment_refusal_with_the_source_label_on_every_platform() {
+        let (_directory, root) = workspace("cleanup-containment-");
+        let outside = root.parent().unwrap().join("outside.rs");
+        let destination = crate::paths::physical(&outside).unwrap();
+        let boundary = crate::paths::physical(&root).unwrap();
+        let hints = survivor_hints();
+        let error = hints
+            .cleaned_with(&root, &[], |path, actual_root, purpose| {
+                assert_eq!(path, root.join("src/lib.rs"));
+                assert_eq!(actual_root, root);
+                crate::paths::require_within(&outside, actual_root, purpose)
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!(
+                "refusing to use a hints source file `{outside}`, which resolves to `{destination}` outside its permitted root `{boundary}`"
+            )
+        );
+        assert_eq!(hints.mutants.len(), 1);
     }
 
     #[test]
@@ -1645,7 +1844,7 @@ mod tests {
         let error = hints.cleaned(&root, &[]).unwrap_err();
         assert!(error.message().contains("while cleaning hints"), "{error}");
         assert_eq!(hints.mutants.len(), 1);
-        let mut external = hints.clone();
+        let mut external = hints;
         external.mutants[0].file = "../outside.rs".into();
         assert_eq!(external.cleaned(&root, &[]).unwrap(), external);
         #[cfg(unix)]
@@ -1656,7 +1855,7 @@ mod tests {
             fs::remove_file(&source).unwrap();
             std::os::unix::fs::symlink(&external_file, &source).unwrap();
             let narrow = root.join("src");
-            let mut linked = hints;
+            let mut linked = external;
             linked.mutants[0].file = "lib.rs".into();
             let error = linked.cleaned(&narrow, &[]).unwrap_err();
             assert!(error.message().contains("outside its permitted root"), "{error}");

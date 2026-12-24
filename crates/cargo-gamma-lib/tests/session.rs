@@ -1741,7 +1741,6 @@ fn a_run_through_nextest_reaches_the_same_verdicts_as_one_through_the_binaries()
 #[test]
 fn nextest_workspace_keeps_runtime_only_in_packages_with_emitted_mutants_on_repeated_runs() {
     step_aside_if_nested!();
-    step_aside_without_nextest!();
     let dir = workspace("");
     let cache = TempDir::new().unwrap();
     fs::write(
@@ -1769,6 +1768,9 @@ fn nextest_workspace_keeps_runtime_only_in_packages_with_emitted_mutants_on_repe
         );
     }
     for runner in [Vec::new(), vec!["--nextest"], vec!["--nextest", "--test-workspace"]] {
+        if !runner.is_empty() {
+            step_aside_without_nextest!();
+        }
         let mut args = vec![
             "--mutators",
             "arith",

@@ -663,6 +663,11 @@ All relative hints paths start at the workspace root.
 Explicit hints cleanup uses current source rather than a campaign population.
 It removes entries for deleted files and obsolete identities in unconditional source.
 It retains uncertain identities in conditionally compiled or unparseable source.
+Nonstandard type annotations, trait bounds, and shadowed standard names also
+retain their files' hints. Package declarations
+affect return and assignment mutations that a file-local scan cannot reproduce.
+Cleanup collects both stated and fallback return mutations and publishes structural
+test-set compaction even when logical record counts do not change.
 Cleanup supports preview and uses the same atomic publication checks as promotion.
 
 Completed ledgers retain observed source and outcomes even when conservative

@@ -64,6 +64,28 @@ mod final_survivor_tests {
     use super::*;
 
     #[test]
+    fn runtime_link_save_refusal_preserves_the_initial_manifest_and_allows_retry() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let path = root.join("Cargo.toml");
+        let original = "[package]\nname='subject'\nversion='0.0.0'\n# retained\n";
+        fs::write(&path, original).unwrap();
+        let mut manifest = Manifest::read(&path).unwrap();
+        manifest.link_runtime(&root.join("runtime")).unwrap();
+        let error = manifest
+            .save_with(|actual_path, text| {
+                assert_eq!(actual_path, path);
+                assert!(text.contains("gamma_rt"));
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            })
+            .unwrap_err();
+        assert_eq!(error.message(), format!("could not update `{path}`"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        manifest.save().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("gamma_rt"));
+    }
+
+    #[test]
     fn injecting_guards_preserves_the_coordinators_matching_runtime_dependency() {
         let mut manifest = Manifest {
             path: "coordinator/Cargo.toml".into(),
@@ -413,12 +435,15 @@ impl Manifest {
 
     /// Writes the manifest back if anything changed.
     pub(super) fn save(&self) -> Result<()> {
+        self.save_with(|path, text| fs::write(path, text))
+    }
+
+    pub(super) fn save_with(&self, write: impl FnOnce(&Utf8Path, &str) -> std::io::Result<()>) -> Result<()> {
         if !self.changed {
             return Ok(());
         }
 
-        fs::write(self.path.as_std_path(), self.document.to_string())
-            .map_err(|cause| error!("could not update `{}`", self.path).caused_by(cause))
+        write(&self.path, &self.document.to_string()).map_err(|cause| error!("could not update `{}`", self.path).caused_by(cause))
     }
 
     /// Rewrites every relative path that leaves the copied tree so that it points back into the

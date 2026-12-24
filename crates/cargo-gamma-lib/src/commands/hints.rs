@@ -42,7 +42,7 @@ pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> 
             ..super::cli::SelectArgs::default()
         })?;
         let cleaned = existing.cleaned(&root, &config.errors)?;
-        let cleaned = if cleaned.changes_from(&existing).is_empty() {
+        let cleaned = if cleaned == existing {
             existing.clone()
         } else {
             Hints::merged(&existing, cleaned, true, &root)?
@@ -151,7 +151,8 @@ fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: Prepared
         return Ok(EXIT_OK);
     }
 
-    let promotion = if !args.replace && generation.is_some() && changes.is_empty() {
+    let unchanged = changes.is_empty() && (!args.cleanup || merged == existing);
+    let promotion = if !args.replace && generation.is_some() && unchanged {
         merged.counts()
     } else {
         merged.write_from_locked(&path, generation)?

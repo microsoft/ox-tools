@@ -80,6 +80,13 @@ It removes obsolete identities and entries for deleted files.
 It preserves entries in unparseable files and files with conditional compilation
 other than `#[cfg(test)]`, because their identities can depend on another build configuration.
 Cleanup also removes obsolete generalized entries and unused reaching-test sets.
+It retains files with nonstandard type annotations, trait bounds, or imports
+and declarations that can shadow standard names. Package-wide
+declarations can change their eligible mutants, so a file-local scan cannot prove
+those hints stale. Primitive and explicitly qualified standard-library types
+remain cleanable when the file has no such uncertainty.
+Cleanup also collects fallback return mutations with stated-value hints disabled.
+Unused test-set compaction is published even when no logical hint record changes.
 Unsupported artifacts remain untouched.
 
 Format version 4 groups mutants by workspace-relative source file.

@@ -1090,6 +1090,32 @@ fn hints_cleanup_needs_no_campaign_and_previews_then_atomically_removes_stale_en
 }
 
 #[test]
+fn hints_cleanup_publishes_unused_test_set_compaction_without_logical_record_changes() {
+    let dir = workspace(SUBJECT);
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let (code, host) = invoke(&dir, &["hints", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let output = dir.path().join("local.yaml");
+    let mut artifact: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+    artifact["generalized"] = yaml_serde::from_str(
+        "version: 3\nitems: []\nbinaries: []\nreach: []\ntestSets:\n- - package: subject\n    target: lib:subject\n    test: obsolete\n",
+    )
+    .unwrap();
+    let original = yaml_serde::to_string(&artifact).unwrap();
+    fs::write(&output, &original).unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml", "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.err().contains("Wrote"), "{}", host.err());
+    let cleaned: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+    assert_eq!(cleaned["files"], artifact["files"]);
+    assert_eq!(cleaned["generalized"]["testSets"].as_sequence().unwrap().len(), 0);
+}
+
+#[test]
 fn hints_cleanup_returns_configuration_and_source_errors_without_replacing_the_artifact() {
     let dir = workspace(SUBJECT);
     let population = population(&dir);

@@ -855,16 +855,6 @@ mod final_survivor_tests {
         std::fs::remove_dir(&manifest).unwrap();
         std::fs::write(&manifest, original).unwrap();
         work.retain_runtime_links(&HashSet::default()).unwrap();
-        let permissions = std::fs::metadata(&manifest).unwrap().permissions();
-        let mut readonly = permissions.clone();
-        readonly.set_readonly(true);
-        std::fs::set_permissions(&manifest, readonly).unwrap();
-        if std::fs::write(&manifest, original).is_err() {
-            let error = work.link_runtime("without", &plan.files).unwrap_err();
-            assert!(error.message().contains("could not update"), "{error}");
-            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
-        }
-        std::fs::set_permissions(&manifest, permissions).unwrap();
     }
 
     #[test]

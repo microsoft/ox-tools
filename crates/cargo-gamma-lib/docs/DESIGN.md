@@ -929,6 +929,11 @@ Conditionally compiled files other than ordinary test modules and unparseable
 files retain their entries. Their absence from one discovery cannot prove staleness.
 Cleanup supports `--dry-run`, refuses unsupported generations, and reuses promotion
 locking and compare-before-publication safeguards.
+Nonstandard type annotations, trait bounds, and shadowed standard names preserve
+their files' entries. File-local declaration
+evidence is incomplete for return and assignment mutations.
+Cleanup unions separately converted stated-value and fallback mutation passes.
+Structural test-set compaction is published even when logical record counts are unchanged.
 
 Checked-in hints use grouped YAML schema version 4. Ordinary `cargo gamma hints` reads
 the persisted campaign record directly: after resolving and validating the
