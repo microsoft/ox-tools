@@ -2965,7 +2965,7 @@ pub(crate) fn claim_workspace(root: &Utf8Path) -> Result<File> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn claim_hints_destination(destination: &Utf8Path) -> Result<File> {
     let parent = destination.parent().unwrap_or(destination);
-    let base = default_cache_home(parent).join("hints").join(workspace_identity(destination));
+    let base = parent.join("target/cargo-gamma/hints").join(workspace_identity(destination));
     create_private_dir_all(&base).map_err(|cause| error!("could not create the hints publication cache at `{base}`").caused_by(cause))?;
     reject_linked_cache(&base)?;
     #[cfg(unix)]
@@ -5322,7 +5322,7 @@ pub(super) mod tests {
             let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
             let destination = root.join("shared.yaml");
             fs::write(&destination, "original").unwrap();
-            let base = default_cache_home(&root).join("hints").join(workspace_identity(&destination));
+            let base = root.join("target/cargo-gamma/hints").join(workspace_identity(&destination));
             create_private_dir_all(&base).unwrap();
             let prior_lock = if held {
                 Some(claim(&base).unwrap())
@@ -5351,7 +5351,7 @@ pub(super) mod tests {
             let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
             let destination = root.join("shared.yaml");
             fs::write(&destination, "original").unwrap();
-            let base = default_cache_home(&root).join("hints").join(workspace_identity(&destination));
+            let base = root.join("target/cargo-gamma/hints").join(workspace_identity(&destination));
             create_private_dir_all(base.parent().unwrap()).unwrap();
             if linked {
                 let other = root.join("other");

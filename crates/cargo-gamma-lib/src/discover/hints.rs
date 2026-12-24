@@ -2108,22 +2108,32 @@ mod tests {
             let expected = hints.rendered().unwrap();
             let mut competing = hints.clone();
             competing.mutants[0].killer = Some(killer("competing"));
+            let competing_home = second.join("cache");
             after_next_publication(move |path| {
-                let failure = competing
-                    .write_from_with_lock(&competing_path, Some(&expected), second_locked)
-                    .expect_err("another workspace cannot enter this destination's unfinished publication");
+                let failure = crate::testing::with_cache_home_at(competing_home, || {
+                    competing
+                        .write_from_with_lock(&competing_path, Some(&expected), second_locked)
+                        .expect_err("another workspace cannot enter this destination's unfinished publication")
+                });
                 assert!(failure.is_usage(), "{failure}");
                 assert!(failure.to_string().contains("another `cargo gamma` run"), "{failure}");
                 assert_eq!(fs::read_to_string(path).unwrap(), expected);
             });
-            assert!(hints.write_from_with_lock(&destination, None, first_locked).unwrap().changed);
+            assert!(
+                crate::testing::with_cache_home_at(first.join("cache"), || {
+                    hints.write_from_with_lock(&destination, None, first_locked)
+                })
+                .unwrap()
+                .changed
+            );
             let mut competing = hints.clone();
             competing.mutants[0].killer = Some(killer("after-verification"));
             assert!(
-                competing
-                    .write_from_with_lock(&destination, Some(&hints.rendered().unwrap()), second_locked)
-                    .unwrap()
-                    .changed,
+                crate::testing::with_cache_home_at(second.join("cache"), || {
+                    competing.write_from_with_lock(&destination, Some(&hints.rendered().unwrap()), second_locked)
+                })
+                .unwrap()
+                .changed,
                 "the destination lock must be released after verification"
             );
         }

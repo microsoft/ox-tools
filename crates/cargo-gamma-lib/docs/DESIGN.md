@@ -966,9 +966,11 @@ identities emitted by narrower campaign selections.
 Structural test-set compaction is published even when logical record counts are unchanged.
 
 Explicit and automatic hints publication also hold a lock keyed by the physical
-destination filename through verification and rollback. This lock uses a
-separate cache namespace, so independent workspaces sharing an output cannot
-overwrite each other's unfinished publication. Contention fails without waiting.
+destination filename through verification and rollback. The lock lives under
+`target/cargo-gamma/hints/<destination-identity>` beside the physical output file.
+Its location does not depend on cache-home settings or `--cache-dir`, so independent
+workspaces sharing an output cannot overwrite each other's unfinished publication.
+Contention fails without waiting.
 Publication resolves the physical filename once and preserves output symlinks.
 
 Checked-in hints use grouped YAML schema version 4. Ordinary `cargo gamma hints` reads

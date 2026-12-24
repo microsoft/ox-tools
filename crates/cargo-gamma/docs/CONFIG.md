@@ -75,6 +75,8 @@ Reading a hints file never selects it for writing.
 Explicit and automatic publication lock the physical output filename through
 verification and recovery. Independent workspaces that share an output cannot
 publish concurrently. A conflicting publisher stops without waiting.
+The lock lives under `target/cargo-gamma/hints/` beside the physical output file.
+Cache-home settings and `--cache-dir` do not change this location.
 
 `cargo gamma hints --cleanup` removes stale entries without requiring a campaign record.
 Add `--dry-run` to preview removals.
