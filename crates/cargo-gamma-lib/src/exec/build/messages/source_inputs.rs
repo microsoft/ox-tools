@@ -50,6 +50,7 @@ fn data_only_inputs_with(
             return None;
         }
         let mut ast = syn::parse_file(&text).ok()?;
+        ActiveModules.visit_file_mut(&mut ast);
         if has_conditional_path(&ast.items) || block_local_module(&ast).is_some() {
             return None;
         }
@@ -87,6 +88,39 @@ fn data_only_inputs_with(
     Some(data)
 }
 
+struct ActiveModules;
+
+impl ActiveModules {
+    fn keeps(item: &syn::Item) -> bool {
+        match item {
+            syn::Item::Mod(module) => configuration_allows(&module.attrs),
+            _ => true,
+        }
+    }
+}
+
+impl VisitMut for ActiveModules {
+    fn visit_file_mut(&mut self, i: &mut syn::File) {
+        i.items.retain(Self::keeps);
+        syn::visit_mut::visit_file_mut(self, i);
+    }
+
+    fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
+        if let Some((_, items)) = &mut i.content {
+            items.retain(Self::keeps);
+        }
+        syn::visit_mut::visit_item_mod_mut(self, i);
+    }
+
+    fn visit_block_mut(&mut self, i: &mut syn::Block) {
+        i.stmts.retain(|statement| match statement {
+            syn::Stmt::Item(item) => Self::keeps(item),
+            _ => true,
+        });
+        syn::visit_mut::visit_block_mut(self, i);
+    }
+}
+
 struct EmbeddedInputs<'a> {
     base: &'a Utf8Path,
     paths: HashSet<Utf8PathBuf>,
@@ -105,10 +139,6 @@ impl EmbeddedInputs<'_> {
 
 impl VisitMut for EmbeddedInputs<'_> {
     fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
-        if !configuration_allows(&i.attrs) {
-            i.content = Some((syn::token::Brace::default(), Vec::new()));
-            return;
-        }
         if let Some((_, items)) = &i.content {
             let (_, aliases) = inclusion_names_in_items(items, &CfgSet::unconditional());
             self.scoped_aliases(aliases, |this| syn::visit_mut::visit_item_mod_mut(this, i));
@@ -364,6 +394,32 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn inactive_namespaces_and_nested_paths_do_not_block_data_only_classification() {
+        for declaration in [
+            "#[cfg(any())] mod std {}",
+            "#[cfg(any())] mod outer { #[cfg_attr(all(), path=\"alternate.rs\")] mod shared; }",
+            "#[cfg(any())] mod outer { fn value() { #[path=\"shared.rs\"] mod shared; } }",
+            "fn value() { #[cfg(any())] mod std {} let _ = std::include_str!(\"shared.rs\"); }",
+            "mod outer { #[cfg(any())] mod std {} const DATA: &str = std::include_str!(\"shared.rs\"); }",
+        ] {
+            let source = format!("{declaration} const DATA: &str = std::include_str!(\"shared.rs\");");
+            assert_eq!(
+                graph("lib.rs", &[("lib.rs", &source), ("shared.rs", "pub fn guarded() {}")]).unwrap(),
+                HashSet::from_iter(["source-policy/shared.rs".into()]),
+                "{declaration}"
+            );
+        }
+        for declaration in [
+            "#[cfg(feature = \"unknown\")] mod std {}",
+            "#[cfg(feature = \"unknown\")] mod outer { #[cfg_attr(all(), path=\"alternate.rs\")] mod shared; }",
+            "fn value() { #[cfg(feature = \"unknown\")] mod std {} let _ = std::include_str!(\"shared.rs\"); }",
+        ] {
+            let source = format!("{declaration} const DATA: &str = std::include_str!(\"shared.rs\");");
+            assert!(graph("lib.rs", &[("lib.rs", &source)]).is_none(), "{declaration}");
+        }
     }
 
     #[test]

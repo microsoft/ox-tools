@@ -380,6 +380,8 @@ Ordinary module files continue to resolve their children under their own stems.
 This includes ordinary files named `lib.rs` or `main.rs`. Only Cargo's target
 source establishes crate-root context for ownership analysis.
 Proven-inactive module declarations do not establish compilation ownership.
+Ownership analysis removes them before path checks and namespace inventories,
+including inactive modules inside inline modules and function blocks.
 The existing configuration evaluator proves constant conditions while preserving
 unknown features, target predicates, and test contexts.
 Calls through block-local aliases of data macro names retain ownership before

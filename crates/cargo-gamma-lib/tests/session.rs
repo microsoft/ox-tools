@@ -1839,7 +1839,7 @@ fn shared_guard_workspace() -> TempDir {
         ),
         (
             "embed",
-            "#[cfg(any())] #[path=\"../../a/src/shared.rs\"] mod shared; use core::marker::PhantomData; #[doc = std::include_str!(\"../../a/src/shared.rs\")] macro_rules! noop { () => {} } pub fn double(x: u32) -> u32 { noop!(); let _ = PhantomData::<u32>; x }",
+            "#[cfg(any())] #[path=\"../../a/src/shared.rs\"] mod shared; #[cfg(any())] mod std {} #[cfg(any())] mod outer { #[cfg_attr(all(), path=\"alternate.rs\")] mod shared; } use core::marker::PhantomData; #[doc = std::include_str!(\"../../a/src/shared.rs\")] macro_rules! noop { () => {} } pub fn double(x: u32) -> u32 { noop!(); let _ = PhantomData::<u32>; x }",
         ),
         (
             "bytes",

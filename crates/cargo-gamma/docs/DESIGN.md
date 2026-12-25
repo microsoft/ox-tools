@@ -81,6 +81,7 @@ For each guarded file, compiler ownership takes precedence over reporting owners
 A reporting package only provides fallback ownership when compiler evidence is unavailable for that file.
 Ownership analysis resolves ordinary `lib.rs` and `main.rs` modules under their file stems, not as crate roots.
 Proven-inactive modules do not turn embedded data into compiled source. Unknown configuration predicates remain conservative.
+Ownership analysis removes inactive modules before path and namespace checks, including modules in function blocks.
 
 The implementation crates for the executable form one versioned unit, not a reusable
 library API.
