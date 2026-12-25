@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use axum::http::header;
 use cargo_aprz_backend::config::{IngestOptions, StorageOptions};
 use cargo_aprz_backend::storage::TableClient;
-use cargo_aprz_backend::{api_router_with_clock, ingest_with_store, run_refresh_sweep};
+use cargo_aprz_backend::{api_router, api_router_with_clock, ingest_with_store, run_refresh_sweep};
 use cargo_aprz_protocol::{ArtifactEnvelope, ArtifactKind, DocsPayload, GitPayload, RepoSpec, artifact_blob_path};
 use fetch::tokio::TokioDeps;
 use fetch::{HttpClient, StatusCode};
@@ -229,6 +229,54 @@ async fn missing_crates_table_does_not_replace_active_catalog() {
             .expect("manifest still exists"),
         active
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
+async fn api_serves_cached_catalog_while_background_reload_updates_it() {
+    let azurite = Azurite::start();
+    let store = azurite.store();
+    store.ensure_schema().await.expect("schema exists");
+    let archives = ArchiveServer::start().await;
+    ingest(&azurite, &archives, vec!["alp"]).await;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("API port binds");
+    let address = listener.local_addr().expect("API address");
+    let router = api_router(store.clone()).await.expect("router builds");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("API serves");
+    });
+    let client = http_client();
+    let base = format!("http://{address}");
+
+    ingest(&azurite, &archives, Vec::new()).await;
+    let stale = tokio::time::timeout(Duration::from_secs(2), client.get(format!("{base}/v1/crates/Beta")).fetch())
+        .await
+        .expect("the stale-catalog response does not wait for reload")
+        .expect("stale-catalog request succeeds");
+    assert_eq!(stale.status(), StatusCode::OK);
+    assert_eq!(status_from_response(stale).await, "unavailable");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!("{base}/v1/crates/Beta"))
+                .fetch()
+                .await
+                .expect("reloaded-catalog request succeeds");
+            assert_eq!(response.status(), StatusCode::OK);
+            if status_from_response(response).await == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background Catalog reload completes");
+
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

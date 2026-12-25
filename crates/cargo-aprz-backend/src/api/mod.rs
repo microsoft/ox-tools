@@ -17,6 +17,8 @@ use crate::storage::fact_store_from_options;
 
 // Retries quickly recover from brief startup outages without producing an aggressive retry loop.
 const INITIALIZATION_RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
+/// Minute cadence bounds Catalog staleness without adding continuous Storage reads.
+const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Runs the public Axum Origin until a shutdown signal arrives.
 pub(crate) async fn run(options: &ServeApiOptions) -> Result<(), ohno::AppError> {
@@ -31,6 +33,12 @@ pub(crate) async fn run(options: &ServeApiOptions) -> Result<(), ohno::AppError>
             tracing::error!("{error}; retrying initialization in {delay:?}");
             tokio::time::sleep(delay).await;
             delay_index = delay_index.saturating_add(1).min(INITIALIZATION_RETRY_DELAYS.len() - 1);
+        }
+        let mut interval = tokio::time::interval(CATALOG_REFRESH_INTERVAL);
+        _ = interval.tick().await;
+        loop {
+            _ = interval.tick().await;
+            reload.refresh_if_changed().await;
         }
     });
     serve(listener, router).with_graceful_shutdown(shutdown()).await?;

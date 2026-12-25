@@ -93,9 +93,9 @@ pub struct CommonArgs {
     #[arg(long, value_name = "URL", env = "APRZ_BACKEND_URL")]
     pub backend_url: Option<url::Url>,
 
-    /// Overall timeout for pending Fact Service resources.
-    #[arg(long, value_name = "DURATION", default_value = "5m", value_parser = super::duration::parse)]
-    pub wait_timeout: Duration,
+    /// Optional overall timeout for pending Fact Service resources (waits indefinitely when omitted).
+    #[arg(long, value_name = "DURATION", value_parser = super::duration::parse)]
+    pub wait_timeout: Option<Duration>,
 
     /// Set the logging level for diagnostic output
     #[arg(long, value_name = "LEVEL", default_value = "none", global = true)]
@@ -536,7 +536,7 @@ fn report_unanalyzable_crates<W: Write>(writer: &mut W, failed_crates: &[CrateFa
             ProviderResult::Error(err) => {
                 let _ = writeln!(writer, "  Could not gather information for crate '{}': {err:#}", facts.crate_spec);
             }
-            ProviderResult::Found(_) | ProviderResult::Unavailable(_) => {}
+            ProviderResult::Found(_) | ProviderResult::Unavailable => {}
         }
     }
 }

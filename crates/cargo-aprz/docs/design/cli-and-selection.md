@@ -127,34 +127,34 @@ use the shared cached service; there is no `--ignore-cached` mode.
 | `--manifest-path PATH` | Selects the `Cargo.toml` used for metadata and workspace discovery. |
 | `-c, --config PATH` | Selects the policy file instead of the workspace `aprz.toml`. |
 | `--backend-url URL` | Selects the Fact Service base URL with highest precedence. |
-| `--wait-timeout DURATION` | Bounds the complete pending-data operation across both request waves. |
+| `--wait-timeout DURATION` | Sets an optional overall deadline for pending Fact Service data. |
 | `--console[=SECTIONS]` | Selects terminal appraisal, reason, and metric output. |
 | `--html`, `--json`, `--csv`, `--excel` | Select one or more file reports. |
 | `--error-if-high-risk`, `--error-if-medium-risk` | Makes the command exit with an error when risk is high enough. |
 
 ## Waiting and progress
 
-The CLI starts requests in Wave 1 and Wave 2. It always waits for `pending`
-resources. `--wait-timeout` sets one overall deadline. The deadline starts
-with the first request and continues across the waves and every polling
-attempt.
+The CLI always waits for `pending` resources. By default, pending polling waits
+indefinitely and the user can cancel it with Ctrl+C. `--wait-timeout DURATION`
+sets an optional overall deadline that starts with the first resource fetch and
+continues across both stages and every polling attempt.
 
-The CLI starts the required Wave 1 requests in parallel:
-`/v1/crates/{name}`, `/v1/crates/{name}/{version}`,
-`/v1/crates/{name}/{version}/code`, and
-`/v1/crates/{name}/{version}/docs`. For a target that omits its version, the
-crate URL first supplies `latest_version`; the client starts the version,
-code, and docs requests once it knows that version.
+Stage 1, `Catalog`, first fetches one crate Catalog resource for each unique
+crate name in parallel. For targets that omit a version, that resource supplies
+`latest_version`. The client then fetches one version Catalog resource for each
+deduplicated crate reference in parallel. Catalog states are terminal
+immediately.
 
-When the version URL returns `repo_spec`, the client deduplicates that
-identifier and immediately starts Wave 2 for `/git`, `/hosting`, and
-`/coverage`. It does not wait for `/code` or `/docs` to leave `pending`.
+Stage 2, `Collecting`, starts after every version Catalog fetch resolves. It
+fetches `/code` and `/docs` for each found version in parallel. It also
+deduplicates every `repo_spec` returned by the version Catalog resources and
+fetches `/git`, `/hosting`, and `/coverage` for each unique repository in
+parallel with the version resources.
 
-Catalog URL states are terminal immediately. The analyzed URLs can return
-`pending`; the client polls each pending URL according to the pending cache
-interval. A pending URL does not reset the deadline. `unavailable` is terminal
-for the current run and is never polled. The client treats the affected metrics
-as missing under fail-open Policy.
+The analyzed resources can return `pending`; the client polls each pending URL
+according to the pending cache interval. A pending URL does not reset the
+deadline. `unavailable` is terminal for the current run and is never polled.
+The client treats the affected metrics as missing under fail-open Policy.
 
 If the deadline expires, the command fails with a single diagnostic that
 identifies the retrieval timeout. Ready data received before expiry remains
@@ -166,20 +166,23 @@ sequenceDiagram
     participant C as cargo-aprz
     participant S as Fact Service
     C->>C: Start one wait deadline
-    par Wave 1 requests
+    Note over C,S: Stage 1: Catalog
+    par Fetch deduplicated crate Catalog resources
         C->>S: GET /v1/crates/{name}
         S-->>C: ready or unavailable
-    and
+    end
+    par Fetch version Catalog resources
         C->>S: GET /v1/crates/{name}/{version}
         S-->>C: ready with repo_spec, or unavailable
-    and
+    end
+    Note over C,S: Stage 2: Collecting
+    par Fetch found-version resources
         C->>S: GET /v1/crates/{name}/{version}/code
         S-->>C: ready, pending, or unavailable
     and
         C->>S: GET /v1/crates/{name}/{version}/docs
         S-->>C: ready, pending, or unavailable
-    end
-    par Wave 2 starts when version URL returns repo_spec
+    and
         C->>S: GET /v1/repos/{host}/{owner}/{repo}/git
         S-->>C: ready, pending, or unavailable
     and
@@ -188,14 +191,9 @@ sequenceDiagram
     and
         C->>S: GET /v1/repos/{host}/{owner}/{repo}/coverage
         S-->>C: ready, pending, or unavailable
-    and
-        loop while Wave 1 analysis remains pending
-            C->>S: Poll /code or /docs
-            S-->>C: ready, pending, or unavailable
-        end
     end
-    loop while Wave 2 analysis remains pending
-        C->>S: Poll /git, /hosting, or /coverage
+    loop while an analyzed resource remains pending
+        C->>S: Poll /code, /docs, /git, /hosting, or /coverage
         S-->>C: ready, pending, or unavailable
     end
     C->>C: Aggregate, evaluate, and report
@@ -203,13 +201,18 @@ sequenceDiagram
 
 Progress phase labels use the command's explicit color policy. Colored labels
 are bold cyan. Plain mode emits no ANSI styling.
+The progress display reports a determinate `Catalog` stage followed by a
+determinate `Collecting` stage. `Catalog` counts `unique_crates + refs`
+resources. `Collecting` counts `2*V + 3*R` resources, where `V` is the number of
+found versions and `R` is the number of unique repositories. The progress text
+identifies resources that are waiting for analysis.
 
 ## Process outcomes
 
 | Condition | Exit status |
 | --- | --- |
 | Retrieval, configuration, report, or command failure | `1` |
-| `pending` data reaches the overall wait deadline | `1` |
+| `pending` data reaches an explicitly configured wait deadline | `1` |
 | Every requested target is `unavailable` from the crate or version URL | `1` |
 | Some targets are `unavailable` from the crate or version URL while others remain reportable | `0`, with warnings to standard error, unless another failure applies |
 | Selected high- or medium-risk error condition | `1` unless the target is allow-listed |

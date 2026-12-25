@@ -10,10 +10,6 @@ pub trait Progress: Send + Sync {
     ///
     /// The callback should return (total, current, message) to show progress
     /// as a percentage or fraction.
-    #[cfg_attr(
-        not(any(test, feature = "internals")),
-        expect(dead_code, reason = "determinate progress remains covered by compatibility tests")
-    )]
     fn set_determinate(&self, callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>);
 
     /// Configure indeterminate progress reporting.

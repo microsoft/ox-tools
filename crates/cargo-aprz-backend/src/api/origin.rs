@@ -94,24 +94,50 @@ impl OriginState {
         if Self::matches_manifest(cached.as_deref(), manifest.as_ref()) {
             return Ok(cached);
         }
-
-        let guard = Arc::clone(&self.reload_lock).lock_owned().await;
-        let manifest = self.store.read_active_manifest().await?;
-        let cached = self.index.read().await.clone();
-        if Self::matches_manifest(cached.as_deref(), manifest.as_ref()) {
+        if cached.is_some() {
+            self.trigger_background_reload();
             return Ok(cached);
         }
+
+        let guard = Arc::clone(&self.reload_lock).lock_owned().await;
         tokio::spawn({
             let state = self.clone();
             async move {
                 let _guard = guard;
-                let next = state.load_latest_index().await?;
-                *state.index.write().await = next.clone();
-                Ok(next)
+                state.refresh_cached_index().await
             }
         })
         .await
-        .into_app_err("joining Catalog reload")?
+        .into_app_err("joining Catalog reload")??;
+        Ok(self.index.read().await.clone())
+    }
+
+    /// Starts a deduplicated reload when request handling can keep serving its cache.
+    fn trigger_background_reload(&self) {
+        let Ok(guard) = Arc::clone(&self.reload_lock).try_lock_owned() else {
+            return;
+        };
+        tokio::spawn({
+            let state = self.clone();
+            async move {
+                let _guard = guard;
+                if let Err(error) = state.refresh_cached_index().await {
+                    tracing::error!("{error}; background Catalog reload failed");
+                }
+            }
+        });
+    }
+
+    /// Re-checks the manifest and atomically replaces a stale cached catalog.
+    async fn refresh_cached_index(&self) -> Result<(), ohno::AppError> {
+        let manifest = self.store.read_active_manifest().await?;
+        let cached = self.index.read().await.clone();
+        if Self::matches_manifest(cached.as_deref(), manifest.as_ref()) {
+            return Ok(());
+        }
+        let next = self.load_latest_index().await?;
+        *self.index.write().await = next;
+        Ok(())
     }
 
     async fn load_latest_index(&self) -> Result<Option<Arc<CatalogIndex>>, ohno::AppError> {
@@ -153,6 +179,14 @@ impl CatalogReload {
     /// Returns an error when Storage or catalog snapshot validation fails.
     pub async fn reload(&self) -> Result<(), ohno::AppError> {
         self.state.reload().await
+    }
+
+    /// Refreshes the active Catalog without making a request wait for periodic work.
+    pub(crate) async fn refresh_if_changed(&self) {
+        let _guard = Arc::clone(&self.state.reload_lock).lock_owned().await;
+        if let Err(error) = self.state.refresh_cached_index().await {
+            tracing::error!("{error}; periodic Catalog reload failed");
+        }
     }
 
     /// Ensures Storage resources before loading the initial Catalog.
@@ -432,4 +466,53 @@ fn internal_error(error: ohno::AppError) -> Response {
     let message = error.to_string();
     drop(error);
     (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tick::Clock;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::OriginState;
+    use crate::ingest::CatalogIndex;
+    use crate::storage::{CatalogManifest, FactStore, StorageAuth, StorageEndpoints};
+
+    #[tokio::test]
+    async fn cached_index_does_not_wait_for_an_occupied_reload_lock() {
+        let server = MockServer::start().await;
+        let manifest = CatalogManifest {
+            generation_id: "next".to_owned(),
+            published_at: 20,
+        };
+        Mock::given(method("GET"))
+            .and(path("/catalog/catalog-manifest.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"manifest\"")
+                    .set_body_json(&manifest),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = url::Url::parse(&server.uri()).expect("wiremock URL is valid");
+        let endpoints = StorageEndpoints::custom("account", endpoint.clone(), endpoint.clone(), endpoint);
+        let auth = StorageAuth::shared_key("account", "development-key").expect("development key is valid");
+        let state = OriginState::new_lazy(FactStore::new(endpoints, auth, "catalog"), Clock::new_tokio());
+        let cached = Arc::new(CatalogIndex::for_test("current", 10));
+        *state.index.write().await = Some(Arc::clone(&cached));
+        let reload_guard = Arc::clone(&state.reload_lock).lock_owned().await;
+
+        state.trigger_background_reload();
+        let result = tokio::time::timeout(Duration::from_secs(1), state.current_index())
+            .await
+            .expect("current_index returns without waiting for the held reload lock")
+            .expect("the cached Catalog remains readable");
+
+        assert!(Arc::ptr_eq(&cached, &result.expect("a cached Catalog exists")));
+        drop(reload_guard);
+    }
 }

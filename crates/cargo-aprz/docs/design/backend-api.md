@@ -170,7 +170,7 @@ the availability of its own fact source only.
 | --- | --- | --- |
 | `ready` for `/v1/crates/{name}` or `/v1/crates/{name}/{version}` | `public, max-age=3600` | The daily Catalog contains the requested fact data. |
 | `ready` for `/code`, `/docs`, `/git`, `/hosting`, or `/coverage` | `public, max-age=86400` | Analysis data is present in `data`. |
-| `pending` | `public, max-age=30` | Analysis is queued or running. The client polls within `--wait-timeout`. |
+| `pending` | `public, max-age=30` | Analysis is queued or running. The client polls according to its configured wait policy. |
 | `unavailable` | `public, max-age=300` | The requested item is absent from the active Catalog, the upstream source has no data, or analysis fails. |
 
 On the crate and version Catalog URLs, `unavailable` means that the crate or

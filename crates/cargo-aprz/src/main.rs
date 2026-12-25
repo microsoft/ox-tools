@@ -67,7 +67,7 @@
 //!    cargo aprz crates tokio
 //!    ```
 //!    `cargo-aprz` retrieves shared facts from the Fact Service. Pending analysis is
-//!    polled until `--wait-timeout` expires.
+//!    polled indefinitely by default. Pass `--wait-timeout` to set an overall deadline.
 //!
 //! 3. Get the metrics associated with the dependencies of a Rust project:
 //!    ```bash
@@ -346,7 +346,8 @@
 //! to troubleshooting connectivity problems. When logging is enabled, then normal console output is suspended.
 //!
 //! Select the Fact Service with `--backend-url`, `APRZ_BACKEND_URL`, or `backend_url`
-//! in `aprz.toml`, in that order. Use `--wait-timeout` to bound all pending-data polling.
+//! in `aprz.toml`, in that order. Pending data is polled indefinitely by default; use
+//! `--wait-timeout` to set an overall deadline.
 //!
 //! ## Collected Metrics
 //!

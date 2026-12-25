@@ -4,6 +4,7 @@
 //! Two-wave HTTP client for the public cargo-aprz Fact Service.
 
 use core::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cargo_aprz_protocol::{
@@ -15,7 +16,7 @@ use compact_str::CompactString;
 use fetch::HttpClient;
 use fetch::http::header::ACCEPT;
 use fetch::tokio::TokioDeps;
-use futures_util::future::join_all;
+use futures_util::future::try_join_all;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use ohno::{IntoAppError, app_err};
@@ -37,13 +38,12 @@ use crate::{HashMap, HashSet, Result};
 const POLL_INTERVAL_MIN: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_MAX: Duration = Duration::from_secs(30);
 
-type RepositoryMemo = Arc<Mutex<HashMap<RepoSpec, Arc<OnceCell<Result<Arc<RepositoryFacts>>>>>>>;
 type CatalogMemo = Arc<Mutex<HashMap<Arc<str>, Arc<OnceCell<Result<Arc<StatusEnvelope<CrateCatalogPayload>>>>>>>>;
 
 /// Retrieves all shared facts through independent, multiplexed HTTP resources.
 pub struct Collector {
     backend_url: Url,
-    wait_timeout: Duration,
+    wait_timeout: Option<Duration>,
     http: HttpClient,
     clock: Clock,
     bug_labels: Arc<BugLabelMatcher>,
@@ -62,13 +62,18 @@ impl core::fmt::Debug for Collector {
 impl Collector {
     /// Builds a direct Fact Service client.
     #[must_use]
-    pub fn new(backend_url: Url, wait_timeout: Duration, bug_labels: Arc<BugLabelMatcher>, progress: impl Progress + 'static) -> Self {
+    pub fn new(
+        backend_url: Url,
+        wait_timeout: Option<Duration>,
+        bug_labels: Arc<BugLabelMatcher>,
+        progress: impl Progress + 'static,
+    ) -> Self {
         Self::new_with_clock(backend_url, wait_timeout, bug_labels, progress, Clock::new_tokio())
     }
 
     fn new_with_clock(
         backend_url: Url,
-        wait_timeout: Duration,
+        wait_timeout: Option<Duration>,
         bug_labels: Arc<BugLabelMatcher>,
         progress: impl Progress + 'static,
         clock: Clock,
@@ -87,76 +92,278 @@ impl Collector {
         }
     }
 
-    /// Collects each requested crate through Wave 1 and deduplicated Wave 2 requests.
+    /// Collects each requested crate through the Catalog and dynamic-fact stages.
     ///
     /// # Errors
     ///
     /// Returns an error for transport, protocol, server, or overall wait-timeout failures.
     pub async fn collect(&self, crate_refs: &[CrateRef], _include_suggestions: bool) -> Result<impl Iterator<Item = CrateFacts>> {
+        let _progress = ProgressCompletion::new(self.progress.as_ref());
         if crate_refs.is_empty() {
             return Ok(Vec::new().into_iter());
         }
 
-        self.progress.set_phase("Retrieving facts");
         let stopwatch = self.clock.stopwatch();
-        let repository_requests: RepositoryMemo = Arc::new(Mutex::new(HashMap::default()));
-        let catalog_requests: CatalogMemo = Arc::new(Mutex::new(HashMap::default()));
         let references = deduplicate(crate_refs);
-        let references = references.iter().map(|reference| {
-            self.collect_one(
-                reference,
-                &stopwatch,
-                Arc::clone(&repository_requests),
-                Arc::clone(&catalog_requests),
-            )
-        });
-        let facts = join_all(references).await.into_iter().collect::<Result<Vec<_>>>()?;
-        self.progress.done();
-        Ok(facts.into_iter())
+        let selections = self.collect_catalog(&references, &stopwatch).await?;
+        if selections.iter().all(|selection| selection.found().is_none()) {
+            return Ok(selections
+                .into_iter()
+                .map(CatalogSelection::into_facts)
+                .collect::<Vec<_>>()
+                .into_iter());
+        }
+        self.collect_dynamic(selections, &stopwatch).await.map(Vec::into_iter)
     }
 
-    async fn collect_one(
-        &self,
-        reference: &CrateRef,
-        stopwatch: &Stopwatch,
-        repository_requests: RepositoryMemo,
-        catalog_requests: CatalogMemo,
-    ) -> Result<CrateFacts> {
-        let crate_envelope = self.crate_catalog(reference.name(), stopwatch, catalog_requests).await?;
-        let Some(crate_data) = crate_envelope.data().cloned() else {
-            return Ok(missing_crate(reference, ProviderResult::CrateNotFound));
-        };
+    /// Loads the deduplicated crate and version Catalog resources in input order.
+    async fn collect_catalog(&self, references: &[CrateRef], stopwatch: &Stopwatch) -> Result<Vec<CatalogSelection>> {
+        let catalog_requests: CatalogMemo = Arc::new(Mutex::new(HashMap::default()));
+        let package_count = references.len();
+        let package_count_u64 = u64::try_from(package_count).expect("the number of packages fits in u64");
+        let unique_names: Vec<Arc<str>> = references
+            .iter()
+            .map(CrateRef::name_arc)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let unique_crate_count = unique_names.len();
+        let catalog_total = Arc::new(AtomicU64::new(
+            u64::try_from(unique_crate_count)
+                .expect("the number of unique crates fits in u64")
+                .checked_add(package_count_u64)
+                .expect("the number of catalog requests fits in u64"),
+        ));
+        let catalog_completed = Arc::new(AtomicU64::new(0));
 
-        let version = match reference.version_arc() {
-            Some(version) => version,
-            None => Arc::new(
-                Version::parse(&crate_data.latest_version)
-                    .into_app_err_with(|| format!("parsing latest version for crate '{}'", reference.name()))?,
-            ),
-        };
-        let spec = CrateSpec::from_arcs(reference.name_arc(), Arc::clone(&version));
-        let version_text = version.to_string();
+        self.set_catalog_progress(
+            package_count,
+            package_count_u64,
+            Arc::clone(&catalog_total),
+            Arc::clone(&catalog_completed),
+        );
 
-        let version_path = version_url_path(reference.name(), &version_text);
-        let code_path = code_url_path(reference.name(), &version_text);
-        let docs_path = docs_url_path(reference.name(), &version_text);
-        let version_request = self.fetch_terminal::<VersionCatalogPayload>(&version_path, stopwatch);
-        let code_request = self.fetch::<CodePayload>(&code_path, stopwatch);
-        let docs_request = self.fetch::<DocsPayload>(&docs_path, stopwatch);
-        let version_and_repository = async {
-            let version_result = version_request.await?;
-            let repository = match version_result.data().and_then(|data| data.repo_spec.as_ref()) {
-                Some(repo) => Some(self.repository_facts(repo, stopwatch, Arc::clone(&repository_requests)).await?),
-                None => None,
+        let catalog_envelopes = try_join_all(unique_names.into_iter().map(|name| {
+            let catalog_requests = Arc::clone(&catalog_requests);
+            let catalog_completed = Arc::clone(&catalog_completed);
+            async move {
+                let envelope = self.crate_catalog(&name, stopwatch, catalog_requests).await;
+                catalog_completed.fetch_add(1, Ordering::Relaxed);
+                envelope.map(|envelope| (name, envelope))
+            }
+        }))
+        .await?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+
+        let mut selections = (0..package_count).map(|_| None).collect::<Vec<Option<CatalogSelection>>>();
+        let mut version_requests = Vec::new();
+        for (index, reference) in references.iter().enumerate() {
+            let catalog = catalog_envelopes
+                .get(reference.name())
+                .expect("every reference name has a catalog request");
+            let Some(crate_data) = catalog.data().cloned() else {
+                catalog_total.fetch_sub(1, Ordering::Relaxed);
+                selections[index] = Some(CatalogSelection::Missing(Box::new(missing_crate(
+                    reference,
+                    ProviderResult::CrateNotFound,
+                ))));
+                continue;
             };
-            Ok::<_, ohno::AppError>((version_result, repository))
-        };
-        let ((version_result, repo_facts), code_result, docs_result) =
-            tokio::try_join!(version_and_repository, code_request, docs_request)?;
 
-        let StatusEnvelope::Ready { data: version_data, .. } = version_result else {
-            return Ok(missing_version(spec));
-        };
+            let version = match reference.version_arc() {
+                Some(version) => version,
+                None => Arc::new(
+                    Version::parse(&crate_data.latest_version)
+                        .into_app_err_with(|| format!("parsing latest version for crate '{}'", reference.name()))?,
+                ),
+            };
+            let spec = CrateSpec::from_arcs(reference.name_arc(), Arc::clone(&version));
+            version_requests.push((index, reference.clone(), crate_data, version, spec));
+        }
+
+        let version_envelopes = try_join_all(version_requests.into_iter().map(|(index, reference, crate_data, version, spec)| {
+            let catalog_completed = Arc::clone(&catalog_completed);
+            async move {
+                let version_path = version_url_path(reference.name(), &version.to_string());
+                let envelope = self.fetch_terminal::<VersionCatalogPayload>(&version_path, stopwatch).await;
+                catalog_completed.fetch_add(1, Ordering::Relaxed);
+                envelope.map(|envelope| (index, reference, crate_data, version, spec, envelope))
+            }
+        }))
+        .await?;
+
+        for (index, reference, crate_data, version, spec, version_envelope) in version_envelopes {
+            selections[index] = Some(match version_envelope {
+                StatusEnvelope::Ready { data, .. } => CatalogSelection::Found(Box::new(FoundVersion {
+                    reference,
+                    crate_data,
+                    version_data: data,
+                    version,
+                    spec,
+                })),
+                StatusEnvelope::Pending { .. } | StatusEnvelope::Unavailable { .. } => {
+                    CatalogSelection::Missing(Box::new(missing_version(spec)))
+                }
+            });
+        }
+
+        Ok(selections
+            .into_iter()
+            .map(|selection| selection.expect("every reference receives a catalog selection"))
+            .collect())
+    }
+
+    /// Registers the Catalog stage's resource-count and package-count callback.
+    fn set_catalog_progress(&self, package_count: usize, package_count_u64: u64, total: Arc<AtomicU64>, completed: Arc<AtomicU64>) {
+        self.progress.set_phase("Catalog");
+        self.progress.set_determinate(Box::new(move || {
+            let total = total.load(Ordering::Relaxed);
+            let completed = completed.load(Ordering::Relaxed);
+            (
+                total,
+                completed,
+                format!(
+                    "loading catalog facts for {package_count} {} ({completed}/{total} {})",
+                    plural(package_count_u64, "package"),
+                    plural(total, "resource"),
+                ),
+            )
+        }));
+    }
+
+    /// Registers the Collecting stage's resource and pending-analysis callback.
+    fn set_dynamic_progress(
+        &self,
+        version_count: usize,
+        version_count_u64: u64,
+        dynamic_total: usize,
+        completed: Arc<AtomicU64>,
+        pending: Arc<AtomicU64>,
+    ) {
+        self.progress.set_phase("Collecting");
+        self.progress.set_determinate(Box::new(move || {
+            let total = u64::try_from(dynamic_total).expect("the number of dynamic resources fits in u64");
+            let completed = completed.load(Ordering::Relaxed);
+            let waiting = pending.load(Ordering::Relaxed);
+            let base = format!(
+                "loading dynamic facts for {version_count} {} ({completed}/{total} {})",
+                plural(version_count_u64, "package"),
+                plural(total, "resource"),
+            );
+            if waiting == 0 {
+                (total, completed, base)
+            } else {
+                (total, completed, format!("{base}, {waiting} waiting for analysis"))
+            }
+        }));
+    }
+
+    /// Loads all version and repository dynamic resources concurrently.
+    async fn collect_dynamic(&self, selections: Vec<CatalogSelection>, stopwatch: &Stopwatch) -> Result<Vec<CrateFacts>> {
+        let version_count = selections
+            .iter()
+            .filter(|selection| matches!(selection, CatalogSelection::Found(_)))
+            .count();
+        let version_count_u64 = u64::try_from(version_count).expect("the number of versions fits in u64");
+        let repositories: Vec<RepoSpec> = selections
+            .iter()
+            .filter_map(CatalogSelection::found)
+            .filter_map(|found| found.version_data.repo_spec.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        // Every found version contributes code and docs, while each unique repository
+        // contributes git, hosting, and coverage.
+        let dynamic_total = 2_usize
+            .checked_mul(version_count)
+            .and_then(|versions| {
+                3_usize
+                    .checked_mul(repositories.len())
+                    .and_then(|repositories| versions.checked_add(repositories))
+            })
+            .expect("the number of dynamic requests fits in usize");
+        let dynamic_completed = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(AtomicU64::new(0));
+        self.set_dynamic_progress(
+            version_count,
+            version_count_u64,
+            dynamic_total,
+            Arc::clone(&dynamic_completed),
+            Arc::clone(&pending),
+        );
+
+        let found_indices = selections
+            .iter()
+            .enumerate()
+            .filter_map(|(index, selection)| selection.found().map(|found| (index, found)))
+            .collect::<Vec<_>>();
+        let code_requests = try_join_all(found_indices.iter().map(|(index, found)| {
+            let completed = Arc::clone(&dynamic_completed);
+            let pending = Arc::clone(&pending);
+            async move {
+                let version = found.version.to_string();
+                let path = code_url_path(found.reference.name(), &version);
+                self.fetch_dynamic::<CodePayload>(&path, stopwatch, &completed, &pending)
+                    .await
+                    .map(|envelope| (*index, envelope))
+            }
+        }));
+        let docs_requests = try_join_all(found_indices.iter().map(|(index, found)| {
+            let completed = Arc::clone(&dynamic_completed);
+            let pending = Arc::clone(&pending);
+            async move {
+                let version = found.version.to_string();
+                let path = docs_url_path(found.reference.name(), &version);
+                self.fetch_dynamic::<DocsPayload>(&path, stopwatch, &completed, &pending)
+                    .await
+                    .map(|envelope| (*index, envelope))
+            }
+        }));
+        let repository_requests = try_join_all(repositories.into_iter().map(|repo| {
+            let dynamic_completed = Arc::clone(&dynamic_completed);
+            let pending = Arc::clone(&pending);
+            async move {
+                self.repository_facts(&repo, stopwatch, &dynamic_completed, &pending)
+                    .await
+                    .map(|facts| (repo, facts))
+            }
+        }));
+
+        let (code_results, docs_results, repository_results) = tokio::try_join!(code_requests, docs_requests, repository_requests)?;
+        let mut code_results = code_results.into_iter().collect::<HashMap<_, _>>();
+        let mut docs_results = docs_results.into_iter().collect::<HashMap<_, _>>();
+        let repository_results = repository_results.into_iter().collect::<HashMap<_, _>>();
+        let facts = selections
+            .into_iter()
+            .enumerate()
+            .map(|(index, selection)| match selection {
+                CatalogSelection::Missing(facts) => Ok(*facts),
+                CatalogSelection::Found(found) => {
+                    let code_result = code_results.remove(&index).expect("every found version has a code request");
+                    let docs_result = docs_results.remove(&index).expect("every found version has a docs request");
+                    Self::assemble_facts(*found, &code_result, &docs_result, &repository_results)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(facts)
+    }
+
+    /// Combines catalog and dynamic results into the report model for one target.
+    fn assemble_facts(
+        found: FoundVersion,
+        code_result: &StatusEnvelope<CodePayload>,
+        docs_result: &StatusEnvelope<DocsPayload>,
+        repository_results: &HashMap<RepoSpec, RepositoryFacts>,
+    ) -> Result<CrateFacts> {
+        let FoundVersion {
+            reference,
+            crate_data,
+            version_data,
+            version,
+            spec,
+        } = found;
+        let repo_facts = version_data.repo_spec.as_ref().and_then(|repo| repository_results.get(repo));
         let code_data = code_result
             .data()
             .map(|payload| CodeData {
@@ -187,7 +394,6 @@ impl Collector {
             || (unavailable(), unavailable(), unavailable()),
             |facts| (facts.git.clone(), facts.hosting.clone(), facts.coverage.clone()),
         );
-
         let total_advisories = AdvisoryCounts::from(crate_data.total_advisories.clone());
         Ok(CrateFacts {
             crate_spec: match version_data.repo_spec {
@@ -207,65 +413,56 @@ impl Collector {
         })
     }
 
-    async fn repository_facts(&self, repo: &RepoSpec, stopwatch: &Stopwatch, requests: RepositoryMemo) -> Result<Arc<RepositoryFacts>> {
-        let cell = {
-            let mut requests = requests.lock().expect("repository memo lock is not poisoned");
-            Arc::clone(requests.entry(repo.clone()).or_default())
-        };
-        match cell
-            .get_or_init(|| async {
-                let git_path = git_url_path(repo);
-                let hosting_path = hosting_url_path(repo);
-                let coverage_path = coverage_url_path(repo);
-                let (git, hosting, coverage) = tokio::try_join!(
-                    self.fetch::<GitPayload>(&git_path, stopwatch),
-                    self.fetch::<HostingPayload>(&hosting_path, stopwatch),
-                    self.fetch::<CoveragePayload>(&coverage_path, stopwatch),
-                )?;
+    /// Fetches and converts the three dynamic fact resources for one repository.
+    async fn repository_facts(
+        &self,
+        repo: &RepoSpec,
+        stopwatch: &Stopwatch,
+        completed: &AtomicU64,
+        pending: &AtomicU64,
+    ) -> Result<RepositoryFacts> {
+        let git_path = git_url_path(repo);
+        let hosting_path = hosting_url_path(repo);
+        let coverage_path = coverage_url_path(repo);
+        let (git, hosting, coverage) = tokio::try_join!(
+            self.fetch_dynamic::<GitPayload>(&git_path, stopwatch, completed, pending),
+            self.fetch_dynamic::<HostingPayload>(&hosting_path, stopwatch, completed, pending),
+            self.fetch_dynamic::<CoveragePayload>(&coverage_path, stopwatch, completed, pending),
+        )?;
 
-                Ok(Arc::new(RepositoryFacts {
-                    git: git
-                        .data()
-                        .map(|payload| -> Result<GitData> {
-                            Ok(GitData {
-                                workflows_detected: payload.workflows_detected,
-                                miri_detected: payload.miri_detected,
-                                clippy_detected: payload.clippy_detected,
-                                contributors: payload.contributors,
-                                commits_last_90_days: payload.commits_last_90_days,
-                                commits_last_180_days: payload.commits_last_180_days,
-                                commits_last_365_days: payload.commits_last_365_days,
-                                commit_count: payload.commit_count,
-                                first_commit_at: timestamp(payload.first_commit_at, "git first_commit_at")?,
-                                last_commit_at: timestamp(payload.last_commit_at, "git last_commit_at")?,
-                            })
-                        })
-                        .transpose()?
-                        .map_or_else(unavailable, ProviderResult::Found),
-                    hosting: hosting
-                        .data()
-                        .map(|payload| -> Result<HostingData> {
-                            hosting_data_from_payload_at(
-                                payload,
-                                &self.bug_labels,
-                                timestamp(payload.collected_at, "hosting collected_at")?,
-                            )
-                        })
-                        .transpose()?
-                        .map_or_else(unavailable, ProviderResult::Found),
-                    coverage: coverage
-                        .data()
-                        .map(|payload| CoverageData {
-                            code_coverage_percentage: payload.code_coverage_percentage,
-                        })
-                        .map_or_else(unavailable, ProviderResult::Found),
-                }))
-            })
-            .await
-        {
-            Ok(facts) => Ok(Arc::clone(facts)),
-            Err(error) => Err(app_err!("{error:#}")),
-        }
+        Ok(RepositoryFacts {
+            git: git
+                .data()
+                .map(|payload| -> Result<GitData> {
+                    Ok(GitData {
+                        workflows_detected: payload.workflows_detected,
+                        miri_detected: payload.miri_detected,
+                        clippy_detected: payload.clippy_detected,
+                        contributors: payload.contributors,
+                        commits_last_90_days: payload.commits_last_90_days,
+                        commits_last_180_days: payload.commits_last_180_days,
+                        commits_last_365_days: payload.commits_last_365_days,
+                        commit_count: payload.commit_count,
+                        first_commit_at: timestamp(payload.first_commit_at, "git first_commit_at")?,
+                        last_commit_at: timestamp(payload.last_commit_at, "git last_commit_at")?,
+                    })
+                })
+                .transpose()?
+                .map_or_else(unavailable, ProviderResult::Found),
+            hosting: hosting
+                .data()
+                .map(|payload| -> Result<HostingData> {
+                    hosting_data_from_payload_at(payload, &self.bug_labels, timestamp(payload.collected_at, "hosting collected_at")?)
+                })
+                .transpose()?
+                .map_or_else(unavailable, ProviderResult::Found),
+            coverage: coverage
+                .data()
+                .map(|payload| CoverageData {
+                    code_coverage_percentage: payload.code_coverage_percentage,
+                })
+                .map_or_else(unavailable, ProviderResult::Found),
+        })
     }
 
     async fn crate_catalog(
@@ -290,21 +487,35 @@ impl Collector {
         }
     }
 
-    async fn fetch<T>(&self, path: &str, stopwatch: &Stopwatch) -> Result<StatusEnvelope<T>>
+    async fn fetch_dynamic<T>(
+        &self,
+        path: &str,
+        stopwatch: &Stopwatch,
+        completed: &AtomicU64,
+        pending: &AtomicU64,
+    ) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
     {
-        self.fetch_with_polling(path, stopwatch, true).await
+        let envelope = self.fetch_with_polling(path, stopwatch, true, Some(pending)).await?;
+        completed.fetch_add(1, Ordering::Relaxed);
+        Ok(envelope)
     }
 
     async fn fetch_terminal<T>(&self, path: &str, stopwatch: &Stopwatch) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
     {
-        self.fetch_with_polling(path, stopwatch, false).await
+        self.fetch_with_polling(path, stopwatch, false, None).await
     }
 
-    async fn fetch_with_polling<T>(&self, path: &str, stopwatch: &Stopwatch, poll_pending: bool) -> Result<StatusEnvelope<T>>
+    async fn fetch_with_polling<T>(
+        &self,
+        path: &str,
+        stopwatch: &Stopwatch,
+        poll_pending: bool,
+        pending: Option<&AtomicU64>,
+    ) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
     {
@@ -312,57 +523,50 @@ impl Collector {
             .backend_url
             .join(path)
             .into_app_err_with(|| format!("building Fact Service URL for '{path}'"))?;
+        let mut pending_guard = None;
         loop {
-            let remaining = self.wait_timeout.checked_sub(stopwatch.elapsed()).ok_or_else(|| {
-                app_err!(
-                    "Fact Service retrieval timed out after {} seconds while waiting for pending data",
-                    self.wait_timeout.as_secs()
-                )
-            })?;
-            let response = self
+            let request = self
                 .http
                 .request(fetch::Method::GET, url.as_str())
                 .header(ACCEPT.as_str(), "application/json")
-                .fetch()
-                .timeout(&self.clock, remaining)
-                .await
-                .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?
-                .into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?;
+                .fetch();
+            let response = match self.remaining_timeout(stopwatch)? {
+                Some(remaining) => request
+                    .timeout(&self.clock, remaining)
+                    .await
+                    .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?
+                    .into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?,
+                None => request.await.into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?,
+            };
             if response.status() != fetch::StatusCode::OK {
                 return Err(app_err!("Fact Service URL '{url}' returned HTTP {}", response.status().as_u16()));
             }
-            let remaining = self.wait_timeout.checked_sub(stopwatch.elapsed()).ok_or_else(|| {
-                app_err!(
-                    "Fact Service retrieval timed out after {} seconds while waiting for pending data",
-                    self.wait_timeout.as_secs()
-                )
-            })?;
-            let bytes = response
-                .into_body()
-                .into_bytes()
-                .timeout(&self.clock, remaining)
-                .await
-                .map_err(|cause| app_err!("Fact Service response timed out for '{url}': {cause}"))?
-                .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?
-                .to_bytes();
+            let body = response.into_body().into_bytes();
+            let bytes = match self.remaining_timeout(stopwatch)? {
+                Some(remaining) => body
+                    .timeout(&self.clock, remaining)
+                    .await
+                    .map_err(|cause| app_err!("Fact Service response timed out for '{url}': {cause}"))?
+                    .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
+                None => body
+                    .await
+                    .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
+            }
+            .to_bytes();
             let envelope: StatusEnvelope<T> =
                 serde_json::from_slice(&bytes).into_app_err_with(|| format!("decoding Fact Service response from '{url}'"))?;
             if let StatusEnvelope::Pending { retry_after_seconds, .. } = envelope {
                 if !poll_pending {
                     return Err(app_err!("catalog Fact Service URL '{url}' returned an invalid pending response"));
                 }
+                if pending_guard.is_none() {
+                    pending_guard = pending.map(PendingRequest::new);
+                }
                 let retry_after = Duration::from_secs(u64::from(retry_after_seconds)).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX);
-                let remaining = self.wait_timeout.checked_sub(stopwatch.elapsed()).ok_or_else(|| {
-                    app_err!(
-                        "Fact Service retrieval timed out after {} seconds while waiting for pending data",
-                        self.wait_timeout.as_secs()
-                    )
-                })?;
-                if retry_after >= remaining {
-                    return Err(app_err!(
-                        "Fact Service retrieval timed out after {} seconds while waiting for pending data",
-                        self.wait_timeout.as_secs()
-                    ));
+                if let Some(remaining) = self.remaining_timeout(stopwatch)?
+                    && retry_after >= remaining
+                {
+                    return self.timeout_error();
                 }
                 self.clock.delay(retry_after).await;
             } else {
@@ -370,6 +574,100 @@ impl Collector {
             }
         }
     }
+
+    fn remaining_timeout(&self, stopwatch: &Stopwatch) -> Result<Option<Duration>> {
+        match self.wait_timeout {
+            None => Ok(None),
+            Some(limit) => limit.checked_sub(stopwatch.elapsed()).map(Some).ok_or_else(|| {
+                app_err!(
+                    "Fact Service retrieval timed out after {} seconds while waiting for pending data",
+                    limit.as_secs()
+                )
+            }),
+        }
+    }
+
+    fn timeout_error<T>(&self) -> Result<T> {
+        let limit = self
+            .wait_timeout
+            .expect("a timeout error is only created when a timeout is configured");
+        Err(app_err!(
+            "Fact Service retrieval timed out after {} seconds while waiting for pending data",
+            limit.as_secs()
+        ))
+    }
+}
+
+/// Preserves progress cleanup for every return path from a collection operation.
+struct ProgressCompletion<'a> {
+    progress: &'a dyn Progress,
+}
+
+impl<'a> ProgressCompletion<'a> {
+    /// Starts progress cleanup without changing the reporter's phase.
+    fn new(progress: &'a dyn Progress) -> Self {
+        Self { progress }
+    }
+}
+
+impl Drop for ProgressCompletion<'_> {
+    fn drop(&mut self) {
+        self.progress.done();
+    }
+}
+
+/// A counter that represents one request whose pending state is still active.
+struct PendingRequest<'a> {
+    pending: &'a AtomicU64,
+}
+
+impl<'a> PendingRequest<'a> {
+    /// Marks a request as pending until this guard leaves the polling loop.
+    fn new(pending: &'a AtomicU64) -> Self {
+        pending.fetch_add(1, Ordering::Relaxed);
+        Self { pending }
+    }
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Carries a catalog-stage result to final ordered assembly.
+enum CatalogSelection {
+    Missing(Box<CrateFacts>),
+    Found(Box<FoundVersion>),
+}
+
+impl CatalogSelection {
+    /// Borrows the version data when this selection found an existing version.
+    fn found(&self) -> Option<&FoundVersion> {
+        match self {
+            Self::Missing(_) => None,
+            Self::Found(found) => Some(found),
+        }
+    }
+
+    /// Extracts the terminal missing result used before dynamic collection starts.
+    fn into_facts(self) -> CrateFacts {
+        match self {
+            Self::Missing(facts) => *facts,
+            Self::Found(_) => {
+                unreachable!("only missing results return before the dynamic stage")
+            }
+        }
+    }
+}
+
+/// Contains the catalog payloads needed to issue and assemble dynamic requests.
+struct FoundVersion {
+    reference: CrateRef,
+    crate_data: CrateCatalogPayload,
+    version_data: VersionCatalogPayload,
+    version: Arc<Version>,
+    spec: CrateSpec,
 }
 
 #[derive(Debug)]
@@ -478,7 +776,7 @@ fn parse_edition(value: &str) -> Result<Option<RustEdition>> {
 }
 
 fn unavailable<T>() -> ProviderResult<T> {
-    ProviderResult::Unavailable("Fact Service reported unavailable".into())
+    ProviderResult::Unavailable
 }
 
 fn missing_crate(reference: &CrateRef, result: ProviderResult<CratesData>) -> CrateFacts {
@@ -517,6 +815,11 @@ fn deduplicate(crate_refs: &[CrateRef]) -> Vec<CrateRef> {
         .filter(|reference| seen.insert((*reference).clone()))
         .cloned()
         .collect()
+}
+
+/// Chooses the singular or suffixed plural form for progress text.
+fn plural(count: u64, singular: &str) -> String {
+    if count == 1 { singular.to_owned() } else { format!("{singular}s") }
 }
 
 #[cfg(test)]

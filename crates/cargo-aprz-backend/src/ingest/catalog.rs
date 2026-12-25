@@ -123,6 +123,22 @@ pub struct CatalogIndex {
 }
 
 impl CatalogIndex {
+    /// Builds an empty in-memory index for Origin lock-behavior tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(generation_id: impl Into<String>, published_at: i64) -> Self {
+        Self {
+            generation_id: generation_id.into(),
+            published_at,
+            snapshot_files: None,
+            crate_names: Arc::from([]),
+            version_names: Arc::from([]),
+            crates: Arc::from([]),
+            versions: Arc::from([]),
+            frames: Arc::from([]),
+            repositories: Arc::new(HashSet::default()),
+        }
+    }
+
     /// Loads and validates the active generation from Blob Storage.
     ///
     /// # Errors
