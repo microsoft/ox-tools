@@ -6,6 +6,7 @@
 #![cfg(not(miri))]
 
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cargo_aprz_lib::internals::facts::{BugLabelMatcher, Collector, CrateRef, Progress};
@@ -30,57 +31,7 @@ impl Progress for NoOpProgress {
 #[tokio::test]
 async fn collector_retrieves_both_fact_waves() {
     let server = MockServer::start().await;
-    mount(
-        &server,
-        "/v1/crates/serde",
-        StatusEnvelope::ready(CrateCatalogPayload {
-            name: "serde".to_owned(),
-            created_at: 1,
-            updated_at: 2,
-            repository: Some("https://github.com/serde-rs/serde".to_owned()),
-            categories: Vec::new(),
-            keywords: vec!["serialization".to_owned()],
-            owners: vec![OwnerPayload {
-                login: "serde-rs".to_owned(),
-                kind: OwnerPayloadKind::Team,
-                name: None,
-            }],
-            monthly_downloads: Vec::new(),
-            downloads: 1_000,
-            dependents: 20,
-            versions_last_90_days: 1,
-            versions_last_180_days: 2,
-            versions_last_365_days: 3,
-            total_advisories: AdvisoryCountsPayload::default(),
-            latest_version: "1.0.228".to_owned(),
-            catalog_updated_at: 3,
-        }),
-    )
-    .await;
-    let repo = RepoSpec::parse(&url::Url::parse("https://github.com/serde-rs/serde").unwrap()).unwrap();
-    mount(
-        &server,
-        "/v1/crates/serde/1.0.228",
-        StatusEnvelope::ready(VersionCatalogPayload {
-            name: "serde".to_owned(),
-            version: "1.0.228".to_owned(),
-            description: "Serialization framework".to_owned(),
-            homepage: None,
-            documentation: None,
-            license: "MIT OR Apache-2.0".to_owned(),
-            rust_version: "1.56".to_owned(),
-            edition: Some("2021".to_owned()),
-            features: Default::default(),
-            created_at: 4,
-            updated_at: 5,
-            yanked: false,
-            downloads: 500,
-            monthly_downloads: Vec::new(),
-            advisories: AdvisoryCountsPayload::default(),
-            repo_spec: Some(repo),
-        }),
-    )
-    .await;
+    mount_catalog_fixtures(&server).await;
     mount(
         &server,
         "/v1/crates/serde/1.0.228/code",
@@ -168,6 +119,62 @@ async fn collector_retrieves_both_fact_waves() {
     assert!(facts.hosting_data.is_found());
     assert!(facts.coverage_data.is_found());
     assert!(facts.docs_data.is_found());
+}
+
+/// Mounts the catalog responses shared by both fact-collection waves.
+async fn mount_catalog_fixtures(server: &MockServer) {
+    mount(
+        server,
+        "/v1/crates/serde",
+        StatusEnvelope::ready(CrateCatalogPayload {
+            name: "serde".to_owned(),
+            created_at: 1,
+            updated_at: 2,
+            repository: Some("https://github.com/serde-rs/serde".to_owned()),
+            categories: Vec::new(),
+            keywords: vec!["serialization".to_owned()],
+            owners: vec![OwnerPayload {
+                login: "serde-rs".to_owned(),
+                kind: OwnerPayloadKind::Team,
+                name: None,
+            }],
+            monthly_downloads: Vec::new(),
+            downloads: 1_000,
+            dependents: 20,
+            versions_last_90_days: 1,
+            versions_last_180_days: 2,
+            versions_last_365_days: 3,
+            total_advisories: AdvisoryCountsPayload::default(),
+            latest_version: "1.0.228".to_owned(),
+            catalog_updated_at: 3,
+        }),
+    )
+    .await;
+    let repo_url = url::Url::parse("https://github.com/serde-rs/serde").expect("fixture repository URL must be valid");
+    let repo = RepoSpec::parse(&repo_url).expect("fixture repository URL must have a supported repository shape");
+    mount(
+        server,
+        "/v1/crates/serde/1.0.228",
+        StatusEnvelope::ready(VersionCatalogPayload {
+            name: "serde".to_owned(),
+            version: "1.0.228".to_owned(),
+            description: "Serialization framework".to_owned(),
+            homepage: None,
+            documentation: None,
+            license: "MIT OR Apache-2.0".to_owned(),
+            rust_version: "1.56".to_owned(),
+            edition: Some("2021".to_owned()),
+            features: BTreeMap::default(),
+            created_at: 4,
+            updated_at: 5,
+            yanked: false,
+            downloads: 500,
+            monthly_downloads: Vec::new(),
+            advisories: AdvisoryCountsPayload::default(),
+            repo_spec: Some(repo),
+        }),
+    )
+    .await;
 }
 
 async fn mount<T: serde::Serialize>(server: &MockServer, path: &'static str, envelope: StatusEnvelope<T>) {

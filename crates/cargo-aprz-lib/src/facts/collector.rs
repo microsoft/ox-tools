@@ -446,12 +446,15 @@ fn combine_catalog(crate_data: CrateCatalogPayload, version_data: &VersionCatalo
     Ok(CratesData::new(version, overall))
 }
 
+/// Converts protocol civil months into dates anchored at each month's first day.
 fn monthly_downloads(values: Vec<cargo_aprz_protocol::MonthlyDownloadsPayload>) -> Result<Vec<(Date, u64)>> {
     values
         .into_iter()
         .map(|value| {
-            let date = value
-                .month
+            if value.month.len() != 7 || value.month.as_bytes().get(4) != Some(&b'-') {
+                return Err(app_err!("parsing catalog download month '{}'", value.month));
+            }
+            let date = format!("{}-01", value.month)
                 .parse::<Date>()
                 .into_app_err_with(|| format!("parsing catalog download month '{}'", value.month))?;
             Ok((date, value.downloads))
@@ -514,4 +517,39 @@ fn deduplicate(crate_refs: &[CrateRef]) -> Vec<CrateRef> {
         .filter(|reference| seen.insert((*reference).clone()))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use cargo_aprz_protocol::MonthlyDownloadsPayload;
+
+    use super::monthly_downloads;
+
+    #[test]
+    fn monthly_downloads_accepts_protocol_month() {
+        let result = monthly_downloads(vec![MonthlyDownloadsPayload {
+            month: "2026-09".to_owned(),
+            downloads: 42,
+        }])
+        .expect("protocol month is valid");
+
+        assert_eq!(result, [(jiff::civil::Date::constant(2026, 9, 1), 42)]);
+    }
+
+    #[test]
+    fn monthly_downloads_rejects_invalid_month() {
+        for invalid in ["2026-9", "2026/09", "2026-13"] {
+            let result = monthly_downloads(vec![MonthlyDownloadsPayload {
+                month: invalid.to_owned(),
+                downloads: 42,
+            }]);
+
+            assert!(
+                result
+                    .expect_err("invalid month is rejected")
+                    .to_string()
+                    .contains(&format!("parsing catalog download month '{invalid}'"))
+            );
+        }
+    }
 }

@@ -21,6 +21,7 @@ use cargo_aprz_backend::workers::providers::{FixedRepoCloneUrlResolver, Provider
 use cargo_aprz_backend::{api_router, ingest_with_store};
 use fetch::HttpClient;
 use fetch::tokio::TokioDeps;
+use jiff::ToSpan;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -157,6 +158,7 @@ async fn cli_appraises_through_real_backend_roles() {
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_path).expect("JSON report")).expect("report JSON");
     assert_eq!(report["crates"][0]["name"], "serde");
     assert_eq!(report["crates"][0]["metrics"]["trust.code_coverage_percentage"], 73.5);
+    assert_eq!(report["crates"][0]["metrics"]["usage.version_downloads_last_90_days"], 100);
     assert!(report["crates"][0]["appraisal"].is_object());
 
     let unavailable = cargo_aprz()
@@ -382,6 +384,10 @@ impl Upstream {
 }
 
 fn crates_archive() -> Vec<u8> {
+    let yesterday = (jiff::Timestamp::now() - 24.hours())
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+    let version_downloads = format!("version_id,downloads,date\n10,100,{yesterday}\n20,1,{yesterday}\n");
     archive(&[
         (
             "dump/data/crates.csv",
@@ -399,10 +405,7 @@ fn crates_archive() -> Vec<u8> {
         ("dump/data/crates_categories.csv", "crate_id,category_id\n"),
         ("dump/data/crates_keywords.csv", "crate_id,keyword_id\n1,1\n"),
         ("dump/data/dependencies.csv", "version_id,crate_id\n"),
-        (
-            "dump/data/version_downloads.csv",
-            "version_id,downloads,date\n10,100,2026-01-01\n20,1,2026-01-01\n",
-        ),
+        ("dump/data/version_downloads.csv", version_downloads.as_str()),
         ("dump/data/crate_downloads.csv", "crate_id,downloads\n1,500\n2,5\n"),
     ])
 }

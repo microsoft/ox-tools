@@ -458,7 +458,7 @@ const fn output_uses_colors(color: ColorMode, stream_is_terminal: bool) -> bool 
 }
 
 fn default_backend_url() -> url::Url {
-    url::Url::parse("https://aprz-pre01.azurefd.net").expect("the documented default Fact Service URL is valid")
+    url::Url::parse("https://aprz-pre01-d9byhch2d9gmddhv.b02.azurefd.net").expect("the documented default Fact Service URL is valid")
 }
 
 fn backend_url(value: &str) -> Result<url::Url> {

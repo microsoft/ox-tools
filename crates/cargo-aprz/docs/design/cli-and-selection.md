@@ -113,8 +113,8 @@ Fact Service endpoint.
 
 ```text
 cargo aprz crates tokio --backend-url http://localhost:8080
-cargo aprz crates tokio --backend-url https://aprz-pre01.azurefd.net
-APRZ_BACKEND_URL=https://aprz-pre01.azurefd.net cargo aprz deps
+cargo aprz crates tokio --backend-url https://aprz-pre01-d9byhch2d9gmddhv.b02.azurefd.net
+APRZ_BACKEND_URL=https://aprz-pre01-d9byhch2d9gmddhv.b02.azurefd.net cargo aprz deps
 ```
 
 The client does not expose upstream provider URLs, GitHub or Codeberg tokens,

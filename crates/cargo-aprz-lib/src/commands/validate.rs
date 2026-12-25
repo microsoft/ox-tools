@@ -436,7 +436,7 @@ expression = "crates.downloads"
         std::fs::write(
             &config_path,
             r#"
-backend_url = "https://aprz-pre01.azurefd.net"
+backend_url = "https://aprz-pre01-d9byhch2d9gmddhv.b02.azurefd.net"
 "#,
         )
         .expect("Failed to write test config");

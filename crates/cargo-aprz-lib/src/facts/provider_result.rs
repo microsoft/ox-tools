@@ -11,10 +11,6 @@ pub enum ProviderResult<T> {
     Found(T),
 
     /// The data is not available for the crate (e.g. no code coverage, no hosting info).
-    #[cfg_attr(
-        any(test, not(feature = "internals")),
-        expect(dead_code, reason = "the compact reason remains available for diagnostics and compatibility")
-    )]
     Unavailable(CompactString),
 
     /// The requested crate name was not found.
