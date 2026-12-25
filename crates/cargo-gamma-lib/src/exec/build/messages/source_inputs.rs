@@ -366,6 +366,10 @@ mod tests {
             let source = format!("{attrs} pub fn value() {{}}");
             assert!(graph("lib.rs", &[("lib.rs", &source)]).unwrap().is_empty(), "{attrs}");
         }
+        for attrs in ["#[cfg_attr()]", "#[cfg_attr(all())]", "#[cfg_attr(all(), ???)]"] {
+            let source = format!("{attrs} pub fn value() {{}}");
+            assert!(graph("lib.rs", &[("lib.rs", &source)]).is_none(), "{attrs}");
+        }
     }
 
     #[test]
