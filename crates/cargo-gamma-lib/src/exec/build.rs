@@ -844,11 +844,9 @@ mod final_survivor_tests {
                 });
             }
         }
-        work.remember_compilation_owners(HashMap::from_iter([(
-            Utf8PathBuf::from("shared/../with/lib.rs"),
-            HashSet::from_iter(["shared".to_owned()]),
-        )]));
-        assert_eq!(work.compilation_packages(), HashSet::from_iter(["shared".to_owned()]));
+        let owners = HashSet::from_iter(["with".to_owned(), "shared".to_owned()]);
+        work.remember_compilation_owners(HashMap::from_iter([(Utf8PathBuf::from("shared/../with/lib.rs"), owners.clone())]));
+        assert_eq!(work.compilation_packages(), owners);
         for package in ["with", "without", "shared"] {
             work.link_runtime(package, &plan.files).unwrap();
             assert!(
