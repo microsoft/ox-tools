@@ -81,6 +81,7 @@ For each guarded file, compiler ownership takes precedence over reporting owners
 A reporting package provides fallback ownership when compiler evidence is unavailable for that file or package.
 Another package's readable dependency information does not establish complete ownership.
 Available evidence that establishes data-only use suppresses reporting fallback.
+Proven data-only files retain empty ownership entries even without a compiling peer.
 Ownership analysis resolves ordinary `lib.rs` and `main.rs` modules under their file stems, not as crate roots.
 Proven-inactive modules do not turn embedded data into compiled source. Unknown configuration predicates remain conservative.
 Ownership analysis removes inactive modules before path and namespace checks, including modules in function blocks.

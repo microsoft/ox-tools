@@ -17,12 +17,14 @@ use crate::discover::{
 use crate::parse::exceeds_nesting_limit;
 use crate::{HashMap, HashSet};
 
-pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) {
+pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) -> HashSet<Utf8PathBuf> {
     let Some(entry) = cargo_message(stdout).and_then(|message| message.target?.src_path.map(Cow::into_owned)) else {
-        return;
+        return HashSet::default();
     };
     if let Some(data) = data_only_inputs(&root.join(entry), |path| fs::read_to_string(path)) {
-        sources.retain(|path| !data.contains(&identity(&root.join(path))));
+        sources.extract_if(|path| data.contains(&identity(&root.join(path)))).collect()
+    } else {
+        HashSet::default()
     }
 }
 

@@ -270,7 +270,8 @@ fn compilation_owners_at_with(
             .expect("dep_files_with returns matched files with a parent and validated unit hash");
         indexed.entry((directory.to_owned(), hash.to_owned())).or_default().push(path);
     }
-    compilation_owners_with(stdout, packages, |line| {
+    let mut embedded = HashSet::default();
+    let (mut owners, unavailable) = compilation_owners_with(stdout, packages, |line| {
         let mut files = Vec::new();
         for (directory, hashes) in artifact_hashes(line) {
             for hash in hashes {
@@ -280,9 +281,13 @@ fn compilation_owners_at_with(
             }
         }
         let mut found = compiled_sources_with(line, root, |_| files, &mut read)?;
-        source_inputs::remove_embedded_data(line, root, &mut found);
+        embedded.extend(source_inputs::remove_embedded_data(line, root, &mut found));
         Some(found)
-    })
+    });
+    for path in embedded {
+        owners.entry(path).or_default();
+    }
+    (owners, unavailable)
 }
 
 fn compilation_owners_with(
@@ -482,11 +487,23 @@ mod final_survivor_tests {
         let directory = tempfile::tempdir_in(".").unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
         fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
+        fs::write(root.join("standalone.rs"), "pub fn only_data() {}").unwrap();
         let mut messages = Vec::new();
         let mut packages = HashMap::default();
-        for (package, hash, source) in [
-            ("compiled", "aaaaaaaaaaaaaaaa", "#[path=\"shared.rs\"] mod shared;"),
-            ("embedded", "bbbbbbbbbbbbbbbb", "const DATA: &str = include_str!(\"shared.rs\");"),
+        for (package, hash, source, input) in [
+            ("compiled", "aaaaaaaaaaaaaaaa", "#[path=\"shared.rs\"] mod shared;", "shared.rs"),
+            (
+                "embedded",
+                "bbbbbbbbbbbbbbbb",
+                "const DATA: &str = include_str!(\"shared.rs\");",
+                "shared.rs",
+            ),
+            (
+                "only_data",
+                "dddddddddddddddd",
+                "const DATA: &str = include_str!(\"standalone.rs\");",
+                "standalone.rs",
+            ),
         ] {
             let entry = root.join(format!("{package}.rs"));
             fs::write(&entry, source).unwrap();
@@ -494,7 +511,7 @@ mod final_survivor_tests {
             packages.insert(manifest.clone(), package);
             fs::write(
                 root.join(format!("{package}-{hash}.d")),
-                format!("artifact: {entry} {}\n", root.join("shared.rs")),
+                format!("artifact: {entry} {}\n", root.join(input)),
             )
             .unwrap();
             messages.push(json!({"reason":"compiler-artifact","manifest_path":manifest,
@@ -512,7 +529,8 @@ mod final_survivor_tests {
         let (owners, unavailable) = compilation_owners(&stdout, &root, &packages);
         assert_eq!(owners[Utf8Path::new("shared.rs")], HashSet::from_iter(["compiled".to_owned()]));
         assert_eq!(owners[Utf8Path::new("embedded.rs")], HashSet::from_iter(["embedded".to_owned()]));
-        assert_eq!(owners.len(), 3);
+        assert!(owners[Utf8Path::new("standalone.rs")].is_empty());
+        assert_eq!(owners.len(), 5);
         assert_eq!(unavailable, HashSet::from_iter(["missing".to_owned()]));
     }
 

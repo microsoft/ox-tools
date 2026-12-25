@@ -401,6 +401,9 @@ for each guarded file. A file with no compiler ownership falls back to its
 reporting packages. A reporting package with unavailable dependency information
 also retains its link, even when another package provides compiler ownership.
 Available information that establishes data-only use suppresses that fallback.
+Proven data-only inputs retain empty ownership entries. Without a compiling peer,
+these entries still suppress fallback when the reporting package has complete
+compiler evidence.
 Data-only use of a guarded file does not retain a dependency
 in its reporting package. This removes only Gamma's injection, preserves
 dependencies declared by the project, and also applies after compiler withdrawals.

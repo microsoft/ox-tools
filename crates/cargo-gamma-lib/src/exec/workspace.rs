@@ -5455,6 +5455,7 @@ pub(super) mod tests {
                 crate::HashSet::from_iter(["b".to_owned(), "c".to_owned()]),
             ),
             (Utf8PathBuf::from("unguarded.rs"), crate::HashSet::from_iter(["a".to_owned()])),
+            (Utf8PathBuf::from("data.rs"), crate::HashSet::default()),
         ]);
         for (guards, unavailable, expected) in [
             (vec![("shared.rs", "a"), ("shared.rs", "other")], vec![], vec!["b", "c"]),
@@ -5465,6 +5466,8 @@ pub(super) mod tests {
                 vec!["b", "c", "other"],
             ),
             (vec![("shared.rs", "a")], vec!["unrelated"], vec!["b", "c"]),
+            (vec![("data.rs", "a")], vec![], Vec::new()),
+            (vec![("data.rs", "a")], vec!["a"], vec!["a"]),
             (vec![("shared.rs", "a"), ("missing.rs", "a")], vec![], vec!["a", "b", "c"]),
             (vec![("missing.rs", "a"), ("missing.rs", "other")], vec![], vec!["a", "other"]),
             (Vec::new(), vec!["a"], Vec::new()),

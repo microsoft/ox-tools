@@ -2073,6 +2073,37 @@ fn nextest_workspace_drops_runtime_for_a_data_only_reporting_package() {
 }
 
 #[test]
+fn data_only_guarded_source_drops_runtime_without_a_compiling_peer() {
+    step_aside_if_nested!();
+    let dir = workspace(
+        "#![deny(unused_crate_dependencies)]\npub const DATA: &str = include_str!(\"data.rs\");\n#[cfg(test)] mod tests { #[test] fn embeds() { assert!(super::DATA.contains(\"double\")); } }",
+    );
+    write_fixture(dir.path(), &[("src/data.rs", "pub fn double(x: u32) -> u32 { x * 2 }")]);
+    let cache = TempDir::new().unwrap();
+    let (code, output) = session(
+        &dir,
+        &[
+            "--mutators",
+            "arith",
+            "--file",
+            "src/data.rs",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{output}");
+    assert!(
+        !fs::read_to_string(cache.path().join("workspace/Cargo.toml"))
+            .unwrap()
+            .contains("gamma_rt")
+    );
+    assert!(!fs::read_to_string(dir.path().join("Cargo.toml")).unwrap().contains("gamma_rt"));
+}
+
+#[test]
 fn nextest_enumeration_failure_caused_only_by_a_mutant_kills_it() {
     step_aside_if_nested!();
     step_aside_without_nextest!();
