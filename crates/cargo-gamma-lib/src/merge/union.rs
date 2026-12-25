@@ -77,14 +77,22 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
         .len();
 
     out.shard_count = rotation(&compatible);
+    let weights = compatible
+        .iter()
+        .filter_map(|(_, report)| report.config.as_ref()?.shard.as_ref())
+        .map(|shard| (shard.count, shard.effective_weights()))
+        .max();
 
     for (name, report) in compatible.iter().copied() {
         let input_name = name.as_str();
 
-        if let Some(shard) = report.config.as_ref().and_then(|config| config.shard) {
+        if let Some(shard) = report.config.as_ref().and_then(|config| config.shard.as_ref()) {
             let _ = out.shards_seen.insert(shard.index);
 
-            if out.shard_count.is_some_and(|count| count != shard.count) {
+            if weights
+                .as_ref()
+                .is_some_and(|(count, weights)| *count != shard.count || *weights != shard.effective_weights())
+            {
                 out.inconsistent.push(name.clone());
             }
         }
@@ -447,7 +455,7 @@ fn rotation(reports: &[&(String, Report)]) -> Option<u32> {
         .filter_map(|(_, report)| {
             let config = report.config.as_ref()?;
 
-            config.shard
+            config.shard.as_ref()
         })
         .map(|shard| shard.count)
         .max()
@@ -840,6 +848,27 @@ fn rebuild(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn weighted_rotation_mismatch_is_not_hidden_by_matching_physical_counts() {
+        let weighted = |index, weights| {
+            let mut input = report(Some((index, 2)), 1, Vec::new());
+            input.config.as_mut().unwrap().shard.as_mut().unwrap().weights = weights;
+            input
+        };
+        let inputs = vec![("a".into(), weighted(0, vec![3, 1])), ("b".into(), weighted(1, vec![1, 3]))];
+        let forward = merge(&inputs, 1, None);
+        let backward = merge(&inputs.into_iter().rev().collect::<Vec<_>>(), 1, None);
+        assert_eq!(forward.inconsistent, ["b"]);
+        assert_eq!(forward.inconsistent, backward.inconsistent);
+        let equal = merge(
+            &[("a".into(), weighted(0, vec![1, 1])), ("b".into(), weighted(1, Vec::new()))],
+            1,
+            None,
+        );
+        assert_eq!(equal.inconsistent, [] as [String; 0]);
+        assert_eq!(equal.shards_seen.len(), 2);
+    }
+
     use serde_json::{Value, from_str, from_value, to_value, to_vec};
 
     use super::*;
@@ -2155,7 +2184,11 @@ mod tests {
             let mut newer = report(None, 200, vec![mutant("a", 1, "Killed")]);
             let config = newer.config.as_mut().unwrap();
             config.population_complete = true;
-            config.shard = sharded.then_some(crate::elements::ShardInfo { index: 0, count: 2 });
+            config.shard = sharded.then_some(crate::elements::ShardInfo {
+                index: 0,
+                count: 2,
+                weights: Vec::new(),
+            });
             config.merged = !sharded;
             let merged = merge(&[("old".into(), old), ("partial".into(), newer)], 300, None);
             assert_eq!((merged.withdrawn, merged.valid, merged.detected), (0, 2, 1));

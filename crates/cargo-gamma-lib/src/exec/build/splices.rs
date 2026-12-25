@@ -318,6 +318,11 @@ impl Splices {
             }
         }
 
+        let guards = plan
+            .mutants
+            .iter()
+            .filter_map(|mutant| self.guards.get(&mutant.ordinal).map(|(path, _)| (path.as_path(), &*mutant.package)));
+        work.retain_guard_runtime_links(guards)?;
         Ok(Instrumented {
             guards: if include_guards { Arc::clone(&self.guards) } else { Arc::default() },
             unavailable,

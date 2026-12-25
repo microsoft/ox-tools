@@ -1061,6 +1061,283 @@ fn previewing_a_promotion_writes_no_file() {
     );
 }
 
+#[test]
+fn hints_cleanup_needs_no_campaign_and_previews_then_atomically_removes_stale_entries() {
+    let dir = workspace("pub fn value(x: u32) -> u32 { x + 7 }\n");
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let (code, host) = invoke(&dir, &["hints", "--output", "local-hints.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(!dir.path().join("gamma-hints.yaml").exists());
+    let output = dir.path().join("local-hints.yaml");
+    let original = fs::read(&output).unwrap();
+    fs::remove_file(scratch_base(&dir).join("last-gamma-run.json")).unwrap();
+    fs::write(dir.path().join("src/lib.rs"), "pub const VALUE: u32 = 7;\n").unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local-hints.yaml", "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(fs::read(&output).unwrap(), original);
+    assert!(host.err().contains("2 records removed"), "{}", host.err());
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local-hints.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(!host.err().contains("could not be promoted"), "{}", host.err());
+    let cleaned = fs::read_to_string(&output).unwrap();
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&cleaned).unwrap();
+    assert_eq!(parsed["files"].as_sequence().unwrap().len(), 0);
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local-hints.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(fs::read_to_string(&output).unwrap(), cleaned);
+    assert!(host.err().contains("Unchanged"), "{}", host.err());
+}
+
+#[test]
+fn hints_cleanup_uses_member_configuration_and_workspace_relative_paths() {
+    for root_config in ["", "errors = ['1', '2']\n"] {
+        let dir = workspace(SUBJECT);
+        write_fixture(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='subject'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member']\n",
+                ),
+                ("gamma.toml", root_config),
+                ("member/Cargo.toml", "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n"),
+                ("member/gamma.toml", "errors = ['7', '8']\n"),
+                (
+                    "member/src/lib.rs",
+                    "pub fn value() -> core::result::Result<u8, u8> { core::result::Result::Ok(9) }\n",
+                ),
+            ],
+        );
+        let member = Utf8PathBuf::from_path_buf(dir.path().join("member")).unwrap();
+        let (code, host) = invoke_at(&member, &["list", "mutants", "--json", "--mutators", "fn_value.err_with"]);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        let listed: serde_json::Value = serde_json::from_str(&host.out()).unwrap();
+        let population: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mutant| {
+                (
+                    mutant["id"].as_str().unwrap().to_owned(),
+                    mutant["file"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(population.len(), 2);
+        assert!(population.iter().all(|(_, file)| file == "member/src/lib.rs"));
+        seed_record(&dir, &population);
+        let base = scratch_base(&dir);
+        let (code, host) = invoke_at(&member, &["hints", "--cache-dir", base.as_str(), "--output", "member-hints.yaml"]);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        fs::remove_file(scratch_base(&dir).join("last-gamma-run.json")).unwrap();
+        let output = dir.path().join("member-hints.yaml");
+        let original = fs::read(&output).unwrap();
+        let (code, host) = invoke_at(
+            &member,
+            &[
+                "hints",
+                "--cleanup",
+                "--cache-dir",
+                base.as_str(),
+                "--output",
+                "member-hints.yaml",
+                "--dry-run",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("0 records removed"), "{}", host.err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        let (code, host) = invoke_at(
+            &member,
+            &["hints", "--cleanup", "--cache-dir", base.as_str(), "--output", "member-hints.yaml"],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert!(!member.join("member-hints.yaml").exists());
+        fs::write(member.join("gamma.toml"), "errors = ['7']\n").unwrap();
+        let (code, host) = invoke_at(
+            &member,
+            &["hints", "--cleanup", "--cache-dir", base.as_str(), "--output", "member-hints.yaml"],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("1 record removed"), "{}", host.err());
+        let cleaned: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+        assert_eq!(cleaned["files"][0]["mutants"].as_sequence().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn unchanged_promotion_and_cleanup_preserve_artifact_formatting_and_context() {
+    let dir = workspace(SUBJECT);
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let output = dir.path().join("local.yaml");
+    let (code, host) = invoke(&dir, &["hints", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    for cleanup in [false, true] {
+        let mut artifact: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+        artifact["context"]["generated_on"] = "2000-01-01".into();
+        let original = format!("# retained formatting\n{}", yaml_serde::to_string(&artifact).unwrap());
+        fs::write(&output, &original).unwrap();
+        let args = if cleanup {
+            vec!["hints", "--cleanup", "--output", "local.yaml"]
+        } else {
+            vec!["hints", "--output", "local.yaml"]
+        };
+        let (code, host) = invoke(&dir, &args);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+        assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    }
+}
+
+#[test]
+fn hints_cleanup_publishes_unused_test_set_compaction_without_logical_record_changes() {
+    let dir = workspace(SUBJECT);
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let (code, host) = invoke(&dir, &["hints", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let output = dir.path().join("local.yaml");
+    let mut artifact: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+    artifact["generalized"] = yaml_serde::from_str(
+        "version: 3\nitems: []\nbinaries: []\nreach: []\ntestSets:\n- - package: subject\n    target: lib:subject\n    test: obsolete\n",
+    )
+    .unwrap();
+    let original = yaml_serde::to_string(&artifact).unwrap();
+    fs::write(&output, &original).unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml", "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.err().contains("Wrote"), "{}", host.err());
+    let cleaned: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+    assert_eq!(cleaned["files"], artifact["files"]);
+    assert_eq!(cleaned["generalized"]["testSets"].as_sequence().unwrap().len(), 0);
+}
+
+#[test]
+fn hints_cleanup_returns_configuration_and_source_errors_without_replacing_the_artifact() {
+    let dir = workspace(SUBJECT);
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let (code, host) = invoke(&dir, &["hints", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let output = dir.path().join("local.yaml");
+    let original = fs::read(&output).unwrap();
+    let config = dir.path().join("gamma.toml");
+    fs::write(&config, "mutators = 12").unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_USAGE, "{}", host.err());
+    assert!(host.err().contains("gamma.toml"), "{}", host.err());
+    assert_eq!(fs::read(&output).unwrap(), original);
+    fs::remove_file(config).unwrap();
+    fs::rename(dir.path().join(".git"), dir.path().join(".git-saved")).unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(fs::read(&output).unwrap(), original);
+    fs::write(dir.path().join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n").unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(code, 3, "{}", host.err());
+    assert!(
+        host.err().contains("could not resolve `HEAD` for hints provenance"),
+        "{}",
+        host.err()
+    );
+    assert_eq!(fs::read(&output).unwrap(), original);
+    fs::rename(dir.path().join(".git-saved"), dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join("src/lib.rs"), [0xff]).unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(code, 3, "{}", host.err());
+    assert!(
+        host.err().contains("could not read `src/lib.rs` while cleaning hints"),
+        "{}",
+        host.err()
+    );
+    assert_eq!(fs::read(output).unwrap(), original);
+}
+
+#[test]
+fn run_consumes_selected_hints_and_promotes_to_an_independent_destination() {
+    for configured in [false, true] {
+        let dir = workspace(SUBJECT);
+        let population = population(&dir);
+        seed_record(&dir, &population);
+        let (code, host) = invoke(&dir, &["hints", "--output", "ci.yaml"]);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        let input = fs::read(dir.path().join("ci.yaml")).unwrap();
+        fs::remove_file(scratch_base(&dir).join("last-gamma-run.json")).unwrap();
+        let args = if configured {
+            fs::write(
+                dir.path().join("gamma.toml"),
+                "hints-files = ['ci.yaml']\nhints-output = 'local.yaml'\n",
+            )
+            .unwrap();
+            vec!["run", "--jobs", "1", "--update-hints"]
+        } else {
+            vec![
+                "run",
+                "--jobs",
+                "1",
+                "--update-hints",
+                "--hints-file",
+                "ci.yaml",
+                "--hints-output",
+                "local.yaml",
+            ]
+        };
+        let (code, host) = invoke(&dir, &args);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        let diagnostics: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("target/cargo-gamma/gamma-diagnostics.json")).unwrap()).unwrap();
+        assert_eq!(
+            diagnostics["phases"]["sweep"]["accounting"]["initialExactHints"], 1,
+            "{diagnostics}"
+        );
+        assert!(dir.path().join("local.yaml").is_file(), "{}", host.err());
+        assert!(!dir.path().join("gamma-hints.yaml").exists());
+        assert_eq!(fs::read(dir.path().join("ci.yaml")).unwrap(), input);
+    }
+}
+
+#[test]
+fn weighted_listing_reports_cover_each_mutant_once_and_record_the_partition() {
+    let dir = workspace(SUBJECT);
+    let all: std::collections::BTreeSet<_> = population(&dir).into_iter().map(|(id, _)| id).collect();
+    let mut union = std::collections::BTreeSet::new();
+    for index in ["0", "1"] {
+        let path = dir.path().join(format!("shard-{index}.json"));
+        let (code, host) = invoke(
+            &dir,
+            &[
+                "list",
+                "--shard-weights",
+                "3,1",
+                "--shard-index",
+                index,
+                "--json-report",
+                path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(report["config"]["shard"]["weights"], serde_json::json!([3, 1]));
+        assert_eq!(report["config"]["populationComplete"], false);
+        for mutant in report["files"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|file| file["mutants"].as_array().unwrap())
+        {
+            assert!(union.insert(mutant["id"].as_str().unwrap().to_owned()));
+        }
+    }
+    assert_eq!(union, all);
+}
+
 /// Regenerating an artifact from an unchanged record produces the same bytes and says so.
 ///
 /// Order stability is what makes a generated file reviewable in version control. A population in

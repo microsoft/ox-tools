@@ -51,8 +51,14 @@ impl Killers {
     /// Every failure on either side is an empty map. Being unable to read them costs the run only
     /// the time it would have saved, which is what lets either file be deleted, truncated or
     /// written by another version without anyone having to care.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn load(base: &Utf8Path, root: &Utf8Path) -> Self {
-        let promoted = Hints::load(root);
+        Self::load_files(base, root, &[])
+    }
+
+    pub(super) fn load_files(base: &Utf8Path, root: &Utf8Path, paths: &[camino::Utf8PathBuf]) -> Self {
+        let promoted = Hints::load_files(root, paths);
         let record = RunRecord::load(base);
         let incomplete = RunRecord::load_incomplete(base);
         Self::from_records(&promoted, &record, &incomplete)

@@ -74,6 +74,20 @@ All instrumented packages use the same bundled runtime.
 Gamma redirects existing dependencies on that runtime while retaining their
 feature configuration.
 It refuses an unrelated dependency that occupies the required crate name.
+Runtime links are validated before instrumentation. Packages without emitted
+mutation guards retain their prepared manifests without an injected dependency,
+including after compiler withdrawals.
+For each guarded file, compiler ownership takes precedence over reporting ownership.
+A reporting package provides fallback ownership when compiler evidence is unavailable for that file or package.
+Another package's readable dependency information does not establish complete ownership.
+Available evidence that establishes data-only use suppresses reporting fallback.
+Proven data-only files retain empty ownership entries even without a compiling peer.
+Ownership analysis resolves ordinary `lib.rs` and `main.rs` modules under their file stems, not as crate roots.
+Proven-inactive modules do not turn embedded data into compiled source. Unknown configuration predicates remain conservative.
+Ownership analysis removes inactive modules before path and namespace checks, including modules in function blocks.
+Module resolution preserves logical symlink paths and compares ownership through physical identities.
+Different logical paths to one source retain ownership conservatively.
+Data macros in proven-active conditional attributes count as embedded inputs. Unknown conditions remain conservative.
 
 The implementation crates for the executable form one versioned unit, not a reusable
 library API.
@@ -651,6 +665,22 @@ Deleting this inventory can change the selected population.
 Cached state is therefore not all score-neutral.
 Reviewed source suppressions remain separate durable project policy.
 
+Runs can read an ordered list of hints files.
+Later inputs replace matching exact and generalized hints from earlier inputs.
+Local campaign records retain precedence.
+Input paths never select the publication destination.
+All relative hints paths start at the workspace root.
+
+Explicit hints cleanup uses current source rather than a campaign population.
+It removes entries for deleted files and obsolete identities in unconditional source.
+It retains uncertain identities in conditionally compiled or unparseable source.
+Nonstandard type annotations, trait bounds, and shadowed standard names also
+retain their files' hints. Package declarations
+affect return and assignment mutations that a file-local scan cannot reproduce.
+Cleanup collects both stated and fallback return mutations and publishes structural
+test-set compaction even when logical record counts do not change.
+Cleanup supports preview and uses the same atomic publication checks as promotion.
+
 Completed ledgers retain observed source and outcomes even when conservative
 reuse eligibility is unavailable. Explicit postprocessing validates workspace
 identity and affected current sites.
@@ -714,7 +744,10 @@ publish without those execution prerequisites. Completed, incompatible, corrupt,
 or pre-testing state is an error, never permission to start a fresh run silently.
 
 Shard reports merge by stable identity and source freshness. Incompatible
-identity namespaces are not counted together. Missing/inconsistent shards or
+weighted partitions are reported even when their physical shard counts match.
+Weights define contiguous virtual-slot ranges over the existing jump hash.
+Absent weights preserve existing assignments. Resume retains the recorded weights.
+Incompatible identity namespaces are not counted together. Missing/inconsistent shards or
 excluded incompatible inputs fail requested score/flaky gates. A shard or
 name-filtered population cannot prove that absent historical mutants were removed.
 Withdrawal requires authoritative complete-population evidence. Source

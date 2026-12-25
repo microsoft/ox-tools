@@ -51,6 +51,58 @@ Candidate tests run again before they affect a verdict.
 A fresh checkout can therefore use earlier scheduling knowledge without inheriting
 a score.
 
+Set `hints-files` to read several files in order:
+
+```toml
+hints-files = ["ci-hints.yaml", "local-hints.yaml"]
+hints-output = "local-hints.yaml"
+```
+
+Later files replace matching exact and generalized hints from earlier files.
+Relative paths start at the workspace root.
+Repeated `--hints-file PATH` flags replace the configured input list.
+Without an input list, Gamma reads `gamma-hints.yaml`.
+Missing or unsupported inputs do not stop a run.
+Local campaign records still take precedence over these inputs.
+
+The output destination is separate from the input list.
+`hints-output` or `--hints-output PATH` selects the destination for `run --update-hints`.
+`hints --output PATH` selects the destination for explicit promotion or cleanup.
+Without an output destination, Gamma writes `gamma-hints.yaml`.
+`run --resume-testing --update-hints` uses the current output destination without reloading hints inputs.
+Reading a hints file never selects it for writing.
+
+Explicit and automatic publication lock the physical output filename through
+verification and recovery. Independent workspaces that share an output cannot
+publish concurrently. A conflicting publisher stops without waiting.
+The lock lives under `target/cargo-gamma/hints/` beside the physical output file.
+Cache-home settings and `--cache-dir` do not change this location.
+
+`cargo gamma hints --cleanup` removes stale entries without requiring a campaign record.
+Add `--dry-run` to preview removals.
+Cleanup examines current source files, not the last filtered run.
+It scans all mutators with the configured error replacements.
+Cleanup reads `gamma.toml` from the directory selected by `--dir`, including a workspace member.
+Source paths and relative output paths still resolve from the workspace root.
+It removes obsolete identities and entries for deleted files.
+It preserves entries in unparseable files and files with conditional compilation
+other than `#[cfg(test)]`, because their identities can depend on another build configuration.
+Cleanup also removes obsolete generalized entries and unused reaching-test sets.
+It retains files with nonstandard type annotations, inferred constructor types, trait bounds, or imports
+and declarations that can shadow standard names. Package-wide
+declarations can change their eligible mutants, so a file-local scan cannot prove
+those hints stale. Primitive and explicitly qualified standard-library types
+remain cleanable when the file has no such uncertainty.
+Constructor uncertainty includes nonstandard qualified value paths and calls.
+Local unit-struct declarations also retain entries because another file can
+implement `Default` for a bare constructor.
+Cleanup also retains `self` imports because they can bind a standard-looking prefix.
+Cleanup also collects fallback return mutations with stated-value hints disabled.
+It retains identities for identical edits from different mutators, so narrower
+campaign selections do not lose live hints.
+Unused test-set compaction is published even when no logical hint record changes.
+Unsupported artifacts remain untouched.
+
 Format version 4 groups mutants by workspace-relative source file.
 Each group stores repeated killing-test identities once, and mutant entries refer
 to them by index.
@@ -71,7 +123,7 @@ Migration retains version 1 seed counts with a minimum of one.
 It resets hit, miss, measured-time, and sample counters.
 Migration preserves version 2 observations.
 
-Runs read the artifact automatically without a configuration key.
+Runs read the default artifact automatically unless an input list replaces it.
 Gamma ignores malformed artifacts, unsupported versions, and artifacts from other
 producers.
 For an unsupported generalized section, Gamma reads the supported envelope and
@@ -103,10 +155,11 @@ The key type determines how command-line values take precedence:
 | Scalar: number, string, boolean | The flag replaces the file's value. | `jobs = 4` with `--jobs 8` runs 8 jobs. |
 | List: `files`, `cargo-args`, `packages`, … | The flag adds to the file's value. | `exclude-files = ["a/**"]` plus `--exclude-file 'b/**'` excludes both. |
 | `mutators` | The flag replaces the file's list. | A selector list is one selection decision. |
+| `hints-files`, `[shard].weights` | Flags replace the complete configured list. | Input order and shard capacities form one decision. |
 
-Command-line flags cannot subtract entries from a configured list.
+Command-line flags cannot subtract entries from an additive configured list.
 To ignore the file, use `--no-config`.
-Gamma provides no per-key override for this behavior.
+Gamma provides no per-key override for additive lists.
 
 ## Unknown keys are an error
 
@@ -524,11 +577,32 @@ index = 0
 
 Sharding splits the population across parallel CI jobs.
 Combine the resulting reports with `cargo gamma merge`.
-Both keys are required together.
+An index and either a count or a weights list are required.
 A count without an index does not describe a shard.
 
 Usually these come from the command line, since the index differs per job while the file is shared.
 Setting `count` here and passing `--shard-index` per job is a reasonable split.
+
+For machines with different capacities, set positive integer weights:
+
+```toml
+[shard]
+weights = [3, 1]
+```
+
+Pass `--shard-index` separately on each machine.
+The first machine receives about three quarters of the mutants.
+The second receives about one quarter.
+`--shard-weights 3,1` replaces the configured weights.
+The list length supplies the count. An explicit count must match that length.
+The sum must fit in an unsigned 32-bit integer.
+Without weights, assignments remain unchanged.
+
+Weights define contiguous ranges of virtual slots.
+Gamma applies its existing jump hash to the total slot count.
+Reports record the weights. Merge reports identify incompatible splits.
+Equal weights of one match the existing equal split.
+Changing weights can move mutants between physical shards, even when the total stays fixed.
 
 ## `artifact-dir`
 

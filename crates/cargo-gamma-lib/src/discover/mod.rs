@@ -21,9 +21,19 @@ mod survey;
 mod target_file;
 mod workspace_snapshot;
 
+pub(crate) use modules::{
+    block_local_module, declarations_in_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
+};
+
 #[cfg(any(test, feature = "internals"))]
 #[doc(hidden)]
 pub mod acceptance {
+    #[cfg(miri)]
+    #[doc(hidden)]
+    pub fn run_hints_cleanup_policy_tests() {
+        super::hints::tests::run();
+    }
+
     #[doc(hidden)]
     pub use super::survey::native_test_util;
     #[doc(hidden)]
@@ -67,6 +77,7 @@ pub use record::{
 pub(crate) use record::{Settled, digest};
 #[doc(inline)]
 pub use shard::shard_of;
+pub(crate) use shard::validate_weights as validate_shard_weights;
 #[cfg(test)]
 #[doc(inline)]
 pub use survey::plan;

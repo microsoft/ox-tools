@@ -224,6 +224,9 @@ pub struct UnsuppressArgs {
 /// Arguments for `hints`.
 #[derive(Debug, Args, Default)]
 pub struct HintsArgs {
+    /// Remove stale hints using current source, without requiring a campaign record.
+    #[arg(long, conflicts_with = "replace", help_heading = "Run control")]
+    pub cleanup: bool,
     /// Path to the workspace or package whose latest campaign knowledge should be promoted.
     #[arg(short = 'd', long, value_name = "PATH", default_value = ".")]
     pub dir: Utf8PathBuf,
@@ -235,6 +238,10 @@ pub struct HintsArgs {
     /// and say so, which reads exactly like "that run learned nothing".
     #[arg(long, value_name = "PATH", help_heading = "Cache")]
     pub cache_dir: Option<Utf8PathBuf>,
+
+    /// Write or clean this hints file, relative to the workspace root.
+    #[arg(long, value_name = "PATH", help_heading = "Run control")]
+    pub output: Option<Utf8PathBuf>,
 
     /// Report what would be promoted without writing anything.
     #[arg(long, help_heading = "Run control")]
@@ -253,6 +260,11 @@ pub struct HintsArgs {
 #[derive(Debug, Args, Clone)]
 #[command(next_help_heading = "Selecting what to mutate")]
 pub struct SelectArgs {
+    /// Relative capacity of each shard, as positive comma-separated integers.
+    ///
+    /// The number of weights supplies the shard count when --shard-count is omitted.
+    #[arg(long, value_name = "WEIGHTS", value_delimiter = ',')]
+    pub shard_weights: Vec<u32>,
     /// Path to the workspace or package to analyze.
     #[arg(short = 'd', long, value_name = "PATH", default_value = ".")]
     pub dir: Utf8PathBuf,
@@ -625,6 +637,18 @@ pub struct MeasureArgs {
     reason = "each is an independent command-line flag, and grouping them would only obscure that"
 )]
 pub struct RunArgs {
+    /// Read hints files in order; later files override earlier files. Repeat for multiple inputs.
+    ///
+    /// Paths are relative to the workspace root. Defaults to gamma-hints.yaml.
+    #[arg(long = "hints-file", value_name = "PATH", help_heading = "Cache")]
+    pub hints_files: Vec<Utf8PathBuf>,
+
+    /// Destination for --update-hints, relative to the workspace root.
+    ///
+    /// Defaults to gamma-hints.yaml independently of the input files.
+    #[arg(long, value_name = "PATH", help_heading = "Cache")]
+    pub hints_output: Option<Utf8PathBuf>,
+
     /// Continue the interrupted campaign's testing phase using its existing prepared tree.
     ///
     /// Completed verdicts are retained. Discovery, copying, mutation, building and baseline
@@ -936,6 +960,7 @@ impl Default for SelectArgs {
             exclude_trait_impls: Vec::new(),
             shard_count: None,
             shard_index: None,
+            shard_weights: Vec::new(),
             in_diff: None,
             packages: Vec::new(),
             workspace: false,
@@ -976,7 +1001,18 @@ impl SelectArgs {
     /// passes, the report looks complete, and nothing says the run was eight times the size it was
     /// budgeted for.
     pub fn shard(&self) -> crate::Result<Option<(u32, u32)>> {
-        match (self.shard_count, self.shard_index) {
+        let weighted_count = if self.shard_weights.is_empty() {
+            None
+        } else {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Conversion failure requires more than u32::MAX weights, occupying at least 16GiB. A boundary test must not allocate this vector.")]
+            let count = u32::try_from(self.shard_weights.len()).map_err(|_cause| error!("too many shard weights").usage())?;
+            crate::discover::validate_shard_weights(count, &self.shard_weights).map_err(|cause| error!("{cause}").usage())?;
+            if self.shard_count.is_some_and(|explicit| explicit != count) {
+                return Err(error!("the number of shard weights must equal the shard count").usage());
+            }
+            Some(count)
+        };
+        match (self.shard_count.or(weighted_count), self.shard_index) {
             (None, None) => Ok(None),
 
             (Some(count), None) => Err(error!(
@@ -1014,6 +1050,14 @@ impl SelectArgs {
             }
         }
     }
+
+    pub(crate) fn shard_info(&self) -> crate::Result<Option<crate::elements::ShardInfo>> {
+        Ok(self.shard()?.map(|(count, index)| crate::elements::ShardInfo {
+            count,
+            index,
+            weights: self.shard_weights.clone(),
+        }))
+    }
 }
 
 impl FeatureArgs {
@@ -1043,6 +1087,53 @@ impl FeatureArgs {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_shards_infer_counts_and_reject_invalid_effective_partitions() {
+        let cli = Cli::try_parse_from(["cargo-gamma", "run", "--shard-weights", "3,1", "--shard-index", "1"]).unwrap();
+        let Command::Run(args) = cli.command else { panic!("run arguments") };
+        assert_eq!(args.select.shard().unwrap(), Some((2, 1)));
+        assert_eq!(args.select.shard_info().unwrap().unwrap().weights, [3, 1]);
+        for (weights, count, index, expected) in [
+            (vec![0, 1], None, Some(0), "shard weights must all be positive"),
+            (
+                vec![1, 1],
+                Some(3),
+                Some(0),
+                "the number of shard weights must equal the shard count",
+            ),
+            (vec![u32::MAX, 1], None, Some(0), "the sum of shard weights exceeds u32::MAX"),
+            (
+                vec![3, 1],
+                None,
+                Some(2),
+                "shard index 2 is out of range for a shard count of 2; valid indices are 0..1",
+            ),
+            (
+                vec![3, 1],
+                None,
+                None,
+                "a shard count of 2 was set without a shard index; a shard is both, so pass `--shard-index` or set `index` in the `[shard]` table",
+            ),
+        ] {
+            let select = SelectArgs {
+                shard_weights: weights,
+                shard_count: count,
+                shard_index: index,
+                ..SelectArgs::default()
+            };
+            for failure in [select.shard().unwrap_err(), select.shard_info().unwrap_err()] {
+                assert!(failure.is_usage(), "{failure}");
+                assert_eq!(failure.to_string(), expected);
+            }
+        }
+        assert_eq!(
+            Cli::try_parse_from(["cargo-gamma", "hints", "--cleanup", "--replace"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
 
     #[test]
     fn survivor_default_selection_names_the_current_directory_instead_of_an_empty_or_invented_path() {
@@ -1596,7 +1687,10 @@ mod tests {
             .get_subcommands()
             .find(|subcommand| subcommand.get_name() == "hints")
             .expect("hints exists");
-        assert_eq!(visible_longs(hints), BTreeSet::from(["cache-dir", "dir", "dry-run", "replace"]));
+        assert_eq!(
+            visible_longs(hints),
+            BTreeSet::from(["cache-dir", "cleanup", "dir", "dry-run", "output", "replace"])
+        );
     }
 
     /// Artifact routing is directory-wide.

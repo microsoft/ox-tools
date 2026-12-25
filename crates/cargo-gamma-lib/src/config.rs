@@ -39,6 +39,12 @@ const RELATIVE_PATH: &str = "gamma.toml";
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    /// Ordered hints inputs, relative to the workspace root.
+    pub hints_files: Vec<Utf8PathBuf>,
+
+    /// Hints publication destination, relative to the workspace root.
+    pub hints_output: Option<Utf8PathBuf>,
+
     /// The mutator selector list, as it would be written after `--mutators`.
     ///
     /// A list rather than a string, because a configuration file has room to put one selector per
@@ -168,6 +174,8 @@ fn size(text: Option<&str>) -> Option<u64> {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Shard {
+    /// Relative capacities in shard-index order.
+    pub weights: Vec<u32>,
     /// How many shards to divide the mutants into.
     pub count: Option<u32>,
 
@@ -269,12 +277,15 @@ impl Config {
             build_timeout_multiplier: Option<IgnoredAny>,
             artifact_dir: Option<IgnoredAny>,
             shard: Option<IgnoredAny>,
+            hints_files: Option<IgnoredAny>,
+            hints_output: Option<Utf8PathBuf>,
         }
 
         let gates: ReportingGates = toml::from_str(text).map_err(|cause| cause.message().to_owned())?;
         let config = Self {
             min_score: gates.min_score,
             max_flaky: gates.max_flaky,
+            hints_output: gates.hints_output,
             ..Self::default()
         };
         config.validate()?;
@@ -349,6 +360,7 @@ impl Config {
     pub(crate) fn apply_reporting_gates(&self, args: &mut RunArgs) {
         args.min_score = args.min_score.or(self.min_score);
         args.max_flaky = args.max_flaky.or(self.max_flaky);
+        args.hints_output = args.hints_output.take().or_else(|| self.hints_output.clone());
     }
 
     /// Applies the configuration underneath the command line.
@@ -356,6 +368,7 @@ impl Config {
     /// Scalars set on the command line win outright: a flag typed for this one run is the most
     /// specific statement of intent available. Lists concatenate, with the command line first, so a
     /// configured exclusion cannot be lost by adding one more on the command line.
+    /// Hints inputs and shard weights instead replace their configured lists as one ordered decision.
     ///
     /// # Errors
     ///
@@ -363,6 +376,9 @@ impl Config {
     /// [`validate_effective`](Self::validate_effective).
     pub fn apply(&self, args: &mut RunArgs) -> Result<()> {
         self.apply_selection(&mut args.select)?;
+        if args.hints_files.is_empty() {
+            args.hints_files.clone_from(&self.hints_files);
+        }
 
         let implied_by_cli = crate::exec::implied_memory_control(args.measure.memory_limit, args.measure.baseline_memory_limit);
 
@@ -483,6 +499,9 @@ impl Config {
         // source alone.
         select.shard_count = select.shard_count.or(self.shard.count);
         select.shard_index = select.shard_index.or(self.shard.index);
+        if select.shard_weights.is_empty() {
+            select.shard_weights.clone_from(&self.shard.weights);
+        }
 
         self.validate_effective(select)
     }
@@ -791,6 +810,28 @@ mod miri_tests {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn hints_and_weight_lists_use_cli_replacement_instead_of_appending_configuration() {
+        let config: Config =
+            toml::from_str("hints-files = ['ci.yaml', 'shared.yaml']\nhints-output = 'local.yaml'\n[shard]\nweights = [3, 1]\nindex = 1\n")
+                .unwrap();
+        let mut args = RunArgs::default();
+        config.apply(&mut args).unwrap();
+        assert_eq!(args.hints_files, [Utf8PathBuf::from("ci.yaml"), Utf8PathBuf::from("shared.yaml")]);
+        assert_eq!(args.hints_output.as_deref(), Some(Utf8Path::new("local.yaml")));
+        assert_eq!(args.select.shard().unwrap(), Some((2, 1)));
+        let mut cli = RunArgs {
+            hints_files: vec!["override.yaml".into()],
+            hints_output: Some("output.yaml".into()),
+            ..RunArgs::default()
+        };
+        cli.select.shard_weights = vec![1, 2];
+        config.apply(&mut cli).unwrap();
+        assert_eq!(cli.hints_files, [Utf8PathBuf::from("override.yaml")]);
+        assert_eq!(cli.hints_output.as_deref(), Some(Utf8Path::new("output.yaml")));
+        assert_eq!(cli.select.shard_weights, [1, 2]);
+    }
+
     use tempfile::TempDir;
 
     use super::*;
@@ -1129,7 +1170,7 @@ mod tests {
         assert_eq!(
             error,
             concat!(
-                "unknown field `no-confirm`, expected one of `mutators`, `files`, `exclude-files`, ",
+                "unknown field `no-confirm`, expected one of `hints-files`, `hints-output`, `mutators`, `files`, `exclude-files`, ",
                 "`exclude-trait-impls`, `min-score`, `max-flaky`, `jobs`, `resources`, `test-timeout-multiplier`, ",
                 "`incremental`, `no-baseline`, `packages`, `test-packages`, `test-lib`, `test-workspace`, ",
                 "`whole-test-binaries`, `include-tests`, `exclude-tests`, `features`, `all-features`, ",
@@ -1290,7 +1331,7 @@ mod tests {
         assert!(full_keys.contains("min-score"), "{full_error}");
         assert_eq!(reporting_keys, full_keys);
         for key in full_keys {
-            if matches!(key, "min-score" | "max-flaky") {
+            if matches!(key, "min-score" | "max-flaky" | "hints-output") {
                 continue;
             }
             let config = Config::parse_reporting_gates(&format!("min-score = 80.0\n{key} = {{ ignored = [1, 2] }}")).unwrap();
@@ -1309,8 +1350,31 @@ mod tests {
 
     #[test]
     fn reporting_gate_parsing_preserves_full_schema_gate_errors() {
-        for text in ["min-score = -1", "min-score = 101", "max-flaky = -1", "max-flaky = \"not a count\""] {
+        for text in [
+            "min-score = -1",
+            "min-score = 101",
+            "max-flaky = -1",
+            "max-flaky = \"not a count\"",
+            "hints-output = 42",
+        ] {
             assert_eq!(Config::parse_reporting_gates(text).unwrap_err(), Config::parse(text).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn resumed_hints_output_uses_live_configuration_and_cli_precedence_without_reloading_inputs() {
+        let config = Config::parse_reporting_gates("hints-files = 42\nhints-output = 'local.yaml'\njobs = 'frozen'\n").unwrap();
+        for output in [None, Some(Utf8PathBuf::from("override.yaml"))] {
+            let expected = output.clone().unwrap_or_else(|| "local.yaml".into());
+            let mut args = RunArgs {
+                resume_testing: true,
+                hints_output: output,
+                ..RunArgs::default()
+            };
+            config.apply_reporting_gates(&mut args);
+            assert_eq!(args.hints_output, Some(expected));
+            assert_eq!(args.hints_files, [] as [Utf8PathBuf; 0]);
+            assert_eq!(args.measure.jobs, None);
         }
     }
 
@@ -1561,6 +1625,8 @@ mod tests {
     /// has a focused test of its own below.
     fn every_key_set() -> Config {
         Config {
+            hints_files: Vec::new(),
+            hints_output: None,
             mutators: Some(vec!["arith".to_owned(), "!arith.add_to_sub".to_owned()]),
             files: vec!["file-from-the-file".to_owned()],
             exclude_files: vec!["excluded-file-from-the-file".to_owned()],
@@ -1599,6 +1665,7 @@ mod tests {
             shard: Shard {
                 count: Some(68),
                 index: Some(9),
+                weights: Vec::new(),
             },
         }
     }

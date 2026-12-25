@@ -34,6 +34,33 @@ use crate::report::{Styler, quantity};
 pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> crate::Result<i32> {
     let selected = crate::paths::physical(&args.dir)?;
     let (root, base, _lock) = crate::exec::claim_campaign_state(&selected, args.cache_dir.as_deref())?;
+    let path = args.output.as_ref().map_or_else(|| hints_path(&root), |path| root.join(path));
+    let (existing, generation) = Hints::load_for_promotion_at(&path, args.replace)?;
+    if args.cleanup {
+        let config = crate::config::Config::resolve(&super::cli::SelectArgs {
+            dir: selected,
+            ..super::cli::SelectArgs::default()
+        })?;
+        let cleaned = existing.cleaned(&root, &config.errors)?;
+        let cleaned = if cleaned == existing {
+            existing.clone()
+        } else {
+            Hints::merged(&existing, cleaned, true, &root)?
+        };
+        return finish_promotion(
+            host,
+            args,
+            PreparedPromotion {
+                root: &root,
+                base: &base,
+                existing: &existing,
+                generation: generation.as_deref(),
+                merged: &cleaned,
+                omitted: 0,
+            },
+            styler,
+        );
+    }
     let record = promotion_record(
         args.replace,
         || crate::exec::partial_testing_record(&base),
@@ -45,7 +72,6 @@ pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> 
             }
         },
     )?;
-    let (existing, generation) = Hints::load_for_promotion(&root, args.replace)?;
     let (promoted, omitted) = Hints::promoted_record(&record);
     let merged = if args.replace {
         Hints::merged(&existing, promoted, true, &root)?
@@ -109,7 +135,7 @@ fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: Prepared
         return Ok(EXIT_OK);
     }
 
-    let path = hints_path(root);
+    let path = args.output.as_ref().map_or_else(|| hints_path(root), |path| root.join(path));
 
     if args.dry_run {
         writeln!(
@@ -125,7 +151,8 @@ fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: Prepared
         return Ok(EXIT_OK);
     }
 
-    let promotion = if !args.replace && generation.is_some() && changes.is_empty() {
+    let unchanged = changes.is_empty() && (!args.cleanup || merged == existing);
+    let promotion = if !args.replace && generation.is_some() && unchanged {
         merged.counts()
     } else {
         merged.write_from_locked(&path, generation)?
@@ -199,6 +226,7 @@ mod tests {
                 cache_dir: None,
                 replace: false,
                 dry_run: true,
+                ..HintsArgs::default()
             },
             PreparedPromotion {
                 root,
@@ -233,6 +261,7 @@ mod tests {
                 cache_dir: None,
                 replace: false,
                 dry_run: false,
+                ..HintsArgs::default()
             },
             PreparedPromotion {
                 root,
@@ -264,6 +293,7 @@ mod tests {
                 cache_dir: None,
                 replace: false,
                 dry_run: false,
+                ..HintsArgs::default()
             },
             PreparedPromotion {
                 root,
@@ -280,6 +310,45 @@ mod tests {
         assert_eq!(host.err().len(), 0);
     }
 
+    #[test]
+    #[cfg(not(miri))]
+    fn ordinary_unchanged_promotion_preserves_the_loaded_generation_despite_refreshed_context() {
+        let directory = crate::testing::workdir("hints-unchanged-context-");
+        let root = camino::Utf8Path::from_path(directory.path()).unwrap();
+        let path = hints_path(root);
+        let original = format!(
+            "# retained formatting\nversion: 4\ntool: cargo-gamma fixture\ncontext:\n  repo_sha: '{}'\n  generated_on: '2026-09-16'\nfiles:\n- path: src/lib.rs\n  killers: []\n  mutants:\n  - id: deadbeefcafe\n    unviable: true\n",
+            "a".repeat(40)
+        );
+        std::fs::write(&path, &original).unwrap();
+        let (existing, generation) = Hints::load_for_promotion(root, false).unwrap();
+        std::fs::write(&path, original.replace(&"a".repeat(40), &"b".repeat(40))).unwrap();
+        let (merged, _) = Hints::load_for_promotion(root, false).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        assert!(merged.changes_from(&existing).is_empty());
+        assert_ne!(merged, existing);
+        let mut host = crate::testing::Sink::default();
+        assert_eq!(
+            finish_promotion(
+                &mut host,
+                &HintsArgs::default(),
+                PreparedPromotion {
+                    root,
+                    base: root,
+                    existing: &existing,
+                    generation: generation.as_deref(),
+                    merged: &merged,
+                    omitted: 0,
+                },
+                Styler::new(false),
+            )
+            .unwrap(),
+            EXIT_OK
+        );
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
     #[cfg(all(feature = "system-tests", not(miri)))]
     mod native_acceptance {
         use super::*;
@@ -291,6 +360,7 @@ mod tests {
                 cache_dir: None,
                 replace,
                 dry_run,
+                ..HintsArgs::default()
             }
         }
 
@@ -352,6 +422,7 @@ mod tests {
                 cache_dir: Some(base),
                 replace: false,
                 dry_run: false,
+                ..HintsArgs::default()
             };
             (directory, args, id)
         }

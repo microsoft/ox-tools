@@ -252,13 +252,18 @@ fn list_mutant_population<H: Host>(
     crate::report::skipped(host, plan, styler)?;
 
     if let Some(path) = json_report {
-        write_population(
+        write_population_info(
             host,
             plan,
-            shard,
+            shard.map(|(count, index)| crate::elements::ShardInfo {
+                count,
+                index,
+                weights: select.shard_weights.clone(),
+            }),
             population_complete(select),
             !select.name_patterns.is_empty(),
             path,
+            SystemTime::now(),
         )?;
     }
 
@@ -301,6 +306,7 @@ fn population_complete(select: &super::cli::SelectArgs) -> bool {
 /// `merge` withdraws a mutant only when a newer unsharded, unfiltered input states the whole
 /// population of its file, and producing that from a run means paying for a run. Listing is the
 /// cheap way to say what exists now, so it is the one a nightly rotation can afford beside its shard.
+#[cfg(test)]
 fn write_population<H: Host>(
     host: &mut H,
     plan: &crate::discover::Plan,
@@ -312,10 +318,35 @@ fn write_population<H: Host>(
     write_population_at(host, plan, shard, population_complete, name_filtered, path, SystemTime::now())
 }
 
+#[cfg(test)]
 fn write_population_at<H: Host>(
     host: &mut H,
     plan: &crate::discover::Plan,
     shard: Option<(u32, u32)>,
+    population_complete: bool,
+    name_filtered: bool,
+    path: &Utf8PathBuf,
+    now: SystemTime,
+) -> crate::Result<()> {
+    write_population_info(
+        host,
+        plan,
+        shard.map(|(count, index)| crate::elements::ShardInfo {
+            index,
+            count,
+            weights: Vec::new(),
+        }),
+        population_complete,
+        name_filtered,
+        path,
+        now,
+    )
+}
+
+fn write_population_info<H: Host>(
+    host: &mut H,
+    plan: &crate::discover::Plan,
+    shard: Option<crate::elements::ShardInfo>,
     population_complete: bool,
     name_filtered: bool,
     path: &Utf8PathBuf,
@@ -329,7 +360,7 @@ fn write_population_at<H: Host>(
         merged: false,
         population_complete: population_complete && shard.is_none(),
         name_filtered,
-        shard: shard.map(|(count, index)| crate::elements::ShardInfo { index, count }),
+        shard,
         tests: None,
         // Filled in by `build` from the plan it is given, so that it cannot disagree with the
         // mutants in the same report.

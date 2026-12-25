@@ -71,15 +71,32 @@ pub fn declarations(path: &Utf8Path, ast: &syn::File, cfg: &CfgSet) -> Vec<Decla
     declarations_with(path, ast, cfg, |target| target.as_std_path().is_file())
 }
 
-fn declarations_with(path: &Utf8Path, ast: &syn::File, cfg: &CfgSet, is_file: impl FnMut(&Utf8Path) -> bool) -> Vec<Declaration> {
+pub(crate) fn declarations_with(
+    path: &Utf8Path,
+    ast: &syn::File,
+    cfg: &CfgSet,
+    is_file: impl FnMut(&Utf8Path) -> bool,
+) -> Vec<Declaration> {
+    let Some(directory) = owned_directory(path) else {
+        return Vec::new();
+    };
+    declarations_in_with(path, &directory, ast, cfg, is_file)
+}
+
+pub(crate) fn declarations_in_with(
+    path: &Utf8Path,
+    directory: &Utf8Path,
+    ast: &syn::File,
+    cfg: &CfgSet,
+    is_file: impl FnMut(&Utf8Path) -> bool,
+) -> Vec<Declaration> {
     let mut is_file = is_file;
     let mut found = Vec::new();
-    let (Some(directory), Some(beside)) = (owned_directory(path), path.parent()) else {
-        // #[gamma::skip(return_value.default, reason = "found is still the newly created empty vector on this early return, identical to inferred Vec Default")]
-        return found;
-    };
+    let beside = path
+        .parent()
+        .expect("declaration callers resolve a parent directory before visiting a source file");
 
-    walk(&ast.items, &directory, beside, cfg, false, &mut found, &mut is_file);
+    walk(&ast.items, directory, beside, cfg, false, &mut found, &mut is_file);
     let (shadowed, aliases) = inclusion_names(ast, cfg);
     if shadowed || !aliases.is_empty() {
         found.push(Declaration {
@@ -489,7 +506,7 @@ fn inclusion_names(ast: &syn::File, cfg: &CfgSet) -> (bool, HashSet<String>) {
     clippy::too_many_lines,
     reason = "the local visitor and both build predicates share one namespace inventory"
 )]
-fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'ast Item>, cfg: &CfgSet) -> (bool, HashSet<String>) {
+pub(crate) fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'ast Item>, cfg: &CfgSet) -> (bool, HashSet<String>) {
     #[derive(Default)]
     struct Finder {
         shadowed: bool,
@@ -677,7 +694,7 @@ pub(super) fn path_attribute(attrs: &[Attribute]) -> Option<String> {
 }
 
 /// Whether a conditional attribute can redirect a module path this walker cannot resolve.
-pub(super) fn has_conditional_path(items: &[Item]) -> bool {
+pub(crate) fn has_conditional_path(items: &[Item]) -> bool {
     items.iter().any(|item| {
         let Item::Mod(module) = item else { return false };
         module.attrs.iter().any(|attr| cfg_attr_has(&attr.meta, "path"))
@@ -686,7 +703,7 @@ pub(super) fn has_conditional_path(items: &[Item]) -> bool {
 }
 
 /// Finds a file-backed module inside a statement block, which the declaration walker does not enter.
-pub(super) fn block_local_module(ast: &syn::File) -> Option<&Ident> {
+pub(crate) fn block_local_module(ast: &syn::File) -> Option<&Ident> {
     #[derive(Default)]
     struct Finder<'ast> {
         inside_block: bool,
@@ -770,7 +787,7 @@ pub(super) fn excluded_files_with(
 }
 
 /// Normalizes identities and resolves passive macro evidence into source edges.
-pub(super) fn resolved_declarations_with(
+pub(crate) fn resolved_declarations_with(
     declared: &[(Utf8PathBuf, Vec<Declaration>)],
     mut identity: impl FnMut(&Utf8Path) -> Utf8PathBuf,
 ) -> HashMap<Utf8PathBuf, Vec<Declaration>> {

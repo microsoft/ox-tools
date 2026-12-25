@@ -34,7 +34,7 @@ pub use shape::Shape;
 #[doc(inline)]
 pub use stated::{StatedValueError, check as check_stated};
 #[doc(inline)]
-pub use traversal::{check_stated_and_collect_with, collect, collect_in, collect_with};
+pub use traversal::{check_stated_and_collect_with, collect, collect_identities, collect_in, collect_with};
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

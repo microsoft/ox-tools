@@ -23,7 +23,9 @@ use walkdir::WalkDir;
 use super::compile_fail::{CompileFailTarget, compile_fail_targets};
 use super::glob::{Glob, normalize_separators};
 use super::killers::Killers;
+#[cfg(test)]
 use super::shard::shard_of;
+use super::shard::weighted_shard_of;
 use super::{Diff, Plan, TargetFile, module_identities, modules};
 use crate::cfg::{CfgSet, Cfgs, features};
 use crate::commands::{FeatureArgs, SelectArgs};
@@ -211,6 +213,7 @@ pub struct Survey {
     diff: Option<Diff>,
     name_patterns: Option<RegexSet>,
     shard: Option<(u32, u32)>,
+    shard_weights: Vec<u32>,
     only_mutants: Option<HashSet<MutantId>>,
     settled: HashMap<MutantId, super::Settled>,
     exclude_trait_impls: Vec<String>,
@@ -683,6 +686,7 @@ impl Survey {
             name_patterns,
             shard,
             only_mutants: None,
+            shard_weights: args.shard_weights.clone(),
             settled: HashMap::default(),
             exclude_trait_impls: args.exclude_trait_impls.clone(),
             source_dirs: sorted(source_dirs),
@@ -960,7 +964,7 @@ impl Survey {
 
         if let Some((count, index)) = self.shard {
             let count = NonZeroU32::new(count).expect("SelectArgs::shard rejects a zero shard count");
-            mutants.retain(|mutant| !is_live(mutant) || shard_of(&mutant.id, count) == index);
+            mutants.retain(|mutant| !is_live(mutant) || weighted_shard_of(&mutant.id, count, &self.shard_weights) == index);
         }
 
         // Each file shared its own strings as it produced its mutants, but a mutator name and a

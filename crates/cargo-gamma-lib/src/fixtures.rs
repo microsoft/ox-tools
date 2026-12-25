@@ -160,7 +160,11 @@ pub(crate) fn report_with(shard: Option<(u32, u32)>, started_at: u64, mutants: V
             merged: false,
             population_complete: shard.is_none(),
             name_filtered: false,
-            shard: shard.map(|(index, count)| ShardInfo { index, count }),
+            shard: shard.map(|(index, count)| ShardInfo {
+                index,
+                count,
+                weights: Vec::new(),
+            }),
             tests: None,
             not_built: None,
             dropped_test_packages: Vec::new(),
