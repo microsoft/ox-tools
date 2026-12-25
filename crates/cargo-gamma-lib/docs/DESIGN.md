@@ -397,8 +397,11 @@ Source analysis applies the existing nesting precheck before recursive parsing.
 Files past that limit retain compiler ownership instead of entering the parser.
 Each schema or isolation proof then restores the prepared manifest of every
 package that compiles no guarded file. Compiler ownership determines retention
-for each guarded file. Only a file with no compiler ownership falls back to its
-reporting packages. Data-only use of a guarded file does not retain a dependency
+for each guarded file. A file with no compiler ownership falls back to its
+reporting packages. A reporting package with unavailable dependency information
+also retains its link, even when another package provides compiler ownership.
+Available information that establishes data-only use suppresses that fallback.
+Data-only use of a guarded file does not retain a dependency
 in its reporting package. This removes only Gamma's injection, preserves
 dependencies declared by the project, and also applies after compiler withdrawals.
 Checks and isolation proofs use that same metadata-check invocation; the final

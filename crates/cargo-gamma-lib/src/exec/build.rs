@@ -845,7 +845,10 @@ mod final_survivor_tests {
             }
         }
         let owners = HashSet::from_iter(["with".to_owned(), "shared".to_owned()]);
-        work.remember_compilation_owners(HashMap::from_iter([(Utf8PathBuf::from("shared/../with/lib.rs"), owners.clone())]));
+        work.remember_compilation_owners((
+            HashMap::from_iter([(Utf8PathBuf::from("shared/../with/lib.rs"), owners.clone())]),
+            HashSet::default(),
+        ));
         assert_eq!(work.compilation_packages(), owners);
         for package in ["with", "without", "shared"] {
             work.link_runtime(package, &plan.files).unwrap();

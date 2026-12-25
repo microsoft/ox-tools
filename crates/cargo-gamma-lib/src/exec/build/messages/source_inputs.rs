@@ -686,4 +686,25 @@ mod tests {
             HashSet::from_iter(["source-policy/other-data.rs".into()])
         );
     }
+
+    #[test]
+    fn cyclic_modules_do_not_reparse_or_requeue_their_source() {
+        let entry = Utf8Path::new("source-policy/lib.rs");
+        let mut reads = 0;
+        let data = data_only_inputs_with(
+            entry,
+            |_| {
+                reads += 1;
+                if reads == 1 {
+                    Ok("#[path=\"lib.rs\"] mod child;".to_owned())
+                } else {
+                    Err(std::io::ErrorKind::InvalidData.into())
+                }
+            },
+            Utf8Path::to_owned,
+            |path| path == entry,
+        );
+        assert_eq!(data, Some(HashSet::default()));
+        assert_eq!(reads, 1);
+    }
 }

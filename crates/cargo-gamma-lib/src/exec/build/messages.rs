@@ -240,7 +240,7 @@ pub(super) fn compilation_owners(
     stdout: &str,
     root: &Utf8Path,
     packages: &HashMap<Utf8PathBuf, &str>,
-) -> HashMap<Utf8PathBuf, HashSet<String>> {
+) -> (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>) {
     compilation_owners_at_with(
         stdout,
         root,
@@ -261,7 +261,7 @@ fn compilation_owners_at_with(
     packages: &HashMap<Utf8PathBuf, &str>,
     entries: impl FnMut(&Utf8Path) -> std::io::Result<Vec<Utf8PathBuf>>,
     mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
-) -> HashMap<Utf8PathBuf, HashSet<String>> {
+) -> (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>) {
     let mut indexed: HashMap<(Utf8PathBuf, String), Vec<Utf8PathBuf>> = HashMap::default();
     for path in dep_files_with(stdout, entries) {
         let (directory, (_, hash)) = path
@@ -289,12 +289,16 @@ fn compilation_owners_with(
     stdout: &str,
     packages: &HashMap<Utf8PathBuf, &str>,
     mut sources: impl FnMut(&str) -> Option<HashSet<Utf8PathBuf>>,
-) -> HashMap<Utf8PathBuf, HashSet<String>> {
+) -> (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>) {
     let mut owners: HashMap<Utf8PathBuf, HashSet<String>> = HashMap::default();
+    let mut unavailable = HashSet::default();
     for line in stdout.lines() {
         let Ok(message) = serde_json::from_str::<CargoMessage<'_>>(line) else {
             continue;
         };
+        if message.reason != "compiler-artifact" {
+            continue;
+        }
         let Some(package) = message.manifest_path.as_deref().and_then(|path| packages.get(Utf8Path::new(path))) else {
             continue;
         };
@@ -302,9 +306,11 @@ fn compilation_owners_with(
             for path in found {
                 owners.entry(path).or_default().insert((*package).to_owned());
             }
+        } else {
+            unavailable.insert((*package).to_owned());
         }
     }
-    owners
+    (owners, unavailable)
 }
 
 fn compiled_sources_with(
@@ -503,10 +509,11 @@ mod final_survivor_tests {
             .map(|message| message.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let owners = compilation_owners(&stdout, &root, &packages);
+        let (owners, unavailable) = compilation_owners(&stdout, &root, &packages);
         assert_eq!(owners[Utf8Path::new("shared.rs")], HashSet::from_iter(["compiled".to_owned()]));
         assert_eq!(owners[Utf8Path::new("embedded.rs")], HashSet::from_iter(["embedded".to_owned()]));
         assert_eq!(owners.len(), 3);
+        assert_eq!(unavailable, HashSet::from_iter(["missing".to_owned()]));
     }
 
     #[test]
@@ -529,7 +536,7 @@ mod final_survivor_tests {
         .map(|message| message.to_string())
         .join("\n");
         let mut scans = Vec::new();
-        let owners = compilation_owners_at_with(
+        let (owners, unavailable) = compilation_owners_at_with(
             &stdout,
             root,
             &packages,
@@ -558,6 +565,7 @@ mod final_survivor_tests {
             HashSet::from_iter(["a".to_owned(), "b".to_owned()])
         );
         assert_eq!(owners.len(), 3);
+        assert_eq!(unavailable, HashSet::from_iter(["a".to_owned(), "b".to_owned()]));
     }
 
     #[test]
@@ -569,14 +577,15 @@ mod final_survivor_tests {
         let stdout = [
             "not json".to_owned(),
             json!({"reason":"build-finished","success":true}).to_string(),
-            json!({"manifest_path":"workspace/external/Cargo.toml"}).to_string(),
+            json!({"reason":"compiler-artifact","manifest_path":"workspace/external/Cargo.toml"}).to_string(),
+            json!({"reason":"compiler-message","manifest_path":"workspace/a/Cargo.toml"}).to_string(),
             json!({"reason":"compiler-artifact","manifest_path":"workspace/a/Cargo.toml","target":{"name":"a"}}).to_string(),
             json!({"reason":"compiler-artifact","manifest_path":"workspace/b/Cargo.toml","target":{"name":"b"}}).to_string(),
             json!({"reason":"compiler-artifact","manifest_path":"workspace/b/Cargo.toml","target":{"name":"unreadable"}}).to_string(),
         ]
         .join("\n");
         let mut read = Vec::new();
-        let owners = compilation_owners_with(&stdout, &packages, |line| {
+        let (owners, unavailable) = compilation_owners_with(&stdout, &packages, |line| {
             let message: CargoMessage<'_> = serde_json::from_str(line).unwrap();
             let name = message.target.unwrap().name.into_owned();
             read.push(name.clone());
@@ -588,6 +597,7 @@ mod final_survivor_tests {
             }
         });
         assert_eq!(read, ["a", "b", "unreadable"]);
+        assert_eq!(unavailable, HashSet::from_iter(["b".to_owned()]));
         assert_eq!(
             owners,
             HashMap::from_iter([
@@ -599,6 +609,38 @@ mod final_survivor_tests {
                 ),
             ])
         );
+    }
+
+    #[test]
+    fn unavailable_compilation_ownership_is_distinct_from_proven_data_only_inputs() {
+        let root = Utf8Path::new("workspace");
+        let packages = ["a", "b", "data"]
+            .into_iter()
+            .map(|package| (root.join(package).join("Cargo.toml"), package))
+            .collect();
+        let stdout = ["a", "b", "data"]
+            .into_iter()
+            .map(|package| {
+                json!({"reason":"compiler-artifact","manifest_path":root.join(package).join("Cargo.toml"),
+                    "target":{"name":package}})
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (owners, unavailable) = compilation_owners_with(&stdout, &packages, |line| {
+            let message = cargo_message(line).unwrap();
+            match message.target.unwrap().name.as_ref() {
+                "a" => None,
+                "b" => Some(HashSet::from_iter(["a/src/shared.rs".into()])),
+                "data" => Some(HashSet::default()),
+                _ => panic!("the fixture contains only its three compiler artifacts"),
+            }
+        });
+        assert_eq!(
+            owners,
+            HashMap::from_iter([(Utf8PathBuf::from("a/src/shared.rs"), HashSet::from_iter(["b".to_owned()]))])
+        );
+        assert_eq!(unavailable, HashSet::from_iter(["a".to_owned()]));
     }
 
     #[test]
