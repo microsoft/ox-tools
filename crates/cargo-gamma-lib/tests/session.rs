@@ -1839,7 +1839,7 @@ fn shared_guard_workspace() -> TempDir {
         ),
         (
             "embed",
-            "use core::marker::PhantomData; #[doc = std::include_str!(\"../../a/src/shared.rs\")] macro_rules! noop { () => {} } pub fn double(x: u32) -> u32 { noop!(); let _ = PhantomData::<u32>; x }",
+            "#[cfg(any())] #[path=\"../../a/src/shared.rs\"] mod shared; use core::marker::PhantomData; #[doc = std::include_str!(\"../../a/src/shared.rs\")] macro_rules! noop { () => {} } pub fn double(x: u32) -> u32 { noop!(); let _ = PhantomData::<u32>; x }",
         ),
         (
             "bytes",
@@ -1929,6 +1929,56 @@ fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_so
                     .contains("gamma_rt")
             );
         }
+    }
+}
+
+#[test]
+fn nextest_workspace_keeps_runtime_through_nonroot_conventional_module_filenames() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    for name in ["lib", "main"] {
+        let dir = shared_guard_workspace();
+        let source = format!(
+            "#![deny(unused_crate_dependencies)]\n#![allow(special_module_name)]\nmod {name}; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");"
+        );
+        write_fixture(
+            &dir.path().join("custom_root"),
+            &[
+                ("src/entry.rs", &source),
+                (&format!("src/{name}.rs"), "mod shared;"),
+                (&format!("src/{name}/shared.rs"), "include!(\"../../../a/src/shared.rs\");"),
+                ("src/shared.rs", "pub fn unrelated() {}"),
+            ],
+        );
+        let cache = TempDir::new().unwrap();
+        let (code, output) = session(
+            &dir,
+            &[
+                "--mutators",
+                "arith",
+                "--nextest",
+                "--test-workspace",
+                "--incremental",
+                "no",
+                "--leak-dirs",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "--file",
+                "a/src/shared.rs",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{name}: {output}");
+        assert!(
+            fs::read_to_string(cache.path().join("workspace/custom_root/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt"),
+            "{name}"
+        );
+        assert!(
+            !fs::read_to_string(dir.path().join("custom_root/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt")
+        );
     }
 }
 

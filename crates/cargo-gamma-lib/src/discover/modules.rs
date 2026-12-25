@@ -77,14 +77,26 @@ pub(crate) fn declarations_with(
     cfg: &CfgSet,
     is_file: impl FnMut(&Utf8Path) -> bool,
 ) -> Vec<Declaration> {
+    let Some(directory) = owned_directory(path) else {
+        return Vec::new();
+    };
+    declarations_in_with(path, &directory, ast, cfg, is_file)
+}
+
+pub(crate) fn declarations_in_with(
+    path: &Utf8Path,
+    directory: &Utf8Path,
+    ast: &syn::File,
+    cfg: &CfgSet,
+    is_file: impl FnMut(&Utf8Path) -> bool,
+) -> Vec<Declaration> {
     let mut is_file = is_file;
     let mut found = Vec::new();
-    let (Some(directory), Some(beside)) = (owned_directory(path), path.parent()) else {
-        // #[gamma::skip(return_value.default, reason = "found is still the newly created empty vector on this early return, identical to inferred Vec Default")]
-        return found;
-    };
+    let beside = path
+        .parent()
+        .expect("declaration callers resolve a parent directory before visiting a source file");
 
-    walk(&ast.items, &directory, beside, cfg, false, &mut found, &mut is_file);
+    walk(&ast.items, directory, beside, cfg, false, &mut found, &mut is_file);
     let (shadowed, aliases) = inclusion_names(ast, cfg);
     if shadowed || !aliases.is_empty() {
         found.push(Declaration {

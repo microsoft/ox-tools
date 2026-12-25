@@ -5,13 +5,15 @@ use std::borrow::Cow;
 use std::fs;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use cargo_gamma_engine::cfg::Verdict;
+use proc_macro2::TokenTree;
 use syn::visit_mut::VisitMut;
 
 use super::cargo_message;
 use crate::HashSet;
 use crate::cfg::CfgSet;
 use crate::discover::{
-    block_local_module, declarations_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
+    block_local_module, declarations_in_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
 };
 use crate::parse::exceeds_nesting_limit;
 
@@ -63,13 +65,13 @@ fn data_only_inputs_with(
             return None;
         }
         data.extend(embedded.paths.iter().map(|path| identify(path)));
-        // Crate roots own their containing directory, independent of their filename.
-        let declaration_path = if path == entry {
-            path.with_file_name("lib.rs")
+        let beside = path.parent()?;
+        let directory = if path == entry || path.file_name() == Some("mod.rs") {
+            beside.to_owned()
         } else {
-            path.clone()
+            beside.join(path.file_stem()?)
         };
-        let found = declarations_with(&declaration_path, &ast, &CfgSet::unconditional(), &mut is_file);
+        let found = declarations_in_with(&path, &directory, &ast, &CfgSet::unconditional(), &mut is_file);
         for declaration in &found {
             if let Some(target) = &declaration.target {
                 pending.push(identify(target));
@@ -103,6 +105,11 @@ impl EmbeddedInputs<'_> {
 
 impl VisitMut for EmbeddedInputs<'_> {
     fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
+        if !configuration_allows(&i.attrs) {
+            i.attrs.clear();
+            i.content = Some((syn::token::Brace::default(), Vec::new()));
+            return;
+        }
         if let Some((_, items)) = &i.content {
             let (_, aliases) = inclusion_names_in_items(items, &CfgSet::unconditional());
             self.scoped_aliases(aliases, |this| syn::visit_mut::visit_item_mod_mut(this, i));
@@ -151,6 +158,43 @@ impl VisitMut for EmbeddedInputs<'_> {
             i.path = syn::parse_quote!(gamma_embedded_data);
         }
     }
+}
+
+fn configuration_allows(attrs: &[syn::Attribute]) -> bool {
+    let mut pending: Vec<_> = attrs
+        .iter()
+        .filter_map(|attr| attr.meta.require_list().ok())
+        .flat_map(|list| list.tokens.clone())
+        .collect();
+    let mut unknown = HashSet::default();
+    while let Some(token) = pending.pop() {
+        match token {
+            TokenTree::Ident(name) => {
+                unknown.insert(name.to_string());
+            }
+            TokenTree::Group(group) => pending.extend(group.stream()),
+            _ => {}
+        }
+    }
+    let cfg = CfgSet::parse("").with_undecided(unknown);
+    let mut pending: Vec<_> = attrs.iter().map(|attr| attr.meta.clone()).collect();
+    while let Some(meta) = pending.pop() {
+        let Ok(list) = meta.require_list() else { continue };
+        if list.path.is_ident("cfg") {
+            if let Ok(predicate) = list.parse_args::<syn::Meta>()
+                && cfg.decide_meta(&predicate) == Verdict::No
+            {
+                return false;
+            }
+        } else if list.path.is_ident("cfg_attr")
+            && let Ok(arguments) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+            && arguments.len() > 1
+            && cfg.decide_meta(&arguments[0]) == Verdict::Yes
+        {
+            pending.extend(arguments.into_iter().skip(1));
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -277,6 +321,56 @@ mod tests {
                 }
                 assert!(graph("lib.rs", &files).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn conventional_filenames_inside_modules_are_not_crate_roots() {
+        for name in ["lib", "main"] {
+            let entry = format!("mod {name}; const DATA: &str = include_str!(\"{name}/shared.rs\");");
+            let module = format!("{name}.rs");
+            let shared = format!("{name}/shared.rs");
+            assert!(
+                graph(
+                    "entry.rs",
+                    &[
+                        ("entry.rs", &entry),
+                        (&module, "mod shared;"),
+                        (&shared, "pub fn guarded() {}"),
+                        ("shared.rs", "pub fn unrelated() {}"),
+                    ]
+                )
+                .unwrap()
+                .is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn proven_inactive_modules_do_not_turn_embedded_data_into_compiled_source() {
+        for attributes in ["#[cfg(any())]", "#[cfg(not(all()))]", "#[cfg_attr(all(), cfg(any()))]"] {
+            let source = format!("{attributes} #[path=\"shared.rs\"] mod shared; const DATA: &str = include_str!(\"shared.rs\");");
+            assert_eq!(
+                graph("lib.rs", &[("lib.rs", &source), ("shared.rs", "pub fn guarded() {}")]).unwrap(),
+                HashSet::from_iter(["source-policy/shared.rs".into()])
+            );
+        }
+        for attributes in [
+            "#[cfg(all())]",
+            "#[cfg(feature = \"unknown\")]",
+            "#[cfg(not(feature = \"unknown\"))]",
+            "#[cfg(unix)] #[allow(dead_code)]",
+            "#[cfg(test)]",
+            "#[cfg_attr(feature = \"unknown\", cfg(any()))]",
+        ] {
+            let source = format!("{attributes} #[path=\"shared.rs\"] mod shared; const DATA: &str = include_str!(\"shared.rs\");");
+            assert!(
+                graph("lib.rs", &[("lib.rs", &source), ("shared.rs", "pub fn guarded() {}")])
+                    .unwrap()
+                    .is_empty(),
+                "{attributes}"
+            );
         }
     }
 
