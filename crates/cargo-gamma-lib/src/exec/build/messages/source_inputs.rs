@@ -65,11 +65,11 @@ fn data_only_inputs_with(
             return None;
         }
         data.extend(embedded.paths.iter().map(|path| identify(path)));
-        let beside = path.parent()?;
+        let beside = embedded.base;
         let directory = if path == entry || path.file_name() == Some("mod.rs") {
             beside.to_owned()
         } else {
-            beside.join(path.file_stem()?)
+            path.with_extension("")
         };
         let found = declarations_in_with(&path, &directory, &ast, &CfgSet::unconditional(), &mut is_file);
         for declaration in &found {
@@ -106,7 +106,6 @@ impl EmbeddedInputs<'_> {
 impl VisitMut for EmbeddedInputs<'_> {
     fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
         if !configuration_allows(&i.attrs) {
-            i.attrs.clear();
             i.content = Some((syn::token::Brace::default(), Vec::new()));
             return;
         }
@@ -176,7 +175,11 @@ fn configuration_allows(attrs: &[syn::Attribute]) -> bool {
             _ => {}
         }
     }
-    let cfg = CfgSet::parse("").with_undecided(unknown);
+    let cfg = CfgSet::parse(
+        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "Every predicate name in these attributes is explicitly undecided, so names parsed into the initial set cannot affect any verdict.")]
+        "",
+    )
+    .with_undecided(unknown);
     let mut pending: Vec<_> = attrs.iter().map(|attr| attr.meta.clone()).collect();
     while let Some(meta) = pending.pop() {
         let Ok(list) = meta.require_list() else { continue };
@@ -188,10 +191,13 @@ fn configuration_allows(attrs: &[syn::Attribute]) -> bool {
             }
         } else if list.path.is_ident("cfg_attr")
             && let Ok(arguments) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-            && arguments.len() > 1
-            && cfg.decide_meta(&arguments[0]) == Verdict::Yes
         {
-            pending.extend(arguments.into_iter().skip(1));
+            let mut arguments = arguments.into_iter();
+            if let Some(condition) = arguments.next()
+                && cfg.decide_meta(&condition) == Verdict::Yes
+            {
+                pending.extend(arguments);
+            }
         }
     }
     true
@@ -345,6 +351,19 @@ mod tests {
                 "{name}"
             );
         }
+        assert!(
+            graph(
+                "entry.rs",
+                &[
+                    ("entry.rs", "mod outer; const DATA: &str = include_str!(\"outer/shared.rs\");"),
+                    ("outer/mod.rs", "mod shared;"),
+                    ("outer/shared.rs", "pub fn guarded() {}"),
+                    ("outer/mod/shared.rs", "pub fn unrelated() {}"),
+                ],
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -359,6 +378,7 @@ mod tests {
         for attributes in [
             "#[cfg(all())]",
             "#[cfg(feature = \"unknown\")]",
+            "#[cfg(all(feature = \"unknown\"))]",
             "#[cfg(not(feature = \"unknown\"))]",
             "#[cfg(unix)] #[allow(dead_code)]",
             "#[cfg(test)]",

@@ -1094,12 +1094,27 @@ mod tests {
         let Command::Run(args) = cli.command else { panic!("run arguments") };
         assert_eq!(args.select.shard().unwrap(), Some((2, 1)));
         assert_eq!(args.select.shard_info().unwrap().unwrap().weights, [3, 1]);
-        for (weights, count, index) in [
-            (vec![0, 1], None, Some(0)),
-            (vec![1, 1], Some(3), Some(0)),
-            (vec![u32::MAX, 1], None, Some(0)),
-            (vec![3, 1], None, Some(2)),
-            (vec![3, 1], None, None),
+        for (weights, count, index, expected) in [
+            (vec![0, 1], None, Some(0), "shard weights must all be positive"),
+            (
+                vec![1, 1],
+                Some(3),
+                Some(0),
+                "the number of shard weights must equal the shard count",
+            ),
+            (vec![u32::MAX, 1], None, Some(0), "the sum of shard weights exceeds u32::MAX"),
+            (
+                vec![3, 1],
+                None,
+                Some(2),
+                "shard index 2 is out of range for a shard count of 2; valid indices are 0..1",
+            ),
+            (
+                vec![3, 1],
+                None,
+                None,
+                "a shard count of 2 was set without a shard index; a shard is both, so pass `--shard-index` or set `index` in the `[shard]` table",
+            ),
         ] {
             let select = SelectArgs {
                 shard_weights: weights,
@@ -1107,8 +1122,10 @@ mod tests {
                 shard_index: index,
                 ..SelectArgs::default()
             };
-            assert!(select.shard().unwrap_err().is_usage());
-            assert!(select.shard_info().unwrap_err().is_usage());
+            for failure in [select.shard().unwrap_err(), select.shard_info().unwrap_err()] {
+                assert!(failure.is_usage(), "{failure}");
+                assert_eq!(failure.to_string(), expected);
+            }
         }
         assert_eq!(
             Cli::try_parse_from(["cargo-gamma", "hints", "--cleanup", "--replace"])
