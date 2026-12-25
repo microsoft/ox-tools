@@ -5,18 +5,34 @@
 
 mod origin;
 
+use std::time::Duration;
+
 use axum::serve;
+use origin::api_router_lazy;
 pub use origin::{CatalogReload, api_router, api_router_with_clock, api_router_with_reload};
 use tokio::net::TcpListener;
 
 use crate::config::ServeApiOptions;
 use crate::storage::fact_store_from_options;
 
+// Retries quickly recover from brief startup outages without producing an aggressive retry loop.
+const INITIALIZATION_RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
+
 /// Runs the public Axum Origin until a shutdown signal arrives.
 pub(crate) async fn run(options: &ServeApiOptions) -> Result<(), ohno::AppError> {
     let store = fact_store_from_options(&options.storage)?;
-    let router = api_router(store).await?;
     let listener = TcpListener::bind(options.listen).await?;
+    let (router, reload) = api_router_lazy(store);
+    // Liveness must become reachable while the initial Catalog index is still loading.
+    tokio::spawn(async move {
+        let mut delay_index = 0;
+        while let Err(error) = reload.initialize().await {
+            let delay = INITIALIZATION_RETRY_DELAYS[delay_index];
+            tracing::error!("{error}; retrying initialization in {delay:?}");
+            tokio::time::sleep(delay).await;
+            delay_index = delay_index.saturating_add(1).min(INITIALIZATION_RETRY_DELAYS.len() - 1);
+        }
+    });
     serve(listener, router).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }

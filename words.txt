@@ -1369,3 +1369,4 @@ yaml
 Zig
 zlib
 zst
+zstd

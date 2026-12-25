@@ -56,21 +56,35 @@ impl OriginState {
     /// Constructs Origin state with an explicitly controlled clock.
     async fn new_with_clock(store: FactStore, clock: Clock) -> Result<Self, ohno::AppError> {
         store.ensure_schema().await?;
-        let state = Self {
-            store,
-            index: Arc::new(RwLock::new(None)),
-            reload_lock: Arc::new(Mutex::new(())),
-            clock,
-        };
+        let state = Self::new_lazy(store, clock);
         state.reload().await?;
         Ok(state)
     }
 
+    /// Constructs Origin state without waiting for its initial Catalog load.
+    fn new_lazy(store: FactStore, clock: Clock) -> Self {
+        Self {
+            store,
+            index: Arc::new(RwLock::new(None)),
+            reload_lock: Arc::new(Mutex::new(())),
+            clock,
+        }
+    }
+
     /// Reloads the active Catalog regardless of the cached generation identity.
     pub async fn reload(&self) -> Result<(), ohno::AppError> {
-        let _reload = self.reload_lock.lock().await;
-        let next = self.load_latest_index().await?;
-        *self.index.write().await = next;
+        let guard = Arc::clone(&self.reload_lock).lock_owned().await;
+        tokio::spawn({
+            let state = self.clone();
+            async move {
+                let _guard = guard;
+                let next = state.load_latest_index().await?;
+                *state.index.write().await = next;
+                Ok::<(), ohno::AppError>(())
+            }
+        })
+        .await
+        .into_app_err("joining Catalog reload")??;
         Ok(())
     }
 
@@ -81,15 +95,23 @@ impl OriginState {
             return Ok(cached);
         }
 
-        let _reload = self.reload_lock.lock().await;
+        let guard = Arc::clone(&self.reload_lock).lock_owned().await;
         let manifest = self.store.read_active_manifest().await?;
         let cached = self.index.read().await.clone();
         if Self::matches_manifest(cached.as_deref(), manifest.as_ref()) {
             return Ok(cached);
         }
-        let next = self.load_latest_index().await?;
-        *self.index.write().await = next.clone();
-        Ok(next)
+        tokio::spawn({
+            let state = self.clone();
+            async move {
+                let _guard = guard;
+                let next = state.load_latest_index().await?;
+                *state.index.write().await = next.clone();
+                Ok(next)
+            }
+        })
+        .await
+        .into_app_err("joining Catalog reload")?
     }
 
     async fn load_latest_index(&self) -> Result<Option<Arc<CatalogIndex>>, ohno::AppError> {
@@ -132,6 +154,15 @@ impl CatalogReload {
     pub async fn reload(&self) -> Result<(), ohno::AppError> {
         self.state.reload().await
     }
+
+    /// Ensures Storage resources before loading the initial Catalog.
+    pub(crate) async fn initialize(&self) -> Result<(), ohno::AppError> {
+        let _reload = self.state.reload_lock.lock().await;
+        self.state.store.ensure_schema().await?;
+        let next = self.state.load_latest_index().await?;
+        *self.state.index.write().await = next;
+        Ok(())
+    }
 }
 
 /// Builds the complete public Origin router backed by one storage domain client.
@@ -163,6 +194,13 @@ pub async fn api_router_with_reload(store: FactStore) -> Result<(Router, Catalog
     let state = OriginState::new(store).await?;
     let router = router(state.clone());
     Ok((router, CatalogReload { state }))
+}
+
+/// Builds an Origin whose first Catalog load runs after serving starts.
+pub(crate) fn api_router_lazy(store: FactStore) -> (Router, CatalogReload) {
+    let state = OriginState::new_lazy(store, Clock::new_tokio());
+    let router = router(state.clone());
+    (router, CatalogReload { state })
 }
 
 fn router(state: OriginState) -> Router {

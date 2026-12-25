@@ -199,39 +199,46 @@ impl CatalogIndex {
             CatalogBlobKind::Versions,
         )?;
 
-        let crate_index = index_crates(&crates_path, metadata.crate_count, &metadata.generation_id)?;
-        let version_index = index_versions(
-            &versions_path,
-            &crate_index.names,
-            &crate_index.entries,
-            advisory_keys,
-            &repository_set,
-        )?;
-        if metadata.version_count != version_index.entries.len() {
-            return Err(app_err!("catalog generation version count does not match its snapshot"));
-        }
-        if version_index.repositories != repository_set {
-            return Err(app_err!("catalog repository snapshot does not match version references"));
-        }
+        let generation_id = manifest.generation_id.clone();
+        let published_at = manifest.published_at;
+        // Full snapshot scans can take seconds, so they must not occupy Tokio worker threads.
+        tokio::task::spawn_blocking(move || {
+            let crate_index = index_crates(&crates_path, metadata.crate_count, &metadata.generation_id)?;
+            let version_index = index_versions(
+                &versions_path,
+                &crate_index.names,
+                &crate_index.entries,
+                advisory_keys,
+                &repository_set,
+            )?;
+            if metadata.version_count != version_index.entries.len() {
+                return Err(app_err!("catalog generation version count does not match its snapshot"));
+            }
+            if version_index.repositories != repository_set {
+                return Err(app_err!("catalog repository snapshot does not match version references"));
+            }
 
-        let mut frames = crate_index.frames;
-        frames.extend(version_index.frames);
-        let snapshot_files = SnapshotFiles {
-            crates: File::open(&crates_path)?,
-            versions: File::open(&versions_path)?,
-            _temporary: temporary,
-        };
-        Ok(Self {
-            generation_id: manifest.generation_id.clone(),
-            published_at: manifest.published_at,
-            snapshot_files: Some(Arc::new(snapshot_files)),
-            crate_names: Arc::from(crate_index.names),
-            version_names: Arc::from(version_index.names),
-            crates: Arc::from(crate_index.entries),
-            versions: Arc::from(version_index.entries),
-            frames: Arc::from(frames),
-            repositories: Arc::new(repository_set),
+            let mut frames = crate_index.frames;
+            frames.extend(version_index.frames);
+            let snapshot_files = SnapshotFiles {
+                crates: File::open(&crates_path)?,
+                versions: File::open(&versions_path)?,
+                _temporary: temporary,
+            };
+            Ok(Self {
+                generation_id,
+                published_at,
+                snapshot_files: Some(Arc::new(snapshot_files)),
+                crate_names: Arc::from(crate_index.names),
+                version_names: Arc::from(version_index.names),
+                crates: Arc::from(crate_index.entries),
+                versions: Arc::from(version_index.entries),
+                frames: Arc::from(frames),
+                repositories: Arc::new(repository_set),
+            })
         })
+        .await
+        .into_app_err("joining catalog snapshot indexing")?
     }
 
     /// Returns the selected generation identity.
