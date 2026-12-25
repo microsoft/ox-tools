@@ -13,6 +13,7 @@ mod process;
 use core::fmt::Debug;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use cargo_aprz_protocol::RepoSpec;
@@ -21,6 +22,8 @@ use fetch::{HttpClient, HttpResponse, StatusCode};
 use futures_util::StreamExt;
 use http_body_util::BodyExt as _;
 use ohno::{IntoAppError, app_err};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::config::WorkerOptions;
@@ -82,8 +85,6 @@ pub struct ProviderConfig {
     pub codeberg_base_url: Url,
     /// Base URL for Codecov-compatible coverage APIs.
     pub codecov_base_url: Url,
-    /// Minimum spacing between unauthenticated requests to `github.com`.
-    pub github_unauthenticated_pace: core::time::Duration,
     /// Canonical repository to clone transport mapping.
     pub repo_clone_url_resolver: Arc<dyn RepoCloneUrlResolver>,
 }
@@ -98,8 +99,6 @@ impl ProviderConfig {
             github_base_url: options.github_base_url.clone(),
             codeberg_base_url: options.codeberg_base_url.clone(),
             codecov_base_url: options.codecov_base_url.clone(),
-            // This spacing keeps a shared unauthenticated identity below GitHub's 60 requests/hour limit.
-            github_unauthenticated_pace: core::time::Duration::from_secs(65),
             repo_clone_url_resolver: Arc::new(CanonicalRepoCloneUrlResolver),
         }
     }
@@ -109,12 +108,16 @@ impl ProviderConfig {
 #[derive(Clone, Debug)]
 pub struct ProviderClient {
     http: HttpClient,
+    github_http: HttpClient,
+    github_next_allowed: Arc<Mutex<Instant>>,
 }
 
 impl Default for ProviderClient {
     fn default() -> Self {
         Self {
             http: crate::http::client(),
+            github_http: crate::http::client_without_retries(),
+            github_next_allowed: Arc::new(Mutex::new(Instant::now())),
         }
     }
 }
@@ -126,8 +129,31 @@ impl ProviderClient {
         Self::default()
     }
 
+    /// Returns the remaining delay before the next GitHub request may start.
+    pub(crate) async fn github_backoff_remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let next_allowed = *self.github_next_allowed.lock().await;
+        (next_allowed > now).then(|| next_allowed.saturating_duration_since(now))
+    }
+
+    /// Extends the client-local delay before the next GitHub request.
+    pub(crate) async fn extend_github_backoff(&self, delay: Duration) {
+        let mut next_allowed = self.github_next_allowed.lock().await;
+        *next_allowed = (*next_allowed).max(Instant::now() + delay);
+    }
+
     async fn get(&self, url: Url, accept: &'static str) -> Result<HttpResponse, ohno::AppError> {
         crate::http::get(&self.http, url, BTreeMap::from([(ACCEPT.as_str(), accept.to_owned())]), None).await
+    }
+
+    async fn get_github(&self, url: Url) -> Result<HttpResponse, ohno::AppError> {
+        crate::http::get(
+            &self.github_http,
+            url,
+            BTreeMap::from([(ACCEPT.as_str(), "application/vnd.github+json, application/json".to_owned())]),
+            None,
+        )
+        .await
     }
 }
 

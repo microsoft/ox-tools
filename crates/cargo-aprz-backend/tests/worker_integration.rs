@@ -6,7 +6,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use cargo_aprz_backend::storage::{ClaimOutcome, FactStore, JobMessage};
 use cargo_aprz_backend::workers::Dispatcher;
@@ -235,10 +234,60 @@ async fn quota_pause_only_stops_hosting_refresh() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
-async fn codeberg_hosting_job_compacts_forge_native_records() {
+async fn github_rate_limits_defer_jobs_without_unavailable_artifacts() {
+    for (status, use_retry_after) in [(429, true), (403, false)] {
+        let azurite = Azurite::start();
+        let store = azurite.store();
+        store.ensure_schema().await.expect("schema exists");
+        let server = MockServer::start().await;
+        let response = if use_retry_after {
+            ResponseTemplate::new(status).insert_header("retry-after", "60")
+        } else {
+            let reset_at = jiff::Timestamp::now().as_second() + 60;
+            ResponseTemplate::new(status)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", reset_at.to_string())
+        };
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/fixture"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let repository = bare_repository();
+        let dispatcher = dispatcher(&store, &server, &repository, 2, 1, 100);
+        enqueue_claimed(&store, "jobs-ondemand", "hosting", REPO_URL).await;
+
+        let report = dispatcher.process_once(NOW).await.expect("rate limit defers job");
+
+        assert!(
+            store
+                .read_artifact::<HostingPayload>(&repo_path(ArtifactKind::Hosting))
+                .await
+                .expect("hosting artifact reads")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .try_acquire_claim("hosting", REPO_URL, NOW + 1, 10, "deferred-job-check")
+                .await
+                .expect("deferred claim is checked"),
+            ClaimOutcome::Rejected
+        );
+        assert_eq!(
+            report,
+            cargo_aprz_backend::workers::ProcessReport { processed: 1, paused: 1 },
+            "HTTP {status} should pause the job"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
+async fn codeberg_refresh_hosting_job_compacts_forge_native_records() {
     let azurite = Azurite::start();
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
+    store.update_github_quota(0, NOW + 1000).await.expect("quota seed");
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/fixture"))
@@ -264,7 +313,7 @@ async fn codeberg_hosting_job_compacts_forge_native_records() {
     let repository = fixed_repo();
     let dispatcher = dispatcher(&store, &server, &repository, 2, 1, 100);
     let target = "https://codeberg.org/owner/fixture";
-    enqueue_claimed(&store, "jobs-ondemand", "hosting", target).await;
+    enqueue_claimed(&store, "jobs-refresh", "hosting", target).await;
 
     dispatcher.process_once(NOW).await.expect("Codeberg job completes");
 
@@ -379,7 +428,6 @@ fn dispatcher(
         github_base_url: base.clone(),
         codeberg_base_url: base.clone(),
         codecov_base_url: base,
-        github_unauthenticated_pace: Duration::ZERO,
         repo_clone_url_resolver: std::sync::Arc::new(FixedRepoCloneUrlResolver::new(
             url::Url::from_file_path(&repository.path).expect("bare repository URL"),
         )),

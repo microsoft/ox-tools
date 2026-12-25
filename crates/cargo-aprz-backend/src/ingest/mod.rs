@@ -43,6 +43,7 @@ pub(crate) async fn run(options: &IngestOptions) -> Result<(), ohno::AppError> {
 ///
 /// Returns an error when an input, catalog validation, or Storage operation fails.
 pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::FactStore) -> Result<(), ohno::AppError> {
+    tracing::info!("run-ingest started");
     let client = crate::http::client();
     let work = tempfile::Builder::new()
         .prefix("cargo-aprz-ingest-")
@@ -67,7 +68,9 @@ pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::
     )?;
     store
         .publish_catalog_generation_from_files(&generation_id, published_at, &files)
-        .await
+        .await?;
+    tracing::info!(generation_id = %generation_id, "run-ingest finished");
+    Ok(())
 }
 
 async fn download(client: &HttpClient, url: &str, destination: &std::path::Path) -> Result<String, ohno::AppError> {

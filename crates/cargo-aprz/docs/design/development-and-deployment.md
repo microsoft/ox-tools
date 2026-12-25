@@ -27,7 +27,7 @@ deploys it manually, without a complex CI/CD system.
 | Public names | Localhost address. | Direct Dev Tunnel URL, with an optional Front Door URL. | Default cloud DNS names. |
 | Telemetry | Console and standard output. | Console and standard output. | Cloud telemetry ingestion and full shared dashboards. |
 | Catalog | Catalog filtered to crate name prefixes `tokio`, `arty`, and `serde`. | The configured development filter or an unfiltered catalog. | Full catalog refreshed daily. |
-| GitHub authentication | Gentle unauthenticated access, with optional local GitHub App credentials. | Gentle unauthenticated access, with optional developer GitHub App credentials. | Optional GitHub App credentials from cloud configuration. |
+| GitHub authentication | Unauthenticated access with reactive rate-limit backoff, and optional local GitHub App credentials. | Unauthenticated access with reactive rate-limit backoff, and optional developer GitHub App credentials. | Optional GitHub App credentials from cloud configuration. |
 | Required cloud account | No. | Yes, with a dedicated developer resource group. | Yes, with access to the shared environment. |
 
 ```mermaid
@@ -80,8 +80,9 @@ output, and routes public requests through a secure developer tunnel.
 `pre01` analyzes the full daily catalog and serves public traffic through the
 edge cache with default cloud DNS names.
 
-Both local and cloud operation support gentle, unauthenticated GitHub access
-subject to rate limits. Developers can opt into GitHub App credentials when
+Both local and cloud operation support unauthenticated GitHub access. The
+Worker reacts to `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and
+`Retry-After` when GitHub reports rate limiting. Developers can opt into GitHub App credentials when
 they need higher request limits or tests that require authenticated access.
 Cloud credentials remain environment settings; the client never receives
 provider credentials.

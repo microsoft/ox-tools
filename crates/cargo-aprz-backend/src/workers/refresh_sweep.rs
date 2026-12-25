@@ -25,7 +25,9 @@ pub(crate) async fn run(options: &RefreshSweepOptions) -> Result<(), ohno::AppEr
 ///
 /// Returns an error when Catalog, Claim, Tracking, or Queue access fails.
 pub async fn run_with_store(store: &FactStore, max_jobs: usize, now_secs: i64) -> Result<(), ohno::AppError> {
+    tracing::info!("run-refresh-sweep started");
     let Some(index) = CatalogIndex::load_active_repositories(store).await? else {
+        tracing::info!(enqueued = 0, "run-refresh-sweep finished");
         return Ok(());
     };
     let mut enqueued = 0;
@@ -65,5 +67,6 @@ pub async fn run_with_store(store: &FactStore, max_jobs: usize, now_secs: i64) -
             .await?;
         enqueued += 1;
     }
+    tracing::info!(enqueued, "run-refresh-sweep finished");
     Ok(())
 }

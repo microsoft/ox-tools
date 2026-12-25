@@ -86,6 +86,7 @@ tick = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync"] }
 tower-http = { workspace = true, features = ["compression-br", "compression-gzip"] }
 tracing = { workspace = true, features = ["attributes", "std"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
 url = { workspace = true }
 xmlparser = { workspace = true }
 zstd = { workspace = true }

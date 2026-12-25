@@ -1,5 +1,5 @@
 ---
-source: cargo-aprz-lib/src/reports/mod.rs
+source: crates/cargo-aprz-lib/src/reports/mod.rs
 expression: output
 ---
 tokio v1.35.0 is appraised as LOW RISK (score = 100, awarded points = 1, available points = 1)
@@ -94,3 +94,12 @@ weighted-inconclusive v1.0.0 is appraised as HIGH RISK (1 weighted check inconcl
 Metadata
   crate.name    : weighted-inconclusive
   crate.version : 1.0.0
+
+═══════════════════════════════════════
+
+Analyzed 6 packages:
+- High risk (4): serde, required-failed, required-inconclusive,
+                 weighted-inconclusive
+- Medium risk (0): none
+- Low risk (1): tokio
+- Not appraised (1): anyhow

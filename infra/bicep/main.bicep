@@ -448,6 +448,24 @@ resource frontDoor 'Microsoft.Cdn/profiles@2023-05-01' = if (deployCompute) {
   }
 }
 
+resource frontDoorDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (deployCompute) {
+  name: 'workspace'
+  scope: frontDoor
+  properties: {
+    workspaceId: workspace!.id
+    logs: [
+      {
+        category: 'FrontDoorAccessLog'
+        enabled: true
+      }
+      {
+        category: 'FrontDoorHealthProbeLog'
+        enabled: true
+      }
+    ]
+  }
+}
+
 resource endpoint 'Microsoft.Cdn/profiles/afdEndpoints@2023-05-01' = if (deployCompute) {
   parent: frontDoor
   name: 'aprz-${environmentName}'

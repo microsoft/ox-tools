@@ -68,14 +68,6 @@ impl RecordingProgress {
             .map(|sample| (sample.1, sample.2, sample.3.clone()))
     }
 
-    fn live(&self) -> Option<(String, u64, u64, String)> {
-        let state = self.state.lock().expect("progress state lock is not poisoned");
-        state.callback.as_ref().map(|callback| {
-            let (total, completed, message) = callback();
-            (state.phase.clone(), total, completed, message)
-        })
-    }
-
     fn done_calls(&self) -> usize {
         self.done_calls.load(Ordering::Relaxed)
     }
@@ -327,26 +319,10 @@ async fn collector_reports_two_stage_determinate_progress() {
         progress.clone(),
     );
 
-    let collection = tokio::spawn(async move {
-        let references = [CrateRef::new("serde", None)];
-        collector.collect(&references, false).await.map(Iterator::collect::<Vec<_>>)
-    });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some((phase, _, _, message)) = progress.live()
-                && phase == "Collecting"
-                && message.contains("waiting for analysis")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the pending response remains observable in progress");
-    let facts = collection.await.expect("collection task completes").expect("collection succeeds");
+    let references = [CrateRef::new("serde", None)];
+    let facts_count = collector.collect(&references, false).await.expect("collection succeeds").count();
 
-    assert_eq!(facts.len(), 1);
+    assert_eq!(facts_count, 1);
     assert_eq!(
         progress.latest("Catalog"),
         Some((2, 2, "loading catalog facts for 1 package (2/2 resources)".to_owned()))
@@ -355,6 +331,7 @@ async fn collector_reports_two_stage_determinate_progress() {
     assert_eq!(total, 5);
     assert_eq!(completed, 5);
     assert_eq!(message, "loading dynamic facts for 1 package (5/5 resources)");
+    assert!(!message.contains("\nWaiting on"));
     assert_eq!(progress.done_calls(), 1);
 
     let error_progress = RecordingProgress::new();

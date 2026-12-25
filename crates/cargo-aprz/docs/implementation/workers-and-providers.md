@@ -114,9 +114,9 @@ The Worker deletes a completed message before its queue visibility timeout expir
 
 `fetch` uses a direct Tokio and rustls transport. It does not trust environment proxy configuration, which keeps service behavior independent from host environment variables. Runtime construction is lazy so configuration and unit tests do not open a network stack unnecessarily.
 
-Small responses use a one-minute body deadline. Large transfers discard incomplete bodies and restart the limited transfer from a clean state. They do not resume from an unclear partial body. The client retries transport failures, 5xx responses, 429 responses, and 403 responses with `Retry-After`. It follows the configured retry limit. Redirect handling permits at most 10 redirects and removes sensitive `Authorization` values when the origin changes.
+Small responses use a one-minute body deadline. Large transfers discard incomplete bodies and restart the limited transfer from a clean state. They do not resume from an unclear partial body. General provider requests retry transport failures and 5xx responses within the configured retry limit. GitHub hosting requests expose rate-limit responses immediately so Queue visibility, rather than an in-flight worker, controls the retry delay. Redirect handling permits at most 10 redirects and removes sensitive `Authorization` values when the origin changes.
 
-Requests send `User-Agent: cargo-aprz`. Hosting calls pause for at most one hour when the upstream provides a rate-limit reset. Request instrumentation records transfer duration and bytes without putting crate names or repository specifications on metric labels.
+Requests send `User-Agent: cargo-aprz`. Hosting calls honor reactive GitHub rate-limit backoff. A rate-limited GitHub job is re-enqueued with Queue visibility before the Worker releases its Claim or writes an artifact. Request instrumentation records transfer duration and bytes without putting crate names or repository specifications on metric labels.
 
 ## GitHub authentication
 
@@ -129,13 +129,15 @@ Hosting API call scheduler
   concurrency = 1
         |
         v
-  client-side pacing comfortably below 60 requests/hour
+  check shared reactive backoff deadline
         |
         v
-  X-RateLimit-Remaining and Retry-After remain safety limits
+  apply X-RateLimit-Remaining, X-RateLimit-Reset, and Retry-After
 ```
 
-The backend shares no provider credentials with the client. A local PEM path provides the same authenticated behavior for local development. The `git` and `coverage` jobs never wait on this scheduler.
+GitHub requests proceed without proactive spacing while quota remains. When a response exhausts `X-RateLimit-Remaining`, or returns 403 or 429, the Worker defers the job through Queue visibility until the later of `Retry-After` and `X-RateLimit-Reset`. Codeberg, `git`, and `coverage` requests do not wait on this scheduler.
+
+The backend shares no provider credentials with the client. A local PEM path provides the same authenticated behavior for local development.
 
 ## Provider testing
 

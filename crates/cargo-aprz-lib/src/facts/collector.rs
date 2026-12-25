@@ -37,6 +37,8 @@ use crate::{HashMap, HashSet, Result};
 
 const POLL_INTERVAL_MIN: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_MAX: Duration = Duration::from_secs(30);
+// A short list preserves useful context without letting long-lived pending work dominate the progress display.
+const MAX_DISPLAYED_PENDING: usize = 3;
 
 type CatalogMemo = Arc<Mutex<HashMap<Arc<str>, Arc<OnceCell<Result<Arc<StatusEnvelope<CrateCatalogPayload>>>>>>>>;
 
@@ -239,22 +241,29 @@ impl Collector {
         version_count_u64: u64,
         dynamic_total: usize,
         completed: Arc<AtomicU64>,
-        pending: Arc<AtomicU64>,
+        pending: Arc<PendingTracker>,
     ) {
         self.progress.set_phase("Collecting");
         self.progress.set_determinate(Box::new(move || {
             let total = u64::try_from(dynamic_total).expect("the number of dynamic resources fits in u64");
             let completed = completed.load(Ordering::Relaxed);
-            let waiting = pending.load(Ordering::Relaxed);
-            let base = format!(
-                "loading dynamic facts for {version_count} {} ({completed}/{total} {})",
-                plural(version_count_u64, "package"),
-                plural(total, "resource"),
+            let (waiting, waiting_line) = pending.snapshot();
+            let resource = plural(total, "resource");
+            let package = plural(version_count_u64, "package");
+            let summary = format!(
+                "loading dynamic facts for {version_count} {package} ({completed}/{total} {resource}{})",
+                if waiting == 0 {
+                    String::new()
+                } else {
+                    format!(" done, {waiting} waiting for analysis")
+                },
             );
-            if waiting == 0 {
-                (total, completed, base)
+            if waiting > 0
+                && let Some(waiting_line) = waiting_line
+            {
+                (total, completed, format!("{summary}\n{waiting_line}"))
             } else {
-                (total, completed, format!("{base}, {waiting} waiting for analysis"))
+                (total, completed, summary)
             }
         }));
     }
@@ -284,7 +293,7 @@ impl Collector {
             })
             .expect("the number of dynamic requests fits in usize");
         let dynamic_completed = Arc::new(AtomicU64::new(0));
-        let pending = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(PendingTracker::new(&self.clock));
         self.set_dynamic_progress(
             version_count,
             version_count_u64,
@@ -304,7 +313,8 @@ impl Collector {
             async move {
                 let version = found.version.to_string();
                 let path = code_url_path(found.reference.name(), &version);
-                self.fetch_dynamic::<CodePayload>(&path, stopwatch, &completed, &pending)
+                let label = format!("{}/code", found.reference.name());
+                self.fetch_dynamic::<CodePayload>(&path, &label, stopwatch, &completed, &pending)
                     .await
                     .map(|envelope| (*index, envelope))
             }
@@ -315,7 +325,8 @@ impl Collector {
             async move {
                 let version = found.version.to_string();
                 let path = docs_url_path(found.reference.name(), &version);
-                self.fetch_dynamic::<DocsPayload>(&path, stopwatch, &completed, &pending)
+                let label = format!("{}/docs", found.reference.name());
+                self.fetch_dynamic::<DocsPayload>(&path, &label, stopwatch, &completed, &pending)
                     .await
                     .map(|envelope| (*index, envelope))
             }
@@ -419,15 +430,18 @@ impl Collector {
         repo: &RepoSpec,
         stopwatch: &Stopwatch,
         completed: &AtomicU64,
-        pending: &AtomicU64,
+        pending: &PendingTracker,
     ) -> Result<RepositoryFacts> {
         let git_path = git_url_path(repo);
         let hosting_path = hosting_url_path(repo);
         let coverage_path = coverage_url_path(repo);
+        let git_label = format!("{}/{}/git", repo.owner(), repo.repo());
+        let hosting_label = format!("{}/{}/hosting", repo.owner(), repo.repo());
+        let coverage_label = format!("{}/{}/coverage", repo.owner(), repo.repo());
         let (git, hosting, coverage) = tokio::try_join!(
-            self.fetch_dynamic::<GitPayload>(&git_path, stopwatch, completed, pending),
-            self.fetch_dynamic::<HostingPayload>(&hosting_path, stopwatch, completed, pending),
-            self.fetch_dynamic::<CoveragePayload>(&coverage_path, stopwatch, completed, pending),
+            self.fetch_dynamic::<GitPayload>(&git_path, &git_label, stopwatch, completed, pending),
+            self.fetch_dynamic::<HostingPayload>(&hosting_path, &hosting_label, stopwatch, completed, pending),
+            self.fetch_dynamic::<CoveragePayload>(&coverage_path, &coverage_label, stopwatch, completed, pending),
         )?;
 
         Ok(RepositoryFacts {
@@ -490,14 +504,15 @@ impl Collector {
     async fn fetch_dynamic<T>(
         &self,
         path: &str,
+        label: &str,
         stopwatch: &Stopwatch,
         completed: &AtomicU64,
-        pending: &AtomicU64,
+        pending: &PendingTracker,
     ) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
     {
-        let envelope = self.fetch_with_polling(path, stopwatch, true, Some(pending)).await?;
+        let envelope = self.fetch_with_polling(path, label, stopwatch, Some(pending)).await?;
         completed.fetch_add(1, Ordering::Relaxed);
         Ok(envelope)
     }
@@ -506,15 +521,15 @@ impl Collector {
     where
         T: serde::de::DeserializeOwned,
     {
-        self.fetch_with_polling(path, stopwatch, false, None).await
+        self.fetch_with_polling(path, path, stopwatch, None).await
     }
 
     async fn fetch_with_polling<T>(
         &self,
         path: &str,
+        label: &str,
         stopwatch: &Stopwatch,
-        poll_pending: bool,
-        pending: Option<&AtomicU64>,
+        pending: Option<&PendingTracker>,
     ) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
@@ -523,7 +538,7 @@ impl Collector {
             .backend_url
             .join(path)
             .into_app_err_with(|| format!("building Fact Service URL for '{path}'"))?;
-        let mut pending_guard = None;
+        let mut pending_guard: Option<PendingRequest<'_>> = None;
         loop {
             let request = self
                 .http
@@ -556,19 +571,26 @@ impl Collector {
             let envelope: StatusEnvelope<T> =
                 serde_json::from_slice(&bytes).into_app_err_with(|| format!("decoding Fact Service response from '{url}'"))?;
             if let StatusEnvelope::Pending { retry_after_seconds, .. } = envelope {
-                if !poll_pending {
+                let Some(pending) = pending else {
                     return Err(app_err!("catalog Fact Service URL '{url}' returned an invalid pending response"));
-                }
-                if pending_guard.is_none() {
-                    pending_guard = pending.map(PendingRequest::new);
-                }
+                };
                 let retry_after = Duration::from_secs(u64::from(retry_after_seconds)).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX);
+                if let Some(guard) = pending_guard.as_mut() {
+                    guard.id = Some(pending.mark_pending(guard.id, label, retry_after));
+                } else {
+                    pending_guard = Some(PendingRequest::new(pending, label, retry_after));
+                }
                 if let Some(remaining) = self.remaining_timeout(stopwatch)?
                     && retry_after >= remaining
                 {
                     return self.timeout_error();
                 }
                 self.clock.delay(retry_after).await;
+                if let Some(guard) = pending_guard.as_ref()
+                    && let Some(id) = guard.id
+                {
+                    pending.mark_retrying(id);
+                }
             } else {
                 return Ok(envelope);
             }
@@ -616,22 +638,146 @@ impl Drop for ProgressCompletion<'_> {
     }
 }
 
-/// A counter that represents one request whose pending state is still active.
+/// Tracks each polling request so progress can show its age and retry state.
+struct PendingTracker {
+    /// Supplies deterministic elapsed time shared by every pending entry.
+    stopwatch: Stopwatch,
+    /// Serializes request-state updates with consistent progress snapshots.
+    state: Mutex<PendingTrackerState>,
+}
+
+impl PendingTracker {
+    /// Creates an empty tracker whose elapsed time follows the collector clock.
+    fn new(clock: &Clock) -> Self {
+        Self {
+            stopwatch: clock.stopwatch(),
+            state: Mutex::new(PendingTrackerState {
+                next_id: 0,
+                entries: Vec::new(),
+            }),
+        }
+    }
+
+    /// Records a sleeping request and preserves its original pending age across retries.
+    fn mark_pending(&self, existing_id: Option<u64>, label: &str, retry_after: Duration) -> u64 {
+        let mut state = self.state.lock().expect("pending tracker lock is not poisoned");
+        let now = self.stopwatch.elapsed();
+        if let Some(id) = existing_id
+            && let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id)
+        {
+            label.clone_into(&mut entry.label);
+            entry.next_retry_at = Some(now.saturating_add(retry_after));
+            return id;
+        }
+
+        let id = state.next_id;
+        state.next_id = state.next_id.checked_add(1).expect("pending request identifiers fit in u64");
+        state.entries.push(PendingEntry {
+            id,
+            label: label.to_owned(),
+            first_pending_at: now,
+            next_retry_at: Some(now.saturating_add(retry_after)),
+        });
+        id
+    }
+
+    /// Marks the request as performing the retry HTTP operation.
+    fn mark_retrying(&self, id: u64) {
+        let mut state = self.state.lock().expect("pending tracker lock is not poisoned");
+        if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.next_retry_at = None;
+        }
+    }
+
+    /// Removes a terminal or cancelled request from the progress display.
+    fn remove(&self, id: u64) {
+        let mut state = self.state.lock().expect("pending tracker lock is not poisoned");
+        if let Some(index) = state.entries.iter().position(|entry| entry.id == id) {
+            state.entries.swap_remove(index);
+        }
+    }
+
+    /// Formats the oldest pending requests and the current retry countdowns.
+    fn snapshot(&self) -> (u64, Option<String>) {
+        let state = self.state.lock().expect("pending tracker lock is not poisoned");
+        if state.entries.is_empty() {
+            return (0, None);
+        }
+
+        let count = u64::try_from(state.entries.len()).expect("the number of pending requests fits in u64");
+        let now = self.stopwatch.elapsed();
+        let mut entries = state.entries.iter().collect::<Vec<_>>();
+        entries.sort_unstable_by(|left, right| {
+            (left.first_pending_at, &left.label, left.id).cmp(&(right.first_pending_at, &right.label, right.id))
+        });
+        let displayed = entries
+            .iter()
+            .take(MAX_DISPLAYED_PENDING)
+            .map(|entry| match entry.next_retry_at {
+                Some(next_retry_at) => {
+                    let remaining = next_retry_at.saturating_sub(now);
+                    let seconds = remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                    if seconds == 0 {
+                        format!("{} (retrying now)", entry.label)
+                    } else {
+                        format!("{} (retrying in {seconds}s)", entry.label)
+                    }
+                }
+                None => format!("{} (retrying now)", entry.label),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = state.entries.len().saturating_sub(MAX_DISPLAYED_PENDING);
+        let line = if extra == 0 {
+            format!("Waiting on {displayed}")
+        } else {
+            format!("Waiting on {displayed} and {extra} {}", if extra == 1 { "other" } else { "others" })
+        };
+        (count, Some(line))
+    }
+}
+
+/// Owns mutable pending entries behind the tracker's nonblocking progress lock.
+struct PendingTrackerState {
+    /// Identity assigned to the next request that enters the pending state.
+    next_id: u64,
+    /// Active pending requests, retained only until their polling guards leave scope.
+    entries: Vec<PendingEntry>,
+}
+
+/// Captures the stable identity, age, and retry state of one pending resource.
+struct PendingEntry {
+    /// Stable request identity used to update and remove the same entry.
+    id: u64,
+    /// Human-readable resource identity displayed in progress output.
+    label: String,
+    /// Time of the first pending response, preserved while the request retries.
+    first_pending_at: Duration,
+    /// Retry deadline while sleeping, or absence while the retry request is in flight.
+    next_retry_at: Option<Duration>,
+}
+
+/// Removes one pending request from progress when its polling future leaves scope.
 struct PendingRequest<'a> {
-    pending: &'a AtomicU64,
+    /// Shared state that remains owned by the collector while this request polls.
+    tracker: &'a PendingTracker,
+    /// Existing entry identity, present after the request first becomes pending.
+    id: Option<u64>,
 }
 
 impl<'a> PendingRequest<'a> {
     /// Marks a request as pending until this guard leaves the polling loop.
-    fn new(pending: &'a AtomicU64) -> Self {
-        pending.fetch_add(1, Ordering::Relaxed);
-        Self { pending }
+    fn new(tracker: &'a PendingTracker, label: &str, retry_after: Duration) -> Self {
+        let id = tracker.mark_pending(None, label, retry_after);
+        Self { tracker, id: Some(id) }
     }
 }
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.pending.fetch_sub(1, Ordering::Relaxed);
+        if let Some(id) = self.id {
+            self.tracker.remove(id);
+        }
     }
 }
 
@@ -824,9 +970,80 @@ fn plural(count: u64, singular: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use cargo_aprz_protocol::MonthlyDownloadsPayload;
+    use core::time::Duration;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
-    use super::monthly_downloads;
+    use cargo_aprz_protocol::{
+        AdvisoryCountsPayload, CodePayload, CrateCatalogPayload, DocsPayload, MonthlyDownloadsPayload, OwnerPayload, OwnerPayloadKind,
+        StatusEnvelope, VersionCatalogPayload,
+    };
+    use tick::ClockControl;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{BugLabelMatcher, Collector, CrateRef, PendingRequest, PendingTracker, Progress, monthly_downloads};
+
+    type ProgressCallback = Arc<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>;
+
+    /// Records the latest dynamic progress callback for deterministic tests.
+    #[derive(Clone)]
+    struct TestProgress {
+        state: Arc<Mutex<TestProgressState>>,
+    }
+
+    /// Holds the active callback separately from the final rendered message.
+    #[derive(Default)]
+    struct TestProgressState {
+        phase: String,
+        callback: Option<ProgressCallback>,
+        final_message: Option<String>,
+    }
+
+    impl TestProgress {
+        /// Creates an empty recorder for one collector run.
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(TestProgressState::default())),
+            }
+        }
+
+        /// Renders the currently selected phase's live progress message.
+        fn live_message(&self) -> Option<String> {
+            let state = self.state.lock().expect("progress state lock is not poisoned");
+            state.callback.as_ref().map(|callback| callback().2)
+        }
+
+        /// Returns the message captured when the collector completed.
+        fn final_message(&self) -> Option<String> {
+            self.state
+                .lock()
+                .expect("progress state lock is not poisoned")
+                .final_message
+                .clone()
+        }
+    }
+
+    impl Progress for TestProgress {
+        fn set_phase(&self, phase: &str) {
+            let mut state = self.state.lock().expect("progress state lock is not poisoned");
+            phase.clone_into(&mut state.phase);
+            state.callback = None;
+        }
+
+        fn set_determinate(&self, callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {
+            self.state.lock().expect("progress state lock is not poisoned").callback = Some(Arc::from(callback));
+        }
+
+        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
+
+        fn println(&self, _message: &str) {}
+
+        fn done(&self) {
+            let mut state = self.state.lock().expect("progress state lock is not poisoned");
+            state.final_message = state.callback.as_ref().map(|callback| callback().2);
+        }
+    }
 
     #[test]
     fn monthly_downloads_accepts_protocol_month() {
@@ -854,5 +1071,196 @@ mod tests {
                     .contains(&format!("parsing catalog download month '{invalid}'"))
             );
         }
+    }
+
+    #[test]
+    fn pending_snapshot_orders_oldest_entries_and_summarizes_extra_requests() {
+        let control = ClockControl::new();
+        let tracker = PendingTracker::new(&control.to_clock());
+        let first = tracker.mark_pending(None, "zebra/code", Duration::from_secs(10));
+        control.advance(Duration::from_secs(1));
+        let second = tracker.mark_pending(None, "alpha/docs", Duration::from_secs(10));
+        control.advance(Duration::from_secs(1));
+        let third = tracker.mark_pending(None, "middle/git", Duration::from_secs(10));
+        control.advance(Duration::from_secs(1));
+        let fourth = tracker.mark_pending(None, "other/coverage", Duration::from_secs(10));
+
+        let (count, line) = tracker.snapshot();
+        assert_eq!(count, 4);
+        assert_eq!(
+            line.as_deref(),
+            Some("Waiting on zebra/code (retrying in 7s), alpha/docs (retrying in 8s), middle/git (retrying in 9s) and 1 other")
+        );
+
+        assert_eq!(tracker.mark_pending(Some(first), "zebra/code", Duration::from_secs(10)), first);
+        tracker.mark_pending(Some(second), "alpha/docs", Duration::from_secs(10));
+        tracker.mark_pending(Some(third), "middle/git", Duration::from_secs(10));
+        tracker.mark_pending(Some(fourth), "other/coverage", Duration::from_secs(10));
+        tracker.mark_pending(None, "five/code", Duration::from_secs(10));
+        tracker.mark_pending(None, "six/code", Duration::from_secs(10));
+        let (count, line) = tracker.snapshot();
+        assert_eq!(count, 6);
+        assert!(
+            line.as_deref()
+                .unwrap()
+                .starts_with("Waiting on zebra/code (retrying in 10s), alpha/docs (retrying in 10s), middle/git (retrying in 10s)")
+        );
+        assert!(line.unwrap().ends_with("and 3 others"));
+    }
+
+    #[test]
+    fn pending_snapshot_ticks_countdowns_and_marks_retries_in_flight() {
+        let control = ClockControl::new();
+        let tracker = PendingTracker::new(&control.to_clock());
+        let id = tracker.mark_pending(None, "serde/code", Duration::from_millis(1_100));
+
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying in 2s)"));
+        control.advance(Duration::from_millis(100));
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying in 1s)"));
+        control.advance(Duration::from_secs(1));
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying now)"));
+        tracker.mark_retrying(id);
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying now)"));
+    }
+
+    #[test]
+    fn pending_request_drop_removes_its_entry() {
+        let control = ClockControl::new();
+        let tracker = PendingTracker::new(&control.to_clock());
+        {
+            let _guard = PendingRequest::new(&tracker, "serde/code", Duration::from_secs(1));
+            assert_eq!(tracker.snapshot().0, 1);
+        }
+        assert_eq!(tracker.snapshot(), (0, None));
+    }
+
+    #[tokio::test]
+    async fn collector_progress_uses_deterministic_pending_countdown() {
+        let server = MockServer::start().await;
+        mount_test_catalog(&server).await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/crates/serde/1.0.0/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::<CodePayload>::pending(3)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/crates/serde/1.0.0/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(CodePayload {
+                source_files_analyzed: 1,
+                source_files_with_errors: 0,
+                production_lines: 1,
+                test_lines: 0,
+                comment_lines: 0,
+                unsafe_count: 0,
+                example_count: 0,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/crates/serde/1.0.0/docs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(DocsPayload {
+                doc_coverage_percentage: 100.0,
+                public_api_elements: 1,
+                undocumented_elements: 0,
+                examples_in_docs: 0,
+                has_crate_level_docs: true,
+                broken_doc_links: 0,
+            })))
+            .mount(&server)
+            .await;
+        let control = ClockControl::new();
+        let progress = TestProgress::new();
+        let collector = Collector::new_with_clock(
+            url::Url::parse(&server.uri()).expect("wiremock URL"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            progress.clone(),
+            control.to_clock(),
+        );
+        let collection = tokio::spawn(async move {
+            collector
+                .collect(&[CrateRef::new("serde", None)], false)
+                .await
+                .map(Iterator::collect::<Vec<_>>)
+        });
+
+        let initial = loop {
+            if let Some(message) = progress.live_message()
+                && message.contains("done, 1 waiting for analysis")
+                && message.contains("\nWaiting on serde/code (retrying in 3s)")
+            {
+                break message;
+            }
+            assert!(!collection.is_finished(), "collection finished before rendering pending progress");
+            tokio::task::yield_now().await;
+        };
+        assert!(initial.contains("done, 1 waiting for analysis"));
+        assert!(initial.contains("\nWaiting on serde/code (retrying in 3s)"));
+        control.advance(Duration::from_secs(1));
+        let after_tick = progress.live_message().expect("dynamic progress is active");
+        assert!(after_tick.contains("done, 1 waiting for analysis"));
+        assert!(after_tick.contains("\nWaiting on serde/code (retrying in 2s)"));
+        control.advance(Duration::from_secs(2));
+        let facts = collection.await.expect("collection task completes").expect("collection succeeds");
+
+        assert_eq!(facts.len(), 1);
+        let final_message = progress.final_message().expect("completion renders final progress");
+        assert!(!final_message.contains('\n'));
+        assert!(!final_message.contains("Waiting on"));
+    }
+
+    /// Mounts the catalog data needed for the pending-progress collector test.
+    async fn mount_test_catalog(server: &MockServer) {
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/crates/serde"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(CrateCatalogPayload {
+                name: "serde".to_owned(),
+                created_at: 1,
+                updated_at: 2,
+                repository: None,
+                categories: Vec::new(),
+                keywords: Vec::new(),
+                owners: vec![OwnerPayload {
+                    login: "serde-rs".to_owned(),
+                    kind: OwnerPayloadKind::Team,
+                    name: None,
+                }],
+                monthly_downloads: Vec::new(),
+                downloads: 1_000,
+                dependents: 1,
+                versions_last_90_days: 1,
+                versions_last_180_days: 1,
+                versions_last_365_days: 1,
+                total_advisories: AdvisoryCountsPayload::default(),
+                latest_version: "1.0.0".to_owned(),
+                catalog_updated_at: 2,
+            })))
+            .mount(server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/crates/serde/1.0.0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(VersionCatalogPayload {
+                    name: "serde".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    description: "Test crate".to_owned(),
+                    homepage: None,
+                    documentation: None,
+                    license: "MIT".to_owned(),
+                    rust_version: "1.85".to_owned(),
+                    edition: Some("2021".to_owned()),
+                    features: BTreeMap::default(),
+                    created_at: 1,
+                    updated_at: 2,
+                    yanked: false,
+                    downloads: 1_000,
+                    monthly_downloads: Vec::new(),
+                    advisories: AdvisoryCountsPayload::default(),
+                    repo_spec: None,
+                })),
+            )
+            .mount(server)
+            .await;
     }
 }

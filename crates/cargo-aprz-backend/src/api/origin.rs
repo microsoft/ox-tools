@@ -4,14 +4,15 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use cargo_aprz_protocol::{
-    ArtifactEnvelope, ArtifactKind, CodePayload, CoveragePayload, DocsPayload, GitPayload, HostingPayload, RepoSpec, StatusEnvelope,
-    artifact_blob_path,
+    ArtifactEnvelope, ArtifactKind, CodePayload, CoveragePayload, DocsPayload, GitPayload, HostingPayload, RepoSpec, Status,
+    StatusEnvelope, artifact_blob_path,
 };
 use jiff::Timestamp;
 use ohno::{IntoAppError, app_err};
@@ -33,6 +34,13 @@ const REFRESH_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
 const CLAIM_TTL_SECS: i64 = 15 * 60;
 // A bounded retry prevents a continuously changing manifest from delaying requests forever.
 const MAX_CATALOG_RELOAD_ATTEMPTS: usize = 3;
+
+/// Records the application availability represented by one JSON response.
+#[derive(Clone, Copy, Debug)]
+struct ArtifactStatus(
+    /// Stable status label copied from the serialized envelope for request telemetry.
+    &'static str,
+);
 
 /// Shared service state for one Axum Origin.
 #[derive(Clone, Debug)]
@@ -249,7 +257,39 @@ fn router(state: OriginState) -> Router {
         .route("/health", get(health))
         .route("/healthz", get(health))
         .layer(CompressionLayer::new().br(true).gzip(true))
+        .layer(from_fn(log_request))
         .with_state(state)
+}
+
+/// Logs completed public requests while keeping successful probes at debug level.
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let stopwatch = Clock::new_tokio().stopwatch();
+    let response = next.run(request).await;
+    let status = response.status();
+    let artifact_status = response.extensions().get::<ArtifactStatus>().map_or("none", |status| status.0);
+    let duration_ms = stopwatch.elapsed().as_millis();
+    if matches!(path.as_str(), "/health" | "/healthz") && status.is_success() {
+        tracing::debug!(
+            %method,
+            %path,
+            status = %status,
+            artifact_status,
+            duration_ms,
+            "api request"
+        );
+    } else {
+        tracing::info!(
+            %method,
+            %path,
+            status = %status,
+            artifact_status,
+            duration_ms,
+            "api request"
+        );
+    }
+    response
 }
 
 async fn crate_catalog(State(state): State<OriginState>, Path(name): Path<String>) -> Response {
@@ -440,7 +480,13 @@ fn clock_unix_seconds(clock: &Clock) -> Result<i64, ohno::AppError> {
 }
 
 fn json_response<T: Serialize>(envelope: StatusEnvelope<T>, max_age: u32, last_modified: Option<i64>) -> Response {
+    let artifact_status = match envelope.status() {
+        Status::Ready => "ready",
+        Status::Pending => "pending",
+        Status::Unavailable => "unavailable",
+    };
     let mut response = Json(envelope).into_response();
+    response.extensions_mut().insert(ArtifactStatus(artifact_status));
     set_cache_control(response.headers_mut(), max_age);
     if let Some(timestamp) = last_modified
         && let Ok(timestamp) = Timestamp::from_second(timestamp)

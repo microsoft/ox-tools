@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 use core::num::NonZeroUsize;
+use core::time::Duration;
 
-use cargo_aprz_protocol::{ArtifactEnvelope, ArtifactKind, RepoSpec, artifact_blob_path};
+use cargo_aprz_protocol::{ArtifactEnvelope, ArtifactKind, HostingPayload, RepoSpec, artifact_blob_path};
 use futures_util::{StreamExt as _, stream};
 use ohno::app_err;
 use serde::Serialize;
@@ -39,6 +40,12 @@ pub async fn run(options: &WorkerOptions) -> Result<(), ohno::AppError> {
         options.concurrency,
         options.ondemand_reserve.get(),
         options.github_quota_reserve,
+    );
+    tracing::info!(
+        concurrency = dispatcher.concurrency,
+        ondemand_reserve = dispatcher.ondemand_reserve,
+        worker_kinds = ?dispatcher.worker_kinds,
+        "run-worker started"
     );
     loop {
         tokio::select! {
@@ -145,6 +152,11 @@ impl Dispatcher {
         if queue != REFRESH_QUEUE || job.job_kind != "hosting" {
             return Ok(None);
         }
+        let repo = RepoSpec::parse(&Url::parse(&job.target_key).map_err(|cause| app_err!("invalid repository target: {cause}"))?)
+            .map_err(|cause| app_err!("invalid repository target: {cause}"))?;
+        if repo.host() != "github.com" {
+            return Ok(None);
+        }
         let Some((remaining, reset_at)) = self.store.read_github_quota().await? else {
             return Ok(None);
         };
@@ -175,27 +187,53 @@ impl Dispatcher {
         now_secs: i64,
     ) -> Result<ProcessReport, ohno::AppError> {
         let Ok(job) = job else {
+            tracing::warn!(queue, "invalid worker job moved to poison");
             self.store.move_to_poison(queue, &message).await?;
             return Ok(ProcessReport { processed: 1, paused: 0 });
         };
         if validate_job(&job).is_err() {
+            tracing::warn!(queue, job_kind = %job.job_kind, target_key = %job.target_key, "invalid worker job moved to poison");
             self.store.move_to_poison(queue, &message).await?;
             return Ok(ProcessReport { processed: 1, paused: 0 });
         }
         if !self.selects(&job.job_kind) {
             self.defer_dequeued(queue, &message, &job, UNSELECTED_JOB_DELAY_SECS).await?;
+            tracing::info!(
+                queue,
+                job_kind = %job.job_kind,
+                target_key = %job.target_key,
+                delay_secs = UNSELECTED_JOB_DELAY_SECS,
+                "worker job deferred"
+            );
             return Ok(ProcessReport { processed: 1, paused: 0 });
         }
         if let Some(delay) = self.quota_deferral_delay(queue, &job, now_secs).await? {
             self.defer_dequeued(queue, &message, &job, delay).await?;
+            tracing::info!(
+                queue,
+                job_kind = %job.job_kind,
+                target_key = %job.target_key,
+                delay_secs = delay,
+                "worker job deferred"
+            );
             return Ok(ProcessReport { processed: 1, paused: 1 });
         }
         if message.dequeue_count >= POISON_THRESHOLD {
+            tracing::warn!(
+                queue,
+                job_kind = %job.job_kind,
+                target_key = %job.target_key,
+                dequeue_count = message.dequeue_count,
+                "worker job moved to poison"
+            );
             self.store.move_to_poison(queue, &message).await?;
             return Ok(ProcessReport { processed: 1, paused: 0 });
         }
-        self.process_job(queue, &message, &job, now_secs).await?;
-        Ok(ProcessReport { processed: 1, paused: 0 })
+        let outcome = self.process_job(queue, &message, &job, now_secs).await?;
+        Ok(ProcessReport {
+            processed: 1,
+            paused: usize::from(matches!(outcome, JobExecutionOutcome::Deferred(_))),
+        })
     }
 
     fn selects(&self, kind: &str) -> bool {
@@ -209,24 +247,82 @@ impl Dispatcher {
             })
     }
 
-    async fn process_job(&self, queue: &str, message: &DequeuedMessage, job: &JobMessage, now_secs: i64) -> Result<(), ohno::AppError> {
-        let result = match job.job_kind.as_str() {
-            "code" => self.collect_code(job, now_secs).await,
-            "docs" => self.collect_docs(job, now_secs).await,
-            "git" => self.collect_git(job, now_secs).await,
-            "hosting" => self.collect_hosting(job, now_secs).await,
-            "coverage" => self.collect_coverage(job, now_secs).await,
-            kind => {
-                self.store.move_to_poison(queue, message).await?;
-                tracing::warn!(job_kind = kind, "unknown worker job kind moved to poison");
-                return Ok(());
+    async fn process_job(
+        &self,
+        queue: &str,
+        message: &DequeuedMessage,
+        job: &JobMessage,
+        now_secs: i64,
+    ) -> Result<JobExecutionOutcome, ohno::AppError> {
+        let stopwatch = tick::Clock::new_tokio().stopwatch();
+        tracing::info!(
+            queue,
+            job_kind = %job.job_kind,
+            target_key = %job.target_key,
+            "worker job started"
+        );
+        let result = async {
+            let execution = match job.job_kind.as_str() {
+                "code" => {
+                    self.collect_code(job, now_secs).await?;
+                    JobExecutionOutcome::Completed
+                }
+                "docs" => {
+                    self.collect_docs(job, now_secs).await?;
+                    JobExecutionOutcome::Completed
+                }
+                "git" => {
+                    self.collect_git(job, now_secs).await?;
+                    JobExecutionOutcome::Completed
+                }
+                "hosting" => self.collect_hosting(job, now_secs).await?,
+                "coverage" => {
+                    self.collect_coverage(job, now_secs).await?;
+                    JobExecutionOutcome::Completed
+                }
+                kind => {
+                    self.store.move_to_poison(queue, message).await?;
+                    tracing::warn!(job_kind = kind, "unknown worker job kind moved to poison");
+                    JobExecutionOutcome::Completed
+                }
+            };
+            match execution {
+                JobExecutionOutcome::Completed => {
+                    self.store
+                        .release_claim(&job.job_kind, &job.target_key, &claim_token(queue, job))
+                        .await?;
+                    self.store.delete_job(queue, message).await?;
+                }
+                JobExecutionOutcome::Deferred(delay) => {
+                    let delay_secs = delay.as_secs().clamp(1, u64::from(VISIBILITY_TIMEOUT_SECS));
+                    let delay_secs = u32::try_from(delay_secs).expect("the clamped visibility delay fits in u32");
+                    self.defer_dequeued(queue, message, job, delay_secs).await?;
+                    tracing::info!(
+                        queue,
+                        job_kind = %job.job_kind,
+                        target_key = %job.target_key,
+                        delay_secs,
+                        "worker job deferred by provider rate limit"
+                    );
+                }
             }
+            Ok(execution)
+        }
+        .await;
+        let outcome = match &result {
+            Ok(JobExecutionOutcome::Completed) => "completed",
+            Ok(JobExecutionOutcome::Deferred(_)) => "deferred",
+            Err(_) => "failed",
         };
-        result?;
-        self.store
-            .release_claim(&job.job_kind, &job.target_key, &claim_token(queue, job))
-            .await?;
-        self.store.delete_job(queue, message).await
+        tracing::info!(
+            queue,
+            job_kind = %job.job_kind,
+            target_key = %job.target_key,
+            outcome,
+            duration_ms = stopwatch.elapsed().as_millis(),
+            "worker job completed"
+        );
+        result
     }
 
     async fn collect_code(&self, job: &JobMessage, now_secs: i64) -> Result<(), ohno::AppError> {
@@ -263,14 +359,45 @@ impl Dispatcher {
         .await
     }
 
-    async fn collect_hosting(&self, job: &JobMessage, now_secs: i64) -> Result<(), ohno::AppError> {
-        self.collect_repo(
-            ArtifactKind::Hosting,
-            job,
-            now_secs,
-            crate::workers::providers::hosting::collect(&self.client, &self.providers, Some(&self.store), &job.target_key, now_secs),
-        )
-        .await
+    async fn collect_hosting(&self, job: &JobMessage, now_secs: i64) -> Result<JobExecutionOutcome, ohno::AppError> {
+        let repo = RepoSpec::parse(&Url::parse(&job.target_key).map_err(|cause| app_err!("invalid repository target: {cause}"))?)
+            .map_err(|cause| app_err!("invalid repository target: {cause}"))?;
+        let path = artifact_blob_path(ArtifactKind::Hosting, "", "", Some(&repo)).map_err(|error| app_err!("{error}"))?;
+        let existing = self.store.read_artifact_with_etag::<HostingPayload>(&path).await?;
+        if existing
+            .as_ref()
+            .is_some_and(|(artifact, _)| is_ready(artifact) && collected_at(artifact) >= now_secs)
+        {
+            return Ok(JobExecutionOutcome::Completed);
+        }
+        match crate::workers::providers::hosting::collect(&self.client, &self.providers, Some(&self.store), &job.target_key, now_secs).await
+        {
+            Ok(crate::workers::providers::hosting::HostingOutcome::Ready(data)) => {
+                self.write_conditional(
+                    &path,
+                    &ArtifactEnvelope::ready(now_secs, data),
+                    existing.as_ref().map(|(_, etag)| etag.as_str()),
+                )
+                .await?;
+                self.store
+                    .advance_target_refresh(&job.job_kind, &job.target_key, now_secs.saturating_add(REFRESH_INTERVAL_SECS))
+                    .await?;
+                Ok(JobExecutionOutcome::Completed)
+            }
+            Ok(crate::workers::providers::hosting::HostingOutcome::RateLimited(delay)) => Ok(JobExecutionOutcome::Deferred(delay)),
+            Err(error) => {
+                tracing::warn!(error = %error, job_kind = %job.job_kind, "focused worker collection failed");
+                if !existing.as_ref().is_some_and(|(artifact, _)| is_ready(artifact)) {
+                    self.write_conditional(
+                        &path,
+                        &ArtifactEnvelope::<HostingPayload>::unavailable(now_secs, now_secs.saturating_add(UNAVAILABLE_TTL_SECS)),
+                        existing.as_ref().map(|(_, etag)| etag.as_str()),
+                    )
+                    .await?;
+                }
+                Ok(JobExecutionOutcome::Completed)
+            }
+        }
     }
 
     async fn collect_coverage(&self, job: &JobMessage, now_secs: i64) -> Result<(), ohno::AppError> {
@@ -396,6 +523,14 @@ pub struct ProcessReport {
     pub processed: usize,
     /// Refresh hosting messages left for a later run because quota is reserved.
     pub paused: usize,
+}
+
+/// Describes whether a dequeued job completed or must return to Queue visibility.
+enum JobExecutionOutcome {
+    /// The provider result is durable and the job claim can be released.
+    Completed,
+    /// The provider requested a retry after this delay.
+    Deferred(Duration),
 }
 
 fn crate_target(target_key: &str) -> Result<(&str, &str), ohno::AppError> {

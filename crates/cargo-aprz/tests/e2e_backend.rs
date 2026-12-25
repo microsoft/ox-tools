@@ -90,7 +90,6 @@ async fn cli_appraises_through_real_backend_roles() {
             github_base_url: base.clone(),
             codeberg_base_url: base.clone(),
             codecov_base_url: base,
-            github_unauthenticated_pace: Duration::ZERO,
             repo_clone_url_resolver: Arc::new(FixedRepoCloneUrlResolver::new(
                 url::Url::from_file_path(&repository.path).expect("bare repository URL"),
             )),

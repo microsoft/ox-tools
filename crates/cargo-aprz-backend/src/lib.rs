@@ -13,6 +13,9 @@ pub mod workers;
 
 pub use config::{Cli, Command};
 pub use ingest::ingest_with_store;
+#[doc(hidden)]
+pub use telemetry::capture_logs_with;
+pub use telemetry::init as init_telemetry;
 
 /// Dispatches one parsed backend role to its runtime scaffold.
 ///

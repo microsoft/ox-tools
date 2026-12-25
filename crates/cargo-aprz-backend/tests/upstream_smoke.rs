@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use cargo_aprz_backend::workers::providers::{CanonicalRepoCloneUrlResolver, ProviderClient, ProviderConfig};
 use url::Url;
@@ -22,7 +21,6 @@ fn config() -> ProviderConfig {
         github_base_url: Url::parse("https://api.github.com").expect("GitHub URL"),
         codeberg_base_url: Url::parse("https://codeberg.org/api/v1").expect("Codeberg URL"),
         codecov_base_url: Url::parse("https://api.codecov.io").expect("Codecov URL"),
-        github_unauthenticated_pace: Duration::from_secs(65),
         repo_clone_url_resolver: Arc::new(CanonicalRepoCloneUrlResolver),
     }
 }
@@ -65,7 +63,7 @@ async fn live_hosting_contract() {
     if !enabled() {
         return;
     }
-    let payload = cargo_aprz_backend::workers::providers::hosting::collect(
+    let outcome = cargo_aprz_backend::workers::providers::hosting::collect(
         &ProviderClient::new(),
         &config(),
         None,
@@ -74,6 +72,9 @@ async fn live_hosting_contract() {
     )
     .await
     .expect("GitHub hosting contract remains readable");
+    let cargo_aprz_backend::workers::providers::hosting::HostingOutcome::Ready(payload) = outcome else {
+        panic!("live hosting request unexpectedly rate limited");
+    };
     assert!(payload.stars > 0);
 }
 

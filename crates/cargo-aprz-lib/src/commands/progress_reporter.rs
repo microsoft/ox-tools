@@ -678,6 +678,41 @@ mod tests {
         reporter.done();
     }
 
+    #[test]
+    fn determinate_message_collapses_after_second_line_disappears() {
+        let term = CaptureTerm::default();
+        let message = Arc::new(Mutex::new("working\nWaiting on serde/code (retrying in 1s)".to_owned()));
+        let control = ClockControl::new();
+        let reporter = ProgressReporter::with_clock(
+            Duration::ZERO,
+            false,
+            Box::new({
+                let term = term.clone();
+                move || ProgressDrawTarget::term_like(Box::new(term.clone()))
+            }),
+            Arc::new(|_| panic!("no diagnostic lines are scripted")),
+            control.to_clock(),
+            false,
+        );
+        reporter.set_determinate({
+            let message = Arc::clone(&message);
+            Box::new(move || (1, 0, message.lock().expect("test message lock is not poisoned").clone()))
+        });
+
+        reporter.refresh();
+        let rendered = term.contents();
+        assert!(rendered.contains("working"), "{rendered:?}");
+        assert!(rendered.contains("Waiting on serde/code (retrying in 1s)"), "{rendered:?}");
+
+        *message.lock().expect("test message lock is not poisoned") = "working".to_owned();
+        reporter.refresh();
+        let rendered = term.contents();
+        assert!(rendered.contains("working"), "{rendered:?}");
+        assert!(!rendered.contains("Waiting on"), "{rendered:?}");
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+        reporter.done();
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore = "requires tokio timers and threads")]
     async fn determinate_progress_with_zero_length_leaves_bar_untouched() {

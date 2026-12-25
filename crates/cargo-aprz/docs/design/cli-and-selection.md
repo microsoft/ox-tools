@@ -204,8 +204,15 @@ are bold cyan. Plain mode emits no ANSI styling.
 The progress display reports a determinate `Catalog` stage followed by a
 determinate `Collecting` stage. `Catalog` counts `unique_crates + refs`
 resources. `Collecting` counts `2*V + 3*R` resources, where `V` is the number of
-found versions and `R` is the number of unique repositories. The progress text
-identifies resources that are waiting for analysis.
+found versions and `R` is the number of unique repositories. The summary reads
+`loading dynamic facts for 2 packages (4/5 resources)` when no request is
+pending. With pending work, the summary reads `loading dynamic facts for 2
+packages (4/5 resources done, 1 waiting for analysis)`. A second line uses
+`Waiting on serde/code (retrying in 7s)` and lists the oldest pending resources,
+up to a bounded display limit. Each entry shows either its live retry countdown
+or `retrying now` while the HTTP retry is in flight. Entries leave the second
+line when their resource resolves; when no requests remain pending, the
+progress display returns to the single summary line.
 
 ## Process outcomes
 

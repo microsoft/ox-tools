@@ -20,6 +20,15 @@ pub(crate) fn client() -> HttpClient {
         .build()
 }
 
+/// Builds a transport that exposes every response to the queue-visible caller.
+pub(crate) fn client_without_retries() -> HttpClient {
+    HttpClient::builder_tokio(TokioDeps::default())
+        .tls_options(fetch::tls::TlsOptions::new_rustls())
+        .insecure_allow_http()
+        .standard_pipeline(|pipeline, _| pipeline.retry(|retry| retry.max_retry_attempts(0)))
+        .build()
+}
+
 /// Sends one GET request while applying the backend redirect policy.
 pub(crate) async fn get(
     client: &HttpClient,

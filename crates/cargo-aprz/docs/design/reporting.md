@@ -27,6 +27,14 @@ Crates sort by name and version so repeated runs produce stable row order.
 
 ## Console report
 
+When appraisal output is enabled and packages are present, the console report
+ends with a package summary grouped into High, Medium, and Low risk. Empty risk
+groups display `none`; packages that policy did not appraise appear in a fourth
+group. Repeated package names include their versions so each selected version
+remains distinct.
+The summary wraps long package lists to the terminal width and uses risk colors
+only when the command enables colored output.
+
 Console text wraps to the terminal's detected display width. It uses 80
 columns when terminal width is unavailable. Wrapping uses display columns
 rather than UTF-8 byte count or Unicode character count. Combining characters
