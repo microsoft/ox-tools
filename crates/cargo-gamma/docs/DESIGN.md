@@ -82,6 +82,9 @@ A reporting package only provides fallback ownership when compiler evidence is u
 Ownership analysis resolves ordinary `lib.rs` and `main.rs` modules under their file stems, not as crate roots.
 Proven-inactive modules do not turn embedded data into compiled source. Unknown configuration predicates remain conservative.
 Ownership analysis removes inactive modules before path and namespace checks, including modules in function blocks.
+Module resolution preserves logical symlink paths and compares ownership through physical identities.
+Different logical paths to one source retain ownership conservatively.
+Data macros in proven-active conditional attributes count as embedded inputs. Unknown conditions remain conservative.
 
 The implementation crates for the executable form one versioned unit, not a reusable
 library API.

@@ -10,12 +10,12 @@ use proc_macro2::TokenTree;
 use syn::visit_mut::VisitMut;
 
 use super::cargo_message;
-use crate::HashSet;
 use crate::cfg::CfgSet;
 use crate::discover::{
     block_local_module, declarations_in_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
 };
 use crate::parse::exceeds_nesting_limit;
+use crate::{HashMap, HashSet};
 
 pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) {
     let Some(entry) = cargo_message(stdout).and_then(|message| message.target?.src_path.map(Cow::into_owned)) else {
@@ -36,13 +36,15 @@ fn data_only_inputs_with(
     mut identify: impl FnMut(&Utf8Path) -> Utf8PathBuf,
     mut is_file: impl FnMut(&Utf8Path) -> bool,
 ) -> Option<HashSet<Utf8PathBuf>> {
-    let entry = identify(entry);
-    let mut pending = vec![entry.clone()];
-    let mut compiled = HashSet::default();
+    let mut pending = vec![entry.to_owned()];
+    let mut compiled = HashMap::default();
     let mut data = HashSet::default();
     let mut edges = Vec::new();
     while let Some(path) = pending.pop() {
-        if !compiled.insert(path.clone()) {
+        if let Some(previous) = compiled.insert(identify(&path), path.clone()) {
+            if previous != path {
+                return None;
+            }
             continue;
         }
         let text = read(&path).ok()?;
@@ -75,7 +77,7 @@ fn data_only_inputs_with(
         let found = declarations_in_with(&path, &directory, &ast, &CfgSet::unconditional(), &mut is_file);
         for declaration in &found {
             if let Some(target) = &declaration.target {
-                pending.push(identify(target));
+                pending.push(target.clone());
             }
         }
         edges.push((path, found));
@@ -84,7 +86,7 @@ fn data_only_inputs_with(
     if edges.values().flatten().any(|declaration| declaration.target.is_none()) {
         return None;
     }
-    data.retain(|path| !compiled.contains(path));
+    data.retain(|path| !compiled.contains_key(path));
     Some(data)
 }
 
@@ -138,6 +140,25 @@ impl EmbeddedInputs<'_> {
 }
 
 impl VisitMut for EmbeddedInputs<'_> {
+    fn visit_meta_mut(&mut self, i: &mut syn::Meta) {
+        if let syn::Meta::List(list) = i
+            && list.path.is_ident("cfg_attr")
+        {
+            if let Ok(arguments) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) {
+                let mut arguments = arguments.into_iter();
+                if let Some(condition) = arguments.next()
+                    && configuration_for_tokens(list.tokens.clone()).decide_meta(&condition) == Verdict::Yes
+                {
+                    for mut argument in arguments {
+                        self.visit_meta_mut(&mut argument);
+                    }
+                }
+            }
+        } else {
+            syn::visit_mut::visit_meta_mut(self, i);
+        }
+    }
+
     fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
         if let Some((_, items)) = &i.content {
             let (_, aliases) = inclusion_names_in_items(items, &CfgSet::unconditional());
@@ -190,26 +211,12 @@ impl VisitMut for EmbeddedInputs<'_> {
 }
 
 fn configuration_allows(attrs: &[syn::Attribute]) -> bool {
-    let mut pending: Vec<_> = attrs
-        .iter()
-        .filter_map(|attr| attr.meta.require_list().ok())
-        .flat_map(|list| list.tokens.clone())
-        .collect();
-    let mut unknown = HashSet::default();
-    while let Some(token) = pending.pop() {
-        match token {
-            TokenTree::Ident(name) => {
-                unknown.insert(name.to_string());
-            }
-            TokenTree::Group(group) => pending.extend(group.stream()),
-            _ => {}
-        }
-    }
-    let cfg = CfgSet::parse(
-        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "Every predicate name in these attributes is explicitly undecided, so names parsed into the initial set cannot affect any verdict.")]
-        "",
-    )
-    .with_undecided(unknown);
+    let cfg = configuration_for_tokens(
+        attrs
+            .iter()
+            .filter_map(|attr| attr.meta.require_list().ok())
+            .flat_map(|list| list.tokens.clone()),
+    );
     let mut pending: Vec<_> = attrs.iter().map(|attr| attr.meta.clone()).collect();
     while let Some(meta) = pending.pop() {
         let Ok(list) = meta.require_list() else { continue };
@@ -233,6 +240,25 @@ fn configuration_allows(attrs: &[syn::Attribute]) -> bool {
     true
 }
 
+fn configuration_for_tokens(tokens: impl IntoIterator<Item = TokenTree>) -> CfgSet {
+    let mut pending: Vec<_> = tokens.into_iter().collect();
+    let mut unknown = HashSet::default();
+    while let Some(token) = pending.pop() {
+        match token {
+            TokenTree::Ident(name) => {
+                unknown.insert(name.to_string());
+            }
+            TokenTree::Group(group) => pending.extend(group.stream()),
+            _ => {}
+        }
+    }
+    CfgSet::parse(
+        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "Every predicate name in these attributes is explicitly undecided, so names parsed into the initial set cannot affect any verdict.")]
+        "",
+    )
+    .with_undecided(unknown)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -253,19 +279,93 @@ mod tests {
     }
 
     fn graph(entry: &str, files: &[(&str, &str)]) -> Option<HashSet<Utf8PathBuf>> {
+        graph_with_aliases(entry, files, &[])
+    }
+
+    fn graph_with_aliases(entry: &str, files: &[(&str, &str)], aliases: &[(&str, &str)]) -> Option<HashSet<Utf8PathBuf>> {
         let root = Utf8Path::new("source-policy");
         let sources: crate::HashMap<_, _> = files.iter().map(|(path, text)| (root.join(path), *text)).collect();
+        let identify = |path: &Utf8Path| {
+            let path = lexical_identity(path);
+            aliases
+                .iter()
+                .find(|(alias, _)| root.join(alias) == path)
+                .map_or(path, |(_, target)| root.join(target))
+        };
         data_only_inputs_with(
             &root.join(entry),
             |path| {
                 sources
-                    .get(path)
+                    .get(&identify(path))
                     .map(|text| (*text).to_owned())
                     .ok_or_else(|| std::io::ErrorKind::NotFound.into())
             },
-            lexical_identity,
-            |path| sources.contains_key(&lexical_identity(path)),
+            identify,
+            |path| sources.contains_key(&identify(path)),
         )
+    }
+
+    #[test]
+    fn aliased_sources_resolve_children_from_their_logical_paths() {
+        for (entry, files, aliases, expected) in [
+            (
+                "entry.rs",
+                vec![
+                    ("entry.rs", "mod alias; const DATA: &str = include_str!(\"alias/shared.rs\");"),
+                    ("actual.rs", "mod shared;"),
+                    ("alias/shared.rs", "pub fn guarded() {}"),
+                    ("actual/shared.rs", "pub fn unrelated() {}"),
+                ],
+                vec![("alias.rs", "actual.rs")],
+                HashSet::default(),
+            ),
+            (
+                "entry.rs",
+                vec![
+                    ("elsewhere/actual.rs", "mod shared; const DATA: &str = include_str!(\"data.rs\");"),
+                    ("shared.rs", "pub fn guarded() {}"),
+                    ("elsewhere/shared.rs", "pub fn unrelated() {}"),
+                ],
+                vec![("entry.rs", "elsewhere/actual.rs")],
+                HashSet::from_iter(["source-policy/data.rs".into()]),
+            ),
+        ] {
+            assert_eq!(graph_with_aliases(entry, &files, &aliases).unwrap(), expected, "{aliases:?}");
+        }
+        assert!(
+            graph_with_aliases(
+                "entry.rs",
+                &[("entry.rs", "mod first; mod second;"), ("actual.rs", ""),],
+                &[("first.rs", "actual.rs"), ("second.rs", "actual.rs")],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn proven_active_conditional_metadata_contributes_data_inputs() {
+        for attrs in [
+            "#[cfg_attr(all(), doc = include_str!(\"data.rs\"))]",
+            "#[cfg_attr(not(any()), doc = std::include_str!(\"data.rs\"))]",
+            "#[cfg_attr(all(), cfg_attr(all(), doc = core::include_str!(\"data.rs\")))]",
+            "#[cfg_attr(all(), doc = include_str!(\"data.rs\"), doc = include_str!(\"data.rs\"))]",
+        ] {
+            let source = format!("{attrs} pub fn value() {{}}");
+            assert_eq!(
+                graph("lib.rs", &[("lib.rs", &source)]).unwrap(),
+                HashSet::from_iter(["source-policy/data.rs".into()]),
+                "{attrs}"
+            );
+        }
+        for attrs in [
+            "#[cfg_attr(any(), doc = include_str!(\"data.rs\"))]",
+            "#[cfg_attr(feature = \"unknown\", doc = include_str!(\"data.rs\"))]",
+            "#[cfg_attr(not(feature = \"unknown\"), doc = include_str!(\"data.rs\"))]",
+            "#[cfg_attr(all(), cfg_attr(feature = \"unknown\", doc = include_str!(\"data.rs\")))]",
+        ] {
+            let source = format!("{attrs} pub fn value() {{}}");
+            assert!(graph("lib.rs", &[("lib.rs", &source)]).unwrap().is_empty(), "{attrs}");
+        }
     }
 
     #[test]
@@ -404,6 +504,8 @@ mod tests {
             "#[cfg(any())] mod outer { fn value() { #[path=\"shared.rs\"] mod shared; } }",
             "fn value() { #[cfg(any())] mod std {} let _ = std::include_str!(\"shared.rs\"); }",
             "mod outer { #[cfg(any())] mod std {} const DATA: &str = std::include_str!(\"shared.rs\"); }",
+            "mod outer { mod inner { #[cfg(any())] mod std {} const DATA: &str = std::include_str!(\"shared.rs\"); } }",
+            "fn value() { { #[cfg(any())] mod std {} let _ = std::include_str!(\"shared.rs\"); } }",
         ] {
             let source = format!("{declaration} const DATA: &str = std::include_str!(\"shared.rs\");");
             assert_eq!(
@@ -547,8 +649,9 @@ mod tests {
                 data_only_inputs_with(
                     &entry,
                     |path| {
-                        reads.push(path.to_owned());
-                        sources.get(path).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                        let path = lexical_identity(path);
+                        reads.push(path.clone());
+                        sources.get(&path).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
                     },
                     lexical_identity,
                     |path| sources.contains_key(&lexical_identity(path)),

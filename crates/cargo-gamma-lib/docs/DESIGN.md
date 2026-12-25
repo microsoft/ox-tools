@@ -382,6 +382,11 @@ source establishes crate-root context for ownership analysis.
 Proven-inactive module declarations do not establish compilation ownership.
 Ownership analysis removes them before path checks and namespace inventories,
 including inactive modules inside inline modules and function blocks.
+Module resolution preserves logical paths through symlinks. Physical identities
+serve only ownership comparisons. Different logical paths to the same source
+retain ownership conservatively because their child modules can differ.
+Data macros inside proven-active conditional attributes count as embedded inputs.
+Unknown attribute conditions do not establish data-only ownership.
 The existing configuration evaluator proves constant conditions while preserving
 unknown features, target predicates, and test contexts.
 Calls through block-local aliases of data macro names retain ownership before
