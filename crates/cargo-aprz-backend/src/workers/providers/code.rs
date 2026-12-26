@@ -4,11 +4,10 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use cargo_aprz_protocol::CodePayload;
 use cargo_metadata::{Metadata, TargetKind};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use ohno::{IntoAppError, app_err};
 use ra_ap_syntax::ast::{self, HasAttrs};
 use ra_ap_syntax::{AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode};
@@ -46,8 +45,7 @@ pub async fn collect(client: &ProviderClient, config: &ProviderConfig, target_ke
     std::fs::write(&archive_path, archive).into_app_err("writing crate archive")?;
     let source_root = extract_archive(&archive_path, work.path())?;
     let manifest_path = source_root.join("Cargo.toml");
-    let mut metadata_command = Command::new("cargo");
-    metadata_command
+    let metadata_command = offspring::Command::new("cargo")
         .current_dir(&source_root)
         .args(["metadata", "--format-version", "1", "--offline", "--no-deps", "--manifest-path"])
         .arg(manifest_path);
@@ -71,7 +69,7 @@ pub async fn collect(client: &ProviderClient, config: &ProviderConfig, target_ke
 
 fn extract_archive(archive_path: &Path, destination: &Path) -> Result<PathBuf, ohno::AppError> {
     let decoder =
-        GzDecoder::new(File::open(archive_path).into_app_err("opening crate archive")?).take(MAX_EXPANDED_BYTES.saturating_add(1));
+        MultiGzDecoder::new(File::open(archive_path).into_app_err("opening crate archive")?).take(MAX_EXPANDED_BYTES.saturating_add(1));
     let mut archive = tar::Archive::new(decoder);
     let entries = archive.entries().into_app_err("reading crate archive entries")?;
     let mut expanded = 0_u64;
@@ -383,5 +381,48 @@ impl<'a> SourceAnalyzer<'a> {
 
     fn count(&self, flag: u8) -> u64 {
         self.line_flags.iter().filter(|flags| *flags & flag != 0).count() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::extract_archive;
+
+    #[test]
+    fn extracts_concatenated_gzip_members() {
+        let manifest = b"[package]\nname = \"example\"\nversion = \"1.0.0\"\n";
+        let mut tar_bytes = Vec::new();
+        {
+            let mut archive = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(manifest.len() as u64);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "example/Cargo.toml", manifest.as_slice())
+                .expect("manifest entry is added");
+            archive.finish().expect("tar stream is finished");
+        }
+        let split = 512 + manifest.len() / 2;
+        let mut compressed = Vec::new();
+        for member in [&tar_bytes[..split], &tar_bytes[split..]] {
+            let mut encoder = GzEncoder::new(&mut compressed, Compression::fast());
+            encoder.write_all(member).expect("gzip member writes");
+            encoder.finish().expect("gzip member completes");
+        }
+        let work = tempfile::tempdir().expect("archive test directory");
+        let archive_path = work.path().join("crate.tar.gz");
+        let destination = work.path().join("destination");
+        std::fs::create_dir(&destination).expect("archive destination exists");
+        std::fs::write(&archive_path, compressed).expect("archive fixture writes");
+
+        let root = extract_archive(&archive_path, &destination).expect("all gzip members extract");
+
+        assert_eq!(std::fs::read(root.join("Cargo.toml")).expect("manifest reads"), manifest);
     }
 }

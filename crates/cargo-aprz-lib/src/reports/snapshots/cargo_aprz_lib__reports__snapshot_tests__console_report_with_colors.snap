@@ -88,18 +88,8 @@ required-inconclusive v1.0.0 is appraised as [1m[31mHIGH RISK (1 required chec
 
 ═══════════════════════════════════════
 
-weighted-inconclusive v1.0.0 is appraised as [1m[31mHIGH RISK (1 weighted check inconclusive; weighted score not calculated)[39m[0m
-  ➖ Weighted facts: Weighted facts must be available. (failure to evaluate: provider unavailable)
-
-[1mMetadata[0m
-  crate.name    : weighted-inconclusive
-  crate.version : 1.0.0
-
-═══════════════════════════════════════
-
-[1mAnalyzed 6 packages:[0m
-- [1m[31mHigh risk[39m[0m (4): serde, required-failed, required-inconclusive,
-                 weighted-inconclusive
+[1mAnalyzed 5 packages:[0m
+- [1m[31mHigh risk[39m[0m (3): serde, required-failed, required-inconclusive
 - [1m[33mMedium risk[39m[0m (0): none
 - [1m[32mLow risk[39m[0m (1): tokio
 - Not appraised (1): anyhow

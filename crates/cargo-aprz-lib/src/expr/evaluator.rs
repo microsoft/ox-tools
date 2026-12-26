@@ -370,7 +370,6 @@ mod tests {
             MEDIUM_THRESHOLD,
             LOW_THRESHOLD,
         );
-        assert!(!outcome.is_weighted_evaluation_failure());
         assert_eq!(outcome.point_totals(), Some((0, 0)));
         assert_eq!(outcome.weighted_score(), Some(100.0));
         assert_eq!(outcome.risk(), Risk::Low);
@@ -994,7 +993,6 @@ mod tests {
         assert_eq!(outcome.point_totals(), Some((10, 10)));
         assert_eq!(outcome.weighted_score(), Some(100.0));
         assert_eq!(outcome.risk(), Risk::Low);
-        assert!(!outcome.is_weighted_evaluation_failure());
     }
 
     #[test]
@@ -1013,7 +1011,6 @@ mod tests {
         assert_eq!(outcome.available_points, 0);
         assert_eq!(outcome.awarded_points, 0);
         assert_eq!(outcome.weighted_score(), Some(100.0));
-        assert!(!outcome.is_weighted_evaluation_failure());
         assert_eq!(outcome.risk, Risk::Low);
     }
 
@@ -1046,7 +1043,6 @@ mod tests {
             LOW_THRESHOLD,
         );
 
-        assert!(!outcome.is_weighted_evaluation_failure());
         assert_eq!(outcome.weighted_score(), Some(100.0));
         assert_eq!(outcome.risk(), Risk::Low);
     }
@@ -1067,7 +1063,6 @@ mod tests {
             LOW_THRESHOLD,
         );
 
-        assert!(!outcome.is_weighted_evaluation_failure());
         assert_eq!(outcome.weighted_score(), Some(100.0));
         assert_eq!(outcome.risk(), Risk::Low);
     }
@@ -1091,7 +1086,6 @@ mod tests {
         assert_eq!(outcome.point_totals(), Some((0, 5)));
         assert_eq!(outcome.weighted_score(), Some(0.0));
         assert_eq!(outcome.risk(), Risk::High);
-        assert!(!outcome.is_weighted_evaluation_failure());
     }
 
     #[test]

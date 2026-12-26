@@ -1,113 +1,187 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::io::Read;
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-
-use command_group::{CommandGroup as _, GroupChild};
 use ohno::{IntoAppError, app_err};
 use tokio::time::Instant;
 
 /// Runs one process group with bounded, concurrently drained output.
 pub(crate) async fn run(
-    mut command: Command,
+    command: offspring::Command,
     operation: &'static str,
     output_limit: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, ohno::AppError> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.group_spawn().into_app_err_with(|| format!("starting {operation}"))?;
-    let stdout = child
-        .inner()
-        .stdout
-        .take()
-        .ok_or_else(|| app_err!("{operation} did not provide a stdout pipe"))?;
-    let stderr = child
-        .inner()
-        .stderr
-        .take()
-        .ok_or_else(|| app_err!("{operation} did not provide a stderr pipe"))?;
-    let (stdout_sender, stdout_receiver) = tokio::sync::oneshot::channel();
-    let (stderr_sender, stderr_receiver) = tokio::sync::oneshot::channel();
-    _ = thread::spawn(move || _ = stdout_sender.send(drain_bounded(stdout, output_limit)));
-    _ = thread::spawn(move || _ = stderr_sender.send(drain_bounded(stderr, output_limit)));
-    let mut guard = ProcessGuard { child: Some(child) };
-
-    let status = loop {
-        if let Some(status) = guard
-            .child
-            .as_mut()
-            .ok_or_else(|| app_err!("{operation} process guard lost its child"))?
-            .try_wait()
-            .into_app_err_with(|| format!("checking {operation} process status"))?
-        {
-            break status;
-        }
-        if Instant::now() >= deadline {
+    let cancel = offspring::CancelToken::new();
+    let _cancel_guard = CancelOnDrop(cancel.clone());
+    let limit = offspring::CaptureLimit::new(output_limit.saturating_add(1), 0);
+    let command = command
+        .stdin(offspring::Stdin::null())
+        .stdout(offspring::Stdio::capture_with(limit))
+        .stderr(offspring::Stdio::capture_with(limit))
+        .cancel_token(&cancel);
+    let output = tokio::task::spawn_blocking(move || {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(app_err!("{operation} timed out"));
+        };
+        if remaining.is_zero() {
             return Err(app_err!("{operation} timed out"));
         }
-        tokio::time::sleep_until((Instant::now() + core::time::Duration::from_millis(10)).min(deadline)).await;
-    };
-
-    let outputs = tokio::time::timeout_at(deadline, async {
-        let stdout = stdout_receiver
-            .await
-            .map_err(|_closed| app_err!("{operation} stdout reader stopped unexpectedly"))?
-            .into_app_err_with(|| format!("reading {operation} stdout"))?;
-        let stderr = stderr_receiver
-            .await
-            .map_err(|_closed| app_err!("{operation} stderr reader stopped unexpectedly"))?
-            .into_app_err_with(|| format!("reading {operation} stderr"))?;
-        Ok::<_, ohno::AppError>((stdout, stderr))
+        offspring::Launcher::new()
+            .run(command.timeout(remaining))
+            .map_err(|error| match error.kind() {
+                offspring::ErrorKind::TimedOut => app_err!("{operation} timed out"),
+                offspring::ErrorKind::Cancelled => app_err!("{operation} cancelled"),
+                _ => app_err!("running {operation}: {error}"),
+            })
     })
     .await
-    .map_err(|_elapsed| app_err!("{operation} timed out"))??;
-    guard.child = None;
-    let (stdout, stderr) = outputs;
-    finish_output(status, stdout, &stderr, output_limit, operation)
-}
-
-fn drain_bounded(mut reader: impl Read + Send, limit: usize) -> Result<Vec<u8>, std::io::Error> {
-    let cap = limit.saturating_add(1);
-    let mut output = Vec::new();
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(output);
-        }
-        let retained = cap.saturating_sub(output.len()).min(read);
-        output.extend_from_slice(&buffer[..retained]);
-    }
-}
-
-fn finish_output(
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: &[u8],
-    output_limit: usize,
-    operation: &str,
-) -> Result<Vec<u8>, ohno::AppError> {
-    if stdout.len() > output_limit || stderr.len() > output_limit {
+    .into_app_err_with(|| format!("joining {operation}"))??;
+    if output.stdout().total_len() > output_limit as u64 || output.stderr().total_len() > output_limit as u64 {
         return Err(app_err!("{operation} output exceeded its size limit"));
     }
-    if !status.success() {
-        return Err(app_err!("{operation} failed: {}", String::from_utf8_lossy(stderr).trim()));
+    if !output.status().success() {
+        return Err(app_err!("{operation} failed: {}", output.stderr().to_string_lossy().trim()));
     }
-    Ok(stdout)
+    Ok(output.stdout().to_bytes())
 }
 
-/// Kills the complete process group unless the operation has already completed.
-struct ProcessGuard {
-    child: Option<GroupChild>,
-}
+/// Requests process-tree termination when an asynchronous caller drops the operation.
+#[derive(Debug)]
+struct CancelOnDrop(offspring::CancelToken);
 
-impl Drop for ProcessGuard {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            _ = child.kill();
-            _ = child.wait();
+        self.0.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use super::run;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(miri, ignore = "subprocess cleanup is unsupported by Miri")]
+    async fn timeout_terminates_parent_and_child_process_tree() {
+        let work = tempfile::tempdir().expect("process tree test directory");
+        let pid_path = work.path().join("processes.pid");
+        let command = process_tree_command(&pid_path);
+
+        let error = run(
+            command,
+            "process tree test",
+            1024,
+            tokio::time::Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .expect_err("long-running process tree times out");
+
+        assert!(error.to_string().contains("timed out"), "{error}");
+        let (parent_pid, child_pid) = read_process_ids(&pid_path);
+        wait_for_process_exit(parent_pid);
+        wait_for_process_exit(child_pid);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(miri, ignore = "subprocess cleanup is unsupported by Miri")]
+    async fn future_cancellation_terminates_parent_and_child_process_tree() {
+        let work = tempfile::tempdir().expect("process tree test directory");
+        let pid_path = work.path().join("processes.pid");
+        let task = tokio::spawn(run(
+            process_tree_command(&pid_path),
+            "cancelled process tree test",
+            1024,
+            tokio::time::Instant::now() + Duration::from_mins(1),
+        ));
+        wait_for_file(&pid_path).await;
+        let (parent_pid, child_pid) = read_process_ids(&pid_path);
+
+        task.abort();
+        _ = task.await;
+        wait_for_process_exit(parent_pid);
+        wait_for_process_exit(child_pid);
+    }
+
+    async fn wait_for_file(path: &std::path::Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::fs::read_to_string(path)
+                .ok()
+                .and_then(|contents| parse_process_ids(&contents))
+                .is_some()
+            {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "process tree did not record its child PID");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn read_process_ids(path: &std::path::Path) -> (u32, u32) {
+        let contents = std::fs::read_to_string(path).expect("process IDs were recorded");
+        parse_process_ids(&contents).unwrap_or_else(|| panic!("process ID pair is complete: {contents:?}"))
+    }
+
+    fn parse_process_ids(contents: &str) -> Option<(u32, u32)> {
+        let contents = contents.strip_suffix("\r\n").or_else(|| contents.strip_suffix('\n'))?;
+        let (parent, child) = contents.split_once(' ')?;
+        Some((parent.parse().ok()?, child.parse().ok()?))
+    }
+
+    #[cfg(windows)]
+    fn process_tree_command(pid_path: &std::path::Path) -> offspring::Command {
+        let path = pid_path.to_string_lossy().replace('\'', "''");
+        let temporary_path = format!("{path}.tmp");
+        let script = format!(
+            "$p = Start-Process -PassThru -NoNewWindow pwsh -ArgumentList '-NoProfile','-Command','Start-Sleep 60'; Set-Content -LiteralPath '{temporary_path}' -Value \"$PID $($p.Id)\"; Move-Item -LiteralPath '{temporary_path}' -Destination '{path}'; Start-Sleep 60"
+        );
+        offspring::Command::new("pwsh").args(["-NoProfile", "-Command", &script])
+    }
+
+    #[cfg(unix)]
+    fn process_tree_command(pid_path: &std::path::Path) -> offspring::Command {
+        offspring::Command::new("sh").args([
+            "-c",
+            "sleep 60 & printf '%s %s\\n' $$ $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+            "_",
+            pid_path.to_str().expect("process-tree PID path is UTF-8"),
+        ])
+    }
+
+    #[cfg(windows)]
+    fn wait_for_process_exit(pid: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .expect("Windows task list runs");
+            if !String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "child process {pid} remains alive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_process_exit(pid: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .expect("kill process probe runs");
+            if !status.success() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "child process {pid} remains alive");
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

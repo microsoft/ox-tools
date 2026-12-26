@@ -27,7 +27,7 @@ The script installs or discovers the pinned `azurite@3.35.0` command and starts 
 
 The production `cargo-aprz-backend` process accepts only `clap` command-line arguments and does not read this configuration file. `Start-DevStack.ps1` translates the local file into explicit CLI flags. If parsing or schema validation fails, the script exits with a clear instruction to delete and regenerate the local configuration file.
 
-Because minimal Azurite uses in-memory persistence, every invocation starts with an empty catalog and runs the initial ingest before serving requests. `-IngestNow` explicitly requests that immediate ingest, and `-RefreshNow` requests an immediate refresh sweep after startup. The local configuration controls normal daily ingest and refresh timings. The default daily refresh timing is equivalent to `0 3 * * *`.
+Because minimal Azurite uses in-memory persistence, every invocation starts with an empty catalog. `Start-DevStack.ps1` checks the active Storage account for `catalog-manifest.json` and runs the initial ingest when that manifest is absent. `-IngestNow` explicitly requests ingest even when the active catalog exists. `-RefreshNow` requests an immediate refresh sweep after startup. The local configuration controls normal daily ingest and refresh timings. The default daily refresh timing is equivalent to `0 3 * * *`.
 
 The CLI bypasses Front Door with either command-line or environment selection:
 
@@ -55,10 +55,12 @@ user receives Blob, Table, and Queue Data Contributor roles. The Storage
 account rejects shared-key authentication.
 
 `scripts\Start-DevStack.ps1` sees the full-stack configuration, skips Azurite,
-and passes `--storage-account <name>` to every backend role so the Azure SDK
-uses the signed-in developer identity. It runs `devtunnel host <tunnel-id>`
-beside `serve-api` and `run-worker`, monitors each process, and terminates all
-of them on exit.
+and passes `--storage-account <name>` to every backend role so the
+`azure_identity` developer-tools credential uses the signed-in developer
+identity. It runs `devtunnel host <tunnel-id>` beside `serve-api` and
+`run-worker`, monitors each process, and terminates all of them on exit.
+Before starting the tunnel, the script checks Dev Tunnels login and waits for
+the direct tunnel `/healthz` endpoint to become reachable.
 
 ```mermaid
 sequenceDiagram
@@ -93,6 +95,13 @@ cargo aprz crates tokio --backend-url 'https://...devtunnels.ms'
 $env:APRZ_BACKEND_URL = 'https://...devtunnels.ms'
 ```
 
+While full mode runs, the supervisor probes the direct tunnel every minute
+only while the local `/healthz` endpoint remains healthy. It restarts an
+unexpectedly exited tunnel host, restarts a tunnel after repeated failed
+health probes, and uses a bounded backoff of 2, 5, 10, and 30 seconds. A long
+supervisor loop gap indicates possible sleep or resume; after the API remains
+healthy, the script restarts the tunnel to replace stale transport state.
+
 To remove a deployed stack, run `Deploy-DevStack.ps1 -Destroy -StackName <name>
 -Subscription <id>` or use the `-Unapply` alias. The command confirms the
 deletion unless `-Force` is present, deletes the configured Dev Tunnel, deletes
@@ -112,9 +121,21 @@ defaults.
 
 ## Azurite test harness
 
-The test recipe that runs normal `cargo test` and `just anvil-pr-test` manages the Azurite process without editing any Anvil-owned file. It reuses a listening instance when one is available. Otherwise, it starts Azurite, checks each TCP endpoint for readiness for 30 seconds, and terminates the process tree it created in a `finally` path. Rust tests never start an Azurite process. They connect to the recipe's endpoints and clean up only the UUID-v4 containers, tables, and queues they create. Concurrent test processes can therefore share endpoints without sharing state.
+Each integration-test binary owns at most one shared Azurite process. The
+first test that needs Storage starts the process once and stores its endpoint
+set in process-wide state. The daemon stays alive for the test binary and is
+terminated by the registered process exit cleanup.
 
-CI installs Azurite, starts it, performs the readiness check, and sets `APRZ_REQUIRE_AZURITE=1`. With that variable, storage integration tests fail when Azurite is unavailable instead of silently skipping. Normal `cargo test` and `just anvil-pr-test` receive no Azure deployment credentials.
+Every `Azurite` handle receives a unique valid suffix derived from the process
+identity and a test counter. Blob containers, Tables, and Queues use that
+suffix, so parallel tests in one binary do not share state. Tests do not own
+or stop child processes individually.
+
+When `APRZ_REQUIRE_AZURITE=1`, the harness fails the test immediately if it
+cannot install or start Azurite. Without that variable, an unavailable
+emulator makes Azurite-dependent tests skip with a diagnostic. Normal tests
+receive no Azure deployment credentials; their Azurite requests use SharedKey
+authentication.
 
 ## Real-Azure test harness
 
@@ -159,13 +180,19 @@ tag:
 
 The default `Acr` build mode needs no local Docker daemon. It first deploys
 `infra/bicep/main.bicep` with `deployCompute=false`, which creates the
-`aprz-pre01` resource group dependencies and the dedicated ACR. It then runs
-`az acr build` for
-`crates/cargo-aprz-backend/Dockerfile` and deploys the API, worker, Jobs, and
-Front Door with `deployCompute=true`. The Dockerfile uses a multi-stage Ubuntu
-24.04 build, creates a locked release binary, copies that toolchain's `cargo`
-executable, and runs as the non-root `aprz` user. Use `-BuildMode Docker` to
-build the `linux/amd64` image locally, log in to ACR, and push instead.
+`aprz-pre01` resource group dependencies and the dedicated ACR. The script
+then runs `cargo build --release --locked` in WSL2 Ubuntu with a
+Linux-filesystem `--target-dir`, stages the binary and matching Cargo
+executable, and runs `az acr build` with the thin
+`crates/cargo-aprz-backend/Dockerfile`. Use `-BuildMode Docker` to build the
+`linux/amd64` image locally, log in to ACR, and push instead.
+
+The Dockerfile uses `ubuntu:24.04`, installs `git`, CA roots, and `tini`, and
+runs as the non-root `aprz` user. Its entry point is
+`["/usr/bin/tini", "--", "/usr/local/bin/cargo-aprz-backend"]`. The script
+resolves the pushed manifest's `@sha256:` digest and passes that immutable
+value to Bicep for the compute deployment. It rejects a dirty Git worktree
+unless the operator supplies `-AllowDirty`.
 
 Use `-SkipImageBuild` when the selected tag already exists in ACR. Use
 `-RunIngestNow` after deployment to start the scheduled ingest Job manually.
@@ -176,7 +203,7 @@ can also bootstrap environments other than `pre01`;
 `infra/bicep/params/pre01.bicepparam` records the standard `pre01` parameters
 for parameter-file deployments.
 
-Container Apps creates a new revision for the immutable image tag. During the
+Container Apps creates a new revision for the immutable image digest. During the
 short transition, Azure Front Door continues to serve cacheable `200 OK`
 responses. Interrupted worker jobs become visible after their queue visibility
 timeout expires. `offspring` terminates active child process trees before

@@ -8,8 +8,8 @@ mod origin;
 use std::time::Duration;
 
 use axum::serve;
-use origin::api_router_lazy;
-pub use origin::{CatalogReload, api_router, api_router_with_clock, api_router_with_reload};
+pub use origin::{CatalogReload, api_router, api_router_with_afd_id, api_router_with_clock, api_router_with_reload};
+use origin::{api_router_lazy, normalized_afd_id};
 use tokio::net::TcpListener;
 
 use crate::config::ServeApiOptions;
@@ -25,7 +25,7 @@ pub(crate) async fn run(options: &ServeApiOptions) -> Result<(), ohno::AppError>
     let store = fact_store_from_options(&options.storage)?;
     let listener = TcpListener::bind(options.listen).await?;
     tracing::info!(local_addr = %listener.local_addr()?, "serve-api listening");
-    let (router, reload) = api_router_lazy(store);
+    let (router, reload) = api_router_lazy(store, normalized_afd_id(options.afd_id.as_deref()));
     // Liveness must become reachable while the initial Catalog index is still loading.
     tokio::spawn(async move {
         let mut delay_index = 0;

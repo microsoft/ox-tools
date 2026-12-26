@@ -36,13 +36,6 @@ pub(crate) fn hash_map_with_capacity<K, V>(capacity: usize) -> HashMap<K, V> {
     HashMap::with_capacity_and_hasher(capacity, rustc_hash::FxBuildHasher)
 }
 
-// #[gamma::skip(fn_value.default, parameter.default_shadow, tag = "equivalent", reason = "all callers use set membership, not initial capacity; both constructions return the same empty FxHashSet and insertion grows it as needed")]
-#[expect(dead_code, reason = "integration-test fixtures can reuse this capacity-aware allocator")]
-pub(crate) fn hash_set_with_capacity<V>(capacity: usize) -> HashSet<V> {
-    // #[gamma::skip(expr.increment, tag = "equivalent", reason = "reserving an extra set slot changes allocation only, not its members or hasher")]
-    HashSet::with_capacity_and_hasher(capacity, rustc_hash::FxBuildHasher)
-}
-
 mod commands;
 mod expr;
 mod facts;

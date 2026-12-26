@@ -4,7 +4,6 @@
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
 
 use cargo_aprz_protocol::{GitPayload, RepoSpec};
 use ohno::IntoAppError;
@@ -175,8 +174,10 @@ async fn run_output(
     output_limit: usize,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, ohno::AppError> {
-    let mut command = Command::new("git");
-    command.current_dir(directory).env("GIT_TERMINAL_PROMPT", "0").args(arguments);
+    let command = offspring::Command::new("git")
+        .current_dir(directory)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(arguments);
     process::run(command, "Git command", output_limit, deadline).await
 }
 

@@ -1,5 +1,5 @@
 ---
-source: cargo-aprz-lib/src/reports/mod.rs
+source: crates/cargo-aprz-lib/src/reports/mod.rs
 expression: json_output
 ---
 {
@@ -36,8 +36,7 @@ expression: json_output
         "required_check_failure": false,
         "result": "LOW RISK (score = 100, awarded points = 3, available points = 3)",
         "risk": "low",
-        "score": 100.0,
-        "weighted_evaluation_failure": false
+        "score": 100.0
       },
       "metrics": {
         "community.repo_stars": 12345,

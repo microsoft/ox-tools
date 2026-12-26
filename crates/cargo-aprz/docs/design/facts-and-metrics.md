@@ -42,10 +42,12 @@ git history or hosting metrics. The client never uses a status from one URL to
 replace the fact data from another URL.
 
 Catalog and version URLs return `unavailable` when the requested item is absent
-from the active daily Catalog. An analyzed URL returns `unavailable` when the
-target is absent from the Catalog, the upstream source has no data, or
-collection fails. The client treats that URL's metrics as missing under
-fail-open Policy and does not poll the terminal result.
+from the active daily Catalog. The crates.io daily dump can delay a newly
+published crate or version for up to one day before the next Catalog recognizes
+it. An analyzed URL returns `unavailable` when the target is absent from the
+Catalog, the upstream source has no data, or collection fails. The client
+treats that URL's metrics as missing under fail-open Policy and does not poll
+the terminal result.
 
 Successful code and docs results are immutable. Repository results refresh on
 a seven-day cycle for active repositories.

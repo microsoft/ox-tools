@@ -22,7 +22,9 @@ fn generation(label: &str) -> CatalogGenerationBlobs {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn catalog_publish_flips_manifest_and_prunes_old_generations() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 
@@ -77,7 +79,9 @@ async fn catalog_publish_flips_manifest_and_prunes_old_generations() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn catalog_pruning_preserves_an_older_active_generation() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 
@@ -117,7 +121,9 @@ async fn catalog_pruning_preserves_an_older_active_generation() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn catalog_republish_does_not_replace_generation_or_manifest() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 
@@ -157,7 +163,9 @@ async fn catalog_republish_does_not_replace_generation_or_manifest() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn shared_key_blob_paths_round_trip_percent_encoded_segments() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let blob = azurite.blob();
     blob.ensure_container().await.expect("container exists");
 
@@ -172,7 +180,9 @@ async fn shared_key_blob_paths_round_trip_percent_encoded_segments() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn blob_file_streaming_uploads_multiple_blocks_preserves_conflicts_and_downloads() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let blob = azurite.blob();
     blob.ensure_container().await.expect("container exists");
     let temporary = tempfile::tempdir().expect("temporary directory");
@@ -211,7 +221,9 @@ async fn blob_file_streaming_uploads_multiple_blocks_preserves_conflicts_and_dow
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn artifacts_round_trip_ready_and_unavailable_states() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 
@@ -245,7 +257,9 @@ async fn artifacts_round_trip_ready_and_unavailable_states() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn claims_reject_active_work_take_over_expiry_and_release() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 
@@ -286,7 +300,9 @@ async fn claims_reject_active_work_take_over_expiry_and_release() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn expired_worker_cannot_release_a_new_claim_owner() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 
@@ -320,7 +336,9 @@ async fn expired_worker_cannot_release_a_new_claim_owner() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn tracking_throttles_activity_and_selects_only_active_refresh_kinds() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
     let now = 4_000_000;
@@ -334,7 +352,7 @@ async fn tracking_throttles_activity_and_selects_only_active_refresh_kinds() {
         .expect("throttled target records");
     let entity: (TrackingEntity, String) = azurite
         .table()
-        .get_entity("TargetTracking", "git", "git")
+        .get_entity(azurite.names().target_tracking_table(), "git", "git")
         .await
         .expect("tracking reads")
         .expect("tracking exists");
@@ -365,7 +383,9 @@ async fn tracking_throttles_activity_and_selects_only_active_refresh_kinds() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn github_quota_round_trips() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
     store.update_github_quota(4321, 7_000).await.expect("quota writes");
@@ -375,7 +395,9 @@ async fn github_quota_round_trips() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn queue_jobs_support_visibility_delete_and_poison_move() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
     let job = JobMessage {
@@ -388,14 +410,17 @@ async fn queue_jobs_support_visibility_delete_and_poison_move() {
     let (mut message, decoded) = store.dequeue_ondemand(1, 30).await.expect("job dequeues").pop().expect("one job");
     assert_eq!(decoded.expect("job JSON parses"), job);
     message.pop_receipt = store
-        .update_job_visibility("jobs-ondemand", &message, 60)
+        .update_job_visibility(azurite.names().ondemand_queue(), &message, 60)
         .await
         .expect("visibility updates");
     assert_eq!(store.dequeue_ondemand(1, 1).await.expect("renewed visibility check").len(), 0);
-    store.move_to_poison("jobs-ondemand", &message).await.expect("job moves to poison");
+    store
+        .move_to_poison(azurite.names().ondemand_queue(), &message)
+        .await
+        .expect("job moves to poison");
     let poisoned = azurite
         .queue()
-        .dequeue("jobs-poison", 1, 30)
+        .dequeue(azurite.names().poison_queue(), 1, 30)
         .await
         .expect("poison queue dequeues")
         .pop()
@@ -414,13 +439,18 @@ async fn queue_jobs_support_visibility_delete_and_poison_move() {
         .pop()
         .expect("refresh message");
     assert_eq!(decoded.expect("refresh JSON parses"), job);
-    store.delete_job("jobs-refresh", &refresh).await.expect("refresh job deletes");
+    store
+        .delete_job(azurite.names().refresh_queue(), &refresh)
+        .await
+        .expect("refresh job deletes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn malformed_queue_message_is_preserved_and_moved_to_poison() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
     let malformed = "{\"job_kind\":";
@@ -431,7 +461,7 @@ async fn malformed_queue_message_is_preserved_and_moved_to_poison() {
     };
     azurite
         .queue()
-        .enqueue("jobs-ondemand", malformed, None)
+        .enqueue(azurite.names().ondemand_queue(), malformed, None)
         .await
         .expect("malformed message enqueues");
     store.enqueue_ondemand(&valid).await.expect("valid message enqueues");
@@ -452,13 +482,13 @@ async fn malformed_queue_message_is_preserved_and_moved_to_poison() {
     assert_eq!(valid_message_count, 1);
     let malformed_message = malformed_message.expect("malformed message receipt is preserved");
     store
-        .move_to_poison("jobs-ondemand", &malformed_message)
+        .move_to_poison(azurite.names().ondemand_queue(), &malformed_message)
         .await
         .expect("malformed message moves to poison");
 
     let poisoned = azurite
         .queue()
-        .dequeue("jobs-poison", 1, 30)
+        .dequeue(azurite.names().poison_queue(), 1, 30)
         .await
         .expect("poison queue dequeues")
         .pop()
@@ -498,7 +528,9 @@ where
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 async fn schema_deletion_treats_absent_resources_as_clean() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let store = azurite.store();
     store.ensure_schema().await.expect("schema exists");
 

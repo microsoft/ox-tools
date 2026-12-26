@@ -12,6 +12,9 @@ param location string = resourceGroup().location
 @minLength(1)
 param imageTag string
 
+@description('Optional immutable image digest (sha256:...) to deploy. When empty, falls back to imageTag.')
+param imageDigest string = ''
+
 @description('Container image repository in the dedicated registry.')
 param imageRepository string = 'cargo-aprz-backend'
 
@@ -35,7 +38,9 @@ var storageContainerName = 'aprz'
 var workloadIdentityName = 'aprz-${environmentName}-workload'
 var environmentResourceName = 'aprz-${environmentName}-cae'
 var workspaceName = 'aprz-${environmentName}-logs'
-var imageName = '${registry.properties.loginServer}/${imageRepository}:${imageTag}'
+var imageName = empty(imageDigest)
+  ? '${registry.properties.loginServer}/${imageRepository}:${imageTag}'
+  : '${registry.properties.loginServer}/${imageRepository}@${imageDigest}'
 var storageRoleDefinitionIds = [
   // Storage Blob Data Contributor
   'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -48,6 +53,14 @@ var ingestFilterArguments = flatten(map(filterCrates, crateName => [
   '--filter-crates'
   crateName
 ]))
+var workerRateLimitKql = replace('''
+ContainerAppConsoleLogs_CL
+| where ContainerAppName_s == '__WORKER_APP_NAME__'
+| where Log_s has_any ('worker job deferred', 'moved to poison')
+| project TimeGenerated, Log_s
+| order by TimeGenerated desc
+| take 200
+''', '__WORKER_APP_NAME__', 'aprz-${environmentName}-worker')
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = {
   name: registryName
@@ -178,6 +191,10 @@ resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCom
             {
               name: 'AZURE_CLIENT_ID'
               value: workloadIdentity.properties.clientId
+            }
+            {
+              name: 'APRZ_AFD_ID'
+              value: frontDoor!.properties.frontDoorId
             }
           ]
           resources: {
@@ -536,6 +553,315 @@ resource route 'Microsoft.Cdn/profiles/afdEndpoints/routes@2023-05-01' = if (dep
   }
 }
 
+resource queryPack 'Microsoft.OperationalInsights/queryPacks@2019-09-01' = if (deployCompute) {
+  name: 'aprz-${environmentName}-queries'
+  location: location
+  properties: {}
+}
+
+resource apiRequestsQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'api-requests-and-errors')
+  properties: {
+    displayName: 'API requests and errors'
+    body: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has 'api request'
+| extend status = toint(extract(@"status=(\d+)", 1, Log_s))
+| extend artifact_status = extract(@"artifact_status=([^\s]+)", 1, Log_s)
+| extend duration_ms = todouble(extract(@"duration_ms=([0-9.]+)", 1, Log_s))
+| summarize
+    requests = count(),
+    server_errors = countif(status >= 500),
+    p50_ms = percentile(duration_ms, 50),
+    p95_ms = percentile(duration_ms, 95)
+  by bin(TimeGenerated, 5m)
+'''
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource workerLifecycleQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'worker-job-lifecycle')
+  properties: {
+    displayName: 'Worker job lifecycle'
+    body: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has 'worker job completed'
+| extend job_kind = extract(@"job_kind=([^\s]+)", 1, Log_s)
+| extend outcome = extract(@"outcome=([^\s]+)", 1, Log_s)
+| extend duration_ms = todouble(extract(@"duration_ms=([0-9.]+)", 1, Log_s))
+| summarize
+    jobs = count(),
+    p95_ms = percentile(duration_ms, 95)
+  by job_kind, outcome, bin(TimeGenerated, 15m)
+'''
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource workerRateLimitQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'worker-rate-limits-and-poison')
+  properties: {
+    displayName: 'Worker rate limits and poison jobs'
+  body: workerRateLimitKql
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource edgeCacheQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'afd-edge-cache-and-status')
+  properties: {
+    displayName: 'Front Door edge cache and status'
+    body: '''
+AzureDiagnostics
+| where Category == 'FrontDoorAccessLog'
+| summarize requests = count()
+  by bin(TimeGenerated, 5m), cacheStatus_s, httpStatusCode_s
+'''
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource scheduledJobQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'scheduled-job-runs')
+  properties: {
+    displayName: 'Scheduled job runs'
+    body: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has_any (
+    'run-ingest started',
+    'run-ingest finished',
+    'run-refresh-sweep started',
+    'run-refresh-sweep finished',
+    'run-retention'
+  )
+| project TimeGenerated, ContainerAppName_s, Log_s
+| order by TimeGenerated desc
+| take 200
+'''
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource warningsAndErrorsQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'recent-warnings-and-errors')
+  properties: {
+    displayName: 'Recent warnings and errors'
+    body: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has_any (' WARN ', ' ERROR ')
+| project TimeGenerated, ContainerAppName_s, Log_s
+| order by TimeGenerated desc
+| take 200
+'''
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource workbook 'Microsoft.Insights/workbooks@2023-06-01' = if (deployCompute) {
+  name: guid(resourceGroup().id, 'aprz-workbook')
+  location: location
+  kind: 'shared'
+  properties: {
+    displayName: 'Fact Service (${environmentName})'
+    category: 'workbook'
+    sourceId: workspace!.id
+    version: 'Notebook/1.0'
+    serializedData: string({
+      version: 'Notebook/1.0'
+      items: [
+        {
+          type: 9
+          content: {
+            version: 'KqlParameterItem/1.0'
+            parameters: [
+              {
+                id: guid(resourceGroup().id, 'aprz-workbook-time-range')
+                name: 'TimeRange'
+                label: 'Time range'
+                type: 4
+                isRequired: true
+                // PT24H is represented by the workbook duration in milliseconds.
+                value: {
+                  durationMs: 86400000
+                }
+              }
+            ]
+          }
+          name: 'parameters'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has 'api request'
+| extend status = toint(extract(@"status=(\d+)", 1, Log_s))
+| extend duration_ms = todouble(extract(@"duration_ms=([0-9.]+)", 1, Log_s))
+| summarize
+    requests = count(),
+    server_errors = countif(status >= 500),
+    p95_ms = percentile(duration_ms, 95)
+  by bin(TimeGenerated, 5m)
+'''
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'timechart'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'api-requests-and-latency'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has 'worker job completed'
+| extend job_kind = extract(@"job_kind=([^\s]+)", 1, Log_s)
+| extend outcome = extract(@"outcome=([^\s]+)", 1, Log_s)
+| summarize jobs = count() by bin(TimeGenerated, 15m), job_kind, outcome
+| render timechart
+'''
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'barchart'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'worker-job-outcomes'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: workerRateLimitKql
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'table'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'worker-rate-limits-and-poison'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: '''
+AzureDiagnostics
+| where Category == 'FrontDoorAccessLog'
+| summarize requests = count()
+  by bin(TimeGenerated, 5m), cacheStatus_s, httpStatusCode_s
+| render timechart
+'''
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'timechart'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'front-door-edge-cache-and-status'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has_any (
+    'run-ingest started',
+    'run-ingest finished',
+    'run-refresh-sweep started',
+    'run-refresh-sweep finished',
+    'run-retention'
+  )
+| project TimeGenerated, ContainerAppName_s, Log_s
+| order by TimeGenerated desc
+| take 200
+'''
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'table'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'scheduled-job-runs'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: '''
+ContainerAppConsoleLogs_CL
+| where Log_s has_any (' WARN ', ' ERROR ')
+| project TimeGenerated, ContainerAppName_s, Log_s
+| order by TimeGenerated desc
+| take 200
+'''
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'table'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'recent-warnings-and-errors'
+        }
+      ]
+    })
+  }
+}
+
 output acrName string = registry.name
 output acrLoginServer string = registry.properties.loginServer
 output storageAccountName string = storage.name
@@ -543,3 +869,7 @@ output apiFqdn string = apiApp.?properties.configuration.ingress.fqdn ?? ''
 output afdEndpointHostName string = endpoint.?properties.hostName ?? ''
 output ingestJobName string = ingestJob.?name ?? ''
 output refreshJobName string = refreshJob.?name ?? ''
+output queryPackId string = queryPack.?id ?? ''
+output workbookId string = workbook.?id ?? ''
+output workbookPortalUrl string = deployCompute ? '${environment().portal}/#@/resource${workbook!.id}' : ''
+output queryPackPortalUrl string = deployCompute ? '${environment().portal}/#@/resource${queryPack!.id}' : ''

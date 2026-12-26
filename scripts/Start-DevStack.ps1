@@ -17,6 +17,7 @@ $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Pat
 $configPath = Join-Path $repositoryRoot '.aprz-devstack.json'
 $backendPackage = 'cargo-aprz-backend'
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+$tunnelProcess = $null
 
 function New-DefaultConfig {
     @{
@@ -152,6 +153,71 @@ function Start-ManagedProcess {
     return $process
 }
 
+function Start-DevTunnelHost {
+    param(
+        [Parameter(Mandatory)] [string] $DevTunnel,
+        [Parameter(Mandatory)] [string] $TunnelId
+    )
+    return Start-Process -FilePath $DevTunnel -ArgumentList @('host', $TunnelId) -PassThru -NoNewWindow
+}
+
+function Test-HttpHealth {
+    param(
+        [Parameter(Mandatory)] [string] $Url,
+        [TimeSpan] $Timeout = [TimeSpan]::FromSeconds(5)
+    )
+    try {
+        $response = Invoke-WebRequest -Uri $Url -TimeoutSec $Timeout.TotalSeconds -SkipHttpErrorCheck
+        return $response.StatusCode -ge 200 -and $response.StatusCode -lt 300
+    }
+    catch {
+        return $false
+    }
+}
+
+function Wait-ForHttpHealth {
+    param(
+        [Parameter(Mandatory)] [string] $Url,
+        [Parameter(Mandatory)] [Diagnostics.Process] $Process,
+        [TimeSpan] $Timeout = [TimeSpan]::FromSeconds(60)
+    )
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    while ($stopwatch.Elapsed -lt $Timeout) {
+        if ($Process.HasExited) {
+            throw "The tunnel host exited before '$Url' became healthy (exit code $($Process.ExitCode))."
+        }
+        if (Test-HttpHealth -Url $Url) {
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "HTTP endpoint '$Url' did not become healthy within $Timeout."
+}
+
+function Test-CatalogManifestExists {
+    param([Parameter(Mandatory)] $Config)
+    if ($Config.mode -eq 'minimal') {
+        $manifestUrl = "http://127.0.0.1:$($Config.blobPort)/$($Config.storageAccount)/$($Config.storageContainer)/catalog/catalog-manifest.json"
+        try {
+            $response = Invoke-WebRequest -Uri $manifestUrl -Method Head -TimeoutSec 5 -SkipHttpErrorCheck
+            return $response.StatusCode -eq 200
+        }
+        catch {
+            return $false
+        }
+    }
+
+    $az = Get-Command az -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $exists = ([string](& $az.Source storage blob exists `
+        --account-name $Config.storageAccount `
+        --container-name $Config.storageContainer `
+        --name 'catalog/catalog-manifest.json' `
+        --auth-mode login `
+        --query exists `
+        --output tsv)).Trim()
+    return $exists -ieq 'true'
+}
+
 function Wait-ForTcpPort {
     param(
         [Parameter(Mandatory)] [int] $Port,
@@ -203,6 +269,17 @@ function Invoke-BackendOnce {
 }
 
 function Stop-ManagedProcesses {
+    if ($null -ne $tunnelProcess) {
+        if (-not $tunnelProcess.HasExited) {
+            $tunnelProcess.CloseMainWindow() | Out-Null
+            if (-not $tunnelProcess.WaitForExit(5000)) {
+                Stop-Process -Id $tunnelProcess.Id -ErrorAction Stop
+            }
+        }
+        $tunnelProcess.Dispose()
+        $script:tunnelProcess = $null
+    }
+
     foreach ($process in $processes.ToArray()) {
         if (-not $process.HasExited) {
             $process.CloseMainWindow() | Out-Null
@@ -254,10 +331,20 @@ try {
     foreach ($prefix in @($config.filterCrates)) {
         $ingestArguments += @('--filter-crates', [string]$prefix)
     }
-    if ($IngestNow) {
-        Write-Output 'Immediate catalog ingest requested.'
+    $ranStartupIngest = $false
+    if ($IngestNow -or -not (Test-CatalogManifestExists -Config $config)) {
+        if ($IngestNow) {
+            Write-Output 'Immediate catalog ingest requested.'
+        }
+        else {
+            Write-Output 'Catalog manifest was not found; running the initial ingest.'
+        }
+        & $backend @ingestArguments
+        $ranStartupIngest = $true
     }
-    & $backend @ingestArguments
+    else {
+        Write-Output 'Catalog manifest already exists; skipping the initial ingest.'
+    }
 
     $apiArguments = @('serve-api', '--listen', $config.apiListen) + (StorageArguments -Config $config)
     Start-ManagedProcess -FilePath $backend -ArgumentList $apiArguments | Out-Null
@@ -274,7 +361,13 @@ try {
         ) {
             throw "Microsoft Dev Tunnels is not logged in. Run 'devtunnel user login' interactively, then rerun Start-DevStack.ps1."
         }
-        Start-ManagedProcess -FilePath $devTunnel.Source -ArgumentList @('host', [string]$config.tunnelId) | Out-Null
+        $tunnelProcess = Start-DevTunnelHost `
+            -DevTunnel $devTunnel.Source `
+            -TunnelId ([string]$config.tunnelId)
+        Wait-ForHttpHealth `
+            -Url "$($config.directTunnelUrl.TrimEnd('/'))/healthz" `
+            -Process $tunnelProcess `
+            -Timeout ([TimeSpan]::FromSeconds(60))
     }
 
     if ($RefreshNow) {
@@ -293,14 +386,37 @@ try {
     $refreshTime = [TimeSpan]::new([int]$config.refreshHour, [int]$config.refreshMinute, 0)
     $now = [DateTime]::Now
     $today = [DateOnly]::FromDateTime($now)
-    $lastIngestDate = $today
+    $lastIngestDate = if ($ranStartupIngest -or $now.TimeOfDay -ge $ingestTime) {
+        $today
+    }
+    else {
+        $today.AddDays(-1)
+    }
     $lastRefreshDate = if ($RefreshNow -or $now.TimeOfDay -ge $refreshTime) {
         $today
     }
     else {
         $today.AddDays(-1)
     }
+    $directTunnelHealthUrl = if ($config.mode -eq 'full') {
+        "$($config.directTunnelUrl.TrimEnd('/'))/healthz"
+    }
+    else {
+        $null
+    }
+    $apiHealthUrl = "http://$($config.apiListen)/healthz"
+    # These bounded delays avoid a crash loop while still recovering quickly from transient outages.
+    [int[]] $tunnelBackoffSeconds = @(2, 5, 10, 30)
+    $tunnelBackoffIndex = 0
+    $tunnelStartedAt = [DateTime]::UtcNow
+    $lastTunnelHealthProbe = [DateTime]::UtcNow
+    $tunnelHealthFailureCount = 0
+    $previousLoopTime = [DateTime]::UtcNow
+
     while ($true) {
+        $loopTime = [DateTime]::UtcNow
+        $loopDeltaSeconds = ($loopTime - $previousLoopTime).TotalSeconds
+        $previousLoopTime = $loopTime
         $now = [DateTime]::Now
         $today = [DateOnly]::FromDateTime($now)
         if ($now.TimeOfDay -ge $ingestTime -and $today -ne $lastIngestDate) {
@@ -314,6 +430,66 @@ try {
         foreach ($process in $processes.ToArray()) {
             if ($process.HasExited) {
                 throw "$($process.ProcessName) exited unexpectedly with code $($process.ExitCode)."
+            }
+        }
+
+        if ($config.mode -eq 'full') {
+            $restartTunnel = $false
+            if ($tunnelProcess.HasExited) {
+                Write-Warning "Dev Tunnel host exited unexpectedly with code $($tunnelProcess.ExitCode); restarting it."
+                $restartTunnel = $true
+            }
+            elseif ($loopDeltaSeconds -gt 45 -and -not (Test-HttpHealth -Url $directTunnelHealthUrl)) {
+                Write-Warning 'System sleep or resume appears to have interrupted the Dev Tunnel; restarting it.'
+                $restartTunnel = $true
+            }
+
+            if ($restartTunnel) {
+                if (-not $tunnelProcess.HasExited) {
+                    Stop-Process -Id $tunnelProcess.Id -ErrorAction Stop
+                    $tunnelProcess.WaitForExit(5000) | Out-Null
+                }
+                $tunnelProcess.Dispose()
+                $tunnelProcess = $null
+                $delay = $tunnelBackoffSeconds[[Math]::Min($tunnelBackoffIndex, $tunnelBackoffSeconds.Count - 1)]
+                $tunnelBackoffIndex = [Math]::Min($tunnelBackoffIndex + 1, $tunnelBackoffSeconds.Count - 1)
+                Start-Sleep -Seconds $delay
+                $tunnelProcess = Start-DevTunnelHost `
+                    -DevTunnel $devTunnel.Source `
+                    -TunnelId ([string]$config.tunnelId)
+                $tunnelStartedAt = [DateTime]::UtcNow
+                $lastTunnelHealthProbe = $tunnelStartedAt
+                $tunnelHealthFailureCount = 0
+                $script:tunnelProcess = $tunnelProcess
+            }
+            elseif (($loopTime - $lastTunnelHealthProbe).TotalSeconds -ge 60) {
+                $lastTunnelHealthProbe = $loopTime
+                if (Test-HttpHealth -Url $apiHealthUrl) {
+                    if (Test-HttpHealth -Url $directTunnelHealthUrl) {
+                        $tunnelHealthFailureCount = 0
+                        if (($loopTime - $tunnelStartedAt).TotalSeconds -ge 60) {
+                            $tunnelBackoffIndex = 0
+                        }
+                    }
+                    else {
+                        $tunnelHealthFailureCount++
+                        if ($tunnelHealthFailureCount -ge 3) {
+                            Write-Warning 'Dev Tunnel health checks failed repeatedly while the local API remained healthy; restarting it.'
+                            Stop-Process -Id $tunnelProcess.Id -ErrorAction Stop
+                            $tunnelProcess.WaitForExit(5000) | Out-Null
+                            $tunnelProcess.Dispose()
+                            $tunnelProcess = $null
+                            $delay = $tunnelBackoffSeconds[[Math]::Min($tunnelBackoffIndex, $tunnelBackoffSeconds.Count - 1)]
+                            $tunnelBackoffIndex = [Math]::Min($tunnelBackoffIndex + 1, $tunnelBackoffSeconds.Count - 1)
+                            Start-Sleep -Seconds $delay
+                            $tunnelProcess = Start-DevTunnelHost `
+                                -DevTunnel $devTunnel.Source `
+                                -TunnelId ([string]$config.tunnelId)
+                            $tunnelStartedAt = [DateTime]::UtcNow
+                            $tunnelHealthFailureCount = 0
+                        }
+                    }
+                }
             }
         }
         Start-Sleep -Seconds 10

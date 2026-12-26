@@ -74,6 +74,10 @@ pub struct ServeApiOptions {
     /// TCP address on which the public API listens.
     #[arg(long, default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
+
+    /// Optional Azure Front Door ID required on non-probe requests.
+    #[arg(long, env = "APRZ_AFD_ID")]
+    pub afd_id: Option<String>,
 }
 
 /// Inputs for the queue worker process.

@@ -88,18 +88,8 @@ Metadata
 
 ═══════════════════════════════════════
 
-weighted-inconclusive v1.0.0 is appraised as HIGH RISK (1 weighted check inconclusive; weighted score not calculated)
-  ➖ Weighted facts: Weighted facts must be available. (failure to evaluate: provider unavailable)
-
-Metadata
-  crate.name    : weighted-inconclusive
-  crate.version : 1.0.0
-
-═══════════════════════════════════════
-
-Analyzed 6 packages:
-- High risk (4): serde, required-failed, required-inconclusive,
-                 weighted-inconclusive
+Analyzed 5 packages:
+- High risk (3): serde, required-failed, required-inconclusive
 - Medium risk (0): none
 - Low risk (1): tokio
 - Not appraised (1): anyhow

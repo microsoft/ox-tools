@@ -8,6 +8,28 @@ uses its own Blob container named from
 same isolation suffix. Table holds activity, refresh, and Claim state. Queue
 carries small, at-least-once jobs.
 
+## Authentication and transport
+
+The Storage client is a hybrid: official `azure_identity` credentials acquire
+Entra access tokens, while the backend's direct `fetch`-based adapter builds
+and sends Azure Blob, Queue, and Table REST requests.
+
+Deployed workloads construct `ManagedIdentityCredential`, including the
+user-assigned identity selected by `AZURE_CLIENT_ID`. Local developer
+environments fall back to `DeveloperToolsCredential` when no managed identity
+endpoint is configured. Azure Identity receives a `fetch_azure` HTTP
+transport backed by the same Tokio-enabled, rustls `fetch` client used for
+provider traffic. The backend caches the successful credential and its
+`AccessToken`, serializing initial acquisition and refresh, and renews it
+before expiry with a safety margin.
+
+An explicitly configured managed identity endpoint is authoritative: a token
+failure returns an error instead of falling through to local tooling. Each
+Storage REST request receives the current Entra Bearer token. Local Azurite
+uses SharedKey authentication and the documented development account; the
+adapter performs Blob, Queue, and Table canonicalization and signs the
+request directly.
+
 ## URL and Blob mapping
 
 The backend exposes independent resources:
@@ -68,7 +90,7 @@ Every public URL uses only `ready`, `pending`, or `unavailable`.
 - `pending` means the Origin started or found a worker job and the caller should poll.
 - `unavailable` means the URL cannot provide data for this run. The client treats the facts as missing and does not poll.
 
-The catalog URLs return `unavailable` when the active Catalog Generation lacks the crate or version. The client warns that a newly published crate or version can take up to one day to appear.
+The catalog URLs return `unavailable` when the active Catalog Generation lacks the crate or version. The client warns that the crates.io daily dump publication pipeline can delay a newly published crate or version for up to one day.
 
 Worker-backed URLs return `unavailable` when the target is absent from the active catalog, the upstream has no data, or collection fails. Catalog-indexed worker failures become eligible for retry after the blob expiry. Unindexed targets stay `unavailable` until a later daily catalog publishes them.
 

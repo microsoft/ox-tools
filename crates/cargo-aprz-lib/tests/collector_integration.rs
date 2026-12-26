@@ -300,7 +300,7 @@ async fn collector_times_out_when_wait_timeout_is_exceeded() {
 }
 
 #[tokio::test]
-async fn collector_reports_two_stage_determinate_progress() {
+async fn collector_reports_determinate_progress() {
     let server = MockServer::start().await;
     mount_catalog_fixtures(&server).await;
     mount_ready_dynamic_fixtures(&server, false).await;
@@ -323,14 +323,11 @@ async fn collector_reports_two_stage_determinate_progress() {
     let facts_count = collector.collect(&references, false).await.expect("collection succeeds").count();
 
     assert_eq!(facts_count, 1);
-    assert_eq!(
-        progress.latest("Catalog"),
-        Some((2, 2, "loading catalog facts for 1 package (2/2 resources)".to_owned()))
-    );
+    assert!(progress.latest("Catalog").is_none());
     let (total, completed, message) = progress.latest("Collecting").expect("Collecting progress is recorded");
-    assert_eq!(total, 5);
-    assert_eq!(completed, 5);
-    assert_eq!(message, "loading dynamic facts for 1 package (5/5 resources)");
+    assert_eq!(total, 7);
+    assert_eq!(completed, 7);
+    assert_eq!(message, "loading facts for 1 package (7/7 resources)");
     assert!(!message.contains("\nWaiting on"));
     assert_eq!(progress.done_calls(), 1);
 

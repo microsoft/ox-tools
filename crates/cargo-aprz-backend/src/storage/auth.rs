@@ -6,18 +6,21 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use azure_core::credentials::{AccessToken, TokenCredential};
+use azure_core::http::{ClientOptions, Transport};
+use azure_core::time::OffsetDateTime;
+use azure_identity::{DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId};
 use base64::Engine;
 use fetch::tokio::TokioDeps;
 use fetch::{HttpClient, Method};
 use jiff::Timestamp;
 use ohno::app_err;
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
 
 const STORAGE_API_VERSION: &str = "2023-11-03";
+const STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
 
 /// Selects the service-specific `SharedKey` canonicalization rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +114,7 @@ impl core::fmt::Debug for StorageAuth {
 #[derive(Clone)]
 pub struct EntraTokenProvider {
     client: HttpClient,
-    cache: Arc<Mutex<Option<CachedToken>>>,
+    state: Arc<Mutex<TokenState>>,
 }
 
 impl EntraTokenProvider {
@@ -123,7 +126,7 @@ impl EntraTokenProvider {
                 .tls_options(fetch::tls::TlsOptions::new_rustls())
                 .insecure_allow_http()
                 .build(),
-            cache: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(TokenState::default())),
         }
     }
 }
@@ -143,141 +146,84 @@ impl core::fmt::Debug for EntraTokenProvider {
 impl TokenProvider for EntraTokenProvider {
     fn token(&self) -> Pin<Box<dyn Future<Output = Result<String, ohno::AppError>> + Send + '_>> {
         Box::pin(async move {
-            let now = Timestamp::now().as_second();
+            // Holding this mutex through credential acquisition serializes initialization
+            // and refresh so the credential and cached token always advance together.
+            let mut state = self.state.lock().await;
+            let now_with_skew = OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(5);
+            if let Some(token) = state.token.as_ref()
+                && token.expires_on > now_with_skew
             {
-                let cache = self.cache.lock().await;
-                if let Some(token) = cache.as_ref()
-                    && token.expires_at > now + TOKEN_REFRESH_MARGIN_SECS
-                {
-                    return Ok(token.value.clone());
-                }
+                return Ok(token.token.secret().to_owned());
             }
 
-            let token = if std::env::var_os("IDENTITY_ENDPOINT").is_some()
-                || std::env::var_os("MSI_ENDPOINT").is_some()
-                || std::env::var_os("AZUREPOD_IDENTITY_AUTHORITY_HOST").is_some()
-                || std::env::var_os("IDENTITY_HEADER").is_some()
-            {
-                acquire_app_service_token(&self.client).await?
+            let token = if let Some(credential) = state.credential.as_ref() {
+                credential
+                    .get_token(&[STORAGE_SCOPE], None)
+                    .await
+                    .map_err(|cause| app_err!("acquiring Azure Storage access token: {cause}"))?
             } else {
-                match acquire_imds_token(&self.client).await {
-                    Ok(token) => token,
-                    Err(_) => acquire_az_token().await?,
-                }
+                let (credential, token) = initialize_credential(self.client.clone()).await?;
+                state.credential = Some(credential);
+                token
             };
-            *self.cache.lock().await = Some(token.clone());
-            Ok(token.value)
+            state.token = Some(token);
+            Ok(state
+                .token
+                .as_ref()
+                .expect("token is stored immediately before it is read")
+                .token
+                .secret()
+                .to_owned())
         })
     }
 }
 
-#[derive(Clone)]
-struct CachedToken {
-    value: String,
-    expires_at: i64,
+#[derive(Default)]
+struct TokenState {
+    credential: Option<Arc<dyn TokenCredential>>,
+    token: Option<AccessToken>,
 }
 
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_on: ExpiresOn,
+impl core::fmt::Debug for TokenState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TokenState")
+            .field("credential_initialized", &self.credential.is_some())
+            .field("token_cached", &self.token.is_some())
+            .finish()
+    }
 }
 
-#[derive(Deserialize)]
-struct AzureCliTokenResponse {
-    #[serde(rename = "accessToken")]
-    access_token: String,
-    expires_on: ExpiresOn,
-}
+async fn initialize_credential(client: HttpClient) -> Result<(Arc<dyn TokenCredential>, AccessToken), ohno::AppError> {
+    let transport = Transport::new(fetch_azure::HttpClient::from(client).into());
+    let client_options = ClientOptions {
+        transport: Some(transport),
+        ..ClientOptions::default()
+    };
+    let user_assigned_id = std::env::var("AZURE_CLIENT_ID")
+        .ok()
+        .filter(|client_id| !client_id.is_empty())
+        .map(UserAssignedId::ClientId);
+    let options = ManagedIdentityCredentialOptions {
+        user_assigned_id,
+        client_options,
+    };
+    let managed_identity =
+        ManagedIdentityCredential::new(Some(options)).map_err(|cause| app_err!("constructing managed identity credential: {cause}"))?;
+    let endpoint_is_configured = std::env::var_os("IDENTITY_ENDPOINT").is_some() || std::env::var_os("MSI_ENDPOINT").is_some();
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ExpiresOn {
-    String(String),
-    Integer(i64),
-}
-
-impl ExpiresOn {
-    fn seconds(&self) -> Result<i64, ohno::AppError> {
-        match self {
-            Self::Integer(value) => Ok(*value),
-            Self::String(value) => value
-                .parse()
-                .map_err(|cause| app_err!("invalid identity token expiry {value:?}: {cause}")),
+    match managed_identity.get_token(&[STORAGE_SCOPE], None).await {
+        Ok(token) => Ok((managed_identity, token)),
+        Err(cause) if endpoint_is_configured => Err(app_err!("acquiring managed identity token: {cause}")),
+        Err(_) => {
+            let credential =
+                DeveloperToolsCredential::new(None).map_err(|cause| app_err!("constructing developer tools credential: {cause}"))?;
+            let token = credential
+                .get_token(&[STORAGE_SCOPE], None)
+                .await
+                .map_err(|cause| app_err!("acquiring developer tools credential token: {cause}"))?;
+            Ok((credential, token))
         }
     }
-}
-
-async fn acquire_app_service_token(client: &HttpClient) -> Result<CachedToken, ohno::AppError> {
-    let endpoint = std::env::var("IDENTITY_ENDPOINT")
-        .or_else(|_| std::env::var("MSI_ENDPOINT"))
-        .map_err(|cause| app_err!("managed identity endpoint environment variable is invalid: {cause}"))?;
-    let secret = std::env::var("IDENTITY_HEADER")
-        .or_else(|_| std::env::var("MSI_SECRET"))
-        .map_err(|cause| app_err!("managed identity secret environment variable is invalid: {cause}"))?;
-    let separator = if endpoint.contains('?') { '&' } else { '?' };
-    let url = append_client_id(format!(
-        "{endpoint}{separator}resource=https%3A%2F%2Fstorage.azure.com%2F&api-version=2019-08-01"
-    ));
-    let response = client.get(url).header("X-IDENTITY-HEADER", secret).fetch().await?;
-    parse_token_response(response).await
-}
-
-async fn acquire_imds_token(client: &HttpClient) -> Result<CachedToken, ohno::AppError> {
-    let url = append_client_id(
-        "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F"
-            .to_owned(),
-    );
-    let response = client.get(url).header("Metadata", "true").fetch().await?;
-    parse_token_response(response).await
-}
-
-/// Adds the configured user-assigned identity to a managed identity token URL.
-fn append_client_id(mut url: String) -> String {
-    if let Ok(client_id) = std::env::var("AZURE_CLIENT_ID")
-        && !client_id.is_empty()
-    {
-        _ = write!(url, "&client_id={}", utf8_percent_encode(&client_id, NON_ALPHANUMERIC));
-    }
-    url
-}
-
-async fn parse_token_response(response: fetch::HttpResponse) -> Result<CachedToken, ohno::AppError> {
-    if !response.status().is_success() {
-        return Err(app_err!("managed identity returned HTTP {}", response.status().as_u16()));
-    }
-    let bytes = response.into_body().into_bytes().await?.to_bytes();
-    let response: TokenResponse = serde_json::from_slice(&bytes)?;
-    Ok(CachedToken {
-        value: response.access_token,
-        expires_at: response.expires_on.seconds()?,
-    })
-}
-
-async fn acquire_az_token() -> Result<CachedToken, ohno::AppError> {
-    let command = if cfg!(windows) { "az.cmd" } else { "az" };
-    let output = tokio::process::Command::new(command)
-        .args([
-            "account",
-            "get-access-token",
-            "--resource",
-            "https://storage.azure.com",
-            "-o",
-            "json",
-        ])
-        .output()
-        .await?;
-    if !output.status.success() {
-        return Err(app_err!("Azure CLI token acquisition failed with status {}", output.status));
-    }
-    let response: AzureCliTokenResponse = serde_json::from_slice(&output.stdout)?;
-    if response.access_token.is_empty() {
-        return Err(app_err!("Azure CLI returned an empty storage access token"));
-    }
-    Ok(CachedToken {
-        value: response.access_token,
-        expires_at: response.expires_on.seconds()?,
-    })
 }
 
 fn shared_key_signature(
@@ -379,5 +325,4 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 const AZURITE_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";

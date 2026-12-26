@@ -129,10 +129,6 @@ mod snapshot_tests {
         default_value: || None,
     };
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The shared fixture intentionally covers the complete appraisal-state matrix"
-    )]
     fn create_test_crates() -> Vec<ReportableCrate> {
         let created_at = "2023-01-15T10:30:00Z".parse::<jiff::Timestamp>().unwrap();
 
@@ -231,19 +227,6 @@ mod snapshot_tests {
                 Some(Appraisal::required_check_failure(vec![ExpressionOutcome::new(
                     "Required facts".into(),
                     "Required facts must be available.".into(),
-                    ExpressionDisposition::Failed("provider unavailable".into()),
-                )])),
-            ),
-            ReportableCrate::new(
-                "weighted-inconclusive".into(),
-                Arc::new(Version::parse("1.0.0").unwrap()),
-                vec![
-                    Metric::with_value(&NAME_DEF, MetricValue::String("weighted-inconclusive".into())),
-                    Metric::with_value(&VERSION_DEF, MetricValue::String("1.0.0".into())),
-                ],
-                Some(Appraisal::weighted_evaluation_failure(vec![ExpressionOutcome::new(
-                    "Weighted facts".into(),
-                    "Weighted facts must be available.".into(),
                     ExpressionDisposition::Failed("provider unavailable".into()),
                 )])),
             ),

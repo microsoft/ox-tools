@@ -26,6 +26,12 @@ param(
     [switch] $SkipImageBuild,
 
     [Parameter()]
+    [switch] $AllowDirty,
+
+    [Parameter()]
+    [string] $WslDistribution = 'Ubuntu',
+
+    [Parameter()]
     [switch] $RunIngestNow,
 
     [Parameter()]
@@ -38,7 +44,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $templatePath = Join-Path $repositoryRoot 'infra\bicep\main.bicep'
-$dockerfilePath = 'crates\cargo-aprz-backend\Dockerfile'
+$dockerfilePath = Join-Path $repositoryRoot 'crates\cargo-aprz-backend\Dockerfile'
 $resourceGroupName = "aprz-$Environment"
 $imageRepository = 'cargo-aprz-backend'
 $bootstrapDeploymentName = "aprz-$Environment-bootstrap"
@@ -75,7 +81,8 @@ Writes ARM deployment parameters to the temporary override file.
 function Set-DeploymentParameters {
     param(
         [Parameter(Mandatory)] [string] $Path,
-        [Parameter(Mandatory)] [bool] $DeployCompute
+        [Parameter(Mandatory)] [bool] $DeployCompute,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $ImageDigest
     )
     $parameters = @{
         '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
@@ -84,6 +91,7 @@ function Set-DeploymentParameters {
             environmentName = @{ value = $Environment }
             location = @{ value = $Location }
             imageTag = @{ value = $ImageTag }
+            imageDigest = @{ value = $ImageDigest }
             deployCompute = @{ value = $DeployCompute }
             filterCrates = @{ value = @($FilterCrates) }
         }
@@ -92,6 +100,14 @@ function Set-DeploymentParameters {
 }
 
 $az = Get-CommandPath -Name 'az'
+$git = Get-CommandPath -Name 'git'
+if (-not $AllowDirty -and -not $SkipImageBuild) {
+    $dirtyPaths = & $git -C $repositoryRoot status --porcelain
+    if (@($dirtyPaths).Count -gt 0) {
+        throw 'The Git worktree contains changes. Commit them, pass -AllowDirty, or use -SkipImageBuild.'
+    }
+}
+
 if (-not $PSCmdlet.ShouldProcess(
     "Fact Service environment '$Environment'",
     'Create or update the resource group, registry image, and deployment'
@@ -110,7 +126,7 @@ $tempParamsFile = Join-Path (
     [System.IO.Path]::GetTempPath()
 ) "aprz-$([System.Guid]::NewGuid()).parameters.json"
 try {
-    Set-DeploymentParameters -Path $tempParamsFile -DeployCompute $false
+    Set-DeploymentParameters -Path $tempParamsFile -DeployCompute $false -ImageDigest ''
     & $az deployment group create `
         --resource-group $resourceGroupName `
         --name $bootstrapDeploymentName `
@@ -131,36 +147,88 @@ try {
     $imageName = "$imageRepository`:$ImageTag"
 
     if (-not $SkipImageBuild) {
-        Push-Location -LiteralPath $repositoryRoot
+        $wsl = Get-CommandPath -Name 'wsl.exe'
+        $wslHome = ([string](& $wsl `
+            --distribution $WslDistribution `
+            --exec /usr/bin/printenv HOME)).Trim()
+        $wslCargo = "$wslHome/.cargo/bin/cargo"
+        $wslRustup = "$wslHome/.cargo/bin/rustup"
+        $wslTargetDir = "$wslHome/.cache/cargo-aprz-linux-target"
+        & $wsl `
+            --distribution $WslDistribution `
+            --cd $repositoryRoot `
+            --exec $wslCargo build `
+            --release `
+            --locked `
+            --package cargo-aprz-backend `
+            --bin cargo-aprz-backend `
+            --target-dir $wslTargetDir
+        $wslCargoBinary = ([string](& $wsl `
+            --distribution $WslDistribution `
+            --cd $repositoryRoot `
+            --exec $wslRustup which cargo)).Trim()
+
+        $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) "aprz-stage-$([Guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
         try {
-            switch ($BuildMode) {
-                'Acr' {
-                    & $az acr build `
-                        --registry $acrName `
-                        --image $imageName `
-                        --file $dockerfilePath `
-                        --platform linux/amd64 `
-                        .
+            $wslStagingDir = ([string](& $wsl `
+                --distribution $WslDistribution `
+                --exec /usr/bin/wslpath -a -u $stagingDir)).Trim()
+            & $wsl `
+                --distribution $WslDistribution `
+                --exec /usr/bin/cp `
+                "$wslTargetDir/release/cargo-aprz-backend" `
+                "$wslStagingDir/cargo-aprz-backend"
+            & $wsl `
+                --distribution $WslDistribution `
+                --exec /usr/bin/cp `
+                $wslCargoBinary `
+                "$wslStagingDir/cargo"
+            Copy-Item -LiteralPath $dockerfilePath -Destination (Join-Path $stagingDir 'Dockerfile')
+
+            Push-Location -LiteralPath $stagingDir
+            try {
+                switch ($BuildMode) {
+                    'Acr' {
+                        & $az acr build `
+                            --registry $acrName `
+                            --image $imageName `
+                            --file Dockerfile `
+                            --platform linux/amd64 `
+                            .
+                    }
+                    'Docker' {
+                        $docker = Get-CommandPath -Name 'docker'
+                        $fullImageName = "$acrLoginServer/$imageName"
+                        & $az acr login --name $acrName
+                        & $docker build `
+                            --file Dockerfile `
+                            --tag $fullImageName `
+                            --platform linux/amd64 `
+                            .
+                        & $docker push $fullImageName
+                    }
                 }
-                'Docker' {
-                    $docker = Get-CommandPath -Name 'docker'
-                    $fullImageName = "$acrLoginServer/$imageName"
-                    & $az acr login --name $acrName
-                    & $docker build `
-                        --file $dockerfilePath `
-                        --tag $fullImageName `
-                        --platform linux/amd64 `
-                        .
-                    & $docker push $fullImageName
-                }
+            }
+            finally {
+                Pop-Location
             }
         }
         finally {
-            Pop-Location
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
-    Set-DeploymentParameters -Path $tempParamsFile -DeployCompute $true
+    $imageDigest = ([string](& $az acr repository show `
+        --name $acrName `
+        --image $imageName `
+        --query digest `
+        --output tsv)).Trim()
+    if ($imageDigest -notmatch '^sha256:[0-9a-f]{64}$') {
+        throw "ACR returned an invalid immutable image digest for '$imageName': '$imageDigest'."
+    }
+
+    Set-DeploymentParameters -Path $tempParamsFile -DeployCompute $true -ImageDigest $imageDigest
     & $az deployment group create `
         --resource-group $resourceGroupName `
         --name $computeDeploymentName `
@@ -183,6 +251,16 @@ try {
         -ResourceGroup $resourceGroupName `
         -Deployment $computeDeploymentName `
         -Name 'ingestJobName'
+    $workbookPortalUrl = Get-DeploymentOutput `
+        -Az $az `
+        -ResourceGroup $resourceGroupName `
+        -Deployment $computeDeploymentName `
+        -Name 'workbookPortalUrl'
+    $queryPackPortalUrl = Get-DeploymentOutput `
+        -Az $az `
+        -ResourceGroup $resourceGroupName `
+        -Deployment $computeDeploymentName `
+        -Name 'queryPackPortalUrl'
 
     if ($RunIngestNow) {
         & $az containerapp job start `
@@ -194,6 +272,9 @@ try {
 
     Write-Host "API URL: https://$apiFqdn"
     Write-Host "Azure Front Door URL: https://$afdEndpointHostName"
+    Write-Host "Workbook: $workbookPortalUrl"
+    Write-Host "Query pack: $queryPackPortalUrl"
+    Write-Host "Image: $acrLoginServer/$imageRepository@$imageDigest"
 }
 finally {
     Remove-Item -LiteralPath $tempParamsFile -Force -ErrorAction SilentlyContinue

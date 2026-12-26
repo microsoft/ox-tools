@@ -43,6 +43,8 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
+azure_core = { workspace = true, features = ["tokio"] }
+azure_identity = { workspace = true, features = ["tokio"] }
 base64 = { workspace = true, features = ["std"] }
 blake3 = { workspace = true }
 bytes = { workspace = true }
@@ -55,16 +57,18 @@ clap = { workspace = true, features = [
     "usage",
     "error-context",
     "suggestions",
+    "env",
 ] }
-command-group = { workspace = true }
 csv = { workspace = true }
 fetch = { workspace = true, features = ["json", "rustls", "tokio"] }
+fetch_azure = { workspace = true }
 flate2 = { workspace = true, features = ["rust_backend"] }
 futures-util = { workspace = true }
 http-body-util = { workspace = true }
 jiff = { workspace = true, features = ["std"] }
 mimalloc = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
+offspring = { workspace = true }
 percent-encoding = { workspace = true }
 ra_ap_syntax = { workspace = true }
 rustdoc-types-v50 = { workspace = true }
@@ -75,6 +79,10 @@ rustdoc-types-v54 = { workspace = true }
 rustdoc-types-v55 = { workspace = true }
 rustdoc-types-v56 = { workspace = true }
 rustdoc-types-v57 = { workspace = true }
+rustdoc-types-v58 = { workspace = true }
+rustdoc-types-v59 = { workspace = true }
+rustdoc-types-v60 = { workspace = true }
+rustdoc-types-v61 = { workspace = true }
 rustsec = { workspace = true }
 semver = { workspace = true, features = ["serde", "std"] }
 serde = { workspace = true, features = ["derive", "std"] }

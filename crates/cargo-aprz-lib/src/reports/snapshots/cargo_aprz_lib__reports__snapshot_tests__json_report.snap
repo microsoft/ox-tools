@@ -1,5 +1,5 @@
 ---
-source: cargo-aprz-lib/src/reports/mod.rs
+source: crates/cargo-aprz-lib/src/reports/mod.rs
 expression: output
 ---
 {
@@ -22,8 +22,7 @@ expression: output
         "required_check_failure": false,
         "result": "LOW RISK (score = 100, awarded points = 1, available points = 1)",
         "risk": "low",
-        "score": 100.0,
-        "weighted_evaluation_failure": false
+        "score": 100.0
       },
       "metrics": {
         "community.repo_stars": 20000,
@@ -59,8 +58,7 @@ expression: output
         "required_check_failure": false,
         "result": "HIGH RISK (score = 0, awarded points = 0, available points = 1)",
         "risk": "high",
-        "score": 0.0,
-        "weighted_evaluation_failure": false
+        "score": 0.0
       },
       "metrics": {
         "community.repo_stars": 8000,
@@ -112,8 +110,7 @@ expression: output
         "required_check_failure": true,
         "result": "HIGH RISK (1 required check failed; weighted score not calculated)",
         "risk": "high",
-        "score": null,
-        "weighted_evaluation_failure": false
+        "score": null
       },
       "metrics": {
         "crate.name": "required-failed",
@@ -140,42 +137,13 @@ expression: output
         "required_check_failure": true,
         "result": "HIGH RISK (1 required check inconclusive; weighted score not calculated)",
         "risk": "high",
-        "score": null,
-        "weighted_evaluation_failure": false
+        "score": null
       },
       "metrics": {
         "crate.name": "required-inconclusive",
         "crate.version": "1.0.0"
       },
       "name": "required-inconclusive",
-      "version": "1.0.0"
-    },
-    {
-      "appraisal": {
-        "available_points": null,
-        "awarded_points": null,
-        "outcomes": [
-          {
-            "description": "Weighted facts must be available.",
-            "disposition": "inconclusive",
-            "evaluation_error": "provider unavailable",
-            "name": "Weighted facts"
-          }
-        ],
-        "reasons": [
-          "Weighted facts (failure to evaluate: provider unavailable)"
-        ],
-        "required_check_failure": false,
-        "result": "HIGH RISK (1 weighted check inconclusive; weighted score not calculated)",
-        "risk": "high",
-        "score": null,
-        "weighted_evaluation_failure": true
-      },
-      "metrics": {
-        "crate.name": "weighted-inconclusive",
-        "crate.version": "1.0.0"
-      },
-      "name": "weighted-inconclusive",
       "version": "1.0.0"
     }
   ]

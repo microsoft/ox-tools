@@ -669,6 +669,7 @@ fn visit_csv(
     let file = File::open(archive_path).into_app_err("opening crates.io database dump")?;
     let decoder = MultiGzDecoder::new(file);
     let mut archive = Archive::new(decoder);
+    let mut broke_early = false;
     for entry in archive.entries().into_app_err("reading crates.io database archive")? {
         let mut entry = entry.into_app_err("reading crates.io database entry")?;
         if !entry.header().entry_type().is_file() {
@@ -683,8 +684,12 @@ fn visit_csv(
         if let Some(name) = name
             && visit(&name, &mut entry)? == ControlFlow::Break(())
         {
+            broke_early = true;
             break;
         }
+    }
+    if !broke_early {
+        std::io::copy(&mut archive.into_inner(), &mut std::io::sink()).into_app_err("validating crates.io database archive stream")?;
     }
     Ok(())
 }

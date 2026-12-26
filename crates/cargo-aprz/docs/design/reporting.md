@@ -28,8 +28,9 @@ Crates sort by name and version so repeated runs produce stable row order.
 ## Console report
 
 When appraisal output is enabled and packages are present, the console report
-ends with a package summary grouped into High, Medium, and Low risk. Empty risk
-groups display `none`; packages that policy did not appraise appear in a fourth
+ends with a trailing `Analyzed N packages:` summary grouped into High, Medium,
+and Low risk. The singular form is `Analyzed 1 package:`. Empty risk groups
+display `none`; packages that policy did not appraise appear in a fourth
 group. Repeated package names include their versions so each selected version
 remains distinct.
 The summary wraps long package lists to the terminal width and uses risk colors

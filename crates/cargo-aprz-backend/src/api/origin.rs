@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware::{Next, from_fn};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -53,29 +53,37 @@ struct OriginState {
     reload_lock: Arc<Mutex<()>>,
     /// Time source used for worker activity, expiry, and claims.
     clock: Clock,
+    /// Azure Front Door identifier accepted for requests to protected routes.
+    expected_afd_id: Option<Arc<str>>,
 }
 
 impl OriginState {
     /// Constructs Origin state and loads its active Catalog Generation.
     pub(crate) async fn new(store: FactStore) -> Result<Self, ohno::AppError> {
-        Self::new_with_clock(store, Clock::new_tokio()).await
+        Self::new_with_clock_and_afd_id(store, Clock::new_tokio(), None).await
     }
 
     /// Constructs Origin state with an explicitly controlled clock.
     async fn new_with_clock(store: FactStore, clock: Clock) -> Result<Self, ohno::AppError> {
+        Self::new_with_clock_and_afd_id(store, clock, None).await
+    }
+
+    /// Constructs Origin state with an explicitly controlled clock and origin lock.
+    async fn new_with_clock_and_afd_id(store: FactStore, clock: Clock, expected_afd_id: Option<Arc<str>>) -> Result<Self, ohno::AppError> {
         store.ensure_schema().await?;
-        let state = Self::new_lazy(store, clock);
+        let state = Self::new_lazy(store, clock, expected_afd_id);
         state.reload().await?;
         Ok(state)
     }
 
     /// Constructs Origin state without waiting for its initial Catalog load.
-    fn new_lazy(store: FactStore, clock: Clock) -> Self {
+    fn new_lazy(store: FactStore, clock: Clock, expected_afd_id: Option<Arc<str>>) -> Self {
         Self {
             store,
             index: Arc::new(RwLock::new(None)),
             reload_lock: Arc::new(Mutex::new(())),
             clock,
+            expected_afd_id,
         }
     }
 
@@ -227,6 +235,17 @@ pub async fn api_router_with_clock(store: FactStore, clock: Clock) -> Result<Rou
     Ok(router(state))
 }
 
+/// Builds an Origin that enforces a configured Azure Front Door identifier.
+///
+/// # Errors
+///
+/// Returns an error when initial Storage or catalog loading fails.
+pub async fn api_router_with_afd_id(store: FactStore, expected_afd_id: Option<String>) -> Result<Router, ohno::AppError> {
+    let expected_afd_id = normalized_afd_id(expected_afd_id.as_deref());
+    let state = OriginState::new_with_clock_and_afd_id(store, Clock::new_tokio(), expected_afd_id).await?;
+    Ok(router(state))
+}
+
 /// Builds an Origin and returns an explicit Catalog reload handle for tests.
 ///
 /// # Errors
@@ -239,8 +258,8 @@ pub async fn api_router_with_reload(store: FactStore) -> Result<(Router, Catalog
 }
 
 /// Builds an Origin whose first Catalog load runs after serving starts.
-pub(crate) fn api_router_lazy(store: FactStore) -> (Router, CatalogReload) {
-    let state = OriginState::new_lazy(store, Clock::new_tokio());
+pub(crate) fn api_router_lazy(store: FactStore, expected_afd_id: Option<Arc<str>>) -> (Router, CatalogReload) {
+    let state = OriginState::new_lazy(store, Clock::new_tokio(), expected_afd_id);
     let router = router(state.clone());
     (router, CatalogReload { state })
 }
@@ -257,8 +276,29 @@ fn router(state: OriginState) -> Router {
         .route("/health", get(health))
         .route("/healthz", get(health))
         .layer(CompressionLayer::new().br(true).gzip(true))
+        .layer(from_fn_with_state(state.clone(), enforce_afd_id))
         .layer(from_fn(log_request))
         .with_state(state)
+}
+
+/// Rejects requests that do not carry the identifier configured for Front Door.
+async fn enforce_afd_id(State(state): State<OriginState>, request: Request, next: Next) -> Response {
+    let Some(expected) = state.expected_afd_id.as_deref() else {
+        return next.run(request).await;
+    };
+    if request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    let actual = request.headers().get("x-azure-fdid").and_then(|value| value.to_str().ok());
+    if actual != Some(expected) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// Normalizes empty Front Door identifiers into an unconfigured origin lock.
+pub(crate) fn normalized_afd_id(value: Option<&str>) -> Option<Arc<str>> {
+    value.map(str::trim).filter(|value| !value.is_empty()).map(Arc::from)
 }
 
 /// Logs completed public requests while keeping successful probes at debug level.
@@ -516,14 +556,18 @@ fn internal_error(error: ohno::AppError) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use axum::http::StatusCode;
+    use fetch::HttpClient;
+    use fetch::tokio::TokioDeps;
     use tick::Clock;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::OriginState;
+    use super::{OriginState, normalized_afd_id, router};
     use crate::ingest::CatalogIndex;
     use crate::storage::{CatalogManifest, FactStore, StorageAuth, StorageEndpoints};
 
@@ -547,7 +591,7 @@ mod tests {
         let endpoint = url::Url::parse(&server.uri()).expect("wiremock URL is valid");
         let endpoints = StorageEndpoints::custom("account", endpoint.clone(), endpoint.clone(), endpoint);
         let auth = StorageAuth::shared_key("account", "development-key").expect("development key is valid");
-        let state = OriginState::new_lazy(FactStore::new(endpoints, auth, "catalog"), Clock::new_tokio());
+        let state = OriginState::new_lazy(FactStore::new(endpoints, auth, "catalog"), Clock::new_tokio(), None);
         let cached = Arc::new(CatalogIndex::for_test("current", 10));
         *state.index.write().await = Some(Arc::clone(&cached));
         let reload_guard = Arc::clone(&state.reload_lock).lock_owned().await;
@@ -560,5 +604,79 @@ mod tests {
 
         assert!(Arc::ptr_eq(&cached, &result.expect("a cached Catalog exists")));
         drop(reload_guard);
+    }
+
+    #[tokio::test]
+    async fn afd_id_configured_matching_header_allows_request() {
+        assert_eq!(
+            afd_status(normalized_afd_id(Some("expected-id")), "/v1/crates/missing", Some("expected-id")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn afd_id_configured_mismatched_header_returns_403() {
+        assert_eq!(
+            afd_status(normalized_afd_id(Some("expected-id")), "/v1/crates/missing", Some("wrong-id")).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn afd_id_configured_missing_header_returns_403() {
+        assert_eq!(
+            afd_status(normalized_afd_id(Some("expected-id")), "/v1/crates/missing", None).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn afd_id_configured_healthz_bypasses_check() {
+        assert_eq!(
+            afd_status(normalized_afd_id(Some("expected-id")), "/healthz", None).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn afd_id_unconfigured_or_empty_passes_through() {
+        for expected in [normalized_afd_id(None), normalized_afd_id(Some("  "))] {
+            assert_eq!(afd_status(expected, "/v1/crates/missing", None).await, StatusCode::OK);
+        }
+    }
+
+    async fn afd_status(expected: Option<Arc<str>>, path: &'static str, actual: Option<&str>) -> StatusCode {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock)
+            .await;
+        let endpoint = url::Url::parse(&mock.uri()).expect("wiremock URL is valid");
+        let endpoints = StorageEndpoints::custom("account", endpoint.clone(), endpoint.clone(), endpoint);
+        let auth = StorageAuth::shared_key("account", "development-key").expect("development key is valid");
+        let state = OriginState::new_lazy(FactStore::new(endpoints, auth, "catalog"), Clock::new_tokio(), expected);
+        let router = router(state);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("origin test port binds");
+        let address = listener.local_addr().expect("origin test address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("origin test serves");
+        });
+        let client = HttpClient::builder_tokio(TokioDeps::default())
+            .tls_options(fetch::tls::TlsOptions::new_rustls())
+            .insecure_allow_http()
+            .build();
+        let request = client.get(format!("http://{address}{path}"));
+        let request = if let Some(actual) = actual {
+            request.header("X-Azure-FDID", actual)
+        } else {
+            request
+        };
+        let response = request.fetch().await.expect("origin test request succeeds");
+        let status = response.status();
+        server.abort();
+        _ = server.await;
+        StatusCode::from_u16(status.as_u16()).expect("fetch and Axum status spaces agree")
     }
 }

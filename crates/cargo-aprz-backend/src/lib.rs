@@ -34,5 +34,5 @@ pub fn run(command: &Command) -> Result<(), ohno::AppError> {
     })
 }
 
-pub use api::{CatalogReload, api_router, api_router_with_clock, api_router_with_reload};
+pub use api::{CatalogReload, api_router, api_router_with_afd_id, api_router_with_clock, api_router_with_reload};
 pub use workers::refresh_sweep::run_with_store as run_refresh_sweep;

@@ -25,11 +25,11 @@ static.crates.io: db-dump.tar.gz     RustSec advisory archive
                  catalog manifest
 ```
 
-`run-ingest` streams the crates.io dump instead of loading the full archive into memory. Compact interned IDs and indexes written during ingest keep peak memory around 1–3 GiB, below the 4 GiB scheduled-job limit. The parser calculates reverse dependents and rolling download windows. For each `users.csv` row, it prefers `username` over the legacy `gh_login` identity. It rejects the row when both columns are missing.
+`run-ingest` streams the crates.io dump instead of loading the full archive into memory. `MultiGzDecoder` drains every concatenated gzip member before the tar parser stops at its configured boundary. Compact interned IDs and indexes written during ingest keep peak memory around 1–3 GiB, below the 4 GiB scheduled-job limit. The parser calculates reverse dependents and rolling download windows. For each `users.csv` row, it prefers `username` over the legacy `gh_login` identity. It rejects the row when both columns are missing.
 
 Local development accepts `--filter-crates`, whose default includes the `tokio`, `arty`, and `serde` crate families. The local configuration can override that list or disable filtering. The filter selects a useful small catalog without introducing a separate ingestion algorithm. The production schedule runs without the filter.
 
-The RustSec provider downloads a `.tar.gz` archive. It accepts the `crates/` root or one enclosing directory and validates the entire compressed stream. Limits cap the entry count and expanded size. The extractor accepts only regular files and directories. It rejects links and unexpected entry types, then parses the extracted data before saving it. A BLAKE3 fingerprint ties the parsed result to the downloaded archive. This path does not need Git.
+The RustSec provider downloads a `.tar.gz` archive. `MultiGzDecoder` validates and drains the entire concatenated gzip stream. The extractor accepts the `crates/` root or one enclosing directory and caps the entry count and expanded size. It accepts only regular files and directories, rejects links and unexpected entry types, then parses the extracted data before saving it. A BLAKE3 fingerprint ties the parsed result to the downloaded archive. This path does not need Git.
 
 ## Worker dispatch
 
@@ -74,11 +74,11 @@ Each job writes one artifact for one URL. A `ready` artifact contains `schema_ve
 
 ## Version jobs
 
-The `code` job downloads the published archive from `static.crates.io` and extracts it to temporary local disk space. It analyzes regular `.rs` files below the configured size limit and rejects paths that escape the temporary root. The source analyzer runs `ra_ap_syntax` over the archived source and records analyzed-file counts, production lines, test lines, comment lines, unsafe occurrences, and errors.
+The `code` job downloads the published archive from `static.crates.io` and extracts it to temporary local disk space. `MultiGzDecoder` drains concatenated gzip members and the extractor bounds expanded bytes, entry count, and source-file count. It analyzes regular `.rs` files below the configured size limit and rejects paths that escape the temporary root. The source analyzer runs `ra_ap_syntax` over the archived source and records analyzed-file counts, production lines, test lines, comment lines, unsafe occurrences, and errors.
 
 The `code` job also runs `cargo metadata --no-deps` inside the normalized packaged archive to obtain `example_count`. Packaged `Cargo.toml` files contain the normalized workspace information needed for that offline command. The published archive, rather than a repository checkout, provides historical version truth.
 
-The `docs` job fetches matching rustdoc JSON from docs.rs. A `docs` failure affects only the `/docs` artifact. It cannot change the `/code` artifact.
+The `docs` job fetches matching rustdoc JSON from docs.rs. The registered parsers accept rustdoc-types format versions 50 through 61, including their feature and item-shape differences. An unsupported format produces `unavailable` for that URL. A `docs` failure affects only the `/docs` artifact. It cannot change the `/code` artifact.
 
 ## Repository jobs
 
@@ -106,7 +106,7 @@ stateDiagram-v2
     ScratchRemoved --> [*]
 ```
 
-The Worker starts `git` and `cargo metadata` only through `offspring`. A hard deadline or backend `SIGTERM` terminates the complete child process tree before temporary-file cleanup starts. This prevents a detached child from holding files, continuing network activity, or writing into a directory the Worker removed.
+The Worker starts `git` and `cargo metadata` only through `offspring::Launcher` on a `tokio::task::spawn_blocking` task. The launcher places each command in a platform process group on Unix or a Job Object on Windows. A hard deadline terminates the complete child tree. A cancellation guard sends the same termination request when the asynchronous owner is dropped, including replica shutdown or request cancellation. Cleanup starts only after the launcher returns, so a detached descendant cannot hold files, continue network activity, or write into a removed directory.
 
 The Worker deletes a completed message before its queue visibility timeout expires. If processing stops, the message becomes visible after the timeout and another Worker can replay it without changing a completed result.
 
@@ -135,7 +135,7 @@ Hosting API call scheduler
   apply X-RateLimit-Remaining, X-RateLimit-Reset, and Retry-After
 ```
 
-GitHub requests proceed without proactive spacing while quota remains. When a response exhausts `X-RateLimit-Remaining`, or returns 403 or 429, the Worker defers the job through Queue visibility until the later of `Retry-After` and `X-RateLimit-Reset`. Codeberg, `git`, and `coverage` requests do not wait on this scheduler.
+GitHub requests proceed without proactive spacing while quota remains. When a `github.com` response exhausts `X-RateLimit-Remaining`, returns 403 with `Retry-After`, or returns 429, the Worker defers the job through Queue visibility until the later of `Retry-After` and `X-RateLimit-Reset`. The deferral releases the in-flight job rather than sleeping in the Worker. Codeberg remains on an independent queue and does not inherit GitHub backoff. `git` and `coverage` requests also remain independent because they do not consume GitHub API quota.
 
 The backend shares no provider credentials with the client. A local PEM path provides the same authenticated behavior for local development.
 

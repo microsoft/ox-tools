@@ -25,6 +25,8 @@ homepage = "https://github.com/microsoft/ox-tools"
 # external dependencies
 assert_cmd = { version = "2.2.2", default-features = false }
 axum = { version = "0.8.8", default-features = false }
+azure_core = { version = "1.1.0", default-features = false }
+azure_identity = { version = "1.0.0", default-features = false }
 base64 = { version = "0.22.1", default-features = false }
 blake3 = { version = "1.8.7", default-features = false }
 # bolero-libfuzzer 0.13.0 calls bolero_engine::any; bolero/std enables that API for its host build.
@@ -64,7 +66,8 @@ csv = { version = "1.4.0", default-features = false }
 duct = { version = "1.1.2", default-features = false }
 dunce = { version = "1.0.5", default-features = false }
 env_logger = { version = "0.11.11", default-features = false }
-fetch = { version = "0.19.0", default-features = false }
+fetch = { version = "0.23.1", default-features = false }
+fetch_azure = { version = "0.13.1", default-features = false }
 flate2 = { version = "1.1.10", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 gamma-runtime = { package = "cargo-gamma-rt", path = "crates/cargo-gamma-rt", default-features = false, version = "=0.9.3" }
@@ -81,6 +84,7 @@ libc = { version = "0.2.191", default-features = false }
 loom = { version = "0.7.2", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
 ohno = { version = "0.5.3", default-features = false }
+offspring = { version = "0.1.1", default-features = false }
 owo-colors = { version = "4.4.0", default-features = false }
 percent-encoding = { version = "2.3.2", default-features = false }
 petgraph = { version = "0.8.3", default-features = false }
@@ -105,6 +109,10 @@ rustdoc-types-v54 = { package = "rustdoc-types", version = "0.54.0", default-fea
 rustdoc-types-v55 = { package = "rustdoc-types", version = "0.55.0", default-features = false }
 rustdoc-types-v56 = { package = "rustdoc-types", version = "0.56.0", default-features = false }
 rustdoc-types-v57 = { package = "rustdoc-types", version = "0.57.4", default-features = false }
+rustdoc-types-v58 = { package = "rustdoc-types", version = "0.58.0", default-features = false }
+rustdoc-types-v59 = { package = "rustdoc-types", version = "0.59.0", default-features = false }
+rustdoc-types-v60 = { package = "rustdoc-types", version = "0.60.0", default-features = false }
+rustdoc-types-v61 = { package = "rustdoc-types", version = "0.61.0", default-features = false }
 rustsec = { version = "0.34.1", default-features = false }
 saphyr-parser = { version = "0.4.1", default-features = false }
 semver = { version = "1.0.28", default-features = false }

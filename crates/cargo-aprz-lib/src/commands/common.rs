@@ -215,8 +215,7 @@ impl<'a, H: super::Host> Common<'a, H> {
         )
     }
 
-    // Resolves the cache before creating progress; observes progress immediately after creation,
-    // before credential discovery and collector initialization in the ordinary initialization path.
+    /// Initializes command state, creating progress before the collector.
     fn new_with_initialization(host: &'a mut H, args: &CommonArgs, initialization: &mut impl Initialization) -> Result<(Self, Metadata)> {
         let (metadata, config) = initialization.workspace(args)?;
         let delay = progress_delay(args.log_level);
@@ -539,6 +538,15 @@ fn report_unanalyzable_crates<W: Write>(writer: &mut W, failed_crates: &[CrateFa
             ProviderResult::Found(_) | ProviderResult::Unavailable => {}
         }
     }
+    if failed_crates
+        .iter()
+        .any(|facts| matches!(facts.crates_data, ProviderResult::CrateNotFound | ProviderResult::VersionNotFound))
+    {
+        let _ = writeln!(
+            writer,
+            "  Note: newly published crates and versions can take up to 1 day to appear in the daily crates.io catalog dump."
+        );
+    }
 }
 
 fn check_risk_errors(
@@ -601,7 +609,10 @@ fn check_risk_errors(
                 "required check",
                 "required checks",
             );
-        } else if let Some(score) = appraisal.weighted_score() {
+        } else {
+            let score = appraisal
+                .weighted_score()
+                .expect("appraisals other than required-check failures have weighted scores");
             let _ = write!(message, ": {} (score {score:.0})", appraisal.risk());
             if include_check_details {
                 details_were_capped |= append_non_passing_outcomes(
@@ -611,18 +622,6 @@ fn check_risk_errors(
                     true,
                     "non-passing outcome",
                     "non-passing outcomes",
-                );
-            }
-        } else {
-            let _ = write!(message, ": {} (weighted score not calculated)", appraisal.risk());
-            if include_check_details {
-                details_were_capped |= append_non_passing_outcomes(
-                    &mut message,
-                    &appraisal.expression_outcomes,
-                    MAX_OUTCOMES_PER_CRATE,
-                    true,
-                    "weighted check",
-                    "weighted checks",
                 );
             }
         }
@@ -698,4 +697,59 @@ fn append_non_passing_outcomes(
 
 fn should_include_rejection_details(console_mode: Option<&ConsoleOutputMode>) -> bool {
     console_mode.is_none_or(|mode| !(mode.appraisal && mode.reasons))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ohno::app_err;
+    use semver::Version;
+
+    use super::report_unanalyzable_crates;
+    use crate::facts::{CrateFacts, CrateSpec, ProviderResult};
+
+    const PUBLICATION_DELAY_NOTE: &str =
+        "  Note: newly published crates and versions can take up to 1 day to appear in the daily crates.io catalog dump.";
+
+    fn failed_facts(name: &str, result: ProviderResult<crate::facts::CratesData>) -> CrateFacts {
+        CrateFacts {
+            crate_spec: CrateSpec::from_arcs(Arc::from(name), Arc::new(Version::new(1, 0, 0))),
+            crates_data: result,
+            hosting_data: ProviderResult::Unavailable,
+            advisory_data: ProviderResult::Unavailable,
+            code_data: ProviderResult::Unavailable,
+            git_data: ProviderResult::Unavailable,
+            coverage_data: ProviderResult::Unavailable,
+            docs_data: ProviderResult::Unavailable,
+        }
+    }
+
+    #[test]
+    fn publication_delay_note_appears_once_for_missing_crates_and_versions() {
+        let failed_crates = [
+            failed_facts("missing-crate", ProviderResult::CrateNotFound),
+            failed_facts("missing-version", ProviderResult::VersionNotFound),
+        ];
+        let mut output = Vec::new();
+
+        report_unanalyzable_crates(&mut output, &failed_crates);
+
+        let output = String::from_utf8(output).expect("report output is valid UTF-8");
+        assert_eq!(output.matches(PUBLICATION_DELAY_NOTE).count(), 1);
+    }
+
+    #[test]
+    fn publication_delay_note_omitted_for_other_errors() {
+        let failed_crates = [failed_facts(
+            "provider-error",
+            ProviderResult::Error(Arc::new(app_err!("provider failed"))),
+        )];
+        let mut output = Vec::new();
+
+        report_unanalyzable_crates(&mut output, &failed_crates);
+
+        let output = String::from_utf8(output).expect("report output is valid UTF-8");
+        assert!(!output.contains(PUBLICATION_DELAY_NOTE));
+    }
 }

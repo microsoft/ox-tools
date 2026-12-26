@@ -32,7 +32,9 @@ fn identity_endpoint_receives_configured_client_id() {
             .and(query_param("client_id", CLIENT_ID))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "access_token": "storage-token",
-                "expires_on": 4_102_444_800_i64
+                "expires_on": "4102444800",
+                "token_type": "Bearer",
+                "resource": "https://storage.azure.com/"
             })))
             .expect(1)
             .mount(&server)
@@ -43,7 +45,13 @@ fn identity_endpoint_receives_configured_client_id() {
         assert_eq!(token, "storage-token");
         let requests = server.received_requests().await.expect("request log");
         let request = requests.first().expect("managed identity request");
-        assert!(request.url.as_str().contains("client_id=client%20ID%2Fvalue%2B"));
+        assert_eq!(
+            request
+                .url
+                .query_pairs()
+                .find_map(|(name, value)| (name == "client_id").then_some(value)),
+            Some(CLIENT_ID.into())
+        );
     });
 }
 

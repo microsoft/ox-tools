@@ -19,8 +19,6 @@ const VISIBILITY_TIMEOUT_SECS: u32 = 20 * 60;
 const POISON_THRESHOLD: u32 = 5;
 const UNAVAILABLE_TTL_SECS: i64 = 60 * 60;
 const REFRESH_INTERVAL_SECS: i64 = 7 * 24 * 60 * 60;
-const ONDEMAND_QUEUE: &str = "jobs-ondemand";
-const REFRESH_QUEUE: &str = "jobs-refresh";
 const MAX_QUEUE_DEQUEUE_BATCH: usize = 32;
 // A short retry gives another worker kind a chance to claim the job without poisoning it.
 const UNSELECTED_JOB_DELAY_SECS: u32 = 1;
@@ -104,17 +102,19 @@ impl Dispatcher {
         let refresh_limit = self.concurrency.saturating_sub(self.ondemand_reserve).min(MAX_QUEUE_DEQUEUE_BATCH);
 
         if self.concurrency == 1 && self.ondemand_reserve == 1 {
-            let ondemand = self.process_queue_batch(ONDEMAND_QUEUE, ondemand_limit, now_secs).await?;
+            let ondemand = self
+                .process_queue_batch(self.store.names().ondemand_queue(), ondemand_limit, now_secs)
+                .await?;
             if ondemand.processed > 0 {
                 return Ok(ondemand);
             }
             // A fully reserved on-demand slot would otherwise starve refresh forever when it has no jobs.
-            return self.process_queue_batch(REFRESH_QUEUE, 1, now_secs).await;
+            return self.process_queue_batch(self.store.names().refresh_queue(), 1, now_secs).await;
         }
 
         let (ondemand, refresh) = tokio::join!(
-            self.process_queue_batch(ONDEMAND_QUEUE, ondemand_limit, now_secs),
-            self.process_queue_batch(REFRESH_QUEUE, refresh_limit, now_secs)
+            self.process_queue_batch(self.store.names().ondemand_queue(), ondemand_limit, now_secs),
+            self.process_queue_batch(self.store.names().refresh_queue(), refresh_limit, now_secs)
         );
         let ondemand = ondemand?;
         let refresh = refresh?;
@@ -131,7 +131,7 @@ impl Dispatcher {
         // Azure Queue Storage caps a single `numofmessages` dequeue request at 32.
         let max_messages =
             u8::try_from(max_messages.min(MAX_QUEUE_DEQUEUE_BATCH)).expect("the Azure Queue batch limit is representable by u8");
-        let messages = if queue == ONDEMAND_QUEUE {
+        let messages = if queue == self.store.names().ondemand_queue() {
             self.store.dequeue_ondemand(max_messages, VISIBILITY_TIMEOUT_SECS).await?
         } else {
             self.store.dequeue_refresh(max_messages, VISIBILITY_TIMEOUT_SECS).await?
@@ -149,7 +149,7 @@ impl Dispatcher {
     }
 
     async fn quota_deferral_delay(&self, queue: &str, job: &JobMessage, now_secs: i64) -> Result<Option<u32>, ohno::AppError> {
-        if queue != REFRESH_QUEUE || job.job_kind != "hosting" {
+        if queue != self.store.names().refresh_queue() || job.job_kind != "hosting" {
             return Ok(None);
         }
         let repo = RepoSpec::parse(&Url::parse(&job.target_key).map_err(|cause| app_err!("invalid repository target: {cause}"))?)
@@ -289,7 +289,11 @@ impl Dispatcher {
             match execution {
                 JobExecutionOutcome::Completed => {
                     self.store
-                        .release_claim(&job.job_kind, &job.target_key, &claim_token(queue, job))
+                        .release_claim(
+                            &job.job_kind,
+                            &job.target_key,
+                            &claim_token(queue == self.store.names().refresh_queue(), job),
+                        )
                         .await?;
                     self.store.delete_job(queue, message).await?;
                 }
@@ -550,8 +554,8 @@ fn collected_at<T>(artifact: &ArtifactEnvelope<T>) -> i64 {
     }
 }
 
-fn claim_token(queue: &str, job: &JobMessage) -> String {
-    let input = if queue == REFRESH_QUEUE {
+fn claim_token(refresh: bool, job: &JobMessage) -> String {
+    let input = if refresh {
         format!("refresh:{}:{}:{}", job.job_kind, job.target_key, job.enqueued_at)
     } else {
         format!("{}:{}:{}", job.job_kind, job.target_key, job.enqueued_at)

@@ -32,7 +32,15 @@ GET /v1/crates/{name}
 GET /v1/crates/{name}/{version}
         |
         +-- version catalog metadata, version advisories, optional repo_spec
+```
 
+Wave 1 ends for a package when its version response arrives. The crate and
+version URLs serve directly from the daily Catalog. They answer immediately
+with `ready` or `unavailable`.
+
+### Wave 2: analyzed URLs
+
+```text
 GET /v1/crates/{name}/{version}/code
         |
         +-- .crate tarball source metrics and example_count
@@ -42,12 +50,11 @@ GET /v1/crates/{name}/{version}/docs
         +-- docs.rs rustdoc JSON metrics
 ```
 
-The crate and version URLs serve directly from the daily Catalog. They answer
-immediately with `ready` or `unavailable`. The version URL can provide
-`repo_spec` without waiting for tarball or docs analysis, so the client can
-start repository requests while analysis continues.
-
-### Wave 2: repository URLs
+The client starts Wave 2 as a stream for each package. It launches code and
+docs requests immediately after that package's version response. When the
+version also provides `repo_spec`, the same package starts git, hosting, and
+coverage requests. Packages do not wait at a global Wave 1 barrier for all
+other catalog requests.
 
 ```text
 GET /v1/repos/{host}/{owner}/{repo}/git
@@ -176,7 +183,8 @@ the availability of its own fact source only.
 On the crate and version Catalog URLs, `unavailable` means that the crate or
 version is absent from the active daily Catalog. The result is terminal for
 the current run, and the Origin continues to derive it from the Catalog until
-the next daily generation publishes.
+the next daily generation publishes. The crates.io daily dump can add up to
+one day between a package publication and its appearance in a new Catalog.
 
 On analyzed URLs, `unavailable` means that the target is absent from the
 active Catalog, the upstream source has no data, or collection fails. The

@@ -2,110 +2,116 @@
 
 ## Purpose
 
-The Azure topology separates public reads, long-running analysis, short runs that load a large catalog, and scheduled refresh work. Each service scales to its workload, while all backend roles pull the same container image. Once published, that image cannot change.
+The Azure topology separates public reads, long-running analysis, catalog
+ingest, and scheduled refresh work. Azure Container Apps runs the always-on
+roles and scheduled Jobs, while every workload pulls the same immutable image.
 
 ## Resource topology
 
 ```mermaid
 flowchart TB
-    Client[Developer and CI client] -->|HTTPS| AFD[Azure Front Door Standard]
-    AFD -->|HTTPS| API[API Container App]
+    Client[Developer and CI client] -->|HTTPS + X-Azure-FDID on origin hop| AFD[Azure Front Door Standard]
+    AFD -->|HTTPS| API[aprz-env-api<br/>Container App]
     API --> Storage[(Azure Storage)]
-
-    Storage -->|queue scale| Worker[Worker Container App]
-    Worker --> Storage
-    Worker --> Upstream[GitHub, Codeberg, crates.io,<br/>docs.rs, Codecov, git hosts]
-    Worker -->|stdout and platform logs| Monitor
-
-    Jobs[Scheduled Container Apps Jobs] --> Storage
-    Jobs --> Upstream
-    Jobs -->|stdout and platform logs| Monitor
-    API ~~~ Worker
+    Storage -->|queue scale| Worker[aprz-env-worker<br/>Container App]
+    Worker --> Upstream[GitHub, Codeberg, crates.io,<br/>docs.rs, Codecov, Git hosts]
+    Ingest[aprz-env-ingest<br/>scheduled Job] --> Storage
+    Refresh[aprz-env-refresh<br/>scheduled Job] --> Storage
+    Ingest --> Upstream
     Images[(Dedicated ACR Basic)] --> API
     Images --> Worker
-    Images --> Jobs
-    API -->|stdout and platform logs| Monitor[Log Analytics]
+    Images --> Ingest
+    Images --> Refresh
+    API --> LA[Log Analytics]
+    Worker --> LA
+    Ingest --> LA
+    Refresh --> LA
+    AFD --> LA
 ```
 
-Azure Front Door Standard ends public HTTPS connections, caches `200 OK` status envelopes, and applies `br` and `gzip` compression. `devstack.bicep` defines the dev full-stack anti-phishing override as a route-level Rule Set. A `Microsoft.Cdn/profiles/ruleSets/rules` resource uses the `ModifyRequestHeader` action to set `X-Tunnel-Skip-AntiPhishing-Page: true` with no conditions. `devstack.bicep` attaches that Rule Set to `Microsoft.Cdn/profiles/afdEndpoints/routes` through `properties.ruleSets`. Deployment enables this resource only for dev full-stack; the `pre01` deployment omits it. The API remains anonymous. Callers do not provide Azure or backend credentials.
+`main.bicep` names compute resources `aprz-<env>-api`,
+`aprz-<env>-worker`, `aprz-<env>-ingest`, and `aprz-<env>-refresh`.
+The API uses external Container Apps ingress on port 8080, and the worker has
+no ingress. Queue scale rules monitor `jobs-ondemand` and `jobs-refresh`; the
+worker scales from zero to ten replicas while reserving execution slots for
+on-demand work. Ingest and refresh are ACA scheduled Jobs with separate CPU
+and memory allocations.
 
-The API Container App runs the Axum `serve-api` role with external ingress on port 8080. It uses 1 vCPU and 2 GiB RAM so it can build the full catalog index without competing with request serving. A startup probe allows the initial catalog load to complete in the background. The service exposes `/healthz` for startup, liveness, readiness, and Azure Front Door health probes. Container Apps HTTP scaling keeps at least one API replica available and scales out to ten replicas as concurrent requests increase.
+Azure Front Door Standard ends public HTTPS connections, caches status
+envelopes, and forwards to one API origin. Bicep passes the Front Door
+identifier into the API as `APRZ_AFD_ID`. When configured, the API requires a
+matching `X-Azure-FDID` on every route except `/healthz`. This origin
+lock-down prevents callers from using the Container Apps ingress directly
+while preserving infrastructure health probes.
 
-The Worker Container App has no ingress. Managed-identity Azure Queue scale rules monitor `jobs-ondemand` and `jobs-refresh`; the worker scales from zero to ten replicas. The Worker reserves processing slots for `jobs-ondemand`, so a busy refresh queue cannot block interactive requests. A process that receives `SIGTERM` stops claiming work and terminates active child process trees before its replica exits.
+## Identity and storage
 
-Scheduled Azure Container Apps Jobs consume the same image:
+One user-assigned workload identity serves the API, worker, Jobs, and ACR
+pull. The identity receives Blob, Table, and Queue Data Contributor roles and
+`AcrPull`. Each workload receives its client ID through `AZURE_CLIENT_ID`.
+Application settings and container commands contain no Storage connection
+strings, account keys, or registry credentials.
 
-| Job | Allocation and schedule | Reason |
-| --- | --- | --- |
-| `run-ingest` | Daily; 2 vCPU and 4 GiB RAM | Streaming Catalog parsing is CPU intensive but memory bounded; isolation avoids starving the API and Worker. |
-| `run-refresh-sweep` | Daily at `0 3 * * *`; 0.25 vCPU and 0.5 GiB RAM | The paginated Table scan is small and scales naturally to zero between runs. |
+The production Storage account accepts Entra authentication. The backend uses
+official `azure_identity` credentials with the same `fetch` transport that
+backs provider HTTP. Local Azurite uses the direct REST adapter's Shared Key
+authentication instead.
 
-Consumption billing fits the short run times. Separate job identities also make it clear which job loaded the catalog or added queue work.
+## Container image
 
-## Credential-free identity
-
-A Managed Identity gives an Azure resource an identity for authorization without stored credentials. Multiple resources can share a user-assigned identity. A system-assigned identity belongs to one resource.
-
-| Resource and operation | Identity | Azure role |
-| --- | --- | --- |
-| API reads and writes Azure Storage | Fact Service workload identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
-| Worker reads and writes Azure Storage | Fact Service workload identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
-| Ingest and refresh Jobs access Azure Storage | Fact Service workload identity | Storage Blob Data Contributor, Storage Table Data Contributor, Storage Queue Data Contributor |
-| Apps and Jobs pull the backend image | Fact Service workload identity | `AcrPull` |
-
-The deployment creates one user-assigned workload identity that all Fact Service roles use. Each Container App and Job receives that identity's client ID through `AZURE_CLIENT_ID`, allowing the backend token provider to select it explicitly from the Container Apps and IMDS identity endpoints. Application settings and container commands contain no connection strings or registry credentials.
-
-## Container packaging
+`Deploy-FactService.ps1` builds the backend before packaging:
 
 ```text
-Ubuntu 24.04 builder
+WSL2 Ubuntu
+  cargo build --release --locked
+    --package cargo-aprz-backend
+    --bin cargo-aprz-backend
+    --target-dir $HOME/.cache/cargo-aprz-linux-target
         |
         v
-cargo-aprz-backend Linux ELF
-        |
-        v
-+--------------------------------------+
-| thin Ubuntu image                    |
-|  git + cargo + ca-certificates       |
-|  non-root runtime user               |
-|  prebuilt cargo-aprz-backend         |
-+--------------------------------------+
+thin ubuntu:24.04 runtime
+  /usr/local/bin/cargo-aprz-backend
+  /usr/local/bin/cargo
+  git + CA roots + tini
 ```
 
-`crates/cargo-aprz-backend/Dockerfile` uses multi-stage Ubuntu 24.04 builds. The builder installs the pinned Rust 1.99.1 toolchain and creates a locked release build. The runtime stage installs only `ca-certificates` and `git`, then copies the matching `cargo` executable because the code provider runs `cargo metadata --offline --no-deps`. The process runs as the non-root `aprz` user and uses an exec-form entry point to launch the selected backend subcommand. Platform SIGTERM handling remains in the backend process.
+The script stages the Linux binary, matching Cargo executable, and
+`crates/cargo-aprz-backend/Dockerfile`. The runtime image contains no Rust
+toolchain or repository source. It installs `tini`, Git, and CA roots and runs
+as a non-root `aprz` user:
 
-A dedicated ACR Basic stores the image. The Container Apps and Jobs pull it with `AcrPull`; registry credentials never become application secrets.
-
-## Infrastructure as code
-
-```text
-infra/
-  bicep/
-    main.bicep
-    params/
-      pre01.bicepparam
+```dockerfile
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/cargo-aprz-backend"]
 ```
 
-`infra/bicep/main.bicep` creates the registry, Storage account, workload identity, Log Analytics workspace, Container Apps environment, API and worker Container Apps, scheduled Jobs, and Azure Front Door. `deployCompute=false` supports a registry-only first pass before the image exists. `infra/bicep/params/pre01.bicepparam` selects the `pre01` environment and its daily schedules. `filterCrates` stays empty for the full catalog; smoke deployments can supply one or more crate-name prefixes. Every workload sets `--storage-container aprz`; the single namespace holds the catalog, generations, and worker artifacts.
+The deployment pushes the image to the dedicated ACR through `az acr build`
+by default or through local `docker build` and `docker push` when the
+operator selects Docker mode. It reads the resulting ACR manifest digest and
+requires a `sha256:` value before passing it to `main.bicep`. Container Apps
+therefore deploys an immutable image revision, not a mutable tag.
 
-The dev full-stack Origin Group at `Microsoft.Cdn/profiles/originGroups` contains one Dev Tunnel origin and omits `healthProbeSettings`. Azure Front Door therefore disables health probing for that group and does not mark a temporarily offline Dev Tunnel degraded. The direct Dev Tunnel URL remains the primary local full-stack endpoint; the Azure Front Door URL remains available for explicit CDN verification.
+A normal image build rejects a dirty Git worktree. `-AllowDirty` explicitly
+permits a build from uncommitted state, while `-SkipImageBuild` reuses an
+existing tag and bypasses the worktree guard.
 
-The Bicep dependency graph passes resource identifiers and identity principal IDs instead of generated secrets. Reviewers can therefore check each application permission next to the workload that uses it.
+## Infrastructure and monitoring
 
-## Real-Azure validation environment
+`infra/bicep/main.bicep` creates the registry, Storage account, workload
+identity, Log Analytics workspace, Container Apps environment, API, worker,
+scheduled Jobs, Front Door, and monitoring resources. `deployCompute=false`
+supports the registry-only bootstrap pass before an image exists.
 
-The `aprz-validation` resource group uses Entra ID authentication for Storage, disables shared Storage keys, and disables soft delete. A user-assigned Managed Identity uses GitHub OIDC federated credentials for `main` and `pull_request`. The repository commits only non-secret identifiers for this environment in a small environment file.
+Container Apps sends structured stdout to Log Analytics as
+`ContainerAppConsoleLogs_CL`. Front Door diagnostic settings send access logs
+to `AzureDiagnostics` under the `FrontDoorAccessLog` category. Bicep deploys an
+Azure Monitor Workbook through `Microsoft.Insights/workbooks` and reusable
+queries through `Microsoft.OperationalInsights/queryPacks`. The deployment
+prints portal URLs for both. No OpenTelemetry Collector, Managed Prometheus,
+or Grafana resource is deployed.
 
-Real-Azure tests run only when `ENABLE_AZURE_TESTS=1`. Without that variable,
-they self-skip. When it is set,
-`APRZ_VALIDATION_STORAGE_ACCOUNT` must name the validation Storage account or
-the test fails. Every run creates isolated
-`t<unix-seconds><short-random-value>` Blob container, Table, and Queue names
-and deletes them on exit.
+## Real-Azure validation
 
-The root `justfile` owns a `just aprz-test-azure` recipe outside the
-`# >>> anvil-managed` section. A standalone
-`.github/workflows/aprz-azure-tests.yml` workflow runs it for paths matching
-`cargo-aprz*`, skips fork pull requests with
-`head.repo.full_name == github.repository`, and requests `id-token: write`.
-This Azure test setup does not modify Anvil-managed files.
+The `aprz-validation` resource group uses Entra-only Storage, disables shared
+keys, and uses a user-assigned Managed Identity with GitHub OIDC federation for
+`main` and pull requests. Tests run only when `ENABLE_AZURE_TESTS=1` and use
+unique Blob container, Table, and Queue names.

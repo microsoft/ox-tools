@@ -103,4 +103,5 @@ unreachable Fact Service, an expired `--wait-timeout`, or a request where all
 targets return `unavailable` for their crate or version catalog URL makes the
 command exit with a non-zero status. If only some targets return `unavailable`
 from the catalog, the client writes warnings to standard error and reports the
-remaining targets.
+remaining targets. A newly published crate or version can remain absent for up
+to one day while the next crates.io daily dump is published and ingested.

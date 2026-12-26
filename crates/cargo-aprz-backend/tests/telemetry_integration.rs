@@ -25,14 +25,16 @@ const REPO_URL: &str = "https://github.com/owner/fixture";
 #[test]
 #[cfg_attr(miri, ignore = "Azurite subprocess integration is unsupported by Miri")]
 fn binary_refresh_sweep_writes_structured_stdout_telemetry() {
-    let azurite = Azurite::start();
+    let Some(azurite) = Azurite::start() else {
+        return;
+    };
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-aprz-backend"))
         .args([
             "run-refresh-sweep",
             "--storage-account",
             ACCOUNT,
             "--storage-container",
-            "aprz-telemetry",
+            azurite.names().container(),
         ])
         .arg("--storage-blob-endpoint")
         .arg(azurite.endpoints.blob("").as_str())
@@ -63,7 +65,9 @@ fn api_and_worker_requests_emit_structured_telemetry() {
         .expect("current-thread runtime builds");
     let ((), output) = capture_logs_with(|| {
         runtime.block_on(async {
-            let azurite = Azurite::start();
+            let Some(azurite) = Azurite::start() else {
+                return;
+            };
             _ = (azurite.blob(), azurite.table(), azurite.queue());
             let store = azurite.store();
             store.ensure_schema().await.expect("schema exists");

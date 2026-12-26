@@ -17,17 +17,20 @@ The backend roles treat URLs as stable resource identities. The `serve-api` role
 ```mermaid
 flowchart LR
     CLI[cargo-aprz CLI] -->|HTTP/2 GET| AFD[Azure Front Door]
-    AFD -->|cache miss| API[API App Service]
+    AFD -->|cache miss with X-Azure-FDID| API[API Container App]
     API -->|read| BLB[(Blob catalog and artifacts)]
     API -->|claim and activity| TBL[(Table tracking)]
     API -->|enqueue| Q[(jobs-ondemand / jobs-refresh)]
-    Q --> WRK[Worker App Service]
+    Q --> WRK[Worker Container App]
     WRK -->|save if still current| BLB
     ING[Scheduled ingest Job] -->|publish catalog| BLB
-    SWP[Scheduled sweep Job] -->|due target| Q
+    REF[Scheduled refresh Job] -->|due target| Q
     WRK --> UP[Upstream APIs and repositories]
-    API -. OTLP .-> AM[Azure Monitor]
-    WRK -. OTLP .-> AM
+    API -. structured stdout .-> LA[Log Analytics]
+    WRK -. structured stdout .-> LA
+    ING -. structured stdout .-> LA
+    REF -. structured stdout .-> LA
+    AFD -. access logs .-> LA
 ```
 
 The Origin updates activity and queues work only when needed. Workers run analyses and save results. The daily ingest job publishes a new catalog. The Origin records Claims and activity. Scheduled jobs keep large catalog loads and refresh scans separate from live requests.
@@ -38,9 +41,13 @@ Static `GET` resources win over a batch `POST` or gRPC interface because Front D
 
 Azure Storage fits the access patterns without a database server. Blob Storage holds Catalog Generations that cannot change after publication and independent analysis artifacts. Table Storage holds small, target-keyed operational records. Storage Queues carry tiny, at-least-once jobs. Writes succeed only if the stored value is still the expected value. Idempotent workers repeat work safely where Blob, Table, and Queue operations cannot form one atomic action.
 
-One multi-subcommand `cargo-aprz-backend` binary keeps build, image, deployment, and runtime behavior aligned across all backend roles. App Service runs the always-on `origin` and `worker` roles; scheduled Azure Container Apps Jobs run ingest and refresh sweeps. The release Linux binary is built in WSL2 and copied into a thin image because the deployment network does not permit dependency downloads during `docker build`.
+One multi-subcommand `cargo-aprz-backend` binary keeps build, image, deployment, and runtime behavior aligned across all backend roles. Azure Container Apps runs `aprz-<env>-api` and `aprz-<env>-worker`; scheduled Container Apps Jobs run `aprz-<env>-ingest` and `aprz-<env>-refresh`. The app image is immutable by digest. Each Container Apps upgrade selects a new revision for the deployed `sha256` digest.
 
-An OpenTelemetry Collector sidecar keeps backend code independent of a telemetry vendor. Rust sends OTLP locally. The collector uses Managed Identity, connects to Azure Monitor, and converts cumulative counters into the format that Application Insights expects. Each backend process avoids custom cloud authentication. The `worker` role also does not pass its secrets to the collector.
+The deployment builds the locked release binary under WSL2 Ubuntu, using a target directory on the Linux filesystem. A thin `ubuntu:24.04` runtime image installs `tini`, Git, CA roots, and the matching Cargo executable, then starts the backend with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/cargo-aprz-backend"]`. The image build runs through ACR or a local Docker build and push. Deployment resolves the ACR manifest and passes its immutable `sha256` digest to `main.bicep`. Image builds reject a dirty worktree unless the operator supplies `-AllowDirty`.
+
+`tracing` writes structured logs to standard output. Container Apps sends those logs to Log Analytics, where operational KQL reads `ContainerAppConsoleLogs_CL`. Azure Front Door diagnostic settings send `FrontDoorAccessLog` records to `AzureDiagnostics`. Bicep deploys an Azure Monitor Workbook and a Log Analytics Query Pack for the same log boundary. This version does not deploy a full OpenTelemetry, Prometheus, or Grafana stack.
+
+When `APRZ_AFD_ID` is non-empty, the Origin accepts catalog and worker routes only from requests that carry the matching `X-Azure-FDID`. `/healthz` remains available without that header so Container Apps and Front Door probes can reach it.
 
 ## Implementation chapters
 

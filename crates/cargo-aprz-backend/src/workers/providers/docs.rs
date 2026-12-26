@@ -51,6 +51,10 @@ fn calculate_payload(compressed: &[u8], crate_name: &str) -> Result<DocsPayload,
         55 => calculate_v55(&json, crate_name),
         56 => calculate_v56(&json, crate_name),
         57 => calculate_v57(&json, crate_name),
+        58 => calculate_v58(&json, crate_name),
+        59 => calculate_v59(&json, crate_name),
+        60 => calculate_v60(&json, crate_name),
+        61 => calculate_v61(&json, crate_name),
         version => Err(app_err!("unsupported rustdoc JSON format version {version}")),
     }
 }
@@ -99,6 +103,10 @@ version_support!(calculate_v54, rustdoc_types_v54);
 version_support!(calculate_v55, rustdoc_types_v55);
 version_support!(calculate_v56, rustdoc_types_v56);
 version_support!(calculate_v57, rustdoc_types_v57);
+version_support!(calculate_v58, rustdoc_types_v58);
+version_support!(calculate_v59, rustdoc_types_v59);
+version_support!(calculate_v60, rustdoc_types_v60);
+version_support!(calculate_v61, rustdoc_types_v61);
 
 trait ItemLike {
     type Id;
@@ -187,4 +195,60 @@ fn count_broken_links<Id>(docs: &str, links: &HashMap<String, Id>) -> u64 {
         }
     }
     broken
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rustdoc_types_v61::{Crate, Id, Item, ItemEnum, Module, Target, Visibility};
+
+    use super::calculate_payload;
+
+    #[test]
+    fn parses_rustdoc_format_v61() {
+        let root = Id(0);
+        let document = Crate {
+            root,
+            crate_version: None,
+            includes_private: false,
+            index: HashMap::from([(
+                root,
+                Item {
+                    id: root,
+                    crate_id: 0,
+                    name: Some("example".to_owned()),
+                    span: None,
+                    visibility: Visibility::Public,
+                    docs: Some("Example crate docs.\n\n```rust\nfn example() {}\n```".to_owned()),
+                    links: HashMap::new(),
+                    attrs: Vec::new(),
+                    deprecation: None,
+                    stability: None,
+                    const_stability: None,
+                    inner: ItemEnum::Module(Module {
+                        is_crate: true,
+                        items: Vec::new(),
+                        is_stripped: false,
+                    }),
+                },
+            )]),
+            paths: HashMap::new(),
+            external_crates: HashMap::new(),
+            target: Target {
+                triple: "test".to_owned(),
+                target_features: Vec::new(),
+            },
+            format_version: 61,
+        };
+        let json = serde_json::to_vec(&document).expect("rustdoc fixture serializes");
+        let compressed = zstd::stream::encode_all(json.as_slice(), 1).expect("rustdoc fixture compresses");
+
+        let payload = calculate_payload(&compressed, "example").expect("rustdoc format v61 parses");
+
+        assert_eq!(payload.public_api_elements, 1);
+        assert_eq!(payload.undocumented_elements, 0);
+        assert_eq!(payload.examples_in_docs, 1);
+        assert!(payload.has_crate_level_docs);
+    }
 }

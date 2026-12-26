@@ -49,9 +49,9 @@ A request with some valid and some missing targets exits with status `0`
 unless another command or risk condition fails. A request where every target is
 missing exits with a non-zero status after its diagnostics.
 
-A recently published crate can remain absent until the next daily catalog
-snapshot. The Fact Service then recognizes the crate during a later
-analysis request.
+A recently published crate or version can remain absent because the crates.io
+daily dump has a publication delay of up to one day. The Fact Service
+recognizes it when the next daily Catalog includes it.
 
 For a name without a version, the client obtains `latest_version` from the crate
 resource. The catalog selects the highest non-yanked stable version. If the
@@ -137,31 +137,33 @@ use the shared cached service; there is no `--ignore-cached` mode.
 The CLI always waits for `pending` resources. By default, pending polling waits
 indefinitely and the user can cancel it with Ctrl+C. `--wait-timeout DURATION`
 sets an optional overall deadline that starts with the first resource fetch and
-continues across both stages and every polling attempt.
+continues across the full collection and every polling attempt.
 
-Stage 1, `Catalog`, first fetches one crate Catalog resource for each unique
-crate name in parallel. For targets that omit a version, that resource supplies
-`latest_version`. The client then fetches one version Catalog resource for each
-deduplicated crate reference in parallel. Catalog states are terminal
-immediately.
+The `Collecting` phase starts one concurrent collection for each deduplicated
+crate reference. Each collection reuses one memoized crate Catalog resource for
+its crate name, then fetches its version Catalog resource. For a target that
+omits a version, the crate Catalog resource supplies `latest_version`. Catalog
+states are terminal immediately.
 
-Stage 2, `Collecting`, starts after every version Catalog fetch resolves. It
-fetches `/code` and `/docs` for each found version in parallel. It also
-deduplicates every `repo_spec` returned by the version Catalog resources and
-fetches `/git`, `/hosting`, and `/coverage` for each unique repository in
-parallel with the version resources.
+As soon as a found version is ready, the client starts that package's `/code`
+and `/docs` requests without waiting for other package versions. If the version has a
+`repo_spec`, the client also joins the memoized repository collection. Each
+unique repository issues `/git`, `/hosting`, and `/coverage` once, while all
+references using that repository wait on the shared result. This streaming
+Wave 2 launch has no global Wave 1 barrier: a slow package does not delay
+analysis for a package whose version response has arrived.
 
 The analyzed resources can return `pending`; the client polls each pending URL
 according to the pending cache interval. A pending URL does not reset the
 deadline. `unavailable` is terminal for the current run and is never polled.
 The client treats the affected metrics as missing under fail-open Policy.
 
-The client limits Fact Service request initiation to a sustained rate of 100
-requests per second, with burst capacity for brief concurrency. It also limits
-the number of outstanding requests to 200 so response bodies cannot overwhelm
-the client. Requests wait in two FIFO lanes: initial probes take priority over
-retries, while each lane preserves arrival order. Progress includes queued
-requests that are waiting for either rate or outstanding-request capacity.
+The client limits Fact Service request initiation with a 100-token bucket
+refilled at 100 tokens per second. It also limits the number of outstanding
+requests to 200 so response bodies cannot overwhelm the client. Requests wait
+in two FIFO lanes: initial probes take priority over retries, while each lane
+preserves arrival order. Progress includes queued requests that are waiting
+for either rate or outstanding-request capacity.
 
 If the deadline expires, the command fails with a single diagnostic that
 identifies the retrieval timeout. Ready data received before expiry remains
@@ -173,16 +175,15 @@ sequenceDiagram
     participant C as cargo-aprz
     participant S as Fact Service
     C->>C: Start one wait deadline
-    Note over C,S: Stage 1: Catalog
-    par Fetch deduplicated crate Catalog resources
+    Note over C,S: Collecting
+    par Fetch and memoize crate Catalog resources
         C->>S: GET /v1/crates/{name}
         S-->>C: ready or unavailable
     end
-    par Fetch version Catalog resources
+    par Fetch each version Catalog as soon as its crate Catalog is ready
         C->>S: GET /v1/crates/{name}/{version}
         S-->>C: ready with repo_spec, or unavailable
     end
-    Note over C,S: Stage 2: Collecting
     par Fetch found-version resources
         C->>S: GET /v1/crates/{name}/{version}/code
         S-->>C: ready, pending, or unavailable
@@ -208,22 +209,25 @@ sequenceDiagram
 
 Progress phase labels use the command's explicit color policy. Colored labels
 are bold cyan. Plain mode emits no ANSI styling.
-The progress display reports a determinate `Catalog` stage followed by a
-determinate `Collecting` stage. `Catalog` counts `unique_crates + refs`
-resources. `Collecting` counts `2*V + 3*R` resources, where `V` is the number of
-found versions and `R` is the number of unique repositories. The summary reads
-`loading dynamic facts for 2 packages (4/5 resources)` when no request is
-pending. With pending work, the summary reads `loading dynamic facts for 2
-packages (4/5 resources done, 1 waiting for analysis)`. The summary also reports
-requests as `queued` when the limiter holds them before HTTP initiation.
+The progress display reports one determinate `Collecting` phase. Its initial
+total counts the unique crate Catalog resources plus one version Catalog
+resource for each package. It adds code and docs resources for every found
+version and git, hosting, and coverage resources when a unique repository
+enters the shared collection. The summary reads `loading facts for 2 packages
+(4/5 resources)` when no request is pending. With pending work, the summary
+reads `loading facts for 2 packages (4/5 resources done, 1 waiting for
+analysis)`. The summary also reports requests as `queued` when the limiter
+holds them before HTTP initiation.
 A second line uses `Waiting on serde/code (7s)` and lists the oldest pending
-resources, up to a bounded display limit. Each entry uses a ceiling-rounded
-`(Ns)` countdown while sleeping, `(queued)` while awaiting limiter admission,
-and `(now)` while its retry request is in flight. Repository resource labels
-collapse matching owner and repository names, so `serde/serde` appears as
-`serde`. Entries leave the second line when their resource resolves; when no
-requests remain pending, the progress display returns to the single summary
-line.
+resources, with a maximum of three live entries. Remaining entries appear as
+`and N others`. Each entry uses a ceiling-rounded `(Ns)` countdown while
+sleeping, `(queued)` while awaiting limiter admission, and `(now)` while its
+retry request is in flight. Repository resource labels collapse matching
+owner and repository names, so `serde/serde` appears as `serde`. Entries leave
+the second line when their resource resolves; when no requests remain pending,
+the progress display returns to the single summary line. Once appraisal
+reporting runs, the console ends with a trailing `Analyzed N packages:` risk
+summary.
 
 ## Process outcomes
 

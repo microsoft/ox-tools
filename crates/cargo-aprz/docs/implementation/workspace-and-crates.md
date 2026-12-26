@@ -12,7 +12,7 @@ flowchart TD
     LIB["cargo-aprz-lib<br/>commands, HTTP client, local aggregation,<br/>metrics, CEL, reports"]
     WIRE["cargo-aprz-protocol<br/>shared protocol"]
     BACK["cargo-aprz-backend<br/>API, worker, ingest, refresh"]
-    AZ["Azure SDK and provider dependencies"]
+    AZ["azure_identity, fetch_azure,<br/>and provider dependencies"]
     ANA["ra_ap_syntax, rustdoc types,<br/>tar, git, offspring"]
 
     CLI --> LIB
@@ -53,11 +53,11 @@ cargo-aprz-backend
     storage/             -> Blob, Table, Queue adapters and key encoding
     ingest/              -> crates.io and RustSec stream processing and saving
     workers/             -> focused job dispatch, Claims, providers, idempotence
-    telemetry/           -> observed and OpenTelemetry setup
+    telemetry/           -> structured tracing stdout setup
     config/              -> validated clap arguments and role settings
 ```
 
-This boundary keeps role startup and tests close to the behavior they verify. Storage adapters expose domain operations instead of Azure SDK request builders. API, ingest, and worker code share lifecycle rules without sharing state across the container.
+This boundary keeps role startup and tests close to the behavior they verify. Storage adapters expose domain operations instead of dependency-specific request builders. API, ingest, and worker code share lifecycle rules without sharing state across the container.
 
 ## Toolchain and dependency constraints
 
@@ -67,18 +67,18 @@ The backend uses these dependency roles:
 
 - `fetch` with Tokio and rustls provides direct HTTP transport. It does not require OpenSSL development packages or read proxy settings from the environment.
 - `jiff` represents instants and civil dates; conversions at existing Chrono boundaries preserve negative fractional timestamp behavior.
-- `offspring` starts Git and `cargo metadata`, manages their child processes, and cancels them.
-- `observed`, `observed_destination`, `azure_resource_detector`, and `opentelemetry-otlp` emit vendor-neutral telemetry.
-- Azure SDK crates implement Managed Identity access to Blob, Table, Queue, and Key Vault.
+- `offspring` starts Git and `cargo metadata` and terminates their complete process trees on timeout or cancellation.
+- `tracing` and `tracing-subscriber` emit structured operational logs to standard output.
+- Official `azure_identity` credentials acquire Entra tokens through `fetch_azure`; the backend's direct `fetch`-based adapters send the signed Azure Storage REST requests.
 - `tar`, `flate2`, `ra_ap_syntax`, and `cargo_metadata` analyze the published `.crate` archive, which does not change.
 
 The backend reads individual records, updates records only when the stored value has not changed, scans Table data one page at a time, and sends tiny Queue messages.
 
 ## Client request pipeline
 
-The CLI uses HTTP/2 multiplexing to request independent URLs in Wave 1 and Wave 2. Wave 1 requests crate and exact-version catalog URLs. It launches Wave 2 immediately when the version URL returns: `/code` and `/docs` always start, while `/git`, `/hosting`, and `/coverage` start when the version URL supplies `repo_spec`.
+The CLI uses HTTP/2 multiplexing to request independent URLs in Wave 1 and Wave 2. Wave 1 requests crate and exact-version catalog URLs. For each package, the version response streams directly into Wave 2: `/code` and `/docs` always start, while `/git`, `/hosting`, and `/coverage` start when the version URL supplies `repo_spec`. One slow package does not create a global Wave 1 barrier for other packages.
 
-Each request stays independent through deduplication, polling, and aggregation. The client polls only `pending` responses. It treats `unavailable` as terminal for that run and applies fail-open policy to the missing metrics.
+Each request stays independent through deduplication, polling, and aggregation. A 100-request-per-second token bucket limits initiation, while a cap of 200 outstanding requests bounds response-body work. Waiters use two FIFO lanes, with initial probes ahead of retries. The client polls only `pending` responses. It treats `unavailable` as terminal for that run and applies fail-open policy to the missing metrics.
 
 ## Canonical identifiers
 

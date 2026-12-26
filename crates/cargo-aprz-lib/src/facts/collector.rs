@@ -18,7 +18,7 @@ use compact_str::CompactString;
 use fetch::HttpClient;
 use fetch::http::header::ACCEPT;
 use fetch::tokio::TokioDeps;
-use futures_util::future::try_join_all;
+use futures_util::stream::{FuturesUnordered, TryStreamExt};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use ohno::{IntoAppError, app_err};
@@ -49,6 +49,65 @@ const MAX_OUTSTANDING_REQUESTS: usize = 200;
 const MAX_DISPLAYED_PENDING: usize = 3;
 
 type CatalogMemo = Arc<Mutex<HashMap<Arc<str>, Arc<OnceCell<Result<Arc<StatusEnvelope<CrateCatalogPayload>>>>>>>>;
+type RepoMemo = Arc<Mutex<HashMap<RepoSpec, Arc<OnceCell<Result<Arc<RepositoryFacts>>>>>>>;
+
+/// Maintains the collection progress pair behind one lock.
+///
+/// The pair always advances through this type, and snapshots observe `total` and
+/// `completed` from the same transition point, so `completed <= total` holds for
+/// every rendered sample.
+struct ProgressCounters {
+    values: Mutex<(u64, u64)>,
+}
+
+impl ProgressCounters {
+    /// Creates progress counters with the initial request total.
+    fn new(total: u64) -> Self {
+        Self {
+            values: Mutex::new((total, 0)),
+        }
+    }
+
+    /// Adds newly discovered resources to the total.
+    fn add_total(&self, amount: u64) {
+        let mut values = self.values.lock().expect("progress counter lock is not poisoned");
+        values.0 = values
+            .0
+            .checked_add(amount)
+            .expect("the number of collection resources fits in u64");
+    }
+
+    /// Removes a planned resource that cannot be requested.
+    fn sub_total(&self, amount: u64) {
+        let mut values = self.values.lock().expect("progress counter lock is not poisoned");
+        values.0 = values
+            .0
+            .checked_sub(amount)
+            .expect("collection cannot remove more resources than its current total");
+        assert!(
+            values.1 <= values.0,
+            "removing planned resources cannot make completed progress exceed the total"
+        );
+    }
+
+    /// Records one completed resource.
+    fn inc_completed(&self) {
+        let mut values = self.values.lock().expect("progress counter lock is not poisoned");
+        values.1 = values
+            .1
+            .checked_add(1)
+            .expect("the number of completed collection resources fits in u64");
+        assert!(
+            values.1 <= values.0,
+            "a resource is added to the total before its completion can advance progress"
+        );
+    }
+
+    /// Returns an atomic snapshot of total and completed resources.
+    fn snapshot(&self) -> (u64, u64) {
+        *self.values.lock().expect("progress counter lock is not poisoned")
+    }
+}
 
 /// Coordinates request initiation and active response handling across collector tasks.
 struct RequestLimiter {
@@ -397,11 +456,15 @@ impl Collector {
         }
     }
 
-    /// Collects each requested crate through the Catalog and dynamic-fact stages.
+    /// Collects each requested crate and streams dynamic facts as soon as catalog data is ready.
     ///
     /// # Errors
     ///
     /// Returns an error for transport, protocol, server, or overall wait-timeout failures.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeping the streaming futures and their shared state in one scope makes fail-fast cancellation of every sibling explicit"
+    )]
     pub async fn collect(&self, crate_refs: &[CrateRef], _include_suggestions: bool) -> Result<impl Iterator<Item = CrateFacts>> {
         let _progress = ProgressCompletion::new(self.progress.as_ref());
         if crate_refs.is_empty() {
@@ -410,165 +473,141 @@ impl Collector {
 
         let stopwatch = self.clock.stopwatch();
         let references = deduplicate(crate_refs);
-        let selections = self.collect_catalog(&references, &stopwatch).await?;
-        if selections.iter().all(|selection| selection.found().is_none()) {
-            return Ok(selections
-                .into_iter()
-                .map(CatalogSelection::into_facts)
-                .collect::<Vec<_>>()
-                .into_iter());
-        }
-        self.collect_dynamic(selections, &stopwatch).await.map(Vec::into_iter)
-    }
-
-    /// Loads the deduplicated crate and version Catalog resources in input order.
-    async fn collect_catalog(&self, references: &[CrateRef], stopwatch: &Stopwatch) -> Result<Vec<CatalogSelection>> {
         let catalog_requests: CatalogMemo = Arc::new(Mutex::new(HashMap::default()));
+        let repository_requests: RepoMemo = Arc::new(Mutex::new(HashMap::default()));
+        let pending = Arc::new(PendingTracker::new(&self.clock));
         let package_count = references.len();
         let package_count_u64 = u64::try_from(package_count).expect("the number of packages fits in u64");
-        let unique_names: Vec<Arc<str>> = references
-            .iter()
-            .map(CrateRef::name_arc)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let unique_crate_count = unique_names.len();
-        let catalog_total = Arc::new(AtomicU64::new(
+        let unique_crate_count = references.iter().map(CrateRef::name_arc).collect::<HashSet<_>>().len();
+        let progress_counters = Arc::new(ProgressCounters::new(
             u64::try_from(unique_crate_count)
                 .expect("the number of unique crates fits in u64")
                 .checked_add(package_count_u64)
-                .expect("the number of catalog requests fits in u64"),
+                .expect("the number of initial requests fits in u64"),
         ));
-        let catalog_completed = Arc::new(AtomicU64::new(0));
 
-        self.set_catalog_progress(
+        self.set_collection_progress(
             package_count,
             package_count_u64,
-            Arc::clone(&catalog_total),
-            Arc::clone(&catalog_completed),
+            Arc::clone(&progress_counters),
+            Arc::clone(&pending),
             Arc::clone(&self.limiter),
         );
 
-        let catalog_envelopes = try_join_all(unique_names.into_iter().map(|name| {
-            let catalog_requests = Arc::clone(&catalog_requests);
-            let catalog_completed = Arc::clone(&catalog_completed);
-            async move {
-                let envelope = self.crate_catalog(&name, stopwatch, catalog_requests).await;
-                catalog_completed.fetch_add(1, Ordering::Relaxed);
-                envelope.map(|envelope| (name, envelope))
-            }
-        }))
-        .await?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
+        let mut in_flight = references
+            .iter()
+            .enumerate()
+            .map(|(index, reference)| {
+                let catalog_requests = Arc::clone(&catalog_requests);
+                let repository_requests = Arc::clone(&repository_requests);
+                let progress_counters = Arc::clone(&progress_counters);
+                let pending = Arc::clone(&pending);
+                let stopwatch = &stopwatch;
+                async move {
+                    let catalog = self
+                        .crate_catalog(reference.name(), stopwatch, catalog_requests, &progress_counters)
+                        .await?;
+                    let Some(crate_data) = catalog.data().cloned() else {
+                        // The initial total includes a version lookup for every package, but a missing crate has none.
+                        progress_counters.sub_total(1);
+                        return Ok((index, missing_crate(reference, ProviderResult::CrateNotFound)));
+                    };
+                    let version = match reference.version_arc() {
+                        Some(version) => version,
+                        None => Arc::new(
+                            Version::parse(&crate_data.latest_version)
+                                .into_app_err_with(|| format!("parsing latest version for crate '{}'", reference.name()))?,
+                        ),
+                    };
+                    let spec = CrateSpec::from_arcs(reference.name_arc(), Arc::clone(&version));
+                    let version_path = version_url_path(reference.name(), &version.to_string());
+                    let version_envelope = self
+                        .fetch_terminal::<VersionCatalogPayload>(&version_path, stopwatch, Some(&pending))
+                        .await;
+                    // Every terminal version catalog request completes exactly once, even when the request fails.
+                    progress_counters.inc_completed();
+                    let StatusEnvelope::Ready { data: version_data, .. } = version_envelope? else {
+                        return Ok((index, missing_version(spec)));
+                    };
 
-        let mut selections = (0..package_count).map(|_| None).collect::<Vec<Option<CatalogSelection>>>();
-        let mut version_requests = Vec::new();
-        for (index, reference) in references.iter().enumerate() {
-            let catalog = catalog_envelopes
-                .get(reference.name())
-                .expect("every reference name has a catalog request");
-            let Some(crate_data) = catalog.data().cloned() else {
-                catalog_total.fetch_sub(1, Ordering::Relaxed);
-                selections[index] = Some(CatalogSelection::Missing(Box::new(missing_crate(
-                    reference,
-                    ProviderResult::CrateNotFound,
-                ))));
-                continue;
-            };
-
-            let version = match reference.version_arc() {
-                Some(version) => version,
-                None => Arc::new(
-                    Version::parse(&crate_data.latest_version)
-                        .into_app_err_with(|| format!("parsing latest version for crate '{}'", reference.name()))?,
-                ),
-            };
-            let spec = CrateSpec::from_arcs(reference.name_arc(), Arc::clone(&version));
-            version_requests.push((index, reference.clone(), crate_data, version, spec));
-        }
-
-        let version_envelopes = try_join_all(version_requests.into_iter().map(|(index, reference, crate_data, version, spec)| {
-            let catalog_completed = Arc::clone(&catalog_completed);
-            async move {
-                let version_path = version_url_path(reference.name(), &version.to_string());
-                let envelope = self.fetch_terminal::<VersionCatalogPayload>(&version_path, stopwatch).await;
-                catalog_completed.fetch_add(1, Ordering::Relaxed);
-                envelope.map(|envelope| (index, reference, crate_data, version, spec, envelope))
-            }
-        }))
-        .await?;
-
-        for (index, reference, crate_data, version, spec, version_envelope) in version_envelopes {
-            selections[index] = Some(match version_envelope {
-                StatusEnvelope::Ready { data, .. } => CatalogSelection::Found(Box::new(FoundVersion {
-                    reference,
-                    crate_data,
-                    version_data: data,
-                    version,
-                    spec,
-                })),
-                StatusEnvelope::Pending { .. } | StatusEnvelope::Unavailable { .. } => {
-                    CatalogSelection::Missing(Box::new(missing_version(spec)))
+                    // A found version always contributes code and docs; repository work is memoized separately.
+                    progress_counters.add_total(2);
+                    let repo = version_data.repo_spec.clone();
+                    let code = async {
+                        let path = code_url_path(reference.name(), &version.to_string());
+                        self.fetch_dynamic::<CodePayload>(
+                            &path,
+                            &format!("{}/code", reference.name()),
+                            stopwatch,
+                            &progress_counters,
+                            &pending,
+                        )
+                        .await
+                    };
+                    let docs = async {
+                        let path = docs_url_path(reference.name(), &version.to_string());
+                        self.fetch_dynamic::<DocsPayload>(
+                            &path,
+                            &format!("{}/docs", reference.name()),
+                            stopwatch,
+                            &progress_counters,
+                            &pending,
+                        )
+                        .await
+                    };
+                    let repository = async {
+                        match repo {
+                            Some(repo) => self
+                                .repository_facts_memo(repo, stopwatch, repository_requests, &progress_counters, &pending)
+                                .await
+                                .map(Some),
+                            None => Ok(None),
+                        }
+                    };
+                    let (code, docs, repository) = tokio::try_join!(code, docs, repository)?;
+                    Self::assemble_facts(
+                        FoundVersion {
+                            reference: reference.clone(),
+                            crate_data,
+                            version_data,
+                            version,
+                            spec,
+                        },
+                        &code,
+                        &docs,
+                        repository.as_deref(),
+                    )
+                    .map(|fact| (index, fact))
                 }
-            });
+            })
+            .collect::<FuturesUnordered<_>>();
+        let mut facts = (0..package_count).map(|_| None).collect::<Vec<Option<CrateFacts>>>();
+        while let Some((index, fact)) = in_flight.try_next().await? {
+            facts[index] = Some(fact);
         }
-
-        Ok(selections
+        Ok(facts
             .into_iter()
-            .map(|selection| selection.expect("every reference receives a catalog selection"))
-            .collect())
+            .map(|fact| fact.expect("every completed collection receives an ordered fact"))
+            .collect::<Vec<_>>()
+            .into_iter())
     }
 
-    /// Registers the Catalog stage's resource-count and package-count callback.
-    fn set_catalog_progress(
+    /// Registers the collection resource count and package count callback.
+    fn set_collection_progress(
         &self,
         package_count: usize,
         package_count_u64: u64,
-        total: Arc<AtomicU64>,
-        completed: Arc<AtomicU64>,
-        limiter: Arc<RequestLimiter>,
-    ) {
-        self.progress.set_phase("Catalog");
-        self.progress.set_determinate(Box::new(move || {
-            let total = total.load(Ordering::Relaxed);
-            let completed = completed.load(Ordering::Relaxed);
-            let queued = limiter.queued_count();
-            let suffix = if queued == 0 {
-                String::new()
-            } else {
-                format!(" done, {queued} queued")
-            };
-            (
-                total,
-                completed,
-                format!(
-                    "loading catalog facts for {package_count} {} ({completed}/{total} {}{suffix})",
-                    plural(package_count_u64, "package"),
-                    plural(total, "resource"),
-                ),
-            )
-        }));
-    }
-
-    /// Registers the Collecting stage's resource and pending-analysis callback.
-    fn set_dynamic_progress(
-        &self,
-        version_count: usize,
-        version_count_u64: u64,
-        dynamic_total: usize,
-        completed: Arc<AtomicU64>,
+        counters: Arc<ProgressCounters>,
         pending: Arc<PendingTracker>,
         limiter: Arc<RequestLimiter>,
     ) {
         self.progress.set_phase("Collecting");
         self.progress.set_determinate(Box::new(move || {
-            let total = u64::try_from(dynamic_total).expect("the number of dynamic resources fits in u64");
-            let completed = completed.load(Ordering::Relaxed);
+            let (total, completed) = counters.snapshot();
             let (waiting, waiting_line) = pending.snapshot();
             let queued = limiter.queued_count();
             let resource = plural(total, "resource");
-            let package = plural(version_count_u64, "package");
+            let package = plural(package_count_u64, "package");
             let mut suffix = String::new();
             if waiting > 0 || queued > 0 {
                 suffix.push_str(" done");
@@ -579,7 +618,7 @@ impl Collector {
             if queued > 0 {
                 write!(suffix, ", {queued} queued").expect("writing to String cannot fail");
             }
-            let summary = format!("loading dynamic facts for {version_count} {package} ({completed}/{total} {resource}{suffix})");
+            let summary = format!("loading facts for {package_count} {package} ({completed}/{total} {resource}{suffix})");
             if waiting > 0
                 && let Some(waiting_line) = waiting_line
             {
@@ -590,105 +629,12 @@ impl Collector {
         }));
     }
 
-    /// Loads all version and repository dynamic resources concurrently.
-    async fn collect_dynamic(&self, selections: Vec<CatalogSelection>, stopwatch: &Stopwatch) -> Result<Vec<CrateFacts>> {
-        let version_count = selections
-            .iter()
-            .filter(|selection| matches!(selection, CatalogSelection::Found(_)))
-            .count();
-        let version_count_u64 = u64::try_from(version_count).expect("the number of versions fits in u64");
-        let repositories: Vec<RepoSpec> = selections
-            .iter()
-            .filter_map(CatalogSelection::found)
-            .filter_map(|found| found.version_data.repo_spec.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        // Every found version contributes code and docs, while each unique repository
-        // contributes git, hosting, and coverage.
-        let dynamic_total = 2_usize
-            .checked_mul(version_count)
-            .and_then(|versions| {
-                3_usize
-                    .checked_mul(repositories.len())
-                    .and_then(|repositories| versions.checked_add(repositories))
-            })
-            .expect("the number of dynamic requests fits in usize");
-        let dynamic_completed = Arc::new(AtomicU64::new(0));
-        let pending = Arc::new(PendingTracker::new(&self.clock));
-        self.set_dynamic_progress(
-            version_count,
-            version_count_u64,
-            dynamic_total,
-            Arc::clone(&dynamic_completed),
-            Arc::clone(&pending),
-            Arc::clone(&self.limiter),
-        );
-
-        let found_indices = selections
-            .iter()
-            .enumerate()
-            .filter_map(|(index, selection)| selection.found().map(|found| (index, found)))
-            .collect::<Vec<_>>();
-        let code_requests = try_join_all(found_indices.iter().map(|(index, found)| {
-            let completed = Arc::clone(&dynamic_completed);
-            let pending = Arc::clone(&pending);
-            async move {
-                let version = found.version.to_string();
-                let path = code_url_path(found.reference.name(), &version);
-                let label = format!("{}/code", found.reference.name());
-                self.fetch_dynamic::<CodePayload>(&path, &label, stopwatch, &completed, &pending)
-                    .await
-                    .map(|envelope| (*index, envelope))
-            }
-        }));
-        let docs_requests = try_join_all(found_indices.iter().map(|(index, found)| {
-            let completed = Arc::clone(&dynamic_completed);
-            let pending = Arc::clone(&pending);
-            async move {
-                let version = found.version.to_string();
-                let path = docs_url_path(found.reference.name(), &version);
-                let label = format!("{}/docs", found.reference.name());
-                self.fetch_dynamic::<DocsPayload>(&path, &label, stopwatch, &completed, &pending)
-                    .await
-                    .map(|envelope| (*index, envelope))
-            }
-        }));
-        let repository_requests = try_join_all(repositories.into_iter().map(|repo| {
-            let dynamic_completed = Arc::clone(&dynamic_completed);
-            let pending = Arc::clone(&pending);
-            async move {
-                self.repository_facts(&repo, stopwatch, &dynamic_completed, &pending)
-                    .await
-                    .map(|facts| (repo, facts))
-            }
-        }));
-
-        let (code_results, docs_results, repository_results) = tokio::try_join!(code_requests, docs_requests, repository_requests)?;
-        let mut code_results = code_results.into_iter().collect::<HashMap<_, _>>();
-        let mut docs_results = docs_results.into_iter().collect::<HashMap<_, _>>();
-        let repository_results = repository_results.into_iter().collect::<HashMap<_, _>>();
-        let facts = selections
-            .into_iter()
-            .enumerate()
-            .map(|(index, selection)| match selection {
-                CatalogSelection::Missing(facts) => Ok(*facts),
-                CatalogSelection::Found(found) => {
-                    let code_result = code_results.remove(&index).expect("every found version has a code request");
-                    let docs_result = docs_results.remove(&index).expect("every found version has a docs request");
-                    Self::assemble_facts(*found, &code_result, &docs_result, &repository_results)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(facts)
-    }
-
     /// Combines catalog and dynamic results into the report model for one target.
     fn assemble_facts(
         found: FoundVersion,
         code_result: &StatusEnvelope<CodePayload>,
         docs_result: &StatusEnvelope<DocsPayload>,
-        repository_results: &HashMap<RepoSpec, RepositoryFacts>,
+        repo_facts: Option<&RepositoryFacts>,
     ) -> Result<CrateFacts> {
         let FoundVersion {
             reference,
@@ -697,7 +643,6 @@ impl Collector {
             version,
             spec,
         } = found;
-        let repo_facts = version_data.repo_spec.as_ref().and_then(|repo| repository_results.get(repo));
         let code_data = code_result
             .data()
             .map(|payload| CodeData {
@@ -752,7 +697,7 @@ impl Collector {
         &self,
         repo: &RepoSpec,
         stopwatch: &Stopwatch,
-        completed: &AtomicU64,
+        counters: &ProgressCounters,
         pending: &PendingTracker,
     ) -> Result<RepositoryFacts> {
         let git_path = git_url_path(repo);
@@ -762,9 +707,9 @@ impl Collector {
         let hosting_label = repo_resource_label(repo, "hosting");
         let coverage_label = repo_resource_label(repo, "coverage");
         let (git, hosting, coverage) = tokio::try_join!(
-            self.fetch_dynamic::<GitPayload>(&git_path, &git_label, stopwatch, completed, pending),
-            self.fetch_dynamic::<HostingPayload>(&hosting_path, &hosting_label, stopwatch, completed, pending),
-            self.fetch_dynamic::<CoveragePayload>(&coverage_path, &coverage_label, stopwatch, completed, pending),
+            self.fetch_dynamic::<GitPayload>(&git_path, &git_label, stopwatch, counters, pending),
+            self.fetch_dynamic::<HostingPayload>(&hosting_path, &hosting_label, stopwatch, counters, pending),
+            self.fetch_dynamic::<CoveragePayload>(&coverage_path, &coverage_label, stopwatch, counters, pending),
         )?;
 
         Ok(RepositoryFacts {
@@ -807,6 +752,7 @@ impl Collector {
         name: &str,
         stopwatch: &Stopwatch,
         requests: CatalogMemo,
+        counters: &ProgressCounters,
     ) -> Result<Arc<StatusEnvelope<CrateCatalogPayload>>> {
         let cell = {
             let mut requests = requests.lock().expect("catalog memo lock is not poisoned");
@@ -815,11 +761,42 @@ impl Collector {
         match cell
             .get_or_init(|| async {
                 let path = crate_url_path(name);
-                self.fetch_terminal(&path, stopwatch).await.map(Arc::new)
+                let result = self.fetch_terminal(&path, stopwatch, None).await.map(Arc::new);
+                // One memoized crate lookup advances the shared progress counter exactly once.
+                counters.inc_completed();
+                result
             })
             .await
         {
             Ok(envelope) => Ok(Arc::clone(envelope)),
+            Err(error) => Err(app_err!("{error:#}")),
+        }
+    }
+
+    /// Returns the shared facts for a repository while issuing each resource only once.
+    async fn repository_facts_memo(
+        &self,
+        repo: RepoSpec,
+        stopwatch: &Stopwatch,
+        requests: RepoMemo,
+        counters: &ProgressCounters,
+        pending: &PendingTracker,
+    ) -> Result<Arc<RepositoryFacts>> {
+        let cell = {
+            let mut requests = requests
+                .lock()
+                .expect("repository memo remains unpoisoned because it only inserts shared request cells");
+            Arc::clone(requests.entry(repo.clone()).or_insert_with(|| {
+                // Repository dynamic work contributes three resources when its memo entry is first created.
+                counters.add_total(3);
+                Arc::new(OnceCell::new())
+            }))
+        };
+        match cell
+            .get_or_init(|| async { self.repository_facts(&repo, stopwatch, counters, pending).await.map(Arc::new) })
+            .await
+        {
+            Ok(facts) => Ok(Arc::clone(facts)),
             Err(error) => Err(app_err!("{error:#}")),
         }
     }
@@ -829,22 +806,22 @@ impl Collector {
         path: &str,
         label: &str,
         stopwatch: &Stopwatch,
-        completed: &AtomicU64,
+        counters: &ProgressCounters,
         pending: &PendingTracker,
     ) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
     {
         let envelope = self.fetch_with_polling(path, label, stopwatch, Some(pending)).await?;
-        completed.fetch_add(1, Ordering::Relaxed);
+        counters.inc_completed();
         Ok(envelope)
     }
 
-    async fn fetch_terminal<T>(&self, path: &str, stopwatch: &Stopwatch) -> Result<StatusEnvelope<T>>
+    async fn fetch_terminal<T>(&self, path: &str, stopwatch: &Stopwatch, pending: Option<&PendingTracker>) -> Result<StatusEnvelope<T>>
     where
         T: serde::de::DeserializeOwned,
     {
-        self.fetch_with_polling(path, path, stopwatch, None).await
+        self.fetch_with_polling(path, path, stopwatch, pending).await
     }
 
     async fn fetch_with_polling<T>(
@@ -1142,32 +1119,6 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
-/// Carries a catalog-stage result to final ordered assembly.
-enum CatalogSelection {
-    Missing(Box<CrateFacts>),
-    Found(Box<FoundVersion>),
-}
-
-impl CatalogSelection {
-    /// Borrows the version data when this selection found an existing version.
-    fn found(&self) -> Option<&FoundVersion> {
-        match self {
-            Self::Missing(_) => None,
-            Self::Found(found) => Some(found),
-        }
-    }
-
-    /// Extracts the terminal missing result used before dynamic collection starts.
-    fn into_facts(self) -> CrateFacts {
-        match self {
-            Self::Missing(facts) => *facts,
-            Self::Found(_) => {
-                unreachable!("only missing results return before the dynamic stage")
-            }
-        }
-    }
-}
-
 /// Contains the catalog payloads needed to issue and assemble dynamic requests.
 struct FoundVersion {
     reference: CrateRef,
@@ -1345,8 +1296,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use cargo_aprz_protocol::{
-        AdvisoryCountsPayload, CodePayload, CrateCatalogPayload, DocsPayload, MonthlyDownloadsPayload, OwnerPayload, OwnerPayloadKind,
-        RepoSpec, StatusEnvelope, VersionCatalogPayload,
+        AdvisoryCountsPayload, CodePayload, CoveragePayload, CrateCatalogPayload, DocsPayload, GitPayload, HostingPayload,
+        MonthlyDownloadsPayload, OwnerPayload, OwnerPayloadKind, RepoSpec, StatusEnvelope, VersionCatalogPayload,
     };
     use tick::ClockControl;
     use url::Url;
@@ -1386,6 +1337,15 @@ mod tests {
         fn live_message(&self) -> Option<String> {
             let state = self.state.lock().expect("progress state lock is not poisoned");
             state.callback.as_ref().map(|callback| callback().2)
+        }
+
+        /// Returns the current determinate progress pair.
+        fn live_counts(&self) -> Option<(u64, u64)> {
+            let state = self.state.lock().expect("progress state lock is not poisoned");
+            state.callback.as_ref().map(|callback| {
+                let (total, completed, _) = callback();
+                (total, completed)
+            })
         }
 
         /// Returns the message captured when the collector completed.
@@ -1747,6 +1707,376 @@ mod tests {
         let final_message = progress.final_message().expect("completion renders final progress");
         assert!(!final_message.contains('\n'));
         assert!(!final_message.contains("Waiting on"));
+    }
+
+    #[tokio::test]
+    async fn wave2_launches_before_other_packages_finish_wave1() {
+        let server = MockServer::start().await;
+        mount_named_crate_catalog(&server, "fast").await;
+        mount_named_crate_catalog(&server, "slow").await;
+        mount_named_version(&server, "fast", None).await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/crates/slow/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::<VersionCatalogPayload>::pending(5)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_named_version(&server, "slow", None).await;
+        mount_named_code_and_docs(&server, "fast").await;
+        mount_named_code_and_docs(&server, "slow").await;
+
+        let control = ClockControl::new();
+        let progress = TestProgress::new();
+        let collector = Collector::new_with_clock(
+            Url::parse(&server.uri()).expect("wiremock URL"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            progress.clone(),
+            &control.to_clock(),
+        );
+        let collection = tokio::spawn(async move {
+            collector
+                .collect(&[CrateRef::new("fast", None), CrateRef::new("slow", None)], false)
+                .await
+                .map(Iterator::collect::<Vec<_>>)
+        });
+
+        loop {
+            if let Some((total, completed)) = progress.live_counts()
+                && completed >= 3
+            {
+                assert_eq!(total, 6);
+                break;
+            }
+            assert!(!collection.is_finished(), "collection finished while the slow version was pending");
+            tokio::task::yield_now().await;
+        }
+        loop {
+            if let Some((_, completed)) = progress.live_counts()
+                && completed >= 5
+            {
+                break;
+            }
+            assert!(!collection.is_finished(), "collection finished before the slow version retry");
+            tokio::task::yield_now().await;
+        }
+        let requests = server.received_requests().await.expect("wiremock request recording is enabled");
+        assert!(requests.iter().any(|request| request.url.path() == "/v1/crates/fast/1.0.0/code"));
+
+        control.advance(Duration::from_secs(5));
+        let facts = collection.await.expect("collection task completes").expect("collection succeeds");
+        assert_eq!(
+            facts.iter().map(|facts| facts.crate_spec.name()).collect::<Vec<_>>(),
+            ["fast", "slow"]
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_repository_requests_are_memoized_during_streaming_launch() {
+        let server = MockServer::start().await;
+        let repo = RepoSpec::parse(&Url::parse("https://github.com/shared/repository").expect("repository URL is valid"))
+            .expect("repository specification is valid");
+        for name in ["first", "second"] {
+            mount_named_crate_catalog(&server, name).await;
+            mount_named_version(&server, name, Some(repo.clone())).await;
+            mount_named_code_and_docs(&server, name).await;
+        }
+        for (resource, payload) in [
+            (
+                "git",
+                serde_json::to_value(StatusEnvelope::ready(GitPayload {
+                    contributors: 1,
+                    commits_last_90_days: 1,
+                    commits_last_180_days: 2,
+                    commits_last_365_days: 3,
+                    commit_count: 4,
+                    first_commit_at: 1,
+                    last_commit_at: 2,
+                    workflows_detected: true,
+                    miri_detected: true,
+                    clippy_detected: true,
+                }))
+                .expect("git fixture serializes"),
+            ),
+            (
+                "hosting",
+                serde_json::to_value(StatusEnvelope::ready(HostingPayload {
+                    collected_at: 3,
+                    stars: 10,
+                    forks: 2,
+                    subscribers: 1,
+                    label_table: Vec::new(),
+                    issues: Vec::new(),
+                    pull_requests: Vec::new(),
+                }))
+                .expect("hosting fixture serializes"),
+            ),
+            (
+                "coverage",
+                serde_json::to_value(StatusEnvelope::ready(CoveragePayload {
+                    code_coverage_percentage: 100.0,
+                }))
+                .expect("coverage fixture serializes"),
+            ),
+        ] {
+            Mock::given(wiremock::matchers::method("GET"))
+                .and(path(format!("/v1/repos/github.com/shared/repository/{resource}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let collector = Collector::new(
+            Url::parse(&server.uri()).expect("wiremock URL"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+        );
+        let facts_count = collector
+            .collect(&[CrateRef::new("first", None), CrateRef::new("second", None)], false)
+            .await
+            .expect("shared repository collection succeeds")
+            .count();
+
+        assert_eq!(facts_count, 2);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn fail_fast_collection_does_not_restart_shared_repository_requests() {
+        const PACKAGE_COUNT: usize = 31;
+        let server = MockServer::start().await;
+        let repo = RepoSpec::parse(&Url::parse("https://github.com/shared/repository").expect("repository URL is valid"))
+            .expect("repository specification is valid");
+        let mut references = Vec::with_capacity(PACKAGE_COUNT);
+        for index in 0..PACKAGE_COUNT {
+            let name = format!("package-{index:02}");
+            references.push(CrateRef::new(name.clone(), None));
+            mount_named_crate_catalog(&server, &name).await;
+            mount_named_version(&server, &name, Some(repo.clone())).await;
+            mount_named_docs(&server, &name).await;
+            if index == 0 {
+                Mock::given(wiremock::matchers::method("GET"))
+                    .and(path(format!("/v1/crates/{name}/1.0.0/code")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::<CodePayload>::pending(5)))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(wiremock::matchers::method("GET"))
+                    .and(path(format!("/v1/crates/{name}/1.0.0/code")))
+                    .respond_with(ResponseTemplate::new(500))
+                    .mount(&server)
+                    .await;
+            } else {
+                mount_named_code(&server, &name).await;
+            }
+        }
+        mount_shared_repository_pending_git(&server).await;
+
+        let control = ClockControl::new();
+        let clock = control.to_clock();
+        let mut collector = Collector::new_with_clock(
+            Url::parse(&server.uri()).expect("wiremock URL"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+            &clock,
+        );
+        // The regression concerns cancellation, not rate admission; all fixture probes fit in this deterministic bucket.
+        collector.limiter = RequestLimiter::with_limits(&clock, 1_000, Duration::from_millis(10), 1_000);
+        let collection = tokio::spawn(async move { collector.collect(&references, false).await.map(Iterator::collect::<Vec<_>>) });
+
+        for _ in 0..10_000 {
+            let requests = server.received_requests().await.expect("wiremock request recording is enabled");
+            let has_git = requests
+                .iter()
+                .any(|request| request.url.path() == "/v1/repos/github.com/shared/repository/git");
+            let has_failing_code = requests
+                .iter()
+                .any(|request| request.url.path() == "/v1/crates/package-00/1.0.0/code");
+            if has_git && has_failing_code {
+                break;
+            }
+            assert!(
+                !collection.is_finished(),
+                "collection failed before both cancellable requests started"
+            );
+            tokio::task::yield_now().await;
+        }
+        let requests = server.received_requests().await.expect("wiremock request recording is enabled");
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.path() == "/v1/repos/github.com/shared/repository/git"),
+            "the repository request must start before the failing retry"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.path() == "/v1/crates/package-00/1.0.0/code"),
+            "the failing code request must start before the clock advances"
+        );
+
+        control.advance(Duration::from_secs(5));
+        let result = collection.await.expect("collection task completes");
+        assert!(result.is_err(), "the failing code retry terminates collection");
+
+        let requests = server.received_requests().await.expect("wiremock request recording is enabled");
+        for resource in ["git", "hosting", "coverage"] {
+            let path = format!("/v1/repos/github.com/shared/repository/{resource}");
+            assert!(
+                requests.iter().filter(|request| request.url.path() == path).count() <= 1,
+                "{resource} request restarted after a sibling failure"
+            );
+        }
+    }
+
+    /// Mounts catalog selection for a named test crate.
+    async fn mount_named_crate_catalog(server: &MockServer, name: &str) {
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path(format!("/v1/crates/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(CrateCatalogPayload {
+                name: name.to_owned(),
+                created_at: 1,
+                updated_at: 2,
+                repository: None,
+                categories: Vec::new(),
+                keywords: Vec::new(),
+                owners: Vec::new(),
+                monthly_downloads: Vec::new(),
+                downloads: 1,
+                dependents: 1,
+                versions_last_90_days: 1,
+                versions_last_180_days: 1,
+                versions_last_365_days: 1,
+                total_advisories: AdvisoryCountsPayload::default(),
+                latest_version: "1.0.0".to_owned(),
+                catalog_updated_at: 2,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the version catalog for a named test crate.
+    async fn mount_named_version(server: &MockServer, name: &str, repo_spec: Option<RepoSpec>) {
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path(format!("/v1/crates/{name}/1.0.0")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(test_version_payload(name, repo_spec))))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts code and docs resources for a named test crate.
+    async fn mount_named_code_and_docs(server: &MockServer, name: &str) {
+        mount_named_code(server, name).await;
+        mount_named_docs(server, name).await;
+    }
+
+    /// Mounts the code resource for a named test crate.
+    async fn mount_named_code(server: &MockServer, name: &str) {
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path(format!("/v1/crates/{name}/1.0.0/code")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(test_code_payload())))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the docs resource for a named test crate.
+    async fn mount_named_docs(server: &MockServer, name: &str) {
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path(format!("/v1/crates/{name}/1.0.0/docs")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(DocsPayload {
+                doc_coverage_percentage: 100.0,
+                public_api_elements: 1,
+                undocumented_elements: 0,
+                examples_in_docs: 0,
+                has_crate_level_docs: true,
+                broken_doc_links: 0,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts one shared repository whose git request remains pending during a sibling failure.
+    async fn mount_shared_repository_pending_git(server: &MockServer) {
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/repos/github.com/shared/repository/git"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::<GitPayload>::pending(60)))
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/repos/github.com/shared/repository/git"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(GitPayload {
+                contributors: 1,
+                commits_last_90_days: 1,
+                commits_last_180_days: 2,
+                commits_last_365_days: 3,
+                commit_count: 4,
+                first_commit_at: 1,
+                last_commit_at: 2,
+                workflows_detected: true,
+                miri_detected: true,
+                clippy_detected: true,
+            })))
+            .mount(server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/repos/github.com/shared/repository/hosting"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(HostingPayload {
+                collected_at: 3,
+                stars: 10,
+                forks: 2,
+                subscribers: 1,
+                label_table: Vec::new(),
+                issues: Vec::new(),
+                pull_requests: Vec::new(),
+            })))
+            .mount(server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/v1/repos/github.com/shared/repository/coverage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(CoveragePayload {
+                code_coverage_percentage: 100.0,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Creates a minimal ready code payload for collector tests.
+    fn test_code_payload() -> CodePayload {
+        CodePayload {
+            source_files_analyzed: 1,
+            source_files_with_errors: 0,
+            production_lines: 1,
+            test_lines: 0,
+            comment_lines: 0,
+            unsafe_count: 0,
+            example_count: 0,
+        }
+    }
+
+    /// Creates version catalog data with the requested repository identity.
+    fn test_version_payload(name: &str, repo_spec: Option<RepoSpec>) -> VersionCatalogPayload {
+        VersionCatalogPayload {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Test crate".to_owned(),
+            homepage: None,
+            documentation: None,
+            license: "MIT".to_owned(),
+            rust_version: "1.85".to_owned(),
+            edition: Some("2021".to_owned()),
+            features: BTreeMap::default(),
+            created_at: 1,
+            updated_at: 2,
+            yanked: false,
+            downloads: 1,
+            monthly_downloads: Vec::new(),
+            advisories: AdvisoryCountsPayload::default(),
+            repo_spec,
+        }
     }
 
     /// Mounts the catalog data needed for the pending-progress collector test.
