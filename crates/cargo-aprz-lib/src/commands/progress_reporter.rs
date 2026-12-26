@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn determinate_message_collapses_after_second_line_disappears() {
         let term = CaptureTerm::default();
-        let message = Arc::new(Mutex::new("working\nWaiting on serde/code (retrying in 1s)".to_owned()));
+        let message = Arc::new(Mutex::new("working\nWaiting on serde/code (1s)".to_owned()));
         let control = ClockControl::new();
         let reporter = ProgressReporter::with_clock(
             Duration::ZERO,
@@ -702,7 +702,7 @@ mod tests {
         reporter.refresh();
         let rendered = term.contents();
         assert!(rendered.contains("working"), "{rendered:?}");
-        assert!(rendered.contains("Waiting on serde/code (retrying in 1s)"), "{rendered:?}");
+        assert!(rendered.contains("Waiting on serde/code (1s)"), "{rendered:?}");
 
         *message.lock().expect("test message lock is not poisoned") = "working".to_owned();
         reporter.refresh();

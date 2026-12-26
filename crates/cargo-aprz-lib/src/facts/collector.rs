@@ -4,6 +4,8 @@
 //! Two-wave HTTP client for the public cargo-aprz Fact Service.
 
 use core::time::Duration;
+use std::collections::VecDeque;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +24,7 @@ use jiff::civil::Date;
 use ohno::{IntoAppError, app_err};
 use semver::Version;
 use tick::{Clock, FutureExt, Stopwatch};
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 use url::Url;
 
 use super::advisories::{AdvisoryCounts, AdvisoryData};
@@ -37,10 +39,308 @@ use crate::{HashMap, HashSet, Result};
 
 const POLL_INTERVAL_MIN: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_MAX: Duration = Duration::from_secs(30);
+/// Bounds request initiation while allowing short bursts to use the available capacity.
+const MAX_REQUESTS_PER_SECOND: u64 = 100;
+/// Refills the request bucket at a cadence aligned with the initiation rate.
+const TOKEN_REFILL_INTERVAL: Duration = Duration::from_millis(10);
+/// Provides generous batch concurrency while bounding response-body memory use.
+const MAX_OUTSTANDING_REQUESTS: usize = 200;
 // A short list preserves useful context without letting long-lived pending work dominate the progress display.
 const MAX_DISPLAYED_PENDING: usize = 3;
 
 type CatalogMemo = Arc<Mutex<HashMap<Arc<str>, Arc<OnceCell<Result<Arc<StatusEnvelope<CrateCatalogPayload>>>>>>>>;
+
+/// Coordinates request initiation and active response handling across collector tasks.
+struct RequestLimiter {
+    /// Runs refill and permit waits against the same deterministic time source as collection.
+    clock: Clock,
+    /// Measures elapsed time for token refills without advancing the collector clock.
+    stopwatch: Stopwatch,
+    /// Number of tokens retained for short request bursts and restored during steady refill.
+    rate_capacity: u64,
+    /// Elapsed time required to restore one request token.
+    refill_interval: Duration,
+    /// Maximum number of requests that may hold response-processing capacity.
+    max_outstanding: usize,
+    /// Progress-only mirror of the waiter queues, updated while `state` is locked.
+    queued: AtomicU64,
+    /// Protects token, capacity, and queue transitions so admission, cancellation, and wakeup cannot interleave.
+    ///
+    /// The two waiter queues together always contain one entry for every queued request, and `queued`
+    /// reflects their combined length after each transition. Initial probes are considered before
+    /// retry probes, and only the current head may enter the request lifecycle.
+    state: Mutex<LimiterState>,
+}
+
+/// Stores the mutable admission state protected by [`RequestLimiter::state`].
+struct LimiterState {
+    /// Tokens available for immediate request initiation.
+    tokens: u64,
+    /// Stopwatch instant represented by the most recent refill boundary.
+    last_refill: Duration,
+    /// Requests that currently hold a [`RequestPermit`].
+    outstanding: usize,
+    /// Monotonic identity assigned to the next waiter, preventing stale cancellation.
+    next_waiter_id: u64,
+    /// Requests making their initial probe, ordered by arrival.
+    initial_queue: VecDeque<Waiter>,
+    /// Requests retrying pending resources, ordered by arrival.
+    retry_queue: VecDeque<Waiter>,
+}
+
+/// Identifies one queued request and the notification primitive that resumes it.
+struct Waiter {
+    /// Stable identity shared with the request's cancellation guard.
+    id: u64,
+    /// Wakes this request when it becomes the eligible queue head.
+    notify: Arc<Notify>,
+}
+
+/// Reserves one outstanding request slot until the network response is consumed.
+struct RequestPermit {
+    /// Shared limiter that receives the outstanding slot when this permit drops.
+    limiter: Arc<RequestLimiter>,
+}
+
+/// Removes a queued request if its acquisition future is cancelled.
+struct WaitGuard<'a> {
+    /// Shared limiter whose queue owns this guard's waiter.
+    limiter: &'a RequestLimiter,
+    /// Waiter identity used to locate the cancellation entry.
+    id: u64,
+    /// Selects the FIFO lane that owns this waiter.
+    is_retry: bool,
+    /// Prevents queue cleanup after this guard's request receives a permit.
+    active: bool,
+}
+
+impl RequestLimiter {
+    /// Builds a limiter with the collector's production request bounds.
+    fn new(clock: &Clock) -> Arc<Self> {
+        Self::with_limits(clock, MAX_REQUESTS_PER_SECOND, TOKEN_REFILL_INTERVAL, MAX_OUTSTANDING_REQUESTS)
+    }
+
+    /// Builds a limiter with explicit bounds for focused deterministic tests.
+    fn with_limits(clock: &Clock, rate_capacity: u64, refill_interval: Duration, max_outstanding: usize) -> Arc<Self> {
+        assert!(
+            !refill_interval.is_zero(),
+            "a request token refill interval must advance deterministic time"
+        );
+        Arc::new(Self {
+            clock: clock.clone(),
+            stopwatch: clock.stopwatch(),
+            rate_capacity,
+            refill_interval,
+            max_outstanding,
+            queued: AtomicU64::new(0),
+            state: Mutex::new(LimiterState {
+                tokens: rate_capacity,
+                last_refill: Duration::ZERO,
+                outstanding: 0,
+                next_waiter_id: 0,
+                initial_queue: VecDeque::new(),
+                retry_queue: VecDeque::new(),
+            }),
+        })
+    }
+
+    /// Returns the number of requests currently waiting for admission.
+    fn queued_count(&self) -> u64 {
+        // Progress sampling does not read or synchronize limiter state.
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    /// Waits until request initiation has both rate and outstanding capacity.
+    async fn acquire(self: &Arc<Self>, is_retry: bool) -> RequestPermit {
+        let (id, notify) = {
+            let mut state = self.state.lock().expect("request limiter state remains valid across lock scopes");
+            let now = self.stopwatch.elapsed();
+            state.refill(now, self.rate_capacity, self.refill_interval);
+            if state.initial_queue.is_empty()
+                && (!is_retry || state.retry_queue.is_empty())
+                && state.outstanding < self.max_outstanding
+                && state.tokens > 0
+            {
+                state.tokens -= 1;
+                state.outstanding += 1;
+                return RequestPermit { limiter: Arc::clone(self) };
+            }
+
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state
+                .next_waiter_id
+                .checked_add(1)
+                .expect("a process cannot allocate every possible waiter identity");
+            let notify = Arc::new(Notify::new());
+            let waiter = Waiter {
+                id,
+                notify: Arc::clone(&notify),
+            };
+            if is_retry {
+                state.retry_queue.push_back(waiter);
+            } else {
+                state.initial_queue.push_back(waiter);
+            }
+            // The counter is only a progress sample; the state lock orders queue transitions.
+            self.queued.fetch_add(1, Ordering::Relaxed);
+            (id, notify)
+        };
+        let mut guard = WaitGuard {
+            limiter: self,
+            id,
+            is_retry,
+            active: true,
+        };
+
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let sleep_for = {
+                let mut state = self.state.lock().expect("request limiter state remains valid across lock scopes");
+                let now = self.stopwatch.elapsed();
+                state.refill(now, self.rate_capacity, self.refill_interval);
+                if state.head_waiter_id() == Some(id) && state.outstanding < self.max_outstanding {
+                    if state.tokens > 0 {
+                        let waiter = state
+                            .pop_head()
+                            .expect("the selected queue head remains present while its waiter is active");
+                        assert_eq!(waiter.id, id, "the selected queue head must match the waiter that observes it");
+                        state.tokens -= 1;
+                        state.outstanding += 1;
+                        // The counter is only a progress sample; the state lock orders queue transitions.
+                        self.queued.fetch_sub(1, Ordering::Relaxed);
+                        guard.active = false;
+                        state.wake_head();
+                        return RequestPermit { limiter: Arc::clone(self) };
+                    }
+                    Some(state.time_until_next_token(now, self.refill_interval))
+                } else {
+                    None
+                }
+            };
+
+            if let Some(delay) = sleep_for {
+                tokio::select! {
+                    () = self.clock.delay(delay) => {}
+                    () = &mut notified => {}
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .expect("request limiter state remains valid across lock scopes");
+        state.outstanding = state
+            .outstanding
+            .checked_sub(1)
+            .expect("every request permit represents one outstanding request");
+        state.wake_head();
+    }
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .expect("request limiter state remains valid across lock scopes");
+        let was_head = state.head_waiter_id() == Some(self.id);
+        assert!(
+            state.remove_waiter(self.id, self.is_retry),
+            "an active wait guard owns an entry in its selected queue"
+        );
+        // The counter is only a progress sample; the state lock orders queue transitions.
+        self.limiter.queued.fetch_sub(1, Ordering::Relaxed);
+        if was_head {
+            state.wake_head();
+        }
+    }
+}
+
+impl LimiterState {
+    /// Restores request tokens in whole refill intervals without banking a full bucket.
+    fn refill(&mut self, now: Duration, rate_capacity: u64, refill_interval: Duration) {
+        if self.tokens == rate_capacity {
+            self.last_refill = now;
+            return;
+        }
+
+        let gained = now.saturating_sub(self.last_refill).as_nanos() / refill_interval.as_nanos();
+        if gained == 0 {
+            return;
+        }
+
+        let available = u128::from(rate_capacity.saturating_sub(self.tokens));
+        let applied = gained.min(available);
+        self.tokens = self
+            .tokens
+            .saturating_add(u64::try_from(applied).expect("an applied refill never exceeds the request capacity"));
+        if self.tokens == rate_capacity {
+            self.last_refill = now;
+            return;
+        }
+
+        let refill_nanos = applied.saturating_mul(refill_interval.as_nanos());
+        let nanos_per_second = Duration::from_secs(1).as_nanos();
+        let refill_duration = Duration::new(
+            u64::try_from(refill_nanos / nanos_per_second).expect("elapsed refill intervals fit in Duration"),
+            u32::try_from(refill_nanos % nanos_per_second).expect("subsecond refill nanoseconds fit in u32"),
+        );
+        self.last_refill = self.last_refill.saturating_add(refill_duration);
+    }
+
+    /// Returns how long the current head waits for its next token.
+    fn time_until_next_token(&self, now: Duration, refill_interval: Duration) -> Duration {
+        self.last_refill.saturating_add(refill_interval).saturating_sub(now)
+    }
+
+    /// Returns the globally eligible waiter, preferring initial probes to retries.
+    fn head_waiter(&self) -> Option<&Waiter> {
+        self.initial_queue.front().or_else(|| self.retry_queue.front())
+    }
+
+    /// Returns the identity of the globally eligible waiter.
+    fn head_waiter_id(&self) -> Option<u64> {
+        self.head_waiter().map(|waiter| waiter.id)
+    }
+
+    /// Wakes the globally eligible waiter after admission state changes.
+    fn wake_head(&self) {
+        if let Some(waiter) = self.head_waiter() {
+            waiter.notify.notify_one();
+        }
+    }
+
+    /// Removes the globally eligible waiter after it receives admission.
+    fn pop_head(&mut self) -> Option<Waiter> {
+        self.initial_queue.pop_front().or_else(|| self.retry_queue.pop_front())
+    }
+
+    /// Removes a cancelled waiter from its selected lane without changing the lane order.
+    fn remove_waiter(&mut self, id: u64, is_retry: bool) -> bool {
+        let queue = if is_retry { &mut self.retry_queue } else { &mut self.initial_queue };
+        queue
+            .iter()
+            .position(|waiter| waiter.id == id)
+            .and_then(|index| queue.remove(index))
+            .is_some()
+    }
+}
 
 /// Retrieves all shared facts through independent, multiplexed HTTP resources.
 pub struct Collector {
@@ -48,6 +348,7 @@ pub struct Collector {
     wait_timeout: Option<Duration>,
     http: HttpClient,
     clock: Clock,
+    limiter: Arc<RequestLimiter>,
     bug_labels: Arc<BugLabelMatcher>,
     progress: Arc<dyn Progress>,
 }
@@ -70,7 +371,8 @@ impl Collector {
         bug_labels: Arc<BugLabelMatcher>,
         progress: impl Progress + 'static,
     ) -> Self {
-        Self::new_with_clock(backend_url, wait_timeout, bug_labels, progress, Clock::new_tokio())
+        let clock = Clock::new_tokio();
+        Self::new_with_clock(backend_url, wait_timeout, bug_labels, progress, &clock)
     }
 
     fn new_with_clock(
@@ -78,7 +380,7 @@ impl Collector {
         wait_timeout: Option<Duration>,
         bug_labels: Arc<BugLabelMatcher>,
         progress: impl Progress + 'static,
-        clock: Clock,
+        clock: &Clock,
     ) -> Self {
         let http = HttpClient::builder_tokio(TokioDeps::default())
             .tls_options(fetch::tls::TlsOptions::new_rustls())
@@ -88,7 +390,8 @@ impl Collector {
             backend_url,
             wait_timeout,
             http,
-            clock,
+            clock: clock.clone(),
+            limiter: RequestLimiter::new(clock),
             bug_labels,
             progress: Arc::new(progress),
         }
@@ -143,6 +446,7 @@ impl Collector {
             package_count_u64,
             Arc::clone(&catalog_total),
             Arc::clone(&catalog_completed),
+            Arc::clone(&self.limiter),
         );
 
         let catalog_envelopes = try_join_all(unique_names.into_iter().map(|name| {
@@ -217,16 +521,29 @@ impl Collector {
     }
 
     /// Registers the Catalog stage's resource-count and package-count callback.
-    fn set_catalog_progress(&self, package_count: usize, package_count_u64: u64, total: Arc<AtomicU64>, completed: Arc<AtomicU64>) {
+    fn set_catalog_progress(
+        &self,
+        package_count: usize,
+        package_count_u64: u64,
+        total: Arc<AtomicU64>,
+        completed: Arc<AtomicU64>,
+        limiter: Arc<RequestLimiter>,
+    ) {
         self.progress.set_phase("Catalog");
         self.progress.set_determinate(Box::new(move || {
             let total = total.load(Ordering::Relaxed);
             let completed = completed.load(Ordering::Relaxed);
+            let queued = limiter.queued_count();
+            let suffix = if queued == 0 {
+                String::new()
+            } else {
+                format!(" done, {queued} queued")
+            };
             (
                 total,
                 completed,
                 format!(
-                    "loading catalog facts for {package_count} {} ({completed}/{total} {})",
+                    "loading catalog facts for {package_count} {} ({completed}/{total} {}{suffix})",
                     plural(package_count_u64, "package"),
                     plural(total, "resource"),
                 ),
@@ -242,22 +559,27 @@ impl Collector {
         dynamic_total: usize,
         completed: Arc<AtomicU64>,
         pending: Arc<PendingTracker>,
+        limiter: Arc<RequestLimiter>,
     ) {
         self.progress.set_phase("Collecting");
         self.progress.set_determinate(Box::new(move || {
             let total = u64::try_from(dynamic_total).expect("the number of dynamic resources fits in u64");
             let completed = completed.load(Ordering::Relaxed);
             let (waiting, waiting_line) = pending.snapshot();
+            let queued = limiter.queued_count();
             let resource = plural(total, "resource");
             let package = plural(version_count_u64, "package");
-            let summary = format!(
-                "loading dynamic facts for {version_count} {package} ({completed}/{total} {resource}{})",
-                if waiting == 0 {
-                    String::new()
-                } else {
-                    format!(" done, {waiting} waiting for analysis")
-                },
-            );
+            let mut suffix = String::new();
+            if waiting > 0 || queued > 0 {
+                suffix.push_str(" done");
+            }
+            if waiting > 0 {
+                write!(suffix, ", {waiting} waiting for analysis").expect("writing to String cannot fail");
+            }
+            if queued > 0 {
+                write!(suffix, ", {queued} queued").expect("writing to String cannot fail");
+            }
+            let summary = format!("loading dynamic facts for {version_count} {package} ({completed}/{total} {resource}{suffix})");
             if waiting > 0
                 && let Some(waiting_line) = waiting_line
             {
@@ -300,6 +622,7 @@ impl Collector {
             dynamic_total,
             Arc::clone(&dynamic_completed),
             Arc::clone(&pending),
+            Arc::clone(&self.limiter),
         );
 
         let found_indices = selections
@@ -435,9 +758,9 @@ impl Collector {
         let git_path = git_url_path(repo);
         let hosting_path = hosting_url_path(repo);
         let coverage_path = coverage_url_path(repo);
-        let git_label = format!("{}/{}/git", repo.owner(), repo.repo());
-        let hosting_label = format!("{}/{}/hosting", repo.owner(), repo.repo());
-        let coverage_label = format!("{}/{}/coverage", repo.owner(), repo.repo());
+        let git_label = repo_resource_label(repo, "git");
+        let hosting_label = repo_resource_label(repo, "hosting");
+        let coverage_label = repo_resource_label(repo, "coverage");
         let (git, hosting, coverage) = tokio::try_join!(
             self.fetch_dynamic::<GitPayload>(&git_path, &git_label, stopwatch, completed, pending),
             self.fetch_dynamic::<HostingPayload>(&hosting_path, &hosting_label, stopwatch, completed, pending),
@@ -539,7 +862,23 @@ impl Collector {
             .join(path)
             .into_app_err_with(|| format!("building Fact Service URL for '{path}'"))?;
         let mut pending_guard: Option<PendingRequest<'_>> = None;
+        let mut is_retry = false;
         loop {
+            let acquire = self.limiter.acquire(is_retry);
+            let permit = match self.remaining_timeout(stopwatch)? {
+                Some(remaining) => acquire
+                    .timeout(&self.clock, remaining)
+                    .await
+                    .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?,
+                None => acquire.await,
+            };
+            if let Some(pending) = pending
+                && let Some(guard) = pending_guard.as_ref()
+                && let Some(id) = guard.id
+            {
+                pending.mark_retrying(id);
+            }
+
             let request = self
                 .http
                 .request(fetch::Method::GET, url.as_str())
@@ -568,6 +907,7 @@ impl Collector {
                     .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
             }
             .to_bytes();
+            drop(permit);
             let envelope: StatusEnvelope<T> =
                 serde_json::from_slice(&bytes).into_app_err_with(|| format!("decoding Fact Service response from '{url}'"))?;
             if let StatusEnvelope::Pending { retry_after_seconds, .. } = envelope {
@@ -586,10 +926,11 @@ impl Collector {
                     return self.timeout_error();
                 }
                 self.clock.delay(retry_after).await;
+                is_retry = true;
                 if let Some(guard) = pending_guard.as_ref()
                     && let Some(id) = guard.id
                 {
-                    pending.mark_retrying(id);
+                    pending.mark_queued(id);
                 }
             } else {
                 return Ok(envelope);
@@ -666,7 +1007,7 @@ impl PendingTracker {
             && let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id)
         {
             label.clone_into(&mut entry.label);
-            entry.next_retry_at = Some(now.saturating_add(retry_after));
+            entry.retry_state = RetryState::Sleeping(now.saturating_add(retry_after));
             return id;
         }
 
@@ -676,16 +1017,24 @@ impl PendingTracker {
             id,
             label: label.to_owned(),
             first_pending_at: now,
-            next_retry_at: Some(now.saturating_add(retry_after)),
+            retry_state: RetryState::Sleeping(now.saturating_add(retry_after)),
         });
         id
+    }
+
+    /// Marks a delayed retry as waiting for request admission.
+    fn mark_queued(&self, id: u64) {
+        let mut state = self.state.lock().expect("pending tracker lock is not poisoned");
+        if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.retry_state = RetryState::Queued;
+        }
     }
 
     /// Marks the request as performing the retry HTTP operation.
     fn mark_retrying(&self, id: u64) {
         let mut state = self.state.lock().expect("pending tracker lock is not poisoned");
         if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
-            entry.next_retry_at = None;
+            entry.retry_state = RetryState::InFlight;
         }
     }
 
@@ -713,17 +1062,18 @@ impl PendingTracker {
         let displayed = entries
             .iter()
             .take(MAX_DISPLAYED_PENDING)
-            .map(|entry| match entry.next_retry_at {
-                Some(next_retry_at) => {
+            .map(|entry| match entry.retry_state {
+                RetryState::Sleeping(next_retry_at) => {
                     let remaining = next_retry_at.saturating_sub(now);
                     let seconds = remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos() > 0));
                     if seconds == 0 {
-                        format!("{} (retrying now)", entry.label)
+                        format!("{} (now)", entry.label)
                     } else {
-                        format!("{} (retrying in {seconds}s)", entry.label)
+                        format!("{} ({seconds}s)", entry.label)
                     }
                 }
-                None => format!("{} (retrying now)", entry.label),
+                RetryState::Queued => format!("{} (queued)", entry.label),
+                RetryState::InFlight => format!("{} (now)", entry.label),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -753,8 +1103,19 @@ struct PendingEntry {
     label: String,
     /// Time of the first pending response, preserved while the request retries.
     first_pending_at: Duration,
-    /// Retry deadline while sleeping, or absence while the retry request is in flight.
-    next_retry_at: Option<Duration>,
+    /// Current retry phase shown in progress output.
+    retry_state: RetryState,
+}
+
+/// Describes where a pending resource is in the retry lifecycle.
+#[derive(Clone, Copy)]
+enum RetryState {
+    /// The resource waits until its next retry deadline.
+    Sleeping(Duration),
+    /// The retry deadline elapsed and the request waits for limiter admission.
+    Queued,
+    /// The request has a permit and is performing the retry operation.
+    InFlight,
 }
 
 /// Removes one pending request from progress when its polling future leaves scope.
@@ -968,6 +1329,15 @@ fn plural(count: u64, singular: &str) -> String {
     if count == 1 { singular.to_owned() } else { format!("{singular}s") }
 }
 
+/// Formats a repository resource label without repeating equal owner and repository names.
+fn repo_resource_label(repo: &RepoSpec, kind: &str) -> String {
+    if repo.owner().eq_ignore_ascii_case(repo.repo()) {
+        format!("{}/{kind}", repo.repo())
+    } else {
+        format!("{}/{}/{kind}", repo.owner(), repo.repo())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
@@ -976,13 +1346,17 @@ mod tests {
 
     use cargo_aprz_protocol::{
         AdvisoryCountsPayload, CodePayload, CrateCatalogPayload, DocsPayload, MonthlyDownloadsPayload, OwnerPayload, OwnerPayloadKind,
-        StatusEnvelope, VersionCatalogPayload,
+        RepoSpec, StatusEnvelope, VersionCatalogPayload,
     };
     use tick::ClockControl;
+    use url::Url;
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{BugLabelMatcher, Collector, CrateRef, PendingRequest, PendingTracker, Progress, monthly_downloads};
+    use super::{
+        BugLabelMatcher, Collector, CrateRef, PendingRequest, PendingTracker, Progress, RequestLimiter, monthly_downloads,
+        repo_resource_label,
+    };
 
     type ProgressCallback = Arc<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>;
 
@@ -1045,6 +1419,158 @@ mod tests {
         }
     }
 
+    async fn wait_for_queued(limiter: &RequestLimiter, expected: u64) {
+        for _ in 0..100 {
+            if limiter.queued_count() == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.queued_count(), expected);
+    }
+
+    #[tokio::test]
+    async fn limiter_rate_burst_and_steady_refill() {
+        let control = ClockControl::new();
+        let limiter = RequestLimiter::with_limits(&control.to_clock(), 2, Duration::from_millis(10), 4);
+        control.advance(Duration::from_hours(1));
+
+        let first = limiter.acquire(false).await;
+        let second = limiter.acquire(false).await;
+        let third = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&limiter, 1).await;
+        assert!(
+            !third.is_finished(),
+            "full-bucket idle time is not banked beyond the configured capacity"
+        );
+
+        control.advance(Duration::from_millis(9));
+        tokio::task::yield_now().await;
+        assert!(!third.is_finished(), "a partial refill interval does not create a token");
+        control.advance(Duration::from_millis(1));
+        let third = third.await.expect("third request receives a refill token");
+        drop((first, second, third));
+
+        let fourth = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&limiter, 1).await;
+        control.advance(Duration::from_millis(10));
+        fourth.await.expect("steady refill releases the queued request");
+    }
+
+    #[tokio::test]
+    async fn limiter_caps_outstanding_and_releases_on_drop() {
+        let control = ClockControl::new();
+        let limiter = RequestLimiter::with_limits(&control.to_clock(), 2, Duration::from_secs(1), 1);
+        let first = limiter.acquire(false).await;
+        let second = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&limiter, 1).await;
+        assert!(!second.is_finished(), "the outstanding cap prevents a concurrent request");
+
+        drop(first);
+        let second = second.await.expect("dropping a permit releases outstanding capacity");
+        assert_eq!(limiter.queued_count(), 0);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn limiter_prioritizes_initial_probes_ahead_of_retries_in_fifo_order() {
+        let control = ClockControl::new();
+        let limiter = RequestLimiter::with_limits(&control.to_clock(), 10, Duration::from_secs(1), 1);
+        let occupied = limiter.acquire(false).await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn = |limiter: &Arc<RequestLimiter>, is_retry: bool, name: &'static str| {
+            tokio::spawn({
+                let limiter = Arc::clone(limiter);
+                let order = Arc::clone(&order);
+                async move {
+                    let permit = limiter.acquire(is_retry).await;
+                    order.lock().expect("test order lock is not poisoned").push(name);
+                    drop(permit);
+                }
+            })
+        };
+        let retry_one = spawn(&limiter, true, "retry-one");
+        wait_for_queued(&limiter, 1).await;
+        let initial_one = spawn(&limiter, false, "initial-one");
+        wait_for_queued(&limiter, 2).await;
+        let initial_two = spawn(&limiter, false, "initial-two");
+        wait_for_queued(&limiter, 3).await;
+        let retry_two = spawn(&limiter, true, "retry-two");
+        wait_for_queued(&limiter, 4).await;
+
+        drop(occupied);
+        retry_one.await.expect("first retry task completes");
+        initial_one.await.expect("first initial task completes");
+        initial_two.await.expect("second initial task completes");
+        retry_two.await.expect("second retry task completes");
+        assert_eq!(
+            *order.lock().expect("test order lock is not poisoned"),
+            ["initial-one", "initial-two", "retry-one", "retry-two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn limiter_cancellation_decrements_queued_and_hands_off_head() {
+        let rate_control = ClockControl::new();
+        let rate_limiter = RequestLimiter::with_limits(&rate_control.to_clock(), 1, Duration::from_millis(10), 2);
+        let occupied = rate_limiter.acquire(false).await;
+        let rate_head = tokio::spawn({
+            let limiter = Arc::clone(&rate_limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&rate_limiter, 1).await;
+        let rate_follower = tokio::spawn({
+            let limiter = Arc::clone(&rate_limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&rate_limiter, 2).await;
+        rate_head.abort();
+        let Err(rate_cancellation) = rate_head.await else {
+            panic!("the cancelled head cannot return a permit");
+        };
+        assert!(rate_cancellation.is_cancelled());
+        assert_eq!(rate_limiter.queued_count(), 1);
+        rate_control.advance(Duration::from_millis(10));
+        let rate_follower = rate_follower.await.expect("the follower receives the next refill token");
+        drop((occupied, rate_follower));
+
+        let outstanding_control = ClockControl::new();
+        let outstanding_limiter = RequestLimiter::with_limits(&outstanding_control.to_clock(), 4, Duration::from_secs(1), 1);
+        let occupied = outstanding_limiter.acquire(false).await;
+        let outstanding_head = tokio::spawn({
+            let limiter = Arc::clone(&outstanding_limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&outstanding_limiter, 1).await;
+        let outstanding_follower = tokio::spawn({
+            let limiter = Arc::clone(&outstanding_limiter);
+            async move { limiter.acquire(false).await }
+        });
+        wait_for_queued(&outstanding_limiter, 2).await;
+        outstanding_head.abort();
+        let Err(outstanding_cancellation) = outstanding_head.await else {
+            panic!("the cancelled head cannot return a permit");
+        };
+        assert!(outstanding_cancellation.is_cancelled());
+        assert_eq!(outstanding_limiter.queued_count(), 1);
+        drop(occupied);
+        drop(
+            outstanding_follower
+                .await
+                .expect("the follower inherits the released outstanding slot"),
+        );
+    }
+
     #[test]
     fn monthly_downloads_accepts_protocol_month() {
         let result = monthly_downloads(vec![MonthlyDownloadsPayload {
@@ -1089,7 +1615,7 @@ mod tests {
         assert_eq!(count, 4);
         assert_eq!(
             line.as_deref(),
-            Some("Waiting on zebra/code (retrying in 7s), alpha/docs (retrying in 8s), middle/git (retrying in 9s) and 1 other")
+            Some("Waiting on zebra/code (7s), alpha/docs (8s), middle/git (9s) and 1 other")
         );
 
         assert_eq!(tracker.mark_pending(Some(first), "zebra/code", Duration::from_secs(10)), first);
@@ -1103,24 +1629,37 @@ mod tests {
         assert!(
             line.as_deref()
                 .unwrap()
-                .starts_with("Waiting on zebra/code (retrying in 10s), alpha/docs (retrying in 10s), middle/git (retrying in 10s)")
+                .starts_with("Waiting on zebra/code (10s), alpha/docs (10s), middle/git (10s)")
         );
         assert!(line.unwrap().ends_with("and 3 others"));
     }
 
     #[test]
-    fn pending_snapshot_ticks_countdowns_and_marks_retries_in_flight() {
+    fn pending_snapshot_formats_sleeping_queued_and_in_flight_states() {
         let control = ClockControl::new();
         let tracker = PendingTracker::new(&control.to_clock());
         let id = tracker.mark_pending(None, "serde/code", Duration::from_millis(1_100));
 
-        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying in 2s)"));
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (2s)"));
         control.advance(Duration::from_millis(100));
-        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying in 1s)"));
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (1s)"));
         control.advance(Duration::from_secs(1));
-        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying now)"));
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (now)"));
+        tracker.mark_queued(id);
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (queued)"));
         tracker.mark_retrying(id);
-        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (retrying now)"));
+        assert_eq!(tracker.snapshot().1.as_deref(), Some("Waiting on serde/code (now)"));
+    }
+
+    #[test]
+    fn repo_resource_label_collapses_matching_owner_and_repo() {
+        let collapsed = RepoSpec::parse(&Url::parse("https://github.com/Serde/serde").expect("repository URL is valid"))
+            .expect("repository specification is valid");
+        let distinct = RepoSpec::parse(&Url::parse("https://github.com/rust-lang/cargo").expect("repository URL is valid"))
+            .expect("repository specification is valid");
+
+        assert_eq!(repo_resource_label(&collapsed, "git"), "serde/git");
+        assert_eq!(repo_resource_label(&distinct, "hosting"), "rust-lang/cargo/hosting");
     }
 
     #[test]
@@ -1176,7 +1715,7 @@ mod tests {
             None,
             Arc::new(BugLabelMatcher::default()),
             progress.clone(),
-            control.to_clock(),
+            &control.to_clock(),
         );
         let collection = tokio::spawn(async move {
             collector
@@ -1188,7 +1727,7 @@ mod tests {
         let initial = loop {
             if let Some(message) = progress.live_message()
                 && message.contains("done, 1 waiting for analysis")
-                && message.contains("\nWaiting on serde/code (retrying in 3s)")
+                && message.contains("\nWaiting on serde/code (3s)")
             {
                 break message;
             }
@@ -1196,11 +1735,11 @@ mod tests {
             tokio::task::yield_now().await;
         };
         assert!(initial.contains("done, 1 waiting for analysis"));
-        assert!(initial.contains("\nWaiting on serde/code (retrying in 3s)"));
+        assert!(initial.contains("\nWaiting on serde/code (3s)"));
         control.advance(Duration::from_secs(1));
         let after_tick = progress.live_message().expect("dynamic progress is active");
         assert!(after_tick.contains("done, 1 waiting for analysis"));
-        assert!(after_tick.contains("\nWaiting on serde/code (retrying in 2s)"));
+        assert!(after_tick.contains("\nWaiting on serde/code (2s)"));
         control.advance(Duration::from_secs(2));
         let facts = collection.await.expect("collection task completes").expect("collection succeeds");
 

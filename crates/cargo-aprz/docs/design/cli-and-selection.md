@@ -156,6 +156,13 @@ according to the pending cache interval. A pending URL does not reset the
 deadline. `unavailable` is terminal for the current run and is never polled.
 The client treats the affected metrics as missing under fail-open Policy.
 
+The client limits Fact Service request initiation to a sustained rate of 100
+requests per second, with burst capacity for brief concurrency. It also limits
+the number of outstanding requests to 200 so response bodies cannot overwhelm
+the client. Requests wait in two FIFO lanes: initial probes take priority over
+retries, while each lane preserves arrival order. Progress includes queued
+requests that are waiting for either rate or outstanding-request capacity.
+
 If the deadline expires, the command fails with a single diagnostic that
 identifies the retrieval timeout. Ready data received before expiry remains
 available for the current operation. The command does not evaluate Policy or
@@ -207,12 +214,16 @@ resources. `Collecting` counts `2*V + 3*R` resources, where `V` is the number of
 found versions and `R` is the number of unique repositories. The summary reads
 `loading dynamic facts for 2 packages (4/5 resources)` when no request is
 pending. With pending work, the summary reads `loading dynamic facts for 2
-packages (4/5 resources done, 1 waiting for analysis)`. A second line uses
-`Waiting on serde/code (retrying in 7s)` and lists the oldest pending resources,
-up to a bounded display limit. Each entry shows either its live retry countdown
-or `retrying now` while the HTTP retry is in flight. Entries leave the second
-line when their resource resolves; when no requests remain pending, the
-progress display returns to the single summary line.
+packages (4/5 resources done, 1 waiting for analysis)`. The summary also reports
+requests as `queued` when the limiter holds them before HTTP initiation.
+A second line uses `Waiting on serde/code (7s)` and lists the oldest pending
+resources, up to a bounded display limit. Each entry uses a ceiling-rounded
+`(Ns)` countdown while sleeping, `(queued)` while awaiting limiter admission,
+and `(now)` while its retry request is in flight. Repository resource labels
+collapse matching owner and repository names, so `serde/serde` appears as
+`serde`. Entries leave the second line when their resource resolves; when no
+requests remain pending, the progress display returns to the single summary
+line.
 
 ## Process outcomes
 
