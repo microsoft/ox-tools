@@ -60,7 +60,7 @@ processors:
   batch: {}
 
 exporters:
-  otlphttp/azuremonitor:
+  otlp_http/azuremonitor:
     logs_endpoint: __OTLP_LOGS_ENDPOINT_ENV__
     auth:
       authenticator: azure_auth
@@ -75,7 +75,7 @@ service:
       processors:
         - batch
       exporters:
-        - otlphttp/azuremonitor
+        - otlp_http/azuremonitor
 ''', '__AZURE_CLIENT_ID_ENV__', azureClientIdEnv), '__OTLP_LOGS_ENDPOINT_ENV__', otlpLogsEndpointEnv)
 var imageName = empty(imageDigest)
   ? '${registry.properties.loginServer}/${imageRepository}:${imageTag}'

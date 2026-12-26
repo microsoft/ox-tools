@@ -229,7 +229,7 @@ processors:
   batch: {}
 
 exporters:
-  otlphttp/azuremonitor:
+  otlp_http/azuremonitor:
     logs_endpoint: `${env:APRZ_OTLP_LOGS_ENDPOINT}
 $exporterAuthentication
 
@@ -242,7 +242,7 @@ $serviceExtensions
       processors:
         - batch
       exporters:
-        - otlphttp/azuremonitor
+        - otlp_http/azuremonitor
 "@
     $script:collectorConfigPath = Join-Path (
         [System.IO.Path]::GetTempPath()

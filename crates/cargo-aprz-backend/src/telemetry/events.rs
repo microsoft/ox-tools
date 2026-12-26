@@ -96,7 +96,7 @@ struct ApiRequestEvent<'a> {
 }
 
 #[event("aprz.operation")]
-#[info("APrz operation {outcome}")]
+#[info("APrz operation")]
 struct OperationEvent<'a> {
     #[dimension(log = "operation")]
     #[unredacted]
@@ -135,7 +135,7 @@ struct OperationEvent<'a> {
 }
 
 #[event("aprz.operation.failure")]
-#[warning("APrz operation {outcome}")]
+#[warning("APrz operation failed")]
 struct OperationFailureEvent<'a> {
     #[dimension(log = "operation")]
     #[unredacted]
