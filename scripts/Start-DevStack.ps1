@@ -18,6 +18,9 @@ $configPath = Join-Path $repositoryRoot '.aprz-devstack.json'
 $backendPackage = 'cargo-aprz-backend'
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
 $tunnelProcess = $null
+$collectorContainerName = $null
+$collectorDockerPath = $null
+$collectorConfigPath = $null
 
 function New-DefaultConfig {
     @{
@@ -42,6 +45,8 @@ function New-DefaultConfig {
         tunnelId = ''
         directTunnelUrl = ''
         frontDoorUrl = ''
+        otlpLogsEndpoint = ''
+        workspaceLogsPortalUrl = ''
     }
 }
 
@@ -159,6 +164,115 @@ function Start-DevTunnelHost {
         [Parameter(Mandatory)] [string] $TunnelId
     )
     return Start-Process -FilePath $DevTunnel -ArgumentList @('host', $TunnelId) -PassThru -NoNewWindow
+}
+
+function Start-OtelCollector {
+    param(
+        [Parameter(Mandatory)] [string] $LogsEndpoint
+    )
+
+    $localCollector = Get-Command otelcol-contrib -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $docker = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $useContainer = $null -eq $localCollector
+    if ($useContainer -and $null -eq $docker) {
+        throw "Full-stack OTel export requires either 'otelcol-contrib' on PATH or Docker."
+    }
+
+    $receiverEndpoint = if ($useContainer) { '0.0.0.0:4318' } else { '127.0.0.1:4318' }
+    if ($useContainer) {
+        $az = Get-Command az -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $monitorToken = ([string](& $az.Source account get-access-token `
+            --resource https://monitor.azure.com `
+            --query accessToken `
+            --output tsv)).Trim()
+        if ([string]::IsNullOrWhiteSpace($monitorToken)) {
+            throw 'Azure CLI did not return a token for https://monitor.azure.com.'
+        }
+        $collectorExtensions = ''
+        $exporterAuthentication = @'
+    headers:
+      Authorization: "Bearer ${env:APRZ_MONITOR_TOKEN}"
+'@
+        $serviceExtensions = ''
+        Write-Output 'Docker OTel collector fallback uses a host-minted Azure Monitor bearer token that expires in about one hour; restart the dev stack to mint a new token.'
+    }
+    else {
+        $collectorExtensions = @'
+extensions:
+  azure_auth:
+    use_default: true
+    scopes:
+      - https://monitor.azure.com/.default
+
+'@
+        $exporterAuthentication = @'
+    auth:
+      authenticator: azure_auth
+'@
+        $serviceExtensions = @'
+  extensions:
+    - azure_auth
+'@
+    }
+
+    $collectorConfig = @"
+$collectorExtensions
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: $receiverEndpoint
+
+processors:
+  batch: {}
+
+exporters:
+  otlphttp/azuremonitor:
+    logs_endpoint: `${env:APRZ_OTLP_LOGS_ENDPOINT}
+$exporterAuthentication
+
+service:
+$serviceExtensions
+  pipelines:
+    logs:
+      receivers:
+        - otlp
+      processors:
+        - batch
+      exporters:
+        - otlphttp/azuremonitor
+"@
+    $script:collectorConfigPath = Join-Path (
+        [System.IO.Path]::GetTempPath()
+    ) "aprz-otel-$([Guid]::NewGuid()).yaml"
+    $collectorConfig | Set-Content -LiteralPath $collectorConfigPath -Encoding utf8
+
+    if ($useContainer) {
+        $script:collectorDockerPath = $docker.Source
+        $script:collectorContainerName = "aprz-otel-$([Guid]::NewGuid().ToString('N'))"
+        $arguments = @(
+            'run',
+            '--rm',
+            '--name', $collectorContainerName,
+            '--publish', '127.0.0.1:4318:4318',
+            '--mount', "type=bind,source=$collectorConfigPath,target=/etc/otelcol/config.yaml,readonly",
+            '--env', "APRZ_OTLP_LOGS_ENDPOINT=$LogsEndpoint",
+            '--env', "APRZ_MONITOR_TOKEN=$monitorToken"
+        )
+        $arguments += @(
+            'otel/opentelemetry-collector-contrib:0.148.0',
+            '--config=/etc/otelcol/config.yaml'
+        )
+        Start-ManagedProcess -FilePath $collectorDockerPath -ArgumentList $arguments | Out-Null
+    }
+    else {
+        Start-ManagedProcess `
+            -FilePath $localCollector.Source `
+            -ArgumentList @("--config=$collectorConfigPath") | Out-Null
+    }
+    Wait-ForTcpPort -Port 4318
 }
 
 function Test-HttpHealth {
@@ -280,6 +394,19 @@ function Stop-ManagedProcesses {
         $script:tunnelProcess = $null
     }
 
+    if (-not [string]::IsNullOrWhiteSpace($collectorContainerName) -and
+        -not [string]::IsNullOrWhiteSpace($collectorDockerPath)
+    ) {
+        try {
+            & $collectorDockerPath stop --time 10 $collectorContainerName 2>$null
+        }
+        catch {
+            Write-Verbose "OTel collector container cleanup failed: $($_.Exception.Message)"
+        }
+        $script:collectorContainerName = $null
+        $script:collectorDockerPath = $null
+    }
+
     foreach ($process in $processes.ToArray()) {
         if (-not $process.HasExited) {
             $process.CloseMainWindow() | Out-Null
@@ -290,6 +417,10 @@ function Stop-ManagedProcesses {
         $process.Dispose()
     }
     $processes.Clear()
+    if (-not [string]::IsNullOrWhiteSpace($collectorConfigPath)) {
+        Remove-Item -LiteralPath $collectorConfigPath -Force -ErrorAction SilentlyContinue
+        $script:collectorConfigPath = $null
+    }
 }
 
 try {
@@ -325,6 +456,14 @@ try {
         Wait-ForTcpPort -Port $config.blobPort
         Wait-ForTcpPort -Port $config.queuePort
         Wait-ForTcpPort -Port $config.tablePort
+    }
+    $hasOtlpLogsEndpoint = $config.PSObject.Properties.Name -contains 'otlpLogsEndpoint' -and
+        -not [string]::IsNullOrWhiteSpace([string]$config.otlpLogsEndpoint)
+    if ($config.mode -eq 'full' -and $hasOtlpLogsEndpoint) {
+        $env:APRZ_OTLP_LOGS_ENDPOINT = [string]$config.otlpLogsEndpoint
+        $env:OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = 'http://127.0.0.1:4318/v1/logs'
+        $env:APRZ_ENVIRONMENT = [string]$config.stackName
+        Start-OtelCollector -LogsEndpoint ([string]$config.otlpLogsEndpoint)
     }
 
     $ingestArguments = @('run-ingest') + (StorageArguments -Config $config)

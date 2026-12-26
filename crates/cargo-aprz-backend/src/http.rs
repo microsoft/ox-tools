@@ -12,14 +12,6 @@ use url::Url;
 /// Maximum redirects accepted by external provider downloads.
 const MAX_REDIRECTS: usize = 10;
 
-/// Builds the shared direct HTTP transport for ingest and worker providers.
-pub(crate) fn client() -> HttpClient {
-    HttpClient::builder_tokio(TokioDeps::default())
-        .tls_options(fetch::tls::TlsOptions::new_rustls())
-        .insecure_allow_http()
-        .build()
-}
-
 /// Builds a transport that exposes every response to the queue-visible caller.
 pub(crate) fn client_without_retries() -> HttpClient {
     HttpClient::builder_tokio(TokioDeps::default())

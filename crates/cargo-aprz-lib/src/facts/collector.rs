@@ -38,13 +38,17 @@ use super::{BugLabelMatcher, CrateFacts, CrateRef, CrateSpec, ProviderResult};
 use crate::{HashMap, HashSet, Result};
 
 const POLL_INTERVAL_MIN: Duration = Duration::from_secs(1);
-const POLL_INTERVAL_MAX: Duration = Duration::from_secs(30);
 /// Bounds request initiation while allowing short bursts to use the available capacity.
 const MAX_REQUESTS_PER_SECOND: u64 = 100;
 /// Refills the request bucket at a cadence aligned with the initiation rate.
 const TOKEN_REFILL_INTERVAL: Duration = Duration::from_millis(10);
-/// Provides generous batch concurrency while bounding response-body memory use.
-const MAX_OUTSTANDING_REQUESTS: usize = 200;
+/// Bounds in-flight streams well below HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS`, smoothing CDN/origin burst pressure.
+const MAX_OUTSTANDING_REQUESTS: usize = 10;
+/// Caps temporary client-side recovery of HTTP/2 streams refused before processing.
+const MAX_REFUSED_STREAM_RETRIES: usize = 3;
+/// Bounded delays avoid a hot retry loop while allowing a freshly refused stream to settle.
+const REFUSED_STREAM_RETRY_DELAYS: [Duration; MAX_REFUSED_STREAM_RETRIES] =
+    [Duration::from_millis(100), Duration::from_millis(250), Duration::from_millis(500)];
 // A short list preserves useful context without letting long-lived pending work dominate the progress display.
 const MAX_DISPLAYED_PENDING: usize = 3;
 
@@ -841,14 +845,6 @@ impl Collector {
         let mut pending_guard: Option<PendingRequest<'_>> = None;
         let mut is_retry = false;
         loop {
-            let acquire = self.limiter.acquire(is_retry);
-            let permit = match self.remaining_timeout(stopwatch)? {
-                Some(remaining) => acquire
-                    .timeout(&self.clock, remaining)
-                    .await
-                    .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?,
-                None => acquire.await,
-            };
             if let Some(pending) = pending
                 && let Some(guard) = pending_guard.as_ref()
                 && let Some(id) = guard.id
@@ -856,42 +852,48 @@ impl Collector {
                 pending.mark_retrying(id);
             }
 
-            let request = self
-                .http
-                .request(fetch::Method::GET, url.as_str())
-                .header(ACCEPT.as_str(), "application/json")
-                .fetch();
-            let response = match self.remaining_timeout(stopwatch)? {
-                Some(remaining) => request
-                    .timeout(&self.clock, remaining)
-                    .await
-                    .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?
-                    .into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?,
-                None => request.await.into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?,
-            };
-            if response.status() != fetch::StatusCode::OK {
-                return Err(app_err!("Fact Service URL '{url}' returned HTTP {}", response.status().as_u16()));
-            }
-            let body = response.into_body().into_bytes();
-            let bytes = match self.remaining_timeout(stopwatch)? {
-                Some(remaining) => body
-                    .timeout(&self.clock, remaining)
-                    .await
-                    .map_err(|cause| app_err!("Fact Service response timed out for '{url}': {cause}"))?
-                    .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
-                None => body
-                    .await
-                    .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
-            }
-            .to_bytes();
-            drop(permit);
+            // Temporary safety net documented in crates/cargo-aprz/TODO.md. Remove it after oxidizer's
+            // fetch_hyper classifies REFUSED_STREAM as retryable and ox-tools upgrades fetch.
+            let bytes = self
+                .retry_refused_stream(stopwatch, is_retry, || async {
+                    let request = self
+                        .http
+                        .request(fetch::Method::GET, url.as_str())
+                        .header(ACCEPT.as_str(), "application/json")
+                        .fetch();
+                    let response = match self.remaining_timeout(stopwatch)? {
+                        Some(remaining) => request
+                            .timeout(&self.clock, remaining)
+                            .await
+                            .map_err(|cause| app_err!("Fact Service retrieval timed out for '{url}': {cause}"))?
+                            .into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?,
+                        None => request.await.into_app_err_with(|| format!("requesting Fact Service URL '{url}'"))?,
+                    };
+                    if response.status() != fetch::StatusCode::OK {
+                        return Err(app_err!("Fact Service URL '{url}' returned HTTP {}", response.status().as_u16()));
+                    }
+                    let body = response.into_body().into_bytes();
+                    let bytes = match self.remaining_timeout(stopwatch)? {
+                        Some(remaining) => body
+                            .timeout(&self.clock, remaining)
+                            .await
+                            .map_err(|cause| app_err!("Fact Service response timed out for '{url}': {cause}"))?
+                            .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
+                        None => body
+                            .await
+                            .into_app_err_with(|| format!("reading Fact Service response from '{url}'"))?,
+                    }
+                    .to_bytes();
+                    Ok(bytes)
+                })
+                .await?;
             let envelope: StatusEnvelope<T> =
                 serde_json::from_slice(&bytes).into_app_err_with(|| format!("decoding Fact Service response from '{url}'"))?;
             if let StatusEnvelope::Pending { retry_after_seconds, .. } = envelope {
                 let Some(pending) = pending else {
                     return Err(app_err!("catalog Fact Service URL '{url}' returned an invalid pending response"));
                 };
-                let retry_after = Duration::from_secs(u64::from(retry_after_seconds)).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX);
+                let retry_after = Duration::from_secs(u64::from(retry_after_seconds)).max(POLL_INTERVAL_MIN);
                 if let Some(guard) = pending_guard.as_mut() {
                     guard.id = Some(pending.mark_pending(guard.id, label, retry_after));
                 } else {
@@ -911,6 +913,41 @@ impl Collector {
                 }
             } else {
                 return Ok(envelope);
+            }
+        }
+    }
+
+    /// Retries operations whose formatted error chain reports an HTTP/2 stream refusal.
+    async fn retry_refused_stream<T, F, Fut>(&self, stopwatch: &Stopwatch, is_retry: bool, mut operation: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut refused_stream_retries = 0;
+        loop {
+            let acquire = self.limiter.acquire(is_retry || refused_stream_retries > 0);
+            let permit = match self.remaining_timeout(stopwatch)? {
+                Some(remaining) => acquire
+                    .timeout(&self.clock, remaining)
+                    .await
+                    .map_err(|cause| app_err!("Fact Service retrieval timed out: {cause}"))?,
+                None => acquire.await,
+            };
+            let result = operation().await;
+            drop(permit);
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) if refused_stream_retries < MAX_REFUSED_STREAM_RETRIES && is_refused_stream_error(&error) => {
+                    let delay = REFUSED_STREAM_RETRY_DELAYS[refused_stream_retries];
+                    refused_stream_retries += 1;
+                    if let Some(remaining) = self.remaining_timeout(stopwatch)?
+                        && delay >= remaining
+                    {
+                        return self.timeout_error();
+                    }
+                    self.clock.delay(delay).await;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1280,6 +1317,12 @@ fn plural(count: u64, singular: &str) -> String {
     if count == 1 { singular.to_owned() } else { format!("{singular}s") }
 }
 
+/// Reports whether a formatted error chain identifies an HTTP/2 refused stream.
+fn is_refused_stream_error(error: &dyn core::fmt::Display) -> bool {
+    let chain = format!("{error:#}").to_ascii_lowercase();
+    chain.contains("refused stream") || chain.contains("refused_stream")
+}
+
 /// Formats a repository resource label without repeating equal owner and repository names.
 fn repo_resource_label(repo: &RepoSpec, kind: &str) -> String {
     if repo.owner().eq_ignore_ascii_case(repo.repo()) {
@@ -1291,22 +1334,25 @@ fn repo_resource_label(repo: &RepoSpec, kind: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use core::future::ready;
     use core::time::Duration;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use cargo_aprz_protocol::{
         AdvisoryCountsPayload, CodePayload, CoveragePayload, CrateCatalogPayload, DocsPayload, GitPayload, HostingPayload,
         MonthlyDownloadsPayload, OwnerPayload, OwnerPayloadKind, RepoSpec, StatusEnvelope, VersionCatalogPayload,
     };
+    use ohno::IntoAppError;
     use tick::ClockControl;
     use url::Url;
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        BugLabelMatcher, Collector, CrateRef, PendingRequest, PendingTracker, Progress, RequestLimiter, monthly_downloads,
-        repo_resource_label,
+        BugLabelMatcher, Collector, CrateRef, PendingRequest, PendingTracker, Progress, RequestLimiter, is_refused_stream_error,
+        monthly_downloads, repo_resource_label,
     };
 
     type ProgressCallback = Arc<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>;
@@ -1387,6 +1433,247 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(limiter.queued_count(), expected);
+    }
+
+    async fn wait_for_attempts(attempts: &AtomicUsize, expected: usize) {
+        for _ in 0..1_000 {
+            if attempts.load(Ordering::Relaxed) == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), expected);
+    }
+
+    #[test]
+    fn refused_stream_error_matches_formatted_chains_case_insensitively() {
+        let chained = std::result::Result::<(), std::io::Error>::Err(std::io::Error::other("REFUSED_STREAM from h2"))
+            .into_app_err_with(|| "requesting Fact Service URL")
+            .expect_err("the fixture is an error");
+
+        assert!(is_refused_stream_error(&chained));
+        assert!(is_refused_stream_error(&ohno::app_err!("transport reported Refused Stream")));
+        assert!(!is_refused_stream_error(&ohno::app_err!("connection reset by peer")));
+    }
+
+    #[tokio::test]
+    async fn refused_stream_retry_recovers_after_transient_failure() {
+        let control = ClockControl::new();
+        let collector = Collector::new_with_clock(
+            Url::parse("http://127.0.0.1/").expect("loopback URL is valid"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+            &control.to_clock(),
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        let task = tokio::spawn(async move {
+            let stopwatch = collector.clock.stopwatch();
+            let mut next_attempt = 0;
+            collector
+                .retry_refused_stream(&stopwatch, false, || {
+                    let attempt = next_attempt;
+                    next_attempt += 1;
+                    task_attempts.fetch_add(1, Ordering::Relaxed);
+                    ready(if attempt == 0 {
+                        Err(ohno::app_err!("transport failed: refused stream"))
+                    } else {
+                        Ok(42)
+                    })
+                })
+                .await
+        });
+
+        wait_for_attempts(&attempts, 1).await;
+        tokio::task::yield_now().await;
+        control.advance(Duration::from_millis(100));
+        assert_eq!(task.await.expect("retry task completes").expect("retry recovers"), 42);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn refused_stream_retry_stops_after_configured_exhaustion() {
+        let control = ClockControl::new();
+        let collector = Collector::new_with_clock(
+            Url::parse("http://127.0.0.1/").expect("loopback URL is valid"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+            &control.to_clock(),
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        let task = tokio::spawn(async move {
+            let stopwatch = collector.clock.stopwatch();
+            collector
+                .retry_refused_stream(&stopwatch, false, || {
+                    task_attempts.fetch_add(1, Ordering::Relaxed);
+                    ready(Err::<u8, _>(ohno::app_err!("transport failed: REFUSED_STREAM")))
+                })
+                .await
+        });
+
+        for (expected, delay) in [
+            (1, Duration::from_millis(100)),
+            (2, Duration::from_millis(250)),
+            (3, Duration::from_millis(500)),
+        ] {
+            wait_for_attempts(&attempts, expected).await;
+            tokio::task::yield_now().await;
+            control.advance(delay);
+        }
+        wait_for_attempts(&attempts, 4).await;
+        let error = task.await.expect("retry task completes").expect_err("all retries are exhausted");
+        assert!(is_refused_stream_error(&error));
+        assert_eq!(attempts.load(Ordering::Relaxed), super::MAX_REFUSED_STREAM_RETRIES + 1);
+    }
+
+    #[tokio::test]
+    async fn refused_stream_retry_releases_limit_capacity_and_reacquires_rate_token() {
+        let control = ClockControl::new();
+        let mut collector = Collector::new_with_clock(
+            Url::parse("http://127.0.0.1/").expect("loopback URL is valid"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+            &control.to_clock(),
+        );
+        collector.limiter = RequestLimiter::with_limits(&control.to_clock(), 2, Duration::from_secs(1), 1);
+        let collector = Arc::new(collector);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        let retry_collector = Arc::clone(&collector);
+        let task = tokio::spawn(async move {
+            let stopwatch = retry_collector.clock.stopwatch();
+            let mut next_attempt = 0;
+            retry_collector
+                .retry_refused_stream(&stopwatch, false, || {
+                    let attempt = next_attempt;
+                    next_attempt += 1;
+                    task_attempts.fetch_add(1, Ordering::Relaxed);
+                    ready(if attempt == 0 {
+                        Err(ohno::app_err!("transport failed: refused stream"))
+                    } else {
+                        Ok(42)
+                    })
+                })
+                .await
+        });
+
+        wait_for_attempts(&attempts, 1).await;
+        let competing_limiter = Arc::clone(&collector.limiter);
+        let competitor = tokio::spawn(async move { competing_limiter.acquire(false).await });
+        tokio::task::yield_now().await;
+        assert!(
+            competitor.is_finished(),
+            "the retry must release outstanding capacity before backoff"
+        );
+        drop(competitor.await.expect("competing request acquires the released slot"));
+
+        control.advance(Duration::from_millis(100));
+        wait_for_queued(&collector.limiter, 1).await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "retry must wait for a fresh rate token");
+        control.advance(Duration::from_millis(900));
+
+        assert_eq!(task.await.expect("retry task completes").expect("retry recovers"), 42);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn polling_honors_server_retry_after_above_thirty_seconds() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/poll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::<CodePayload>::pending(120)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/poll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(test_code_payload())))
+            .mount(&server)
+            .await;
+        let control = ClockControl::new();
+        let clock = control.to_clock();
+        let collector = Collector::new_with_clock(
+            Url::parse(&server.uri()).expect("wiremock URL is valid"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+            &clock,
+        );
+        let pending = Arc::new(PendingTracker::new(&clock));
+        let task_pending = Arc::clone(&pending);
+        let task = tokio::spawn(async move {
+            let stopwatch = clock.stopwatch();
+            collector
+                .fetch_with_polling::<CodePayload>("/poll", "poll", &stopwatch, Some(&task_pending))
+                .await
+        });
+
+        for _ in 0..1_000 {
+            if pending.snapshot().0 == 1 {
+                break;
+            }
+            assert!(!task.is_finished(), "polling finished before entering the pending state");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pending.snapshot().0, 1);
+        tokio::task::yield_now().await;
+        control.advance(Duration::from_secs(119));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "a 120-second server interval was clamped below 120 seconds");
+        control.advance(Duration::from_secs(1));
+        task.await.expect("polling task completes").expect("polling succeeds");
+    }
+
+    #[tokio::test]
+    async fn polling_floors_zero_retry_after_at_one_second() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/poll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::<CodePayload>::pending(0)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .and(path("/poll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(StatusEnvelope::ready(test_code_payload())))
+            .mount(&server)
+            .await;
+        let control = ClockControl::new();
+        let clock = control.to_clock();
+        let collector = Collector::new_with_clock(
+            Url::parse(&server.uri()).expect("wiremock URL is valid"),
+            None,
+            Arc::new(BugLabelMatcher::default()),
+            TestProgress::new(),
+            &clock,
+        );
+        let pending = Arc::new(PendingTracker::new(&clock));
+        let task_pending = Arc::clone(&pending);
+        let task = tokio::spawn(async move {
+            let stopwatch = clock.stopwatch();
+            collector
+                .fetch_with_polling::<CodePayload>("/poll", "poll", &stopwatch, Some(&task_pending))
+                .await
+        });
+
+        for _ in 0..1_000 {
+            if pending.snapshot().0 == 1 {
+                break;
+            }
+            assert!(!task.is_finished(), "polling finished before entering the pending state");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pending.snapshot().0, 1);
+        tokio::task::yield_now().await;
+        control.advance(Duration::from_millis(999));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "zero retry_after spin-looped before the one-second floor");
+        control.advance(Duration::from_millis(1));
+        task.await.expect("polling task completes").expect("polling succeeds");
     }
 
     #[tokio::test]
@@ -1876,11 +2163,12 @@ mod tests {
 
         let control = ClockControl::new();
         let clock = control.to_clock();
+        let progress = TestProgress::new();
         let mut collector = Collector::new_with_clock(
             Url::parse(&server.uri()).expect("wiremock URL"),
             None,
             Arc::new(BugLabelMatcher::default()),
-            TestProgress::new(),
+            progress.clone(),
             &clock,
         );
         // The regression concerns cancellation, not rate admission; all fixture probes fit in this deterministic bucket.
@@ -1895,7 +2183,10 @@ mod tests {
             let has_failing_code = requests
                 .iter()
                 .any(|request| request.url.path() == "/v1/crates/package-00/1.0.0/code");
-            if has_git && has_failing_code {
+            let failing_code_is_sleeping = progress
+                .live_message()
+                .is_some_and(|message| message.contains("Waiting on package-00/code (5s)"));
+            if has_git && has_failing_code && failing_code_is_sleeping {
                 break;
             }
             assert!(
@@ -1904,6 +2195,13 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+        assert!(
+            progress
+                .live_message()
+                .is_some_and(|message| message.contains("Waiting on package-00/code (5s)")),
+            "the failing code request must be sleeping before the clock advances"
+        );
+        tokio::task::yield_now().await;
         let requests = server.received_requests().await.expect("wiremock request recording is enabled");
         assert!(
             requests

@@ -126,13 +126,16 @@ Table: TargetTracking
 Table: JobClaims
   PartitionKey = code | docs | git | hosting | coverage
   RowKey       = encoded canonical target key
+  created_at: Int64 Unix seconds
   claim_expires_at: Int64 Unix seconds
   enqueue_token
 
-Table: GithubQuota
-  fixed shared row
-  remaining: Int64
+Table: ServiceRateState
+  PartitionKey = shared
+  RowKey       = github | codeberg | codecov | docs_rs | crates_io | rustsec | git
+  remaining: optional Int64
   reset_at: Int64 Unix seconds
+  cooldown_until: Int64 Unix seconds
 ```
 
 Table stores timestamps as `Int64` Unix seconds. This avoids serializer-specific date representations and keeps Azurite and Azure Storage behavior aligned. Partition and Row keys encode or hash `/`, `\`, `#`, and `?`, because those characters cannot safely pass through Table key encoding without loss or reinterpretation.
@@ -148,12 +151,44 @@ AND next_refresh_at <= now
 
 It adds no grace buffer. `git`, `hosting`, and `coverage` use a seven-day refresh interval. `code` and `docs` become immutable after a successful collection and do not enter the scheduled refresh sweep.
 
+### Shared service rate state
+
+`GithubQuota` is generalized to one `ServiceRateState` row per upstream
+service. The row key is the stable service ID used by `UpstreamRateController`;
+rows use `PartitionKey = shared`, so every API, Worker, and ingest process sees
+the same durable state. `remaining` is optional because not every provider
+reports quota metadata. `reset_at` is zero when no reset is known.
+`cooldown_until` can represent a reactive `Retry-After`, a reset-derived
+backoff, or the 60-second fallback.
+
+Updates use optimistic concurrency with the Table entity's `ETag`. The writer
+reads the service row and ETag, merges its new observation with the existing
+state, and replaces only when `If-Match` still succeeds. The merge preserves
+the previous value of an unreported field, keeps the maximum effective reset
+and cool-down deadlines, and does not let an unrelated, stale observation
+shorten another worker's backoff. On `412 Precondition Failed`, the writer
+re-reads the current entity and merges again. This prevents concurrent
+services from overwriting one another and prevents concurrent observations of
+one service from losing a longer cool-down.
+
+The configured refresh reserve is a policy value, not a storage field:
+100 for `github`, 20 for `codeberg`, 10 for `codecov`, and zero for `docs_rs`,
+`crates_io`, `rustsec`, and `git`. On refresh work, the Worker defers before
+provider admission when reported `remaining` is at or below the policy reserve and a
+future reset exists. The controller still permits on-demand work until quota is
+actually exhausted or a cool-down is active.
+
 ## Queue and Claim lifecycle
 
 The backend uses `jobs-ondemand` for cache misses and `jobs-refresh` for active-repository refresh. Every message names one independent worker job:
 
 ```json
-{ "job_kind": "hosting", "target_key": "<canonical-key>", "enqueued_at": 1766480400 }
+{
+  "job_kind": "hosting",
+  "target_key": "<canonical-key>",
+  "enqueued_at": 1766480400,
+  "correlation_id": "<request-correlation-id>"
+}
 ```
 
 ```mermaid
@@ -176,11 +211,30 @@ sequenceDiagram
 
 Creating a Table Claim and adding a Queue message do not happen as one atomic operation across services. The Origin handles this gap by reading the artifact and Claim, creating an expiring Claim only when absent or expired, enqueuing the job, and treating a Queue failure as recoverable. A later Origin request retries after the Claim expires.
 
+`ClaimEntity.created_at` is durable `Int64` Unix seconds and is set when a
+caller acquires a new or expired Claim. A rejected acquisition returns the
+active Claim's `created_at`. The Origin uses that value to calculate the
+`pending` payload's adaptive polling hint:
+
+```text
+retry_after_seconds = clamp(30, 600, now - Claim.created_at)
+```
+
+If a legacy Claim has no positive `created_at`, the Origin uses 30 seconds.
+The payload hint lengthens as the same job remains pending, from 30 through
+600 seconds. It does not change the fixed HTTP edge policy:
+`Cache-Control: public, max-age=30`.
+
 Workers handle duplicate or replayed messages. They verify the target and current artifact state before writing. A cold-miss failure produces `unavailable`. A refresh failure preserves a `ready` blob. A worker deletes the Queue message only after its durable Blob and Claim updates succeed. A later duplicate exits without replacing the completed output with older data.
 
 The initial queue visibility timeout exceeds the hard job deadline, or the Worker renews it while processing. If a message repeatedly returns, the Worker copies its diagnostic identity to the poison collection and deletes the Queue message. Poison processing remains idempotent because copy and delete are themselves at-least-once operations.
 
-The Worker reserves execution slots for `jobs-ondemand`. Refresh work uses the remaining slots. Only `hosting` refresh jobs consult the shared GitHub quota row and pause below its reserve. `git` and `coverage` jobs do not consume GitHub API quota and continue independently.
+The Worker reserves execution slots for `jobs-ondemand`. Refresh work uses
+the remaining slots. Every refresh message resolves to one of the seven
+services and consults that service's `ServiceRateState` reserve. `git`,
+`hosting`, and `coverage` remain independently scheduled; a Codecov or
+Codeberg deferral cannot inherit a GitHub cool-down, and a GitHub deferral
+cannot stop Git or Codecov refresh work.
 
 ## Origin response flow
 
@@ -200,6 +254,13 @@ flowchart TD
 
 For each worker-backed repository URL, the Origin authorizes the canonical repository against the active generation's `RepoSpec` index before reading a blob, creating a Claim, or enqueuing work. The version catalog uses the in-memory version index before `code` or `docs` work, so worker requests do not decompress a snapshot frame.
 
-`ready` catalog and version responses use `max-age=3600`. Ready worker artifacts use a long edge lifetime appropriate to their refresh interval. `pending` uses `max-age=30`. `unavailable` always uses the edge-relative `max-age=300`, independent of the artifact's one-hour origin retry expiry. The Origin sets `Last-Modified` from the catalog or URL artifact timestamp. Front Door does not need to revalidate the response with that header.
+`ready` catalog and version responses use `max-age=3600`. Ready worker
+artifacts use a long edge lifetime appropriate to their refresh interval.
+`pending` always uses the fixed `Cache-Control: public, max-age=30` even though
+the JSON `retry_after_seconds` hint is adaptive from 30 to 600 seconds.
+`unavailable` always uses the edge-relative `max-age=300`, independent of the
+artifact's one-hour origin retry expiry. The Origin sets `Last-Modified` from
+the catalog or URL artifact timestamp. Front Door does not need to revalidate
+the response with that header.
 
 The client launches repository requests as soon as `/v1/crates/{name}/{version}` supplies `repo_spec`. It does not wait for `/code` or `/docs`. It polls only URLs that return `pending`.

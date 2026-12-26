@@ -120,6 +120,27 @@ fn accepts_independent_custom_service_endpoints() {
 }
 
 #[test]
+fn parses_global_telemetry_configuration_after_the_subcommand() {
+    let cli = Cli::try_parse_from([
+        "cargo-aprz-backend",
+        "run-worker",
+        "--storage-account",
+        "dev",
+        "--environment",
+        "staging",
+        "--otlp-logs-endpoint",
+        "https://collector.example.test/v1/logs",
+    ])
+    .expect("telemetry flags parse globally");
+
+    assert_eq!(cli.environment, "staging");
+    assert_eq!(
+        cli.otlp_logs_endpoint.as_ref().map(url::Url::as_str),
+        Some("https://collector.example.test/v1/logs")
+    );
+}
+
+#[test]
 fn rejects_empty_shared_values_and_non_http_endpoints() {
     for arguments in [
         vec!["cargo-aprz-backend", "--storage-account", " ", "serve-api"],

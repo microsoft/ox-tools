@@ -39,11 +39,10 @@ flowchart TD
     OD -->|yes| Q[Dequeue jobs-ondemand]
     OD -->|no| RQ[Dequeue jobs-refresh]
     Q --> K{Job kind}
-    RQ --> KH{hosting job?}
-    KH -->|no| K
-    KH -->|yes| GQ{GitHub quota permits refresh?}
+    RQ --> S[Resolve job upstream service]
+    S --> GQ{Service reserve permits refresh?}
     GQ -->|yes| K
-    GQ -->|no| WAIT[Wait and emit job telemetry]
+    GQ -->|no| WAIT[Defer and emit job telemetry]
     K -->|code| CODE[Published .crate analysis]
     K -->|docs| DOCS[docs.rs rustdoc JSON]
     K -->|git| GIT[Git history and workflow analysis]
@@ -68,7 +67,12 @@ The worker job kinds are:
 | `hosting` | Raw label-interned GitHub or Codeberg issues and pull requests |
 | `coverage` | Codecov coverage metrics |
 
-The Worker continuously holds some slots for `jobs-ondemand`. Refresh jobs use the remaining capacity. Only `hosting` refresh jobs check the shared GitHub quota row and pause below the reserve threshold. `git` and `coverage` jobs run independently of GitHub API quota.
+The Worker continuously holds some slots for `jobs-ondemand`. Refresh jobs use
+the remaining capacity. Every refresh job applies the reserve policy of its
+upstream service through the shared per-service rate state. This is uniform;
+services with a zero reserve have no quota retained from refresh work, while
+GitHub, Codeberg, and Codecov retain their configured nonzero reserves for
+on-demand traffic.
 
 Each job writes one artifact for one URL. A `ready` artifact contains `schema_version`, `collected_at`, and that URL's data. A cold-miss failure writes `unavailable`, `schema_version`, `collected_at`, and `expires_at`. A failed active-repository refresh leaves the existing `ready` blob intact. `code` and `docs` become immutable after they reach `ready`.
 
@@ -112,21 +116,89 @@ The Worker deletes a completed message before its queue visibility timeout expir
 
 ## HTTP transport
 
-`fetch` uses a direct Tokio and rustls transport. It does not trust environment proxy configuration, which keeps service behavior independent from host environment variables. Runtime construction is lazy so configuration and unit tests do not open a network stack unnecessarily.
+`fetch` uses a direct Tokio and rustls transport. It does not trust environment
+proxy configuration, which keeps service behavior independent from host
+environment variables. Runtime construction is lazy so configuration and unit
+tests do not open a network stack unnecessarily.
 
-Small responses use a one-minute body deadline. Large transfers discard incomplete bodies and restart the limited transfer from a clean state. They do not resume from an unclear partial body. General provider requests retry transport failures and 5xx responses within the configured retry limit. GitHub hosting requests expose rate-limit responses immediately so Queue visibility, rather than an in-flight worker, controls the retry delay. Redirect handling permits at most 10 redirects and removes sensitive `Authorization` values when the origin changes.
+Small responses use a one-minute body deadline. Large transfers discard
+incomplete bodies and restart the limited transfer from a clean state. They do
+not resume from an unclear partial body. Provider GETs intentionally disable
+transport-level retries so the controller observes the response and turns a
+rate-limit decision into Queue visibility immediately. Ordinary transport
+failures and non-rate-limit 5xx failures therefore complete the job attempt
+as a failure; they are not retried inside an occupied worker. Redirect handling
+permits at most 10 redirects and removes sensitive `Authorization` values
+when the origin changes.
 
-Requests send `User-Agent: cargo-aprz`. Hosting calls honor reactive GitHub rate-limit backoff. A rate-limited GitHub job is re-enqueued with Queue visibility before the Worker releases its Claim or writes an artifact. Request instrumentation records transfer duration and bytes without putting crate names or repository specifications on metric labels.
+Requests send `User-Agent: cargo-aprz`. A rate-limited job is re-enqueued with
+Queue visibility before the Worker releases its Claim or writes an artifact.
+The response body remains covered by the provider's concurrency permit.
+Request instrumentation records duration and status without putting crate or
+repository values on metric labels.
+
+## Uniform upstream rate control
+
+Every provider call and the bulk-ingest HTTP calls pass through the same
+`UpstreamRateController`. Git clone admission uses it as well. The controller
+owns one semaphore and one spacing/cool-down state for each of seven independent
+services:
+
+| Service ID | Sources governed by the policy | Concurrency | Start spacing | Fallback cool-down | Refresh reserve |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `github` | GitHub hosting API | 2 | 250 ms | 60 s | 100 |
+| `codeberg` | Codeberg hosting API | 2 | 500 ms | 60 s | 20 |
+| `codecov` | Codecov coverage API | 2 | 500 ms | 60 s | 10 |
+| `docs_rs` | docs.rs rustdoc JSON | 2 | 500 ms | 60 s | 0 |
+| `crates_io` | published `.crate` downloads and crates.io ingest | 4 | 200 ms | 60 s | 0 |
+| `rustsec` | RustSec archive ingest | 1 | 1 s | 60 s | 0 |
+| `git` | canonical Git clone transports | 2 | 500 ms | 60 s | 0 |
+
+The concurrency bound covers the request body until consumption completes.
+The spacing bound applies to request starts independently within each service.
+Services do not share semaphores, spacing timers, reserves, or cool-downs.
+
+The durable `ServiceRateState` has `remaining: Option<Int64>`,
+`reset_at: Int64 Unix seconds`, and `cooldown_until: Int64 Unix seconds`. The
+controller persists observed `RateLimit-Remaining`, `RateLimit-Reset`,
+`X-RateLimit-*`, and `Retry-After` information, plus a bounded fallback
+cool-down. A response is rate-limited when it is:
+
+- HTTP 429;
+- HTTP 403 with zero remaining quota or `Retry-After`; or
+- HTTP 503 with `Retry-After`.
+
+The deferral is the later of `Retry-After` and the time until reset. Numeric
+and HTTP-date `Retry-After` values are accepted. If timing metadata is
+missing, the controller uses the 60-second fallback. Persisted state with
+exhausted quota and no reset also reconstructs that fallback rather than
+permitting a tight retry loop.
+
+Before a refresh message starts, the Worker resolves the message's service and
+applies that service's reserve. When refresh work has consumed quota at or below the
+reserve and reset is still in the future, the Worker defers the message until
+reset and preserves the remaining capacity for on-demand work. In-flight
+on-demand jobs and unrelated services are not blocked. A zero reserve means
+only the actual exhausted-quota cool-down applies. This table, the state merge
+rules, and the production query named **3rd-Party Service Health** are the
+validation contract for rate aggressiveness; see
+[Telemetry](telemetry.md#aggressiveness-validation).
 
 ## GitHub authentication
 
-Only the `hosting` job uses the GitHub API and GitHub quota. The Worker operates without a personal access token. With GitHub App configuration, it reads the private key from a versionless Key Vault reference, creates a short-lived installation token, and renews it as needed. Multi-key rotation uploads a new secret version, refreshes the Key Vault reference, and verifies traffic. The Worker then revokes the old GitHub App key.
+Only the `hosting` job uses the GitHub API and the `github` service state. The
+Worker operates without a personal access token. With GitHub App configuration,
+it reads the private key from a versionless Key Vault reference, creates a
+short-lived installation token, and renews it as needed. Multi-key rotation
+uploads a new secret version, refreshes the Key Vault reference, and verifies
+traffic. The Worker then revokes the old GitHub App key.
 
 Without GitHub App configuration, the hosting Worker uses unauthenticated GitHub access:
 
 ```text
 Hosting API call scheduler
-  concurrency = 1
+  service concurrency = 2
+  service start spacing = 250 ms
         |
         v
   check shared reactive backoff deadline
@@ -135,7 +207,12 @@ Hosting API call scheduler
   apply X-RateLimit-Remaining, X-RateLimit-Reset, and Retry-After
 ```
 
-GitHub requests proceed without proactive spacing while quota remains. When a `github.com` response exhausts `X-RateLimit-Remaining`, returns 403 with `Retry-After`, or returns 429, the Worker defers the job through Queue visibility until the later of `Retry-After` and `X-RateLimit-Reset`. The deferral releases the in-flight job rather than sleeping in the Worker. Codeberg remains on an independent queue and does not inherit GitHub backoff. `git` and `coverage` requests also remain independent because they do not consume GitHub API quota.
+GitHub requests use the same approved `github` policy as every other
+provider. When GitHub reports exhaustion, the Worker defers the job through
+Queue visibility until the later of `Retry-After` and `X-RateLimit-Reset`.
+The deferral releases the in-flight job rather than sleeping in the Worker.
+Codeberg, Git clones, and Codecov remain independent and neither observe nor
+mutate GitHub state.
 
 The backend shares no provider credentials with the client. A local PEM path provides the same authenticated behavior for local development.
 
@@ -143,4 +220,7 @@ The backend shares no provider credentials with the client. A local PEM path pro
 
 Unit tests use channel-controlled in-memory `fakeable` I/O and `future_assert`. They verify cancellation, queue visibility timeout, and retry behavior without waiting for the wall clock. Native provider tests use Wiremock to check HTTP requests and responses, including pagination, retry headers, malformed bodies, redirect policy, and cancellation.
 
-Azurite tests cover independent URL artifacts, Claim, Queue, Blob, cold-miss expiry, active-repository refresh preservation, and job-specific quota behavior.
+Azurite and controlled-clock tests cover independent URL artifacts, Claim,
+Queue, Blob, cold-miss expiry, active-repository refresh preservation, exact
+service policies, retry headers, spacing, persisted cool-downs, and uniform
+refresh-reserve behavior.

@@ -9,7 +9,7 @@ param stackName string
 param location string = resourceGroup().location
 
 @description('Entra object ID of the developer who can access Storage.')
-param developerPrincipalObjectId string
+param developerPrincipalObjectId string = ''
 
 @description('Whether to create Azure Front Door routing to the Dev Tunnel.')
 param withFrontDoor bool = false
@@ -30,6 +30,9 @@ var storageRoleDefinitionIds = [
   '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
 ]
 var frontDoorName = 'aprzdev-${stackName}-${resourceSuffix}'
+var workspaceName = 'aprzdev-${stackName}-logs'
+var dataCollectionEndpointName = 'aprzdev-${stackName}-dce'
+var dataCollectionRuleName = 'aprzdev-${stackName}-dcr'
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: storageAccountName
@@ -50,7 +53,7 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
 }
 
 resource roleAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
-  for roleDefinitionId in storageRoleDefinitionIds: {
+  for roleDefinitionId in storageRoleDefinitionIds: if (!empty(developerPrincipalObjectId)) {
     name: guid(storage.id, developerPrincipalObjectId, roleDefinitionId)
     scope: storage
     properties: {
@@ -60,6 +63,76 @@ resource roleAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
     }
   }
 ]
+
+resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: workspaceName
+  location: location
+  properties: {
+    retentionInDays: 30
+    sku: {
+      name: 'PerGB2018'
+    }
+  }
+}
+
+resource dataCollectionEndpoint 'Microsoft.Insights/dataCollectionEndpoints@2024-03-11' = {
+  name: dataCollectionEndpointName
+  location: location
+  properties: {
+    networkAcls: {
+      publicNetworkAccess: 'Enabled'
+    }
+  }
+}
+
+resource dataCollectionRule 'Microsoft.Insights/dataCollectionRules@2024-03-11' = {
+  name: dataCollectionRuleName
+  location: location
+  properties: {
+    dataCollectionEndpointId: dataCollectionEndpoint.id
+    destinations: {
+      logAnalytics: [
+        {
+          name: 'logAnalytics'
+          workspaceResourceId: workspace.id
+        }
+      ]
+    }
+    dataFlows: [
+      {
+        streams: [
+          'Microsoft-OTel-Logs'
+        ]
+        destinations: [
+          'logAnalytics'
+        ]
+      }
+    ]
+    directDataSources: {
+      otelLogs: [
+        {
+          name: 'otelLogs'
+          streams: [
+            'Microsoft-OTel-Logs'
+          ]
+          enrichWithResourceAttributes: [
+            '*'
+          ]
+        }
+      ]
+    }
+  }
+}
+
+resource dataCollectionRulePublisher 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(developerPrincipalObjectId)) {
+  name: guid(dataCollectionRule.id, developerPrincipalObjectId, 'MonitoringMetricsPublisher')
+  scope: dataCollectionRule
+  properties: {
+    principalId: developerPrincipalObjectId
+    principalType: 'User'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '3913510d-42f4-4e42-8a64-420c390055eb')
+  }
+}
 
 resource frontDoor 'Microsoft.Cdn/profiles@2023-05-01' = if (withFrontDoor) {
   name: frontDoorName
@@ -170,3 +243,5 @@ resource route 'Microsoft.Cdn/profiles/afdEndpoints/routes@2023-05-01' = if (wit
 
 output storageAccountName string = storage.name
 output afdEndpointHostName string = endpoint.?properties.hostName ?? ''
+output otlpLogsEndpoint string = '${dataCollectionEndpoint.properties.logsIngestion.endpoint}/dataCollectionRules/${dataCollectionRule.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
+output workspaceLogsPortalUrl string = '${environment().portal}/#@/resource${workspace.id}/logs'

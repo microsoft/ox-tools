@@ -13,20 +13,19 @@ mod process;
 use core::fmt::Debug;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use cargo_aprz_protocol::RepoSpec;
+use fetch::StatusCode;
 use fetch::http::header::ACCEPT;
-use fetch::{HttpClient, HttpResponse, StatusCode};
 use futures_util::StreamExt;
 use http_body_util::BodyExt as _;
 use ohno::{IntoAppError, app_err};
-use tokio::sync::Mutex;
-use tokio::time::Instant;
 use url::Url;
 
 use crate::config::WorkerOptions;
+use crate::rate_control::{TrafficClass, UpstreamHttpResponse, UpstreamOutcome, UpstreamRateController, UpstreamService};
+use crate::storage::FactStore;
 
 /// Resolves canonical repository identities into clone transport URLs.
 pub trait RepoCloneUrlResolver: Debug + Send + Sync {
@@ -107,17 +106,17 @@ impl ProviderConfig {
 /// Shared transport initialized once by a worker dispatcher.
 #[derive(Clone, Debug)]
 pub struct ProviderClient {
-    http: HttpClient,
-    github_http: HttpClient,
-    github_next_allowed: Arc<Mutex<Instant>>,
+    rate_control: UpstreamRateController,
+    durable_rate_state: bool,
+    traffic_class: TrafficClass,
 }
 
 impl Default for ProviderClient {
     fn default() -> Self {
         Self {
-            http: crate::http::client(),
-            github_http: crate::http::client_without_retries(),
-            github_next_allowed: Arc::new(Mutex::new(Instant::now())),
+            rate_control: UpstreamRateController::new(),
+            durable_rate_state: false,
+            traffic_class: TrafficClass::OnDemand,
         }
     }
 }
@@ -129,39 +128,71 @@ impl ProviderClient {
         Self::default()
     }
 
-    /// Returns the remaining delay before the next GitHub request may start.
-    pub(crate) async fn github_backoff_remaining(&self) -> Option<Duration> {
-        let now = Instant::now();
-        let next_allowed = *self.github_next_allowed.lock().await;
-        (next_allowed > now).then(|| next_allowed.saturating_duration_since(now))
+    /// Builds a direct provider transport with durable shared rate state.
+    #[must_use]
+    pub(crate) fn with_store(store: FactStore) -> Self {
+        Self {
+            rate_control: UpstreamRateController::with_store(store),
+            durable_rate_state: true,
+            traffic_class: TrafficClass::OnDemand,
+        }
     }
 
-    /// Extends the client-local delay before the next GitHub request.
-    pub(crate) async fn extend_github_backoff(&self, delay: Duration) {
-        let mut next_allowed = self.github_next_allowed.lock().await;
-        *next_allowed = (*next_allowed).max(Instant::now() + delay);
+    pub(crate) const fn has_durable_rate_state(&self) -> bool {
+        self.durable_rate_state
     }
 
-    async fn get(&self, url: Url, accept: &'static str) -> Result<HttpResponse, ohno::AppError> {
-        crate::http::get(&self.http, url, BTreeMap::from([(ACCEPT.as_str(), accept.to_owned())]), None).await
+    const fn traffic_class(&self) -> TrafficClass {
+        self.traffic_class
     }
 
-    async fn get_github(&self, url: Url) -> Result<HttpResponse, ohno::AppError> {
-        crate::http::get(
-            &self.github_http,
-            url,
-            BTreeMap::from([(ACCEPT.as_str(), "application/vnd.github+json, application/json".to_owned())]),
-            None,
-        )
-        .await
+    pub(crate) fn with_traffic_class(&self, traffic_class: TrafficClass) -> Self {
+        Self {
+            rate_control: self.rate_control.clone(),
+            durable_rate_state: self.durable_rate_state,
+            traffic_class,
+        }
+    }
+
+    pub(crate) async fn acquire(
+        &self,
+        service: UpstreamService,
+    ) -> Result<UpstreamOutcome<crate::rate_control::UpstreamPermit>, ohno::AppError> {
+        self.rate_control.acquire(service, self.traffic_class).await
+    }
+
+    async fn get(
+        &self,
+        service: UpstreamService,
+        url: Url,
+        accept: &'static str,
+    ) -> Result<UpstreamOutcome<UpstreamHttpResponse>, ohno::AppError> {
+        self.rate_control
+            .get(
+                service,
+                self.traffic_class,
+                url,
+                BTreeMap::from([(ACCEPT.as_str(), accept.to_owned())]),
+                None,
+            )
+            .await
+    }
+
+    async fn get_hosting(&self, service: UpstreamService, url: Url) -> Result<UpstreamOutcome<UpstreamHttpResponse>, ohno::AppError> {
+        self.get(service, url, "application/vnd.github+json, application/json").await
+    }
+
+    pub(crate) async fn record_error_cooldown(&self, service: UpstreamService, delay: core::time::Duration) -> Result<(), ohno::AppError> {
+        self.rate_control.record_error_cooldown(service, delay).await
     }
 }
 
 /// Reads one successful response body without exceeding a transfer cap.
-pub(crate) async fn bounded_body(response: HttpResponse, limit: u64, operation: &'static str) -> Result<Bytes, ohno::AppError> {
+pub(crate) async fn bounded_body(response: UpstreamHttpResponse, limit: u64, operation: &'static str) -> Result<Bytes, ohno::AppError> {
     if response.status() != StatusCode::OK {
         return Err(app_err!("{operation} returned HTTP {}", response.status().as_u16()));
     }
+    let (response, _permit) = response.into_parts();
     let mut body = Vec::new();
     let mut stream = std::pin::pin!(response.into_body().into_data_stream());
     while let Some(chunk) = stream.next().await {

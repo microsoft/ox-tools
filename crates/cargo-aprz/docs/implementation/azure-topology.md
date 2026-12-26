@@ -18,24 +18,38 @@ flowchart TB
     Ingest[aprz-env-ingest<br/>scheduled Job] --> Storage
     Refresh[aprz-env-refresh<br/>scheduled Job] --> Storage
     Ingest --> Upstream
+    API -->|OTLP/HTTP internal ingress| Collector[aprz-env-otelcol<br/>shared internal Container App]
+    Worker -->|OTLP/HTTP internal ingress| Collector
+    Ingest -->|OTLP/HTTP internal ingress| Collector
+    Refresh -->|OTLP/HTTP internal ingress| Collector
+    Collector --> DCE[Azure Monitor DCE]
+    DCE --> DCR[DCR<br/>Microsoft-OTel-Logs]
+    DCR --> LA[Log Analytics<br/>OTelLogs]
     Images[(Dedicated ACR Basic)] --> API
     Images --> Worker
     Images --> Ingest
     Images --> Refresh
-    API --> LA[Log Analytics]
-    Worker --> LA
-    Ingest --> LA
-    Refresh --> LA
+    Images --> Collector
     AFD --> LA
 ```
 
 `main.bicep` names compute resources `aprz-<env>-api`,
-`aprz-<env>-worker`, `aprz-<env>-ingest`, and `aprz-<env>-refresh`.
-The API uses external Container Apps ingress on port 8080, and the worker has
-no ingress. Queue scale rules monitor `jobs-ondemand` and `jobs-refresh`; the
-worker scales from zero to ten replicas while reserving execution slots for
-on-demand work. Ingest and refresh are ACA scheduled Jobs with separate CPU
-and memory allocations.
+`aprz-<env>-worker`, `aprz-<env>-ingest`, `aprz-<env>-refresh`, and
+`aprz-<env>-otelcol`. The API uses external Container Apps ingress on port
+8080. The collector uses internal ingress only; Worker, ingest, and refresh
+have no public origin. The Worker reserves queue execution slots for on-demand
+work.
+
+The Container Apps scale contract is:
+
+| App | Minimum replicas | Maximum replicas | Scale rule | Polling | Cool-down |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `aprz-<env>-api` | 1 | 6 | HTTP target of 40 concurrent requests | 15 s | 300 s |
+| `aprz-<env>-worker` | 0 | 8 | Azure Queue target depth 2 for `jobs-ondemand`; target depth 8 for `jobs-refresh` | 15 s | 300 s |
+
+The Worker sets `terminationGracePeriodSeconds: 300`, allowing a running job
+to finish or release its queue-visible work during a scale-in. Ingest and
+refresh are ACA scheduled Jobs with separate CPU and memory allocations.
 
 Azure Front Door Standard ends public HTTPS connections, caches status
 envelopes, and forwards to one API origin. Bicep passes the Front Door
@@ -46,11 +60,14 @@ while preserving infrastructure health probes.
 
 ## Identity and storage
 
-One user-assigned workload identity serves the API, worker, Jobs, and ACR
-pull. The identity receives Blob, Table, and Queue Data Contributor roles and
-`AcrPull`. Each workload receives its client ID through `AZURE_CLIENT_ID`.
-Application settings and container commands contain no Storage connection
-strings, account keys, or registry credentials.
+One user-assigned workload identity serves the API, Worker, scheduled Jobs,
+collector, and ACR pull. It receives Blob, Table, and Queue Data Contributor
+roles and `AcrPull`. The collector's identity also receives **Monitoring
+Metrics Publisher** on the DCR so the `azure_auth` collector extension can
+acquire a `https://monitor.azure.com/.default` token. Each workload receives
+its client ID through `AZURE_CLIENT_ID`. Application settings and container
+commands contain no Storage connection strings, account keys, registry
+credentials, or Azure Monitor ingestion keys.
 
 The production Storage account accepts Entra authentication. The backend uses
 official `azure_identity` credentials with the same `fetch` transport that
@@ -97,17 +114,26 @@ existing tag and bypasses the worktree guard.
 ## Infrastructure and monitoring
 
 `infra/bicep/main.bicep` creates the registry, Storage account, workload
-identity, Log Analytics workspace, Container Apps environment, API, worker,
-scheduled Jobs, Front Door, and monitoring resources. `deployCompute=false`
-supports the registry-only bootstrap pass before an image exists.
+identity, Log Analytics workspace, DCE, DCR, Container Apps environment, API,
+Worker, shared collector, scheduled Jobs, Front Door, and monitoring
+resources. `deployCompute=false` supports the registry-only bootstrap pass
+before an image exists.
 
-Container Apps sends structured stdout to Log Analytics as
-`ContainerAppConsoleLogs_CL`. Front Door diagnostic settings send access logs
-to `AzureDiagnostics` under the `FrontDoorAccessLog` category. Bicep deploys an
-Azure Monitor Workbook through `Microsoft.Insights/workbooks` and reusable
-queries through `Microsoft.OperationalInsights/queryPacks`. The deployment
-prints portal URLs for both. No OpenTelemetry Collector, Managed Prometheus,
-or Grafana resource is deployed.
+The shared collector receives native OTel logs and exports through the DCR
+stream `Microsoft-OTel-Logs`; Log Analytics exposes them as `OTelLogs` with
+event dimensions in dynamic `Attributes`. It enriches the stream with resource
+attributes so `service.name`, service version, and deployment environment can
+be queried alongside event fields. Front Door diagnostic settings send access
+logs to `AzureDiagnostics` under the `FrontDoorAccessLog` category.
+
+Bicep deploys an Azure Monitor Workbook through `Microsoft.Insights/workbooks`
+and reusable queries through
+`Microsoft.OperationalInsights/queryPacks`. The Workbook contains **Scale
+Events** and **3rd-Party Service Health** sections in addition to API, Worker,
+queue, and scheduled-job views. Deployment outputs portal URLs for the
+Workbook, Query Pack, and the Workspace **Logs** blade. The KQL and acceptance
+criteria for checking scale and provider aggressiveness are in
+[Telemetry](telemetry.md#aggressiveness-validation).
 
 ## Real-Azure validation
 

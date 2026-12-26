@@ -42,7 +42,7 @@ name = "cargo-aprz-backend"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["http1", "json", "tokio"] }
+axum = { workspace = true, features = ["http1", "json", "matched-path", "tokio"] }
 azure_core = { workspace = true, features = ["tokio"] }
 azure_identity = { workspace = true, features = ["tokio"] }
 base64 = { workspace = true, features = ["std"] }
@@ -68,7 +68,14 @@ http-body-util = { workspace = true }
 jiff = { workspace = true, features = ["std"] }
 mimalloc = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
+observed = { workspace = true }
+observed_destination_core = { workspace = true }
+observed_destination_stdout = { workspace = true }
+observed_otel = { workspace = true }
 offspring = { workspace = true }
+opentelemetry = { workspace = true, features = ["logs"] }
+opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry_sdk = { workspace = true, features = ["logs"] }
 percent-encoding = { workspace = true }
 ra_ap_syntax = { workspace = true }
 rustdoc-types-v50 = { workspace = true }
@@ -86,20 +93,21 @@ rustdoc-types-v61 = { workspace = true }
 rustsec = { workspace = true }
 semver = { workspace = true, features = ["serde", "std"] }
 serde = { workspace = true, features = ["derive", "std"] }
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "unbounded_depth"] }
+serde_stacker = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 tick = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync"] }
 tower-http = { workspace = true, features = ["compression-br", "compression-gzip"] }
-tracing = { workspace = true, features = ["attributes", "std"] }
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
 url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 xmlparser = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+observed_destination_memory = { workspace = true }
 tempfile = { workspace = true }
 tick = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"] }

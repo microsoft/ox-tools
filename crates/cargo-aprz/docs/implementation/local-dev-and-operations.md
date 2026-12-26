@@ -49,18 +49,24 @@ Standard; `-NoFrontDoor` explicitly selects the default direct-tunnel-only
 deployment.
 
 `Deploy-DevStack.ps1` writes the stack name, Storage account, Dev Tunnel ID,
-direct URL, and optional Front Door URL to `.aprz-devstack.json`. It also maps
-the configured `apiListen` port, which defaults to 8080. The signed-in Entra
-user receives Blob, Table, and Queue Data Contributor roles. The Storage
-account rejects shared-key authentication.
+direct URL, optional Front Door URL, OTLP logs endpoint, and Workspace Logs
+blade URL to `.aprz-devstack.json`. It also maps the configured `apiListen`
+port, which defaults to 8080. The signed-in Entra user receives Blob, Table,
+and Queue Data Contributor roles plus `Monitoring Metrics Publisher` on the
+DCR. The Storage account rejects shared-key authentication.
 
 `scripts\Start-DevStack.ps1` sees the full-stack configuration, skips Azurite,
 and passes `--storage-account <name>` to every backend role so the
 `azure_identity` developer-tools credential uses the signed-in developer
-identity. It runs `devtunnel host <tunnel-id>` beside `serve-api` and
-`run-worker`, monitors each process, and terminates all of them on exit.
-Before starting the tunnel, the script checks Dev Tunnels login and waits for
-the direct tunnel `/healthz` endpoint to become reachable.
+identity. It also starts a local OTLP/HTTP collector. A native
+`otelcol-contrib` on `PATH` uses `azure_auth.use_default`; otherwise the
+`otel/opentelemetry-collector-contrib:0.148.0` Docker fallback receives an
+Azure Monitor bearer token minted on the host with Azure CLI. That token
+expires in about one hour, so restarting full mode renews it. The script runs
+`devtunnel host <tunnel-id>` beside `serve-api` and `run-worker`, monitors
+each process, and terminates all of them on exit. Before starting the tunnel,
+the script checks Dev Tunnels login and waits for the direct tunnel `/healthz`
+endpoint to become reachable.
 
 ```mermaid
 sequenceDiagram
@@ -91,6 +97,7 @@ Start-DevStack.ps1
 # Local URL: http://127.0.0.1:8080
 # Direct Dev Tunnel URL: https://...devtunnels.ms
 # Azure Front Door URL: https://...azurefd.net
+# Log Analytics Logs: https://portal.azure.com/.../logs
 cargo aprz crates tokio --backend-url 'https://...devtunnels.ms'
 $env:APRZ_BACKEND_URL = 'https://...devtunnels.ms'
 ```
@@ -114,7 +121,7 @@ defaults.
 | --- | --- | --- | --- |
 | Storage | Azurite 3.35.0 | Developer Azure Storage | `pre01` Azure Storage |
 | API edge | Direct localhost | Direct Dev Tunnel; optional AFD verification | AFD Standard |
-| Telemetry | Structured stdout | Structured stdout | Container Apps logs in Log Analytics |
+| Telemetry | Structured stdout | Host collector to Azure Monitor DCE/DCR and `OTelLogs` | Shared internal collector Container App to Azure Monitor DCE/DCR and `OTelLogs` |
 | Catalog | `tokio`, `arty`, and `serde` by default; configurable or unfiltered | Filtered or full | Scheduled daily ingest |
 | GitHub API | Unauthenticated GitHub access or local PEM | Unauthenticated GitHub access or Key Vault PEM | Unauthenticated GitHub access or Key Vault PEM |
 | Azure credentials in CI | None | Not used by normal tests | Not used by normal tests |

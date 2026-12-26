@@ -166,6 +166,19 @@ single top-level `status`. The complete status set is `ready`, `pending`, and
 {"status":"pending","schema_version":1,"retry_after_seconds":30}
 ```
 
+The shown 30-second value is the minimum for a newly acquired Claim. For any
+pending request, the Origin calculates the JSON polling hint from the durable
+Claim timestamp:
+
+```text
+retry_after_seconds = clamp(30, 600, now - Claim.created_at)
+```
+
+`ClaimEntity.created_at` is the Unix-second time at which the current Claim
+was acquired, including a takeover after expiry. Rejected acquisitions use
+the existing Claim timestamp. A legacy timestamp that is not positive falls back to
+30 seconds.
+
 ```json
 {"status":"unavailable","schema_version":1}
 ```
@@ -177,7 +190,7 @@ the availability of its own fact source only.
 | --- | --- | --- |
 | `ready` for `/v1/crates/{name}` or `/v1/crates/{name}/{version}` | `public, max-age=3600` | The daily Catalog contains the requested fact data. |
 | `ready` for `/code`, `/docs`, `/git`, `/hosting`, or `/coverage` | `public, max-age=86400` | Analysis data is present in `data`. |
-| `pending` | `public, max-age=30` | Analysis is queued or running. The client polls according to its configured wait policy. |
+| `pending` | `public, max-age=30` | Analysis is queued or running. The payload's adaptive `retry_after_seconds` is independent of this fixed edge lifetime. |
 | `unavailable` | `public, max-age=300` | The requested item is absent from the active Catalog, the upstream source has no data, or analysis fails. |
 
 On the crate and version Catalog URLs, `unavailable` means that the crate or
@@ -204,6 +217,13 @@ and `max-age=86400` for worker `ready`. It is never tied to Origin expiry
 timestamps. This keeps edge nodes desynchronized so they do not poll the
 Origin again in a single burst. A ready analyzed URL's Edge TTL also does not
 shorten the lifetime of its Artifact.
+
+The pending payload hint and the pending HTTP cache policy deliberately serve
+different purposes. The Origin always emits the fixed header
+`Cache-Control: public, max-age=30`, so every edge object remains short lived.
+The payload hint grows with the age of the same durable Claim, bounded to
+30..600 seconds, so cooperative clients can back off on a long-running job
+without extending the CDN object lifetime.
 
 `Last-Modified` identifies the timestamp of the fact data in a response.
 Clients may use that timestamp as information, but freshness does not depend on

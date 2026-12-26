@@ -1,9 +1,8 @@
-# Words this repository uses that a general dictionary and Spellotron's built-in
-# vocabularies do not know.
 #
 # A lowercase entry matches the word in any casing; an entry containing a capital
 # must match exactly. Keep this sorted.
-
+# vocabularies do not know.
+# Words this repository uses that a general dictionary and Spellotron's built-in
 0o600
 0o644
 100k
@@ -53,6 +52,7 @@ aspirational
 AspNet
 AST
 async
+Azurite
 atomics
 attr
 attrs
@@ -67,7 +67,6 @@ autodetection
 autodetects
 autoload
 awk
-Azurite
 B6
 backedge
 backend
@@ -207,6 +206,7 @@ constructible
 Containerfile
 contoso
 converger
+cooldown
 cooldowns
 corpora's
 counterfactual
@@ -323,6 +323,7 @@ encodings
 endian
 enqueueing
 enqueuing
+enrichments
 Entra
 enum
 enums
@@ -971,8 +972,8 @@ semver
 sentinel
 sentinels
 serde
-Serde's
 Serde-based
+Serde's
 Serialises
 serializable
 serializer
@@ -1078,6 +1079,10 @@ syscalls
 sysinfo
 sysroot
 systemd
+Zig
+zlib
+zst
+zstd
 takedown
 targetless
 Tarjan
@@ -1366,7 +1371,3 @@ xvfb
 xxH3
 xyzzy
 yaml
-Zig
-zlib
-zst
-zstd

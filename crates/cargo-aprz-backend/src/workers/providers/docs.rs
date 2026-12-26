@@ -6,7 +6,9 @@ use std::io::{Cursor, Read};
 
 use cargo_aprz_protocol::DocsPayload;
 use ohno::{IntoAppError, app_err};
+use serde::Deserialize;
 
+use crate::rate_control::{UpstreamOutcome, UpstreamService};
 use crate::workers::providers::{ProviderClient, ProviderConfig, bounded_body, endpoint};
 
 const MAX_COMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
@@ -18,6 +20,16 @@ const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
 ///
 /// Returns an error when the archive cannot be downloaded, decompressed, or parsed.
 pub async fn collect(client: &ProviderClient, config: &ProviderConfig, target_key: &str) -> Result<DocsPayload, ohno::AppError> {
+    collect_controlled(client, config, target_key)
+        .await?
+        .into_result(UpstreamService::DocsRs)
+}
+
+pub(crate) async fn collect_controlled(
+    client: &ProviderClient,
+    config: &ProviderConfig,
+    target_key: &str,
+) -> Result<UpstreamOutcome<DocsPayload>, ohno::AppError> {
     let (name, version) = target_key
         .rsplit_once('@')
         .filter(|(name, version)| !name.is_empty() && !version.is_empty())
@@ -26,9 +38,15 @@ pub async fn collect(client: &ProviderClient, config: &ProviderConfig, target_ke
     if url.query().is_none() {
         url.set_query(None);
     }
-    let response = client.get(url, "application/zstd, application/octet-stream").await?;
+    let request = client
+        .get(UpstreamService::DocsRs, url, "application/zstd, application/octet-stream")
+        .await?;
+    let response = match request {
+        UpstreamOutcome::Ready(response) => response,
+        UpstreamOutcome::Deferred(delay) => return Ok(UpstreamOutcome::Deferred(delay)),
+    };
     let compressed = bounded_body(response, MAX_COMPRESSED_BYTES, "rustdoc JSON download").await?;
-    calculate_payload(&compressed, name)
+    calculate_payload(&compressed, name).map(UpstreamOutcome::Ready)
 }
 
 fn calculate_payload(compressed: &[u8], crate_name: &str) -> Result<DocsPayload, ohno::AppError> {
@@ -41,7 +59,7 @@ fn calculate_payload(compressed: &[u8], crate_name: &str) -> Result<DocsPayload,
     if json.len() as u64 > MAX_JSON_BYTES {
         return Err(app_err!("decompressed rustdoc JSON exceeds the size limit"));
     }
-    let format: FormatVersionPeek = serde_json::from_slice(&json).into_app_err("reading rustdoc JSON format version")?;
+    let format: FormatVersionPeek = deserialize_unbounded(&json).into_app_err("reading rustdoc JSON format version")?;
     match format.format_version {
         50 => calculate_v50(&json, crate_name),
         51 => calculate_v51(&json, crate_name),
@@ -64,10 +82,21 @@ struct FormatVersionPeek {
     format_version: u64,
 }
 
+fn deserialize_unbounded<T: for<'de> Deserialize<'de>>(json: &[u8]) -> Result<T, serde_json::Error> {
+    let mut json_deserializer = serde_json::Deserializer::from_slice(json);
+    json_deserializer.disable_recursion_limit();
+    let value = {
+        let deserializer = serde_stacker::Deserializer::new(&mut json_deserializer);
+        T::deserialize(deserializer)?
+    };
+    json_deserializer.end()?;
+    Ok(value)
+}
+
 macro_rules! version_support {
     ($name:ident, $module:ident) => {
         fn $name(json: &[u8], crate_name: &str) -> Result<DocsPayload, ohno::AppError> {
-            let document: $module::Crate = serde_json::from_slice(json).into_app_err("parsing rustdoc JSON document")?;
+            let document: $module::Crate = deserialize_unbounded(json).into_app_err("parsing rustdoc JSON document")?;
             Ok(process_items(
                 &document.index,
                 &document.root,
@@ -250,5 +279,55 @@ mod tests {
         assert_eq!(payload.undocumented_elements, 0);
         assert_eq!(payload.examples_in_docs, 1);
         assert!(payload.has_crate_level_docs);
+    }
+
+    #[test]
+    fn parses_rustdoc_json_beyond_serde_json_default_recursion_limit() {
+        let root = Id(0);
+        let document = Crate {
+            root,
+            crate_version: None,
+            includes_private: false,
+            index: HashMap::from([(
+                root,
+                Item {
+                    id: root,
+                    crate_id: 0,
+                    name: Some("deep".to_owned()),
+                    span: None,
+                    visibility: Visibility::Public,
+                    docs: Some("Deeply nested fixture.".to_owned()),
+                    links: HashMap::new(),
+                    attrs: Vec::new(),
+                    deprecation: None,
+                    stability: None,
+                    const_stability: None,
+                    inner: ItemEnum::Module(Module {
+                        is_crate: true,
+                        items: Vec::new(),
+                        is_stripped: false,
+                    }),
+                },
+            )]),
+            paths: HashMap::new(),
+            external_crates: HashMap::new(),
+            target: Target {
+                triple: "test".to_owned(),
+                target_features: Vec::new(),
+            },
+            format_version: 61,
+        };
+        let mut json = serde_json::to_vec(&document).expect("rustdoc fixture serializes");
+        json.pop();
+        json.extend_from_slice(br#","ignored":"#);
+        json.extend(std::iter::repeat_n(b'[', 160));
+        json.push(b'0');
+        json.extend(std::iter::repeat_n(b']', 160));
+        json.push(b'}');
+        let compressed = zstd::stream::encode_all(json.as_slice(), 1).expect("deep fixture compresses");
+
+        let payload = calculate_payload(&compressed, "deep").expect("deep rustdoc JSON parses");
+
+        assert_eq!(payload.public_api_elements, 1);
     }
 }

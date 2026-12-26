@@ -165,14 +165,14 @@ async fn verify_table_contracts(store: &FactStore, table: &TableClient, names: &
         store
             .try_acquire_claim("hosting", "github.com/example/azure-validation", now, 60, "owner")
             .await?
-            == ClaimOutcome::Acquired,
+            == ClaimOutcome::Acquired { created_at: now },
         "Table Claim insert acquires the owner",
     )?;
     check(
         store
             .try_acquire_claim("hosting", "github.com/example/azure-validation", now + 1, 60, "contender")
             .await?
-            == ClaimOutcome::Rejected,
+            == ClaimOutcome::Rejected { created_at: now },
         "active Table Claim rejects another owner",
     )?;
     store
@@ -182,7 +182,7 @@ async fn verify_table_contracts(store: &FactStore, table: &TableClient, names: &
         store
             .try_acquire_claim("hosting", "github.com/example/azure-validation", now + 1, 60, "contender")
             .await?
-            == ClaimOutcome::Rejected,
+            == ClaimOutcome::Rejected { created_at: now },
         "If-Match Claim release ignores a mismatched enqueue token",
     )?;
     store
@@ -192,7 +192,7 @@ async fn verify_table_contracts(store: &FactStore, table: &TableClient, names: &
         store
             .try_acquire_claim("hosting", "github.com/example/azure-validation", now + 1, 60, "contender")
             .await?
-            == ClaimOutcome::Acquired,
+            == ClaimOutcome::Acquired { created_at: now + 1 },
         "If-Match Claim release permits reacquisition",
     )
 }
@@ -209,6 +209,7 @@ async fn verify_queue_contracts(store: &FactStore, queue: &QueueClient, names: &
         job_kind: "hosting".to_owned(),
         target_key: "github.com/example/azure-validation".to_owned(),
         enqueued_at: 1_900_000_000,
+        correlation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
     };
     store.enqueue_ondemand(&job).await?;
     let (mut message, decoded) = required(

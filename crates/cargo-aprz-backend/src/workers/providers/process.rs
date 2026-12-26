@@ -11,6 +11,17 @@ pub(crate) async fn run(
     output_limit: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, ohno::AppError> {
+    run_classified(command, operation, output_limit, deadline, |_| None).await
+}
+
+/// Runs one process group and replaces arbitrary stderr with a stable error category.
+pub(crate) async fn run_classified(
+    command: offspring::Command,
+    operation: &'static str,
+    output_limit: usize,
+    deadline: Instant,
+    classify_stderr: impl Fn(&str) -> Option<&'static str> + Send + 'static,
+) -> Result<Vec<u8>, ohno::AppError> {
     let cancel = offspring::CancelToken::new();
     let _cancel_guard = CancelOnDrop(cancel.clone());
     let limit = offspring::CaptureLimit::new(output_limit.saturating_add(1), 0);
@@ -29,9 +40,9 @@ pub(crate) async fn run(
         offspring::Launcher::new()
             .run(command.timeout(remaining))
             .map_err(|error| match error.kind() {
-                offspring::ErrorKind::TimedOut => app_err!("{operation} timed out"),
-                offspring::ErrorKind::Cancelled => app_err!("{operation} cancelled"),
-                _ => app_err!("running {operation}: {error}"),
+                offspring::ErrorKind::TimedOut => app_err!("{operation} timed out: process_timeout"),
+                offspring::ErrorKind::Cancelled => app_err!("{operation} cancelled: process_cancelled"),
+                _ => app_err!("{operation} failed: process_launch_failed"),
             })
     })
     .await
@@ -40,7 +51,9 @@ pub(crate) async fn run(
         return Err(app_err!("{operation} output exceeded its size limit"));
     }
     if !output.status().success() {
-        return Err(app_err!("{operation} failed: {}", output.stderr().to_string_lossy().trim()));
+        let stderr = output.stderr().to_string_lossy();
+        let category = classify_stderr(&stderr).unwrap_or("process_failed");
+        return Err(app_err!("{operation} failed: {category}"));
     }
     Ok(output.stdout().to_bytes())
 }

@@ -12,6 +12,7 @@ use ohno::{IntoAppError, app_err};
 use ra_ap_syntax::ast::{self, HasAttrs};
 use ra_ap_syntax::{AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode};
 
+use crate::rate_control::{UpstreamOutcome, UpstreamService};
 use crate::workers::providers::{ProviderClient, ProviderConfig, bounded_body, endpoint, process};
 
 const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
@@ -30,12 +31,26 @@ const CARGO_METADATA_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 ///
 /// Returns an error when the archive cannot be downloaded, safely extracted, or analyzed.
 pub async fn collect(client: &ProviderClient, config: &ProviderConfig, target_key: &str) -> Result<CodePayload, ohno::AppError> {
+    collect_controlled(client, config, target_key)
+        .await?
+        .into_result(UpstreamService::CratesIo)
+}
+
+pub(crate) async fn collect_controlled(
+    client: &ProviderClient,
+    config: &ProviderConfig,
+    target_key: &str,
+) -> Result<UpstreamOutcome<CodePayload>, ohno::AppError> {
     let (name, version) = target_key
         .rsplit_once('@')
         .filter(|(name, version)| !name.is_empty() && !version.is_empty())
         .ok_or_else(|| app_err!("code target key must be '<crate>@<version>'"))?;
     let url = endpoint(&config.crates_download_base_url, &format!("{name}/{name}-{version}.crate"))?;
-    let response = client.get(url, "application/octet-stream").await?;
+    let request = client.get(UpstreamService::CratesIo, url, "application/octet-stream").await?;
+    let response = match request {
+        UpstreamOutcome::Ready(response) => response,
+        UpstreamOutcome::Deferred(delay) => return Ok(UpstreamOutcome::Deferred(delay)),
+    };
     let archive = bounded_body(response, MAX_ARCHIVE_BYTES, "crate archive download").await?;
     let work = tempfile::Builder::new()
         .prefix("cargo-aprz-code-")
@@ -64,7 +79,7 @@ pub async fn collect(client: &ProviderClient, config: &ProviderConfig, target_ke
     })
     .await
     .into_app_err("joining crate source analysis")??;
-    Ok(payload)
+    Ok(UpstreamOutcome::Ready(payload))
 }
 
 fn extract_archive(archive_path: &Path, destination: &Path) -> Result<PathBuf, ohno::AppError> {

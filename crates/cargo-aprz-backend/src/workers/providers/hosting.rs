@@ -11,18 +11,15 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::storage::FactStore;
+use crate::telemetry::{Operation, emit_operation, sink};
 use crate::workers::providers::{ProviderClient, ProviderConfig, bounded_body, endpoint};
 
 const PAGE_SIZE: u32 = 100;
 const MAX_RECORDS: usize = 1_000;
 const WINDOW_DAYS: i64 = 365 * 10;
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
-/// Fallback delay when rate-limit responses omit usable timing metadata.
-///
-/// Rate-limit `429` and `403` responses can omit timing headers or contain
-/// reset times that already elapsed, so retrying immediately could repeatedly
-/// hit the limit.
-const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+
+use crate::rate_control::{UpstreamOutcome, UpstreamService};
 
 /// Result of collecting one hosting resource.
 #[derive(Debug)]
@@ -45,16 +42,22 @@ pub async fn collect(
     target_key: &str,
     now_secs: i64,
 ) -> Result<HostingOutcome, ohno::AppError> {
+    let durable_client = (!client.has_durable_rate_state())
+        .then(|| store.cloned())
+        .flatten()
+        .map(ProviderClient::with_store)
+        .map(|durable| durable.with_traffic_class(client.traffic_class()));
+    let client = durable_client.as_ref().unwrap_or(client);
     let repo = RepoSpec::parse(&Url::parse(target_key).into_app_err("parsing repository target key")?)
         .into_app_err("validating repository target key")?;
-    let (base, subscribers_field, is_github) = match repo.host() {
-        "github.com" => (&config.github_base_url, "subscribers_count", true),
-        "codeberg.org" => (&config.codeberg_base_url, "watchers_count", false),
+    let (base, subscribers_field, service, is_github) = match repo.host() {
+        "github.com" => (&config.github_base_url, "subscribers_count", UpstreamService::Github, true),
+        "codeberg.org" => (&config.codeberg_base_url, "watchers_count", UpstreamService::Codeberg, false),
         host => return Err(app_err!("unsupported hosting provider {host}")),
     };
     let root = format!("repos/{}/{}", repo.owner(), repo.repo());
     let repository_url = endpoint(base, &root)?;
-    let repository = match request_json::<Repository>(client, store, repository_url, is_github).await? {
+    let repository = match request_json::<Repository>(client, repository_url, service).await? {
         HostingRequestOutcome::Ready(response) => response.value,
         HostingRequestOutcome::RateLimited(delay) => return Ok(HostingOutcome::RateLimited(delay)),
     };
@@ -62,7 +65,7 @@ pub async fn collect(
     let since = Timestamp::from_second(now_secs.saturating_sub(WINDOW_DAYS * 86_400))
         .into_app_err("constructing hosting updated_since timestamp")?
         .to_string();
-    let raw = match collect_issues(client, store, base, &root, &since, is_github).await? {
+    let raw = match collect_issues(client, base, &root, &since, service, is_github).await? {
         HostingRequestOutcome::Ready(raw) => raw,
         HostingRequestOutcome::RateLimited(delay) => return Ok(HostingOutcome::RateLimited(delay)),
     };
@@ -130,10 +133,10 @@ pub async fn collect(
 
 async fn collect_issues(
     client: &ProviderClient,
-    store: Option<&FactStore>,
     base: &Url,
     root: &str,
     since: &str,
+    service: UpstreamService,
     is_github: bool,
 ) -> Result<HostingRequestOutcome<Vec<Issue>>, ohno::AppError> {
     let mut raw = Vec::new();
@@ -149,19 +152,22 @@ async fn collect_issues(
         }
     }
     while raw.len() < MAX_RECORDS {
-        let response = match request_json::<Vec<Issue>>(client, store, issues_url, is_github).await? {
+        let response = match request_json::<Vec<Issue>>(client, issues_url, service).await? {
             HostingRequestOutcome::Ready(response) => response,
             HostingRequestOutcome::RateLimited(delay) => return Ok(HostingRequestOutcome::RateLimited(delay)),
         };
         let records = response.value;
         let count = records.len();
         raw.extend(records.into_iter().take(MAX_RECORDS - raw.len()));
-        tracing::info!(
-            repo = root,
-            page,
-            page_records = count,
-            total_records = raw.len(),
-            "fetched hosting issues page"
+        emit_operation(
+            &sink(),
+            Operation {
+                operation: "fetched hosting issues page",
+                outcome: "completed",
+                upstream_service: Some(if is_github { "github" } else { "codeberg" }),
+                ..Operation::default()
+            },
+            false,
         );
         if raw.len() == MAX_RECORDS || count == 0 {
             break;
@@ -190,79 +196,23 @@ async fn collect_issues(
 
 async fn request_json<T>(
     client: &ProviderClient,
-    store: Option<&FactStore>,
     url: Url,
-    is_github: bool,
+    service: UpstreamService,
 ) -> Result<HostingRequestOutcome<HostingResponse<T>>, ohno::AppError>
 where
     T: serde::de::DeserializeOwned,
 {
-    if is_github && let Some(remaining) = client.github_backoff_remaining().await {
-        tracing::info!(
-            wait_secs = remaining.as_secs(),
-            "deferring GitHub hosting job until rate limit reset"
-        );
-        return Ok(HostingRequestOutcome::RateLimited(remaining));
-    }
     let request_url = url.clone();
-    let response = if is_github {
-        client.get_github(url).await?
-    } else {
-        client.get(url, "application/vnd.github+json, application/json").await?
+    let request = client.get_hosting(service, url).await?;
+    let response = match request {
+        UpstreamOutcome::Ready(response) => response,
+        UpstreamOutcome::Deferred(delay) => return Ok(HostingRequestOutcome::RateLimited(delay)),
     };
     let next = response
         .headers()
         .get("link")
         .and_then(|header| header.to_str().ok())
         .and_then(|header| parse_next_link(header, &request_url));
-    let now_secs = Timestamp::now().as_second();
-    let remaining = if is_github {
-        response
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.parse::<i64>().ok())
-    } else {
-        None
-    };
-    let reset_at = if is_github {
-        response
-            .headers()
-            .get("x-ratelimit-reset")
-            .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.parse::<i64>().ok())
-    } else {
-        None
-    };
-    let retry_after = if is_github {
-        response
-            .headers()
-            .get("retry-after")
-            .and_then(|header| header.to_str().ok())
-            .and_then(|value| parse_retry_after(value, now_secs))
-    } else {
-        None
-    };
-    let status = response.status();
-    if let (Some(remaining), Some(reset), Some(store)) = (remaining, reset_at, store) {
-        store.update_github_quota(remaining, reset).await?;
-    }
-    let rate_limit_delay = compute_rate_limit_backoff(status, remaining, reset_at, retry_after, now_secs);
-    if is_github && let Some(delay) = rate_limit_delay {
-        client.extend_github_backoff(delay).await;
-        tracing::warn!(
-            delay_secs = delay.as_secs(),
-            status = status.as_u16(),
-            remaining = ?remaining,
-            "GitHub rate limit reached; backing off"
-        );
-    }
-    if is_github
-        && matches!(status, fetch::StatusCode::TOO_MANY_REQUESTS | fetch::StatusCode::FORBIDDEN)
-        && let Some(delay) = rate_limit_delay
-    {
-        return Ok(HostingRequestOutcome::RateLimited(delay));
-    }
     let body = bounded_body(response, RESPONSE_LIMIT, "hosting API request").await?;
     Ok(HostingRequestOutcome::Ready(HostingResponse {
         value: serde_json::from_slice(&body).into_app_err("parsing hosting API JSON")?,
@@ -282,42 +232,6 @@ enum HostingRequestOutcome<T> {
 struct HostingResponse<T> {
     value: T,
     next: Option<Url>,
-}
-
-/// Derives the delay required by GitHub rate-limit response metadata.
-fn compute_rate_limit_backoff(
-    status: fetch::StatusCode,
-    remaining: Option<i64>,
-    reset_at: Option<i64>,
-    retry_after: Option<Duration>,
-    now_secs: i64,
-) -> Option<Duration> {
-    let is_rate_limited = status == fetch::StatusCode::TOO_MANY_REQUESTS
-        || remaining == Some(0)
-        || (status == fetch::StatusCode::FORBIDDEN && retry_after.is_some());
-    if !is_rate_limited {
-        return None;
-    }
-    let reset_delay = reset_at.map(|reset_at| Duration::from_secs(reset_at.saturating_sub(now_secs).max(0).cast_unsigned()));
-    let delay = retry_after.into_iter().chain(reset_delay).max().unwrap_or_default();
-    if !delay.is_zero() {
-        Some(delay)
-    } else if matches!(status, fetch::StatusCode::TOO_MANY_REQUESTS | fetch::StatusCode::FORBIDDEN) {
-        Some(DEFAULT_RATE_LIMIT_BACKOFF)
-    } else {
-        None
-    }
-}
-
-/// Parses a Retry-After value relative to the response observation time.
-fn parse_retry_after(value: &str, now_secs: i64) -> Option<Duration> {
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let retry_at = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(value).ok()?;
-    Some(Duration::from_secs(
-        retry_at.as_second().saturating_sub(now_secs).max(0).cast_unsigned(),
-    ))
 }
 
 fn parse_next_link(header: &str, request_url: &Url) -> Option<Url> {
@@ -378,53 +292,4 @@ fn parse_api_timestamp(value: &str) -> Result<i64, ohno::AppError> {
         .parse::<Timestamp>()
         .map(Timestamp::as_second)
         .into_app_err_with(|| format!("parsing hosting API timestamp {value:?}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use fetch::StatusCode;
-
-    use super::{DEFAULT_RATE_LIMIT_BACKOFF, compute_rate_limit_backoff};
-
-    #[test]
-    fn normal_github_response_does_not_schedule_backoff() {
-        let delay = compute_rate_limit_backoff(StatusCode::OK, Some(1), Some(2_000), Some(Duration::from_secs(100)), 1_000);
-
-        assert_eq!(delay, None);
-    }
-
-    #[test]
-    fn exhausted_quota_schedules_until_reset() {
-        let delay = compute_rate_limit_backoff(StatusCode::OK, Some(0), Some(1_065), Some(Duration::from_secs(30)), 1_000);
-
-        assert_eq!(delay, Some(Duration::from_secs(65)));
-    }
-
-    #[test]
-    fn rate_limit_status_uses_longest_header_delay() {
-        for (status, reset_at, retry_after) in [
-            (StatusCode::TOO_MANY_REQUESTS, 1_030, Duration::from_secs(65)),
-            (StatusCode::FORBIDDEN, 1_065, Duration::from_secs(30)),
-        ] {
-            let delay = compute_rate_limit_backoff(status, Some(10), Some(reset_at), Some(retry_after), 1_000);
-
-            assert_eq!(delay, Some(Duration::from_secs(65)));
-        }
-    }
-
-    #[test]
-    fn forbidden_permission_denial_does_not_schedule_backoff() {
-        let delay = compute_rate_limit_backoff(StatusCode::FORBIDDEN, Some(50), Some(2_800), None, 1_000);
-
-        assert_eq!(delay, None);
-    }
-
-    #[test]
-    fn headerless_rate_limit_status_uses_default_backoff() {
-        let delay = compute_rate_limit_backoff(StatusCode::TOO_MANY_REQUESTS, None, None, None, 1_000);
-
-        assert_eq!(delay, Some(DEFAULT_RATE_LIMIT_BACKOFF));
-    }
 }

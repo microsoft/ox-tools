@@ -123,6 +123,7 @@ fn api_and_worker_requests_emit_structured_telemetry() {
                 job_kind: "coverage".to_owned(),
                 target_key: REPO_URL.to_owned(),
                 enqueued_at: NOW,
+                correlation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             };
             let token = blake3::hash(format!("coverage:{REPO_URL}:{NOW}").as_bytes()).to_hex().to_string();
             assert_eq!(
@@ -130,7 +131,7 @@ fn api_and_worker_requests_emit_structured_telemetry() {
                     .try_acquire_claim("coverage", REPO_URL, NOW, 3_600, &token)
                     .await
                     .expect("claim acquires"),
-                ClaimOutcome::Acquired
+                ClaimOutcome::Acquired { created_at: NOW }
             );
             store.enqueue_ondemand(&job).await.expect("worker job enqueues");
             dispatcher.process_once(NOW).await.expect("worker job completes");
@@ -139,15 +140,17 @@ fn api_and_worker_requests_emit_structured_telemetry() {
 
     for expected in [
         "api request",
-        "path=/v1/crates/missing",
-        "status=200",
-        "artifact_status=\"unavailable\"",
+        "path=/v1/crates/{name}",
+        "http_status=200",
+        "artifact_status=unavailable",
         "duration_ms=",
-        "worker job started",
-        "worker job completed",
+        "operation=worker job started",
+        "operation=worker job completed",
         "job_kind=coverage",
         "target_key=",
-        "outcome=\"completed\"",
+        "outcome=completed",
+        "correlation_id=",
+        "upstream_service=codecov",
     ] {
         assert!(output.contains(expected), "missing {expected:?} in:\n{output}");
     }

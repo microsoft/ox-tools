@@ -38,9 +38,49 @@ var storageContainerName = 'aprz'
 var workloadIdentityName = 'aprz-${environmentName}-workload'
 var environmentResourceName = 'aprz-${environmentName}-cae'
 var workspaceName = 'aprz-${environmentName}-logs'
+var dataCollectionEndpointName = 'aprz-${environmentName}-dce'
+var dataCollectionRuleName = 'aprz-${environmentName}-dcr'
+var azureClientIdEnv = concat('$', '{env:AZURE_CLIENT_ID}')
+var otlpLogsEndpointEnv = concat('$', '{env:APRZ_OTLP_LOGS_ENDPOINT}')
+var otelCollectorConfig = replace(replace('''
+extensions:
+  azure_auth:
+    managed_identity:
+      client_id: __AZURE_CLIENT_ID_ENV__
+    scopes:
+      - https://monitor.azure.com/.default
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  otlphttp/azuremonitor:
+    logs_endpoint: __OTLP_LOGS_ENDPOINT_ENV__
+    auth:
+      authenticator: azure_auth
+
+service:
+  extensions:
+    - azure_auth
+  pipelines:
+    logs:
+      receivers:
+        - otlp
+      processors:
+        - batch
+      exporters:
+        - otlphttp/azuremonitor
+''', '__AZURE_CLIENT_ID_ENV__', azureClientIdEnv), '__OTLP_LOGS_ENDPOINT_ENV__', otlpLogsEndpointEnv)
 var imageName = empty(imageDigest)
   ? '${registry.properties.loginServer}/${imageRepository}:${imageTag}'
   : '${registry.properties.loginServer}/${imageRepository}@${imageDigest}'
+var otlpLogsEndpoint = '${dataCollectionEndpoint!.properties.logsIngestion.endpoint}/dataCollectionRules/${dataCollectionRule!.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
 var storageRoleDefinitionIds = [
   // Storage Blob Data Contributor
   'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -53,14 +93,83 @@ var ingestFilterArguments = flatten(map(filterCrates, crateName => [
   '--filter-crates'
   crateName
 ]))
-var workerRateLimitKql = replace('''
-ContainerAppConsoleLogs_CL
-| where ContainerAppName_s == '__WORKER_APP_NAME__'
-| where Log_s has_any ('worker job deferred', 'moved to poison')
-| project TimeGenerated, Log_s
+var otelLogsKql = '''
+OTelLogs
+| extend
+    operation = tostring(Attributes.operation),
+    job_kind = tostring(Attributes.job_kind),
+    package_name = tostring(Attributes.package_name),
+    package_version = tostring(Attributes.package_version),
+    repo_spec = tostring(Attributes.repo_spec),
+    target_key = tostring(Attributes.target_key),
+    upstream_service = tostring(Attributes.upstream_service),
+    http_status = toint(Attributes.http_status),
+    duration_ms = todouble(Attributes.duration_ms),
+    rate_limit_remaining = toint(Attributes.rate_limit_remaining),
+    retry_after_secs = tolong(Attributes.retry_after_secs),
+    outcome = tostring(Attributes.outcome),
+    correlation_id = tostring(Attributes.correlation_id),
+    error_kind = tostring(Attributes.error_kind),
+    error = tostring(Attributes.error)
+| project TimeGenerated, SeverityText, ServiceName, operation, job_kind, package_name,
+    package_version, repo_spec, target_key, upstream_service, http_status, duration_ms,
+    rate_limit_remaining, retry_after_secs, outcome, correlation_id, Body, error_kind, error
+'''
+var workerRateLimitKql = concat(otelLogsKql, '''
+| where outcome in ('deferred', 'poisoned')
+| where operation in (
+    'worker job deferred',
+    'worker job deferred by provider rate limit',
+    'invalid worker job moved to poison',
+    'worker job moved to poison',
+    'unknown worker job kind moved to poison'
+  )
 | order by TimeGenerated desc
 | take 200
-''', '__WORKER_APP_NAME__', 'aprz-${environmentName}-worker')
+''')
+var thirdPartyServiceHealthKql = '''
+OTelLogs
+| extend
+    event_body = tostring(Body)
+| where event_body in ('upstream request', 'upstream rate limited')
+| extend
+    is_request = event_body == 'upstream request'
+| extend
+    upstream_service = tostring(Attributes.upstream_service),
+    http_status = iff(is_request, toint(Attributes.http_status), int(null)),
+    duration_ms = iff(is_request, todouble(Attributes.duration_ms), real(null)),
+    rate_limit_remaining = iff(
+      is_request,
+      toint(Attributes.rate_limit_remaining),
+      int(null))
+| summarize
+    requests = countif(is_request),
+    throttled = countif(is_request and http_status == 429),
+    server_errors = countif(is_request and http_status >= 500),
+    p50_ms = percentile(duration_ms, 50),
+    p95_ms = percentile(duration_ms, 95),
+    min_rate_limit_remaining = minif(rate_limit_remaining, is_request),
+    deferrals = countif(event_body == 'upstream rate limited')
+  by upstream_service
+| order by server_errors desc, throttled desc
+'''
+var scaleEventsTableKql = '''
+ContainerAppSystemLogs_CL
+| where Log_s has_any ('scale out', 'scale in', 'scaled out', 'scaled in', 'replica')
+| project TimeGenerated, ContainerAppName_s, ReplicaName_s, Log_s
+| order by TimeGenerated desc
+| take 500
+'''
+var scaleEventsHourlyKql = '''
+ContainerAppSystemLogs_CL
+| where Log_s has_any ('scale out', 'scale in', 'scaled out', 'scaled in', 'replica')
+| extend direction = case(
+    Log_s has_any ('scale out', 'scaled out'), 'scale-out',
+    Log_s has_any ('scale in', 'scaled in'), 'scale-in',
+    'other')
+| summarize events = count() by bin(TimeGenerated, 1h), ContainerAppName_s, direction
+| render columnchart
+'''
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = {
   name: registryName
@@ -129,6 +238,65 @@ resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = if (d
   }
 }
 
+resource dataCollectionEndpoint 'Microsoft.Insights/dataCollectionEndpoints@2024-03-11' = if (deployCompute) {
+  name: dataCollectionEndpointName
+  location: location
+  properties: {
+    networkAcls: {
+      publicNetworkAccess: 'Enabled'
+    }
+  }
+}
+
+resource dataCollectionRule 'Microsoft.Insights/dataCollectionRules@2024-03-11' = if (deployCompute) {
+  name: dataCollectionRuleName
+  location: location
+  properties: {
+    dataCollectionEndpointId: dataCollectionEndpoint!.id
+    destinations: {
+      logAnalytics: [
+        {
+          name: 'logAnalytics'
+          workspaceResourceId: workspace!.id
+        }
+      ]
+    }
+    dataFlows: [
+      {
+        streams: [
+          'Microsoft-OTel-Logs'
+        ]
+        destinations: [
+          'logAnalytics'
+        ]
+      }
+    ]
+    directDataSources: {
+      otelLogs: [
+        {
+          name: 'otelLogs'
+          streams: [
+            'Microsoft-OTel-Logs'
+          ]
+          enrichWithResourceAttributes: [
+            '*'
+          ]
+        }
+      ]
+    }
+  }
+}
+
+resource dataCollectionRulePublisher 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployCompute) {
+  name: guid(dataCollectionRule!.id, workloadIdentity.id, 'MonitoringMetricsPublisher')
+  scope: dataCollectionRule!
+  properties: {
+    principalId: workloadIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '3913510d-42f4-4e42-8a64-420c390055eb')
+  }
+}
+
 resource containerAppsEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = if (deployCompute) {
   name: environmentResourceName
   location: location
@@ -143,12 +311,72 @@ resource containerAppsEnvironment 'Microsoft.App/managedEnvironments@2024-03-01'
   }
 }
 
+resource otelcolApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCompute) {
+  name: 'aprz-${environmentName}-otelcol'
+  location: location
+  dependsOn: [
+    dataCollectionRulePublisher
+  ]
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${workloadIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: containerAppsEnvironment.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: false
+        targetPort: 4318
+        transport: 'http'
+        allowInsecure: true
+      }
+    }
+    template: {
+      containers: [
+        {
+          name: 'otel-collector'
+          image: 'otel/opentelemetry-collector-contrib:0.148.0'
+          args: [
+            '--config=env:OTEL_CONFIG'
+          ]
+          env: [
+            {
+              name: 'AZURE_CLIENT_ID'
+              value: workloadIdentity.properties.clientId
+            }
+            {
+              name: 'APRZ_OTLP_LOGS_ENDPOINT'
+              value: otlpLogsEndpoint
+            }
+            {
+              name: 'OTEL_CONFIG'
+              value: otelCollectorConfig
+            }
+          ]
+          resources: {
+            cpu: json('0.25')
+            memory: '0.5Gi'
+          }
+        }
+      ]
+      scale: {
+        minReplicas: 1
+        maxReplicas: 2
+      }
+    }
+  }
+}
+
 resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCompute) {
   name: 'aprz-${environmentName}-api'
   location: location
   dependsOn: [
     registryPullAssignment
     storageRoleAssignments
+    dataCollectionRulePublisher
   ]
   identity: {
     type: 'UserAssigned'
@@ -191,6 +419,14 @@ resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCom
             {
               name: 'AZURE_CLIENT_ID'
               value: workloadIdentity.properties.clientId
+            }
+            {
+              name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'
+              value: 'http://${otelcolApp!.properties.configuration.ingress.fqdn}/v1/logs'
+            }
+            {
+              name: 'APRZ_ENVIRONMENT'
+              value: environmentName
             }
             {
               name: 'APRZ_AFD_ID'
@@ -240,13 +476,15 @@ resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCom
       ]
       scale: {
         minReplicas: 1
-        maxReplicas: 10
+        maxReplicas: 6
+        pollingInterval: 15
+        cooldownPeriod: 300
         rules: [
           {
             name: 'http'
             http: {
               metadata: {
-                concurrentRequests: '20'
+                concurrentRequests: '40'
               }
             }
           }
@@ -262,6 +500,7 @@ resource workerApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deploy
   dependsOn: [
     registryPullAssignment
     storageRoleAssignments
+    dataCollectionRulePublisher
   ]
   identity: {
     type: 'UserAssigned'
@@ -297,6 +536,14 @@ resource workerApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deploy
               name: 'AZURE_CLIENT_ID'
               value: workloadIdentity.properties.clientId
             }
+            {
+              name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'
+              value: 'http://${otelcolApp!.properties.configuration.ingress.fqdn}/v1/logs'
+            }
+            {
+              name: 'APRZ_ENVIRONMENT'
+              value: environmentName
+            }
           ]
           resources: {
             cpu: json('1')
@@ -306,7 +553,9 @@ resource workerApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deploy
       ]
       scale: {
         minReplicas: 0
-        maxReplicas: 10
+        maxReplicas: 8
+        pollingInterval: 15
+        cooldownPeriod: 300
         rules: [
           {
             name: 'ondemand'
@@ -315,7 +564,7 @@ resource workerApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deploy
               metadata: {
                 queueName: 'jobs-ondemand'
                 accountName: storage.name
-                queueLength: '1'
+                queueLength: '2'
               }
               identity: workloadIdentity.id
             }
@@ -327,13 +576,14 @@ resource workerApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deploy
               metadata: {
                 queueName: 'jobs-refresh'
                 accountName: storage.name
-                queueLength: '5'
+                queueLength: '8'
               }
               identity: workloadIdentity.id
             }
           }
         ]
       }
+      terminationGracePeriodSeconds: 300
     }
   }
 }
@@ -385,6 +635,14 @@ resource ingestJob 'Microsoft.App/jobs@2025-02-02-preview' = if (deployCompute) 
             {
               name: 'AZURE_CLIENT_ID'
               value: workloadIdentity.properties.clientId
+            }
+            {
+              name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'
+              value: 'http://${otelcolApp!.properties.configuration.ingress.fqdn}/v1/logs'
+            }
+            {
+              name: 'APRZ_ENVIRONMENT'
+              value: environmentName
             }
           ]
           resources: {
@@ -445,6 +703,14 @@ resource refreshJob 'Microsoft.App/jobs@2025-02-02-preview' = if (deployCompute)
             {
               name: 'AZURE_CLIENT_ID'
               value: workloadIdentity.properties.clientId
+            }
+            {
+              name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'
+              value: 'http://${otelcolApp!.properties.configuration.ingress.fqdn}/v1/logs'
+            }
+            {
+              name: 'APRZ_ENVIRONMENT'
+              value: environmentName
             }
           ]
           resources: {
@@ -564,19 +830,15 @@ resource apiRequestsQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019
   name: guid(queryPack.id, 'api-requests-and-errors')
   properties: {
     displayName: 'API requests and errors'
-    body: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has 'api request'
-| extend status = toint(extract(@"status=(\d+)", 1, Log_s))
-| extend artifact_status = extract(@"artifact_status=([^\s]+)", 1, Log_s)
-| extend duration_ms = todouble(extract(@"duration_ms=([0-9.]+)", 1, Log_s))
+    body: concat(otelLogsKql, '''
+| where operation == 'api_request'
 | summarize
     requests = count(),
-    server_errors = countif(status >= 500),
+    server_errors = countif(http_status >= 500),
     p50_ms = percentile(duration_ms, 50),
     p95_ms = percentile(duration_ms, 95)
   by bin(TimeGenerated, 5m)
-'''
+''')
     related: {
       categories: [
         'applications'
@@ -593,17 +855,13 @@ resource workerLifecycleQuery 'Microsoft.OperationalInsights/queryPacks/queries@
   name: guid(queryPack.id, 'worker-job-lifecycle')
   properties: {
     displayName: 'Worker job lifecycle'
-    body: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has 'worker job completed'
-| extend job_kind = extract(@"job_kind=([^\s]+)", 1, Log_s)
-| extend outcome = extract(@"outcome=([^\s]+)", 1, Log_s)
-| extend duration_ms = todouble(extract(@"duration_ms=([0-9.]+)", 1, Log_s))
+    body: concat(otelLogsKql, '''
+| where operation == 'worker job completed'
 | summarize
     jobs = count(),
     p95_ms = percentile(duration_ms, 95)
   by job_kind, outcome, bin(TimeGenerated, 15m)
-'''
+''')
     related: {
       categories: [
         'applications'
@@ -620,7 +878,7 @@ resource workerRateLimitQuery 'Microsoft.OperationalInsights/queryPacks/queries@
   name: guid(queryPack.id, 'worker-rate-limits-and-poison')
   properties: {
     displayName: 'Worker rate limits and poison jobs'
-  body: workerRateLimitKql
+    body: workerRateLimitKql
     related: {
       categories: [
         'applications'
@@ -659,19 +917,16 @@ resource scheduledJobQuery 'Microsoft.OperationalInsights/queryPacks/queries@201
   name: guid(queryPack.id, 'scheduled-job-runs')
   properties: {
     displayName: 'Scheduled job runs'
-    body: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has_any (
-    'run-ingest started',
-    'run-ingest finished',
-    'run-refresh-sweep started',
-    'run-refresh-sweep finished',
-    'run-retention'
+    body: concat(otelLogsKql, '''
+| where operation in (
+    'run-ingest started', 'run-ingest finished',
+    'run-ingest failed',
+    'run-refresh-sweep started', 'run-refresh-sweep finished',
+    'run-refresh-sweep failed'
   )
-| project TimeGenerated, ContainerAppName_s, Log_s
 | order by TimeGenerated desc
 | take 200
-'''
+''')
     related: {
       categories: [
         'applications'
@@ -688,13 +943,62 @@ resource warningsAndErrorsQuery 'Microsoft.OperationalInsights/queryPacks/querie
   name: guid(queryPack.id, 'recent-warnings-and-errors')
   properties: {
     displayName: 'Recent warnings and errors'
-    body: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has_any (' WARN ', ' ERROR ')
-| project TimeGenerated, ContainerAppName_s, Log_s
+    body: concat(otelLogsKql, '''
+| where SeverityText in ('WARN', 'WARNING', 'ERROR', 'FATAL')
 | order by TimeGenerated desc
 | take 200
-'''
+''')
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource thirdPartyServiceHealthQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'third-party-service-health')
+  properties: {
+    displayName: '3rd-Party Service Health'
+    body: thirdPartyServiceHealthKql
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource scaleEventsQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'container-app-scale-events')
+  properties: {
+    displayName: 'Scale Events'
+    body: scaleEventsTableKql
+    related: {
+      categories: [
+        'applications'
+      ]
+      resourceTypes: [
+        'microsoft.operationalinsights/workspaces'
+      ]
+    }
+  }
+}
+
+resource scaleEventsHourlyQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019-09-01' = if (deployCompute) {
+  parent: queryPack
+  name: guid(queryPack.id, 'container-app-scale-events-hourly')
+  properties: {
+    displayName: 'Scale Events (hourly)'
+    body: scaleEventsHourlyKql
     related: {
       categories: [
         'applications'
@@ -742,17 +1046,14 @@ resource workbook 'Microsoft.Insights/workbooks@2023-06-01' = if (deployCompute)
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has 'api request'
-| extend status = toint(extract(@"status=(\d+)", 1, Log_s))
-| extend duration_ms = todouble(extract(@"duration_ms=([0-9.]+)", 1, Log_s))
+            query: concat(otelLogsKql, '''
+| where operation == 'api_request'
 | summarize
     requests = count(),
-    server_errors = countif(status >= 500),
+    server_errors = countif(http_status >= 500),
     p95_ms = percentile(duration_ms, 95)
   by bin(TimeGenerated, 5m)
-'''
+''')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -765,14 +1066,11 @@ ContainerAppConsoleLogs_CL
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has 'worker job completed'
-| extend job_kind = extract(@"job_kind=([^\s]+)", 1, Log_s)
-| extend outcome = extract(@"outcome=([^\s]+)", 1, Log_s)
+            query: concat(otelLogsKql, '''
+| where operation == 'worker job completed'
 | summarize jobs = count() by bin(TimeGenerated, 15m), job_kind, outcome
 | render timechart
-'''
+''')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -817,19 +1115,16 @@ AzureDiagnostics
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has_any (
-    'run-ingest started',
-    'run-ingest finished',
-    'run-refresh-sweep started',
-    'run-refresh-sweep finished',
-    'run-retention'
+            query: concat(otelLogsKql, '''
+| where operation in (
+    'run-ingest started', 'run-ingest finished',
+    'run-ingest failed',
+    'run-refresh-sweep started', 'run-refresh-sweep finished',
+    'run-refresh-sweep failed'
   )
-| project TimeGenerated, ContainerAppName_s, Log_s
 | order by TimeGenerated desc
 | take 200
-'''
+''')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -842,13 +1137,11 @@ ContainerAppConsoleLogs_CL
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: '''
-ContainerAppConsoleLogs_CL
-| where Log_s has_any (' WARN ', ' ERROR ')
-| project TimeGenerated, ContainerAppName_s, Log_s
+            query: concat(otelLogsKql, '''
+| where SeverityText in ('WARN', 'WARNING', 'ERROR', 'FATAL')
 | order by TimeGenerated desc
 | take 200
-'''
+''')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -856,6 +1149,91 @@ ContainerAppConsoleLogs_CL
             timeContextFromParameter: 'TimeRange'
           }
           name: 'recent-warnings-and-errors'
+        }
+        {
+          type: 1
+          content: {
+            json: '## 3rd-Party Service Health'
+          }
+          name: 'third-party-service-health-heading'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: thirdPartyServiceHealthKql
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'table'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'third-party-service-health'
+        }
+        {
+          type: 1
+          content: {
+            json: '## Scale Events'
+          }
+          name: 'scale-events-heading'
+        }
+        {
+          type: 10
+          content: {
+            version: 'MetricsItem/2.0'
+            size: 0
+            chartType: 0
+            metricScope: 0
+            resourceType: 'microsoft.app/containerapps'
+            resourceIds: [
+              apiApp!.id
+              workerApp!.id
+            ]
+            timeContextFromParameter: 'TimeRange'
+            metrics: [
+              {
+                namespace: 'microsoft.app/containerapps'
+                metric: 'Replicas'
+                aggregation: 3
+                splitBy: null
+                columnName: 'Replicas Maximum'
+              }
+              {
+                namespace: 'microsoft.app/containerapps'
+                metric: 'Replicas'
+                aggregation: 4
+                splitBy: null
+                columnName: 'Replicas Average'
+              }
+            ]
+          }
+          name: 'replica-metrics'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: scaleEventsTableKql
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'table'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'scale-events-table'
+        }
+        {
+          type: 3
+          content: {
+            version: 'KqlItem/1.0'
+            query: scaleEventsHourlyKql
+            size: 0
+            queryType: 0
+            resourceType: 'microsoft.operationalinsights/workspaces'
+            visualization: 'barchart'
+            timeContextFromParameter: 'TimeRange'
+          }
+          name: 'scale-events-hourly'
         }
       ]
     })
@@ -873,3 +1251,4 @@ output queryPackId string = queryPack.?id ?? ''
 output workbookId string = workbook.?id ?? ''
 output workbookPortalUrl string = deployCompute ? '${environment().portal}/#@/resource${workbook!.id}' : ''
 output queryPackPortalUrl string = deployCompute ? '${environment().portal}/#@/resource${queryPack!.id}' : ''
+output workspaceLogsPortalUrl string = deployCompute ? '${environment().portal}/#@/resource${workspace!.id}/logs' : ''

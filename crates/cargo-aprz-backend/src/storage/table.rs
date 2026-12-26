@@ -113,8 +113,10 @@ impl TableClient {
         T: Serialize + Sync,
     {
         let body = serde_json::to_vec(entity)?;
-        let response = self.send(Method::POST, self.endpoints.table(table), table_headers(), body).await?;
-        if response.status() == StatusCode::CONFLICT {
+        let mut headers = table_headers();
+        headers.insert("if-none-match".to_owned(), "*".to_owned());
+        let response = self.send(Method::POST, self.endpoints.table(table), headers, body).await?;
+        if matches!(response.status(), StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED) {
             return Ok(EntityInsert::Conflict);
         }
         require_status(&response, |status| status == StatusCode::CREATED)?;
@@ -139,7 +141,7 @@ impl TableClient {
         let response = self
             .send(Method::PUT, self.entity_url(table, partition_key, row_key), headers, body)
             .await?;
-        if response.status() == StatusCode::PRECONDITION_FAILED {
+        if matches!(response.status(), StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED) {
             return Ok(EntityReplace::PreconditionFailed);
         }
         require_status(&response, |status| status == StatusCode::NO_CONTENT)?;

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use core::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,7 @@ use ohno::app_err;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::rate_control::ServiceRateState;
 use crate::storage::auth::StorageAuth;
 use crate::storage::blob::BlobClient;
 use crate::storage::endpoints::StorageEndpoints;
@@ -19,6 +21,7 @@ use crate::storage::table::{EntityInsert, EntityReplace, TableClient};
 const CATALOG_CONTAINER_GENERATION_LIMIT: usize = 10;
 const LAST_REQUEST_THROTTLE_SECS: i64 = 24 * 60 * 60;
 const ACTIVE_TARGET_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
+const SERVICE_RATE_CAS_ATTEMPTS: usize = 5;
 
 /// Storage resource names used by one `FactStore` instance.
 ///
@@ -29,7 +32,7 @@ pub struct StorageNames {
     container: String,
     target_tracking_table: String,
     job_claims_table: String,
-    github_quota_table: String,
+    service_rate_table: String,
     ondemand_queue: String,
     refresh_queue: String,
     poison_queue: String,
@@ -59,7 +62,7 @@ impl StorageNames {
             container: format!("aprz-it-{suffix}"),
             target_tracking_table: format!("TargetTracking{suffix}"),
             job_claims_table: format!("JobClaims{suffix}"),
-            github_quota_table: format!("GithubQuota{suffix}"),
+            service_rate_table: format!("ServiceRateState{suffix}"),
             ondemand_queue: format!("jobs-ondemand-{suffix}"),
             refresh_queue: format!("jobs-refresh-{suffix}"),
             poison_queue: format!("jobs-poison-{suffix}"),
@@ -91,7 +94,14 @@ impl StorageNames {
     #[must_use]
     #[inline]
     pub fn github_quota_table(&self) -> &str {
-        &self.github_quota_table
+        &self.service_rate_table
+    }
+
+    /// Returns the shared service rate state Table name.
+    #[must_use]
+    #[inline]
+    pub fn service_rate_table(&self) -> &str {
+        &self.service_rate_table
     }
 
     /// Returns the on-demand Queue name.
@@ -122,7 +132,7 @@ impl Default for StorageNames {
             container: "aprz".to_owned(),
             target_tracking_table: "TargetTracking".to_owned(),
             job_claims_table: "JobClaims".to_owned(),
-            github_quota_table: "GithubQuota".to_owned(),
+            service_rate_table: "ServiceRateState".to_owned(),
             ondemand_queue: "jobs-ondemand".to_owned(),
             refresh_queue: "jobs-refresh".to_owned(),
             poison_queue: "jobs-poison".to_owned(),
@@ -178,15 +188,24 @@ pub struct JobMessage {
     pub target_key: String,
     /// Unix timestamp at which the queue message was created.
     pub enqueued_at: i64,
+    /// Request correlation identifier retained across queue deferrals.
+    #[serde(default)]
+    pub correlation_id: String,
 }
 
 /// Result of attempting to create or take over an expiring Claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimOutcome {
     /// The caller owns a new or renewed Claim.
-    Acquired,
+    Acquired {
+        /// Unix timestamp at which this claim was created.
+        created_at: i64,
+    },
     /// Another caller still owns the Claim.
-    Rejected,
+    Rejected {
+        /// Unix timestamp at which the active claim was created.
+        created_at: i64,
+    },
 }
 
 /// One repository target eligible for scheduled refresh.
@@ -245,7 +264,7 @@ impl FactStore {
         self.blob.ensure_container().await?;
         self.table.ensure_table(&self.names.target_tracking_table).await?;
         self.table.ensure_table(&self.names.job_claims_table).await?;
-        self.table.ensure_table(&self.names.github_quota_table).await?;
+        self.table.ensure_table(&self.names.service_rate_table).await?;
         self.queue.ensure_queue(&self.names.ondemand_queue).await?;
         self.queue.ensure_queue(&self.names.refresh_queue).await?;
         self.queue.ensure_queue(&self.names.poison_queue).await?;
@@ -261,7 +280,7 @@ impl FactStore {
         for table in [
             &self.names.target_tracking_table,
             &self.names.job_claims_table,
-            &self.names.github_quota_table,
+            &self.names.service_rate_table,
         ] {
             if let Err(error) = self.table.delete_table(table).await {
                 failures.push(error.to_string());
@@ -448,28 +467,42 @@ impl FactStore {
     ) -> Result<ClaimOutcome, ohno::AppError> {
         let partition_key = encode_storage_key(kind);
         let row_key = encode_storage_key(target_key);
-        let claim = ClaimEntity::new(&partition_key, &row_key, now_secs.saturating_add(ttl_secs), token);
+        let claim = ClaimEntity::new(&partition_key, &row_key, now_secs, now_secs.saturating_add(ttl_secs), token);
         if let Some((existing, etag)) = self
             .table
             .get_entity::<ClaimEntity>(&self.names.job_claims_table, &partition_key, &row_key)
             .await?
         {
             if existing.claim_expires_at > now_secs {
-                return Ok(ClaimOutcome::Rejected);
+                return Ok(ClaimOutcome::Rejected {
+                    created_at: existing.created_at,
+                });
             }
             return match self
                 .table
                 .replace_entity(&self.names.job_claims_table, &partition_key, &row_key, &etag, &claim)
                 .await?
             {
-                EntityReplace::Replaced => Ok(ClaimOutcome::Acquired),
-                EntityReplace::PreconditionFailed => Ok(ClaimOutcome::Rejected),
+                EntityReplace::Replaced => Ok(ClaimOutcome::Acquired { created_at: now_secs }),
+                EntityReplace::PreconditionFailed => Ok(ClaimOutcome::Rejected {
+                    created_at: self.read_claim_created_at(&partition_key, &row_key).await?.unwrap_or_default(),
+                }),
             };
         }
         match self.table.insert_entity(&self.names.job_claims_table, &claim).await? {
-            EntityInsert::Created => Ok(ClaimOutcome::Acquired),
-            EntityInsert::Conflict => Ok(ClaimOutcome::Rejected),
+            EntityInsert::Created => Ok(ClaimOutcome::Acquired { created_at: now_secs }),
+            EntityInsert::Conflict => Ok(ClaimOutcome::Rejected {
+                created_at: self.read_claim_created_at(&partition_key, &row_key).await?.unwrap_or_default(),
+            }),
         }
+    }
+
+    async fn read_claim_created_at(&self, partition_key: &str, row_key: &str) -> Result<Option<i64>, ohno::AppError> {
+        Ok(self
+            .table
+            .get_entity::<ClaimEntity>(&self.names.job_claims_table, partition_key, row_key)
+            .await?
+            .map(|(claim, _)| claim.created_at))
     }
 
     /// Releases a Claim when the caller still owns its token.
@@ -573,22 +606,70 @@ impl FactStore {
     /// Reads the shared GitHub quota row.
     pub async fn read_github_quota(&self) -> Result<Option<(i64, i64)>, ohno::AppError> {
         Ok(self
-            .table
-            .get_entity::<QuotaEntity>(&self.names.github_quota_table, "shared", "github")
+            .read_service_rate_state("github")
             .await?
-            .map(|(quota, _)| (quota.remaining, quota.reset_at)))
+            .and_then(|state| state.remaining.zip((state.reset_at > 0).then_some(state.reset_at))))
     }
 
     /// Replaces the shared GitHub quota row.
     pub async fn update_github_quota(&self, remaining: i64, reset_at: i64) -> Result<(), ohno::AppError> {
-        self.table
-            .upsert_entity(
-                &self.names.github_quota_table,
-                "shared",
-                "github",
-                &QuotaEntity::new(remaining, reset_at),
-            )
-            .await
+        self.update_service_rate_state(
+            "github",
+            ServiceRateState {
+                remaining: Some(remaining),
+                reset_at,
+                cooldown_until: 0,
+            },
+        )
+        .await
+    }
+
+    /// Reads one service's shared durable rate state.
+    pub async fn read_service_rate_state(&self, service: &str) -> Result<Option<ServiceRateState>, ohno::AppError> {
+        Ok(self
+            .table
+            .get_entity::<ServiceRateEntity>(&self.names.service_rate_table, "shared", service)
+            .await?
+            .map(|(state, _)| ServiceRateState {
+                remaining: state.remaining,
+                reset_at: state.reset_at,
+                cooldown_until: state.cooldown_until,
+            }))
+    }
+
+    /// Merges one service's shared durable rate state using bounded `ETag` CAS.
+    pub async fn update_service_rate_state(&self, service: &str, state: ServiceRateState) -> Result<(), ohno::AppError> {
+        for _ in 0..SERVICE_RATE_CAS_ATTEMPTS {
+            if let Some((existing, etag)) = self
+                .table
+                .get_entity::<ServiceRateEntity>(&self.names.service_rate_table, "shared", service)
+                .await?
+            {
+                let merged = merge_service_rate_state(existing.into_state(), state);
+                if self
+                    .table
+                    .replace_entity(
+                        &self.names.service_rate_table,
+                        "shared",
+                        service,
+                        &etag,
+                        &ServiceRateEntity::new(service, merged),
+                    )
+                    .await?
+                    == EntityReplace::Replaced
+                {
+                    return Ok(());
+                }
+            } else if self
+                .table
+                .insert_entity(&self.names.service_rate_table, &ServiceRateEntity::new(service, state))
+                .await?
+                == EntityInsert::Created
+            {
+                return Ok(());
+            }
+        }
+        Err(app_err!("service rate state changed repeatedly during conditional merge"))
     }
 
     /// Enqueues one cache-miss job.
@@ -716,6 +797,10 @@ struct ClaimEntity {
     partition_key: String,
     #[serde(rename = "RowKey")]
     row_key: String,
+    #[serde(default, deserialize_with = "deserialize_int64", serialize_with = "serialize_int64")]
+    created_at: i64,
+    #[serde(default, rename = "created_at@odata.type")]
+    created_at_type: String,
     #[serde(deserialize_with = "deserialize_int64", serialize_with = "serialize_int64")]
     claim_expires_at: i64,
     #[serde(rename = "claim_expires_at@odata.type")]
@@ -724,10 +809,12 @@ struct ClaimEntity {
 }
 
 impl ClaimEntity {
-    fn new(partition_key: &str, row_key: &str, claim_expires_at: i64, token: &str) -> Self {
+    fn new(partition_key: &str, row_key: &str, created_at: i64, claim_expires_at: i64, token: &str) -> Self {
         Self {
             partition_key: partition_key.to_owned(),
             row_key: row_key.to_owned(),
+            created_at,
+            created_at_type: "Edm.Int64".to_owned(),
             claim_expires_at,
             claim_expires_at_type: "Edm.Int64".to_owned(),
             enqueue_token: token.to_owned(),
@@ -769,30 +856,100 @@ impl TrackingEntity {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct QuotaEntity {
+struct ServiceRateEntity {
     #[serde(rename = "PartitionKey")]
     partition_key: String,
     #[serde(rename = "RowKey")]
     row_key: String,
-    #[serde(deserialize_with = "deserialize_int64", serialize_with = "serialize_int64")]
-    remaining: i64,
-    #[serde(rename = "remaining@odata.type")]
-    remaining_type: String,
-    #[serde(deserialize_with = "deserialize_int64", serialize_with = "serialize_int64")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_int64",
+        serialize_with = "serialize_optional_int64"
+    )]
+    remaining: Option<i64>,
+    #[serde(rename = "remaining@odata.type", skip_serializing_if = "Option::is_none")]
+    remaining_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_int64", serialize_with = "serialize_int64")]
     reset_at: i64,
     #[serde(rename = "reset_at@odata.type")]
     reset_at_type: String,
+    #[serde(default, deserialize_with = "deserialize_int64", serialize_with = "serialize_int64")]
+    cooldown_until: i64,
+    #[serde(rename = "cooldown_until@odata.type")]
+    cooldown_until_type: String,
 }
 
-impl QuotaEntity {
-    fn new(remaining: i64, reset_at: i64) -> Self {
+impl ServiceRateEntity {
+    fn new(service: &str, state: ServiceRateState) -> Self {
         Self {
             partition_key: "shared".to_owned(),
-            row_key: "github".to_owned(),
-            remaining,
-            remaining_type: "Edm.Int64".to_owned(),
-            reset_at,
+            row_key: service.to_owned(),
+            remaining: state.remaining,
+            remaining_type: state.remaining.map(|_| "Edm.Int64".to_owned()),
+            reset_at: state.reset_at,
             reset_at_type: "Edm.Int64".to_owned(),
+            cooldown_until: state.cooldown_until,
+            cooldown_until_type: "Edm.Int64".to_owned(),
+        }
+    }
+
+    fn into_state(self) -> ServiceRateState {
+        ServiceRateState {
+            remaining: self.remaining,
+            reset_at: self.reset_at,
+            cooldown_until: self.cooldown_until,
+        }
+    }
+}
+
+fn merge_service_rate_state(existing: ServiceRateState, incoming: ServiceRateState) -> ServiceRateState {
+    let remaining = match incoming.reset_at.cmp(&existing.reset_at) {
+        Ordering::Greater => incoming.remaining,
+        Ordering::Less => existing.remaining,
+        Ordering::Equal => match (existing.remaining, incoming.remaining) {
+            (Some(existing), Some(incoming)) => Some(existing.min(incoming)),
+            (Some(remaining), None) | (None, Some(remaining)) => Some(remaining),
+            (None, None) => None,
+        },
+    };
+    ServiceRateState {
+        remaining,
+        reset_at: existing.reset_at.max(incoming.reset_at),
+        cooldown_until: existing.cooldown_until.max(incoming.cooldown_until),
+    }
+}
+
+fn deserialize_optional_int64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Integer>::deserialize(deserializer)?.map(Integer::into_i64).transpose()
+}
+
+#[expect(clippy::ref_option, reason = "Serde's serialize_with helper contract requires `&Option<T>`")]
+fn serialize_optional_int64<S>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_some(&value.map(|value| value.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Integer {
+    String(String),
+    Number(i64),
+}
+
+impl Integer {
+    fn into_i64<E>(self) -> Result<i64, E>
+    where
+        E: serde::de::Error,
+    {
+        match self {
+            Self::String(value) => value.parse().map_err(E::custom),
+            Self::Number(value) => Ok(value),
         }
     }
 }
@@ -801,16 +958,7 @@ fn deserialize_int64<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Integer {
-        String(String),
-        Number(i64),
-    }
-    match Integer::deserialize(deserializer)? {
-        Integer::String(value) => value.parse().map_err(serde::de::Error::custom),
-        Integer::Number(value) => Ok(value),
-    }
+    Integer::deserialize(deserializer)?.into_i64()
 }
 
 #[expect(
@@ -822,4 +970,96 @@ where
     S: Serializer,
 {
     serializer.serialize_str(&value.to_string())
+}
+
+#[cfg(test)]
+mod rate_state_tests {
+    use super::{ClaimEntity, JobMessage, ServiceRateEntity, merge_service_rate_state};
+    use crate::rate_control::ServiceRateState;
+
+    #[test]
+    fn legacy_job_message_defaults_correlation_id() {
+        let job: JobMessage = serde_json::from_str(r#"{"job_kind":"docs","target_key":"fixture@1.0.0","enqueued_at":123}"#)
+            .expect("legacy queue JSON parses");
+
+        assert_eq!(job.correlation_id, "");
+    }
+
+    #[test]
+    fn legacy_claim_defaults_missing_creation_metadata() {
+        let claim: ClaimEntity = serde_json::from_str(
+            r#"{"PartitionKey":"hosting","RowKey":"repo","claim_expires_at":"200","claim_expires_at@odata.type":"Edm.Int64","enqueue_token":"token"}"#,
+        )
+        .expect("legacy claim JSON parses");
+
+        assert_eq!(claim.created_at, 0);
+        assert_eq!(claim.created_at_type, "");
+    }
+
+    #[test]
+    fn service_rate_merge_preserves_conservative_same_window_state() {
+        let merged = merge_service_rate_state(
+            ServiceRateState {
+                remaining: Some(12),
+                reset_at: 2_000,
+                cooldown_until: 1_200,
+            },
+            ServiceRateState {
+                remaining: Some(7),
+                reset_at: 2_000,
+                cooldown_until: 1_500,
+            },
+        );
+        assert_eq!(
+            merged,
+            ServiceRateState {
+                remaining: Some(7),
+                reset_at: 2_000,
+                cooldown_until: 1_500,
+            }
+        );
+
+        let merged = merge_service_rate_state(
+            ServiceRateState {
+                remaining: Some(3),
+                reset_at: 2_000,
+                cooldown_until: 1_500,
+            },
+            ServiceRateState {
+                remaining: Some(80),
+                reset_at: 3_000,
+                cooldown_until: 1_200,
+            },
+        );
+        assert_eq!(
+            merged,
+            ServiceRateState {
+                remaining: Some(80),
+                reset_at: 3_000,
+                cooldown_until: 1_500,
+            }
+        );
+    }
+
+    #[test]
+    fn serializes_optional_rate_state_as_storage_int64_fields() {
+        let entity = ServiceRateEntity::new(
+            "codecov",
+            ServiceRateState {
+                remaining: Some(9),
+                reset_at: 2_000,
+                cooldown_until: 0,
+            },
+        );
+
+        let value = serde_json::to_value(entity).expect("rate state serializes");
+
+        assert_eq!(value["PartitionKey"], "shared");
+        assert_eq!(value["RowKey"], "codecov");
+        assert_eq!(value["remaining"], "9");
+        assert_eq!(value["remaining@odata.type"], "Edm.Int64");
+        assert_eq!(value["reset_at"], "2000");
+        assert_eq!(value["cooldown_until"], "0");
+        assert_eq!(value["cooldown_until@odata.type"], "Edm.Int64");
+    }
 }

@@ -12,6 +12,14 @@ use url::Url;
 #[command(name = "cargo-aprz-backend")]
 #[command(version, about)]
 pub struct Cli {
+    /// Deployment environment attached to every OpenTelemetry log resource.
+    #[arg(long, env = "APRZ_ENVIRONMENT", default_value = "local", global = true, value_parser = parse_nonempty)]
+    pub environment: String,
+
+    /// OTLP/HTTP endpoint for native OpenTelemetry log export.
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", global = true, value_parser = parse_http_url)]
+    pub otlp_logs_endpoint: Option<Url>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -63,6 +71,19 @@ pub enum Command {
     RunWorker(WorkerOptions),
     RunIngest(IngestOptions),
     RunRefreshSweep(RefreshSweepOptions),
+}
+
+impl Command {
+    /// Returns the stable OpenTelemetry service name for this process role.
+    #[must_use]
+    pub const fn service_name(&self) -> &'static str {
+        match self {
+            Self::ServeApi(_) => "aprz-api",
+            Self::RunWorker(_) => "aprz-worker",
+            Self::RunIngest(_) => "aprz-ingest",
+            Self::RunRefreshSweep(_) => "aprz-refresh",
+        }
+    }
 }
 
 /// Inputs for the public API Origin process.

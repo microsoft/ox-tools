@@ -9,7 +9,9 @@ use cargo_aprz_protocol::{GitPayload, RepoSpec};
 use ohno::IntoAppError;
 use url::Url;
 
-use crate::workers::providers::{ProviderConfig, process};
+use crate::rate_control::{UpstreamOutcome, UpstreamService};
+use crate::telemetry::{Operation, emit_operation, emit_upstream_rate_limited, emit_upstream_request, sink};
+use crate::workers::providers::{ProviderClient, ProviderConfig, process};
 
 // All Git commands share this deadline, leaving room under the 20-minute Queue lease.
 const PROCESS_TIMEOUT: Duration = Duration::from_mins(10);
@@ -25,6 +27,84 @@ const MAX_TEXT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// Returns an error when Git setup, cloning, inspection, or timeout handling fails.
 pub async fn collect(config: &ProviderConfig, target_key: &str, now_secs: i64) -> Result<GitPayload, ohno::AppError> {
+    collect_controlled(&ProviderClient::new(), config, target_key, now_secs)
+        .await?
+        .into_result(UpstreamService::Git)
+}
+
+pub(crate) async fn collect_controlled(
+    client: &ProviderClient,
+    config: &ProviderConfig,
+    target_key: &str,
+    now_secs: i64,
+) -> Result<UpstreamOutcome<GitPayload>, ohno::AppError> {
+    let stopwatch = tick::Clock::new_tokio().stopwatch();
+    let acquired = client.acquire(UpstreamService::Git).await?;
+    let permit = match acquired {
+        UpstreamOutcome::Ready(permit) => permit,
+        UpstreamOutcome::Deferred(delay) => return Ok(UpstreamOutcome::Deferred(delay)),
+    };
+    let result = collect_uncontrolled(config, target_key, now_secs).await;
+    drop(permit);
+    match result {
+        Ok(payload) => {
+            emit_upstream_request(
+                &sink(),
+                "git_clone",
+                UpstreamService::Git.as_str(),
+                None,
+                u64::try_from(stopwatch.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "completed",
+                None,
+            );
+            Ok(UpstreamOutcome::Ready(payload))
+        }
+        Err(error) if is_rate_limit_error(&error) => {
+            let delay = UpstreamService::Git.policy().cooldown;
+            client.record_error_cooldown(UpstreamService::Git, delay).await?;
+            emit_upstream_request(
+                &sink(),
+                "git_clone",
+                UpstreamService::Git.as_str(),
+                None,
+                u64::try_from(stopwatch.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "rate_limited",
+                None,
+            );
+            emit_upstream_rate_limited(&sink(), "git_clone", UpstreamService::Git.as_str(), None, delay.as_secs(), None);
+            Ok(UpstreamOutcome::Deferred(delay))
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let duration_ms = u64::try_from(stopwatch.elapsed().as_millis()).unwrap_or(u64::MAX);
+            emit_upstream_request(
+                &sink(),
+                "git_clone",
+                UpstreamService::Git.as_str(),
+                None,
+                duration_ms,
+                "failed",
+                None,
+            );
+            emit_operation(
+                &sink(),
+                Operation {
+                    operation: "git_clone",
+                    duration_ms: Some(duration_ms),
+                    outcome: "failed",
+                    error_kind: Some("git"),
+                    error: Some(&message),
+                    upstream_service: Some(UpstreamService::Git.as_str()),
+                    ..Operation::default()
+                },
+                true,
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn collect_uncontrolled(config: &ProviderConfig, target_key: &str, now_secs: i64) -> Result<GitPayload, ohno::AppError> {
     let repo = RepoSpec::parse(&Url::parse(target_key).into_app_err("parsing repository target key")?)
         .into_app_err("validating repository target key")?;
     let clone_url = config.repo_clone_url_resolver.resolve(&repo)?;
@@ -94,6 +174,30 @@ pub async fn collect(config: &ProviderConfig, target_key: &str, now_secs: i64) -
         miri_detected: workflows.1,
         clippy_detected: workflows.2,
     })
+}
+
+fn is_rate_limit_stderr(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("rate limit")
+        || stderr.contains("too many requests")
+        || contains_http_status_context(&stderr, "429")
+        || (stderr.contains("http 403") && (stderr.contains("retry") || stderr.contains("quota")))
+        || contains_http_status_context(&stderr, "503")
+}
+
+fn contains_http_status_context(stderr: &str, status: &str) -> bool {
+    [
+        format!("http {status}"),
+        format!("error: {status}"),
+        format!("status {status}"),
+        format!("returned error: {status}"),
+    ]
+    .iter()
+    .any(|context| stderr.contains(context))
+}
+
+fn is_rate_limit_error(error: &ohno::AppError) -> bool {
+    error.to_string().contains("git_rate_limited")
 }
 
 async fn workflow_facts(repo: &Path, deadline: tokio::time::Instant) -> Result<(bool, bool, bool), ohno::AppError> {
@@ -178,7 +282,14 @@ async fn run_output(
         .current_dir(directory)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(arguments);
-    process::run(command, "Git command", output_limit, deadline).await
+    process::run_classified(command, "Git command", output_limit, deadline, |stderr| {
+        Some(if is_rate_limit_stderr(stderr) {
+            "git_rate_limited"
+        } else {
+            "git_clone_failed"
+        })
+    })
+    .await
 }
 
 fn contains_ascii_case_insensitive(text: &str, needle: &str) -> bool {
@@ -186,4 +297,38 @@ fn contains_ascii_case_insensitive(text: &str, needle: &str) -> bool {
     text.as_bytes()
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::is_rate_limit_stderr;
+
+    #[test]
+    fn recognizes_upstream_git_rate_limits() {
+        for stderr in [
+            "remote: too many requests",
+            "The requested URL returned error: 429",
+            "remote: http 429",
+            "fatal: error: 429 while fetching",
+            "fatal: status 429",
+            "fatal: unable to access: HTTP 403 rate limit exceeded",
+            "error: 503 temporarily unavailable; Retry-After: 60",
+            "remote: http 503",
+            "fatal: status 503",
+            "The requested URL returned error: 503",
+        ] {
+            assert!(is_rate_limit_stderr(stderr), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn preserves_permission_and_transport_errors() {
+        for stderr in [
+            "HTTP 403: repository access denied",
+            "HTTP 404 not found",
+            "fatal: repository path /tmp/project-429/cache was not found",
+        ] {
+            assert!(!is_rate_limit_stderr(stderr), "{stderr}");
+        }
+    }
 }

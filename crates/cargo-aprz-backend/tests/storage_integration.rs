@@ -268,21 +268,21 @@ async fn claims_reject_active_work_take_over_expiry_and_release() {
             .try_acquire_claim("hosting", "github.com/example/repo", 100, 30, "first")
             .await
             .expect("initial claim"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: 100 }
     );
     assert_eq!(
         store
             .try_acquire_claim("hosting", "github.com/example/repo", 110, 30, "second")
             .await
             .expect("active claim check"),
-        ClaimOutcome::Rejected
+        ClaimOutcome::Rejected { created_at: 100 }
     );
     assert_eq!(
         store
             .try_acquire_claim("hosting", "github.com/example/repo", 130, 30, "third")
             .await
             .expect("expired claim takeover"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: 130 }
     );
     store
         .release_claim("hosting", "github.com/example/repo", "third")
@@ -293,7 +293,7 @@ async fn claims_reject_active_work_take_over_expiry_and_release() {
             .try_acquire_claim("hosting", "github.com/example/repo", 140, 30, "fourth")
             .await
             .expect("released claim reacquires"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: 140 }
     );
 }
 
@@ -311,14 +311,14 @@ async fn expired_worker_cannot_release_a_new_claim_owner() {
             .try_acquire_claim("hosting", "github.com/example/repo", 100, 30, "expired-worker")
             .await
             .expect("initial claim"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: 100 }
     );
     assert_eq!(
         store
             .try_acquire_claim("hosting", "github.com/example/repo", 130, 30, "new-owner")
             .await
             .expect("claim takeover"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: 130 }
     );
     store
         .release_claim("hosting", "github.com/example/repo", "expired-worker")
@@ -329,7 +329,7 @@ async fn expired_worker_cannot_release_a_new_claim_owner() {
             .try_acquire_claim("hosting", "github.com/example/repo", 140, 30, "contender")
             .await
             .expect("active claim remains owned"),
-        ClaimOutcome::Rejected
+        ClaimOutcome::Rejected { created_at: 130 }
     );
 }
 
@@ -404,6 +404,7 @@ async fn queue_jobs_support_visibility_delete_and_poison_move() {
         job_kind: "hosting".to_owned(),
         target_key: "github.com/example/repo".to_owned(),
         enqueued_at: 100,
+        correlation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
     };
 
     store.enqueue_ondemand(&job).await.expect("job enqueues");
@@ -458,6 +459,7 @@ async fn malformed_queue_message_is_preserved_and_moved_to_poison() {
         job_kind: "hosting".to_owned(),
         target_key: "github.com/example/repo".to_owned(),
         enqueued_at: 100,
+        correlation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
     };
     azurite
         .queue()

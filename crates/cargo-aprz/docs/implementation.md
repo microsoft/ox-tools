@@ -26,11 +26,14 @@ flowchart LR
     ING[Scheduled ingest Job] -->|publish catalog| BLB
     REF[Scheduled refresh Job] -->|due target| Q
     WRK --> UP[Upstream APIs and repositories]
-    API -. structured stdout .-> LA[Log Analytics]
-    WRK -. structured stdout .-> LA
-    ING -. structured stdout .-> LA
-    REF -. structured stdout .-> LA
-    AFD -. access logs .-> LA
+    API -->|OTLP/HTTP logs| COL[Shared internal OTel collector]
+    WRK -->|OTLP/HTTP logs| COL
+    ING -->|OTLP/HTTP logs| COL
+    REF -->|OTLP/HTTP logs| COL
+    COL --> DCE[Azure Monitor DCE]
+    DCE --> DCR[Azure Monitor DCR]
+    DCR --> LA[Log Analytics OTelLogs]
+    AFD -. FrontDoorAccessLog .-> LA
 ```
 
 The Origin updates activity and queues work only when needed. Workers run analyses and save results. The daily ingest job publishes a new catalog. The Origin records Claims and activity. Scheduled jobs keep large catalog loads and refresh scans separate from live requests.
@@ -45,7 +48,7 @@ One multi-subcommand `cargo-aprz-backend` binary keeps build, image, deployment,
 
 The deployment builds the locked release binary under WSL2 Ubuntu, using a target directory on the Linux filesystem. A thin `ubuntu:24.04` runtime image installs `tini`, Git, CA roots, and the matching Cargo executable, then starts the backend with `ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/cargo-aprz-backend"]`. The image build runs through ACR or a local Docker build and push. Deployment resolves the ACR manifest and passes its immutable `sha256` digest to `main.bicep`. Image builds reject a dirty worktree unless the operator supplies `-AllowDirty`.
 
-`tracing` writes structured logs to standard output. Container Apps sends those logs to Log Analytics, where operational KQL reads `ContainerAppConsoleLogs_CL`. Azure Front Door diagnostic settings send `FrontDoorAccessLog` records to `AzureDiagnostics`. Bicep deploys an Azure Monitor Workbook and a Log Analytics Query Pack for the same log boundary. This version does not deploy a full OpenTelemetry, Prometheus, or Grafana stack.
+Typed `observed` events use native OTel logs. The four backend roles send OTLP/HTTP to one internal `aprz-<env>-otelcol` Container App, which exports through the Azure Monitor DCE/DCR into `OTelLogs` with dynamic `Attributes`. Azure Front Door diagnostic settings send `FrontDoorAccessLog` records to `AzureDiagnostics`. Bicep deploys an Azure Monitor Workbook and a Log Analytics Query Pack for these two log boundaries.
 
 When `APRZ_AFD_ID` is non-empty, the Origin accepts catalog and worker routes only from requests that carry the matching `X-Azure-FDID`. `/healthz` remains available without that header so Container Apps and Front Door probes can reach it.
 

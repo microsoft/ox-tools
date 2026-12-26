@@ -4,17 +4,18 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use cargo_aprz_protocol::{
     ArtifactEnvelope, ArtifactKind, CodePayload, CoveragePayload, DocsPayload, GitPayload, HostingPayload, RepoSpec, Status,
     StatusEnvelope, artifact_blob_path,
 };
 use jiff::Timestamp;
+use observed::enrichment::EnrichFutureExt;
 use ohno::{IntoAppError, app_err};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,6 +25,7 @@ use tower_http::compression::CompressionLayer;
 
 use crate::ingest::CatalogIndex;
 use crate::storage::{CatalogManifest, ClaimOutcome, FactStore, JobMessage};
+use crate::telemetry::{CorrelationContext, Operation, emit_api_request, emit_operation, new_correlation_id, sink};
 
 // These edge lifetimes are deliberately independent from Origin artifact expiry.
 const CATALOG_MAX_AGE: u32 = 60 * 60;
@@ -41,6 +43,9 @@ struct ArtifactStatus(
     /// Stable status label copied from the serialized envelope for request telemetry.
     &'static str,
 );
+
+#[derive(Clone, Debug)]
+struct CorrelationId(String);
 
 /// Shared service state for one Axum Origin.
 #[derive(Clone, Debug)]
@@ -133,15 +138,30 @@ impl OriginState {
         let Ok(guard) = Arc::clone(&self.reload_lock).try_lock_owned() else {
             return;
         };
-        tokio::spawn({
-            let state = self.clone();
-            async move {
-                let _guard = guard;
-                if let Err(error) = state.refresh_cached_index().await {
-                    tracing::error!("{error}; background Catalog reload failed");
+        let transfer = sink().transfer_context();
+        tokio::spawn(
+            {
+                let state = self.clone();
+                async move {
+                    let _guard = guard;
+                    if let Err(error) = state.refresh_cached_index().await {
+                        let message = error.to_string();
+                        emit_operation(
+                            &sink(),
+                            Operation {
+                                operation: "catalog_background_reload",
+                                outcome: "failed",
+                                error_kind: Some("catalog"),
+                                error: Some(&message),
+                                ..Operation::default()
+                            },
+                            true,
+                        );
+                    }
                 }
             }
-        });
+            .attach(transfer),
+        );
     }
 
     /// Re-checks the manifest and atomically replaces a stale cached catalog.
@@ -201,7 +221,18 @@ impl CatalogReload {
     pub(crate) async fn refresh_if_changed(&self) {
         let _guard = Arc::clone(&self.state.reload_lock).lock_owned().await;
         if let Err(error) = self.state.refresh_cached_index().await {
-            tracing::error!("{error}; periodic Catalog reload failed");
+            let message = error.to_string();
+            emit_operation(
+                &sink(),
+                Operation {
+                    operation: "catalog_periodic_reload",
+                    outcome: "failed",
+                    error_kind: Some("catalog"),
+                    error: Some(&message),
+                    ..Operation::default()
+                },
+                true,
+            );
         }
     }
 
@@ -302,33 +333,38 @@ pub(crate) fn normalized_afd_id(value: Option<&str>) -> Option<Arc<str>> {
 }
 
 /// Logs completed public requests while keeping successful probes at debug level.
-async fn log_request(request: Request, next: Next) -> Response {
+async fn log_request(mut request: Request, next: Next) -> Response {
+    let correlation_id = new_correlation_id();
+    request.extensions_mut().insert(CorrelationId(correlation_id.clone()));
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
     let stopwatch = Clock::new_tokio().stopwatch();
-    let response = next.run(request).await;
-    let status = response.status();
-    let artifact_status = response.extensions().get::<ArtifactStatus>().map_or("none", |status| status.0);
-    let duration_ms = stopwatch.elapsed().as_millis();
-    if matches!(path.as_str(), "/health" | "/healthz") && status.is_success() {
-        tracing::debug!(
-            %method,
-            %path,
-            status = %status,
-            artifact_status,
-            duration_ms,
-            "api request"
-        );
-    } else {
-        tracing::info!(
-            %method,
-            %path,
-            status = %status,
-            artifact_status,
-            duration_ms,
-            "api request"
-        );
+    let log_sink = sink();
+    let mut response = async {
+        let response = next.run(request).await;
+        let status = response.status();
+        let artifact_status = response.extensions().get::<ArtifactStatus>().map_or("none", |status| status.0);
+        let duration_ms = u64::try_from(stopwatch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let outcome = if status.is_success() { "completed" } else { "failed" };
+        emit_api_request(&log_sink, &path, status.as_u16(), artifact_status, duration_ms, outcome);
+        let _ = method;
+        response
     }
+    .enrich(
+        &log_sink,
+        CorrelationContext {
+            correlation_id: correlation_id.clone(),
+        },
+    )
+    .await;
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-correlation-id"),
+        HeaderValue::from_str(&correlation_id).expect("a UUID is a valid header value"),
+    );
     response
 }
 
@@ -362,7 +398,11 @@ async fn version_catalog(State(state): State<OriginState>, Path((name, version))
     }
 }
 
-async fn code(State(state): State<OriginState>, Path((name, version)): Path<(String, String)>) -> Response {
+async fn code(
+    State(state): State<OriginState>,
+    Path((name, version)): Path<(String, String)>,
+    Extension(correlation_id): Extension<CorrelationId>,
+) -> Response {
     let index = match state.current_index().await {
         Ok(index) => index,
         Err(error) => return internal_error(error),
@@ -373,10 +413,23 @@ async fn code(State(state): State<OriginState>, Path((name, version)): Path<(Str
     if !index.contains_version(&name, &version) {
         return json_response(StatusEnvelope::<CodePayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     }
-    worker_response::<CodePayload>(&state, ArtifactKind::Code, &format!("{name}@{version}"), &name, &version, None).await
+    worker_response::<CodePayload>(
+        &state,
+        ArtifactKind::Code,
+        &format!("{name}@{version}"),
+        &name,
+        &version,
+        None,
+        &correlation_id.0,
+    )
+    .await
 }
 
-async fn docs(State(state): State<OriginState>, Path((name, version)): Path<(String, String)>) -> Response {
+async fn docs(
+    State(state): State<OriginState>,
+    Path((name, version)): Path<(String, String)>,
+    Extension(correlation_id): Extension<CorrelationId>,
+) -> Response {
     let index = match state.current_index().await {
         Ok(index) => index,
         Err(error) => return internal_error(error),
@@ -387,25 +440,47 @@ async fn docs(State(state): State<OriginState>, Path((name, version)): Path<(Str
     if !index.contains_version(&name, &version) {
         return json_response(StatusEnvelope::<DocsPayload>::unavailable(), UNAVAILABLE_MAX_AGE, None);
     }
-    worker_response::<DocsPayload>(&state, ArtifactKind::Docs, &format!("{name}@{version}"), &name, &version, None).await
+    worker_response::<DocsPayload>(
+        &state,
+        ArtifactKind::Docs,
+        &format!("{name}@{version}"),
+        &name,
+        &version,
+        None,
+        &correlation_id.0,
+    )
+    .await
 }
 
-async fn git(State(state): State<OriginState>, path: Path<(String, String, String)>) -> Response {
-    repository_worker::<GitPayload>(&state, ArtifactKind::Git, path).await
+async fn git(
+    State(state): State<OriginState>,
+    path: Path<(String, String, String)>,
+    Extension(correlation_id): Extension<CorrelationId>,
+) -> Response {
+    repository_worker::<GitPayload>(&state, ArtifactKind::Git, path, &correlation_id.0).await
 }
 
-async fn hosting(State(state): State<OriginState>, path: Path<(String, String, String)>) -> Response {
-    repository_worker::<HostingPayload>(&state, ArtifactKind::Hosting, path).await
+async fn hosting(
+    State(state): State<OriginState>,
+    path: Path<(String, String, String)>,
+    Extension(correlation_id): Extension<CorrelationId>,
+) -> Response {
+    repository_worker::<HostingPayload>(&state, ArtifactKind::Hosting, path, &correlation_id.0).await
 }
 
-async fn coverage(State(state): State<OriginState>, path: Path<(String, String, String)>) -> Response {
-    repository_worker::<CoveragePayload>(&state, ArtifactKind::Coverage, path).await
+async fn coverage(
+    State(state): State<OriginState>,
+    path: Path<(String, String, String)>,
+    Extension(correlation_id): Extension<CorrelationId>,
+) -> Response {
+    repository_worker::<CoveragePayload>(&state, ArtifactKind::Coverage, path, &correlation_id.0).await
 }
 
 async fn repository_worker<T>(
     state: &OriginState,
     kind: ArtifactKind,
     Path((host, owner, repo)): Path<(String, String, String)>,
+    correlation_id: &str,
 ) -> Response
 where
     T: DeserializeOwned + Serialize + Send,
@@ -435,7 +510,7 @@ where
     {
         return internal_error(error);
     }
-    worker_response::<T>(state, kind, &target_key, "", "", Some(&repo_spec)).await
+    worker_response::<T>(state, kind, &target_key, "", "", Some(&repo_spec), correlation_id).await
 }
 
 async fn worker_response<T>(
@@ -445,6 +520,7 @@ async fn worker_response<T>(
     crate_name: &str,
     version: &str,
     repo_spec: Option<&RepoSpec>,
+    correlation_id: &str,
 ) -> Response
 where
     T: DeserializeOwned + Serialize + Send,
@@ -483,19 +559,25 @@ where
         Ok(outcome) => outcome,
         Err(error) => return internal_error(error),
     };
-    if claim == ClaimOutcome::Acquired
+    let (claim_created_at, acquired) = match claim {
+        ClaimOutcome::Acquired { created_at } => (created_at, true),
+        ClaimOutcome::Rejected { created_at } => (created_at, false),
+    };
+    if acquired
         && let Err(error) = state
             .store
             .enqueue_ondemand(&JobMessage {
                 job_kind: kind.to_string(),
                 target_key: target_key.to_owned(),
                 enqueued_at: now,
+                correlation_id: correlation_id.to_owned(),
             })
             .await
     {
         return internal_error(error);
     }
-    json_response(StatusEnvelope::<T>::pending(PENDING_MAX_AGE), PENDING_MAX_AGE, None)
+    let retry_after_seconds = pending_retry_after_seconds(now, claim_created_at);
+    json_response(StatusEnvelope::<T>::pending(retry_after_seconds), PENDING_MAX_AGE, None)
 }
 
 async fn health(State(state): State<OriginState>) -> Response {
@@ -548,10 +630,28 @@ fn set_cache_control(headers: &mut HeaderMap, max_age: u32) {
 }
 
 fn internal_error(error: ohno::AppError) -> Response {
-    tracing::error!("{error}");
     let message = error.to_string();
+    emit_operation(
+        &sink(),
+        Operation {
+            operation: "api_internal_error",
+            http_status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
+            outcome: "failed",
+            error_kind: Some("api"),
+            error: Some(&message),
+            ..Operation::default()
+        },
+        true,
+    );
     drop(error);
     (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+}
+
+fn pending_retry_after_seconds(now_secs: i64, claim_created_at: i64) -> u32 {
+    if claim_created_at <= 0 {
+        return PENDING_MAX_AGE;
+    }
+    u32::try_from(now_secs.saturating_sub(claim_created_at).clamp(30, 600)).expect("the bounded claim age is representable by u32")
 }
 
 #[cfg(test)]
@@ -567,7 +667,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{OriginState, normalized_afd_id, router};
+    use super::{OriginState, normalized_afd_id, pending_retry_after_seconds, router};
     use crate::ingest::CatalogIndex;
     use crate::storage::{CatalogManifest, FactStore, StorageAuth, StorageEndpoints};
 
@@ -604,6 +704,14 @@ mod tests {
 
         assert!(Arc::ptr_eq(&cached, &result.expect("a cached Catalog exists")));
         drop(reload_guard);
+    }
+
+    #[test]
+    fn pending_retry_after_tracks_claim_age_with_a_bounded_fallback() {
+        assert_eq!(pending_retry_after_seconds(100, 100), 30);
+        assert_eq!(pending_retry_after_seconds(145, 100), 45);
+        assert_eq!(pending_retry_after_seconds(800, 100), 600);
+        assert_eq!(pending_retry_after_seconds(100, 0), 30);
     }
 
     #[tokio::test]

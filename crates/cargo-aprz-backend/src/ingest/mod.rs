@@ -16,17 +16,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Buf;
 pub use catalog::CatalogIndex;
-use fetch::{HeaderValue, HttpClient, StatusCode};
+use fetch::{HeaderValue, StatusCode};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use jiff::Timestamp;
+use observed::enrichment::EnrichFutureExt;
 use ohno::{IntoAppError, app_err};
 use percent_encoding::percent_decode_str;
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use crate::config::IngestOptions;
+use crate::rate_control::{UpstreamRateController, UpstreamService};
 use crate::storage::fact_store_from_options;
+use crate::telemetry::{CorrelationContext, Operation, emit_operation, new_correlation_id, sink};
 
 static NEXT_GENERATION_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
@@ -43,16 +46,61 @@ pub(crate) async fn run(options: &IngestOptions) -> Result<(), ohno::AppError> {
 ///
 /// Returns an error when an input, catalog validation, or Storage operation fails.
 pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::FactStore) -> Result<(), ohno::AppError> {
-    tracing::info!("run-ingest started");
-    let client = crate::http::client();
+    let log_sink = sink();
+    let correlation_id = new_correlation_id();
+    let result = async {
+        emit_operation(
+            &log_sink,
+            Operation {
+                operation: "run-ingest started",
+                outcome: "started",
+                ..Operation::default()
+            },
+            false,
+        );
+        ingest_inner(options, store, &log_sink).await
+    }
+    .enrich(&log_sink, CorrelationContext { correlation_id })
+    .await;
+    if let Err(error) = &result {
+        let message = error.to_string();
+        emit_operation(
+            &log_sink,
+            Operation {
+                operation: "run-ingest failed",
+                outcome: "failed",
+                error_kind: Some("ingest"),
+                error: Some(&message),
+                ..Operation::default()
+            },
+            true,
+        );
+    }
+    result
+}
+
+async fn ingest_inner(options: &IngestOptions, store: &crate::storage::FactStore, log_sink: &observed::Sink) -> Result<(), ohno::AppError> {
+    let rate_control = UpstreamRateController::with_store(store.clone());
     let work = tempfile::Builder::new()
         .prefix("cargo-aprz-ingest-")
         .tempdir_in(std::env::temp_dir())
         .into_app_err("creating ingest work directory")?;
     let crates_archive = work.path().join("crates.tar.gz");
     let rustsec_archive = work.path().join("rustsec.tar.gz");
-    let crates_fingerprint = download(&client, options.crates_dump_url.as_str(), &crates_archive).await?;
-    let rustsec_fingerprint = download(&client, options.rustsec_archive_url.as_str(), &rustsec_archive).await?;
+    let crates_fingerprint = download(
+        &rate_control,
+        UpstreamService::CratesIo,
+        options.crates_dump_url.as_str(),
+        &crates_archive,
+    )
+    .await?;
+    let rustsec_fingerprint = download(
+        &rate_control,
+        UpstreamService::Rustsec,
+        options.rustsec_archive_url.as_str(),
+        &rustsec_archive,
+    )
+    .await?;
     let timestamp = Timestamp::now();
     let published_at = timestamp.as_second();
     let source = source::CratesSource::parse(&crates_archive, published_at, &options.filter_crates)?;
@@ -69,11 +117,24 @@ pub async fn ingest_with_store(options: &IngestOptions, store: &crate::storage::
     store
         .publish_catalog_generation_from_files(&generation_id, published_at, &files)
         .await?;
-    tracing::info!(generation_id = %generation_id, "run-ingest finished");
+    emit_operation(
+        log_sink,
+        Operation {
+            operation: "run-ingest finished",
+            outcome: "completed",
+            ..Operation::default()
+        },
+        false,
+    );
     Ok(())
 }
 
-async fn download(client: &HttpClient, url: &str, destination: &std::path::Path) -> Result<String, ohno::AppError> {
+async fn download(
+    rate_control: &UpstreamRateController,
+    service: UpstreamService,
+    url: &str,
+    destination: &std::path::Path,
+) -> Result<String, ohno::AppError> {
     let mut current = Url::parse(url).into_app_err("parsing Catalog input URL")?;
     let mut authorization = take_url_authorization(&mut current);
     let authorization = authorization
@@ -86,13 +147,27 @@ async fn download(client: &HttpClient, url: &str, destination: &std::path::Path)
         })
         .transpose()
         .into_app_err("encoding Catalog input authorization")?;
-    let response = crate::http::get(client, current, BTreeMap::new(), authorization).await?;
+    let response = rate_control
+        .get(
+            service,
+            crate::rate_control::TrafficClass::OnDemand,
+            current,
+            BTreeMap::new(),
+            authorization,
+        )
+        .await?
+        .into_result(service)?;
     if response.status() != StatusCode::OK {
-        return Err(app_err!("Catalog input {url} returned HTTP {}", response.status().as_u16()));
+        return Err(app_err!(
+            "upstream {} download returned HTTP {}",
+            service.as_str(),
+            response.status().as_u16()
+        ));
     }
     let file = File::create(destination).into_app_err("creating Catalog input file")?;
     let mut output = tokio::fs::File::from_std(file);
     let mut fingerprint = blake3::Hasher::new();
+    let (response, _permit) = response.into_parts();
     let mut stream = std::pin::pin!(response.into_body().into_data_stream());
     while let Some(chunk) = stream.next().await {
         let mut chunk = chunk.into_app_err("reading Catalog input response")?;

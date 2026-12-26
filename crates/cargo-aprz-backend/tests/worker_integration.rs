@@ -291,7 +291,7 @@ async fn github_rate_limits_defer_jobs_without_unavailable_artifacts() {
                 .try_acquire_claim("hosting", REPO_URL, NOW + 1, 10, "deferred-job-check")
                 .await
                 .expect("deferred claim is checked"),
-            ClaimOutcome::Rejected
+            ClaimOutcome::Rejected { created_at: NOW }
         );
         assert_eq!(
             report,
@@ -545,12 +545,13 @@ async fn enqueue_claimed(store: &FactStore, refresh: bool, kind: &str, target_ke
             .try_acquire_claim(kind, target_key, NOW, 3600, &token)
             .await
             .expect("claim acquires"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: NOW }
     );
     let job = JobMessage {
         job_kind: kind.to_owned(),
         target_key: target_key.to_owned(),
         enqueued_at: NOW,
+        correlation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
     };
     if refresh {
         store.enqueue_refresh(&job).await.expect("refresh enqueues");
@@ -565,7 +566,7 @@ async fn assert_claim_released(store: &FactStore, kind: &str) {
             .try_acquire_claim(kind, target(kind), NOW + 1, 10, "verification")
             .await
             .expect("released claim is checked"),
-        ClaimOutcome::Acquired
+        ClaimOutcome::Acquired { created_at: NOW + 1 }
     );
 }
 

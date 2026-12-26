@@ -65,6 +65,8 @@ function New-MinimalConfig {
         tunnelId = ''
         directTunnelUrl = ''
         frontDoorUrl = ''
+        otlpLogsEndpoint = ''
+        workspaceLogsPortalUrl = ''
     }
 }
 
@@ -414,6 +416,8 @@ if ($PSCmdlet.ShouldProcess($resourceGroupName, 'Deploy full local development s
     $minimal.storageKey = ''
     $minimal.tunnelId = $tunnelId
     $minimal.directTunnelUrl = $directTunnelUrl
+    $minimal.otlpLogsEndpoint = [string]$outputs.otlpLogsEndpoint.value
+    $minimal.workspaceLogsPortalUrl = [string]$outputs.workspaceLogsPortalUrl.value
     $minimal.frontDoorUrl = if ($WithFrontDoor) {
         "https://$([string]$outputs.afdEndpointHostName.value)"
     }
@@ -428,4 +432,5 @@ if ($PSCmdlet.ShouldProcess($resourceGroupName, 'Deploy full local development s
     if ($WithFrontDoor) {
         Write-Output "Azure Front Door URL: $($minimal.frontDoorUrl)"
     }
+    Write-Output "Log Analytics Logs: $($minimal.workspaceLogsPortalUrl)"
 }

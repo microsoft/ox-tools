@@ -53,7 +53,7 @@ cargo-aprz-backend
     storage/             -> Blob, Table, Queue adapters and key encoding
     ingest/              -> crates.io and RustSec stream processing and saving
     workers/             -> focused job dispatch, Claims, providers, idempotence
-    telemetry/           -> structured tracing stdout setup
+    telemetry/           -> typed observed events and native OTel export
     config/              -> validated clap arguments and role settings
 ```
 

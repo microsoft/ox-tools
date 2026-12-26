@@ -208,14 +208,15 @@ bugs and upstream drift without making pull-request validation flaky:
   (such as a `rustdoc-types` format bump) within one day. They do not block
   pull requests because external outages and shared CI IP rate limits would
   cause unrelated failures.
-- **Runtime observability in `pre01`** uses structured `tracing` stdout in
-  `ContainerAppConsoleLogs_CL` and Front Door records in
+- **Runtime observability in `pre01`** uses native `observed` OTel logs
+  exported to one shared internal collector and then to the Azure Monitor
+  DCE/DCR and `OTelLogs`, alongside Front Door records in
   `AzureDiagnostics` / `FrontDoorAccessLog`. The Bicep-deployed Workbook and
-  Query Pack expose provider `ready` versus `unavailable` outcomes and
-  operational errors. Service health endpoints check only process health and
-  Azure Storage reachability; they never probe third-party providers, so an
-  external outage cannot restart healthy replicas. This version does not
-  deploy OTel, Prometheus, or Grafana.
+  Query Pack expose provider completion, deferral, poison, and operational
+  outcomes, plus the linked service-health and scale-event views. Service
+  health endpoints check only process health and Azure Storage reachability;
+  they never probe third-party providers, so an external outage cannot
+  restart healthy replicas.
 
 See [Local development and operations](../implementation/local-dev-and-operations.md)
 for the concrete scripts, Azurite configuration, Dev Tunnels supervision, and

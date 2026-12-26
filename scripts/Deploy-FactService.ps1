@@ -261,6 +261,11 @@ try {
         -ResourceGroup $resourceGroupName `
         -Deployment $computeDeploymentName `
         -Name 'queryPackPortalUrl'
+    $workspaceLogsPortalUrl = Get-DeploymentOutput `
+        -Az $az `
+        -ResourceGroup $resourceGroupName `
+        -Deployment $computeDeploymentName `
+        -Name 'workspaceLogsPortalUrl'
 
     if ($RunIngestNow) {
         & $az containerapp job start `
@@ -273,6 +278,8 @@ try {
     Write-Host "API URL: https://$apiFqdn"
     Write-Host "Azure Front Door URL: https://$afdEndpointHostName"
     Write-Host "Workbook: $workbookPortalUrl"
+    Write-Host "Log Analytics Logs: $workspaceLogsPortalUrl"
+    Write-Host "  Queries -> Query packs -> aprz-$Environment-queries"
     Write-Host "Query pack: $queryPackPortalUrl"
     Write-Host "Image: $acrLoginServer/$imageRepository@$imageDigest"
 }
