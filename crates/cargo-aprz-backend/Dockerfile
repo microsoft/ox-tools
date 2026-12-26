@@ -10,8 +10,9 @@ RUN apt-get update \
     && groupadd --gid 10001 aprz \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin aprz
 
-COPY --chmod=755 cargo-aprz-backend /usr/local/bin/cargo-aprz-backend
-COPY --chmod=755 cargo /usr/local/bin/cargo
+COPY cargo-aprz-backend /usr/local/bin/cargo-aprz-backend
+COPY cargo /usr/local/bin/cargo
+RUN chmod 755 /usr/local/bin/cargo-aprz-backend /usr/local/bin/cargo
 
 USER aprz
 WORKDIR /home/aprz
