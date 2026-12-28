@@ -13,11 +13,16 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: keep coupled recipe proposals compatible
   - cargo-anvil: recover coupled recipe updates
   - cargo-anvil: preserve coupled recipe upgrades
   - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
   - cargo-anvil: address review of the unique-target-names gate
   - cargo-anvil: provision the checker in recipe tests
+
+- ✔️ Tasks
+
+  - cargo-anvil: update 0.38.0 recovery notes
 
 ## [0.37.0] - 2026-12-22
 
