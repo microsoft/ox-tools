@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve exact recipe ownership baselines
   - cargo-anvil: retain case-renamed recipe checksums
   - cargo-anvil: transfer case-only recipe ownership
   - cargo-anvil: retain pending coupled recipe holds
@@ -26,6 +27,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 checksum notes
   - cargo-anvil: update 0.38.0 case-rename notes
   - cargo-anvil: update 0.38.0 coupling notes
   - cargo-anvil: update 0.38.0 upgrade notes
