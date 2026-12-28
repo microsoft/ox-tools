@@ -123,6 +123,19 @@ exit 1 means drift, a refusal, or an error. `--version` reports the binary
 version and catalog checksum. `--force` permits a deliberate switch from
 another anvil-family tool; it does **not** override content conflicts.
 
+### Automated updates
+
+The GitHub workflow and ADO stage template are opt-in. Each installs the current
+tool, queries `cargo search` for `cargo-<tool>`, rejects downgrades and duplicate
+pull requests, installs the exact new version, regenerates, and opens a
+published pull request when files changed. A read-only generation job uploads
+a Git patch; a separate publication job receives the writer credential and
+applies the patch without running repository code. GitHub can attach per-PR
+Agent Merge through an eligible user token. ADO can run repository-provided
+`agentSteps` after PR creation. Repositories own their schedule, Cargo
+authentication, writer credential, and optional agent credential. The optional
+agents handle ongoing review feedback, CI repair, and merge-conflict resolution.
+
 ## Running checks
 
 ```sh
@@ -178,7 +191,8 @@ Copilot guidance, and repository configuration hosts. The root `Justfile`
 imports `.anvil/anvil.just`, which composes checks, groups, helpers, setup, and
 optional container recipes. Shared files such as `Justfile`, `Cargo.toml`,
 `deny.toml`, and formatting/spelling configuration contain managed regions.
-Agent guidance and the adoption skill are emitted for every backend selection.
+Agent guidance, the adoption skill, and the update skill are emitted for every
+backend selection.
 
 ## Contract reference
 

@@ -36,6 +36,9 @@ const PR_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/pr-root-w
 /// Embedded body of the scheduled root workflow.
 const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/scheduled-root-workflow.yml");
 
+/// Embedded body of the opt-in Anvil update root workflow.
+const UPDATE_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/update-root-workflow.yml");
+
 /// Embedded body of the Codecov policy configuration.
 const CODECOV_CONFIG: &str = include_str!("../../../templates/github/codecov.yml");
 
@@ -119,6 +122,12 @@ pub fn scheduled_root_workflow() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-scheduled.yml", SCHEDULED_ROOT_WORKFLOW)
 }
 
+/// Opt-in Anvil update root workflow, emitted at `.github/workflows/anvil-update.yml`.
+#[must_use]
+pub fn update_root_workflow() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, ".github/workflows/anvil-update.yml", UPDATE_ROOT_WORKFLOW)
+}
+
 /// `codecov.yml` — informative-only Codecov configuration with manual notifications.
 #[must_use]
 pub fn codecov_config() -> Artifact {
@@ -150,6 +159,7 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_impl_workflow(),
         pr_root_workflow(),
         scheduled_root_workflow(),
+        update_root_workflow(),
         codecov_config(),
         code_review_skill(),
         test_review_rules(),
@@ -192,11 +202,76 @@ mod tests {
                 ".github/workflows/anvil-scheduled-impl.yml",
                 ".github/workflows/anvil-pr.yml",
                 ".github/workflows/anvil-scheduled.yml",
+                ".github/workflows/anvil-update.yml",
                 "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
                 ".github/skills/code-review/test-review.md",
             ]
         );
+    }
+
+    #[test]
+    fn update_root_is_opt_in_manual_dispatch_only() {
+        let Artifact::OwnedFile(spec) = update_root_workflow() else {
+            panic!("update root must be an owned file");
+        };
+        assert_eq!(spec.gate, Some(Backend::GitHub));
+        assert!(spec.body.contains("workflow_dispatch: {}"));
+        assert!(!spec.body.contains("\n  schedule:"));
+        assert!(spec.body.contains("contents: write"));
+        assert!(spec.body.contains("pull-requests: write"));
+    }
+
+    #[test]
+    fn update_workflow_isolates_generation_from_publication() {
+        let Artifact::OwnedFile(spec) = update_root_workflow() else {
+            panic!("update workflow must be an owned file");
+        };
+        let jobs = spec.body.split_once("\njobs:\n").unwrap().1;
+        let (generate, publish) = jobs.split_once("\n  publish:\n").unwrap();
+        assert!(generate.contains("persist-credentials: false"));
+        assert!(generate.contains("cargo search \"$package\""));
+        assert!(generate.contains("--version \"=$latest,>$current\""));
+        assert!(generate.contains("rendered_by=\"$(sed"));
+        assert!(generate.contains("tool=\"${tool#cargo-}\""));
+        assert!(generate.contains("does not identify an Anvil tool and version"));
+        assert!(!generate.contains("sort -V"));
+        assert!(generate.contains("--limit 1000 --json title,headRefName"));
+        assert!(generate.contains("existing=\"$("));
+        assert!(generate.contains(r"^(\.anvil/github/|\.github/workflows/anvil-"));
+        assert!(generate.contains(r"^(\.anvil/ado/|\.pipelines/anvil-"));
+        assert!(generate.contains("backend_args+=(--backend github)"));
+        assert!(generate.contains("backend_args+=(--backend ado)"));
+        assert!(generate.contains("backend_args+=(--no-backends)"));
+        assert!(generate.contains("git diff --binary HEAD --"));
+        assert!(!generate.contains("contents: write"));
+        assert!(publish.contains("contents: write"));
+        assert!(!publish.contains("issues: write"));
+        assert!(publish.contains("secrets.ANVIL_PUBLISH_TOKEN"));
+        assert!(publish.contains("token: ${{ secrets.ANVIL_PUBLISH_TOKEN }}"));
+        assert!(publish.contains("GH_TOKEN: ${{ secrets.ANVIL_PUBLISH_TOKEN }}"));
+        assert!(publish.contains("git apply --index"));
+        assert!(publish.contains("printf -v body '🤖\\n\\nAutomated update"));
+        assert!(publish.contains("id: pr"));
+        assert!(publish.contains("id,number,url,baseRefName,isDraft"));
+        assert!(publish.contains("ANVIL_UPDATE_AGENT == 'agent-merge'"));
+        assert!(publish.contains("secrets.ANVIL_AGENT_TOKEN"));
+        assert!(!publish.contains("/agents/repos/$GITHUB_REPOSITORY/tasks"));
+        assert!(publish.contains("EnablePullRequestAgentMergeInput"));
+        assert!(publish.contains("enablePullRequestAgentMerge"));
+        assert!(publish.contains("\"FIX_CI\""));
+        assert!(publish.contains("\"RESOLVE_MERGE_CONFLICTS\""));
+        assert!(publish.contains("\"RESPOND_TO_REVIEWERS\""));
+        assert!(publish.contains("\"RESPOND_TO_COPILOT_CODE_REVIEWS\""));
+        assert!(!publish.contains("/pulls/$PR_NUMBER/agent-merge"));
+        assert!(!publish.contains("copilot-swe-agent[bot]"));
+        assert!(!publish.contains("/issues/$PR_NUMBER/assignees"));
+        assert!(publish.contains(".github/skills/cargo-anvil-update/SKILL.md"));
+        assert!(spec.body.contains("cargo \"$tool\""));
+        assert!(spec.body.contains("gh pr create --base"));
+        assert!(!spec.body.contains("gh pr create --draft"));
+        assert!(!spec.body.contains(".ps1"));
+        assert!(!spec.body.contains("pulls.merge"));
     }
 
     #[test]

@@ -17,9 +17,7 @@ use crate::catalog::Catalog;
 /// `anvil` token that Cargo injects when the binary is invoked as a
 /// subcommand.
 ///
-/// The tool intentionally has a single action (update local recipes,
-/// cloud-workflow building blocks, and managed regions), so the flags live at the top
-/// level rather than under a subcommand.
+/// The tool has one action: update generated repository files.
 #[derive(Debug, Parser, Clone, Default)]
 #[command(
     name = "cargo-anvil",

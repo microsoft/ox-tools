@@ -207,6 +207,9 @@ fn demoforge_emits_extra_overrides_drops_and_fans_out() {
     let saved = Manifest::load(tmp.path()).unwrap();
     assert_eq!(saved.tool.as_deref(), Some("demoforge"));
     assert_eq!(saved.catalog_checksum, Some(catalog.checksum()));
+
+    // Downstream catalogs inherit the generic update skill unchanged.
+    assert!(tmp.path().join(".github/skills/cargo-anvil-update/SKILL.md").is_file());
 }
 
 #[test]
