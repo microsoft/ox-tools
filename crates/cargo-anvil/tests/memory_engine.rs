@@ -1155,14 +1155,16 @@ fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
     let mut io = repository();
     update(&old, &UpdateOptions::default(), &mut io).unwrap();
     io.insert(".anvil/checks.just", "customized checks\n");
+    io.insert(".anvil/setup.just", "customized setup\n");
     io.files.remove(".anvil/groups.just");
 
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
     assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/setup.just"], "customized setup\n");
     assert!(!io.files.contains_key(".anvil/groups.just"));
     for path in [".anvil/groups.just", ".anvil/helpers.just", ".anvil/setup.just"] {
-        if path != ".anvil/groups.just" {
+        if path == ".anvil/helpers.just" {
             assert_eq!(io.files[path], format!("{path} old\n"));
         }
         assert_eq!(io.files[&format!("{path}.anvil-proposed")], format!("{path} new\n"));
@@ -1170,8 +1172,15 @@ fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
 
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
     assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/setup.just"], "customized setup\n");
     assert!(!io.files.contains_key(".anvil/groups.just"));
     assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], ".anvil/groups.just new\n");
+
+    io.files.remove(".anvil/checks.just");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(!io.files.contains_key(".anvil/checks.just"));
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.files[".anvil/setup.just"], "customized setup\n");
 }
 
 #[test]
@@ -1216,6 +1225,32 @@ fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
 
     assert!(!io.files.contains_key(".anvil/CI.just"));
     assert_eq!(io.files[".anvil/ci.just"], "lower\n");
+}
+
+#[test]
+fn retiring_case_distinct_file_does_not_replace_survivors_exact_checksum() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/CI.just", "upper\n"))
+        .with_artifact(Artifact::owned_file(".anvil/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/ci.just", "upper\n");
+    io.files.remove(".anvil/CI.just");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    let repeat = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(repeat.in_sync, "{}", repeat.summary);
+    assert_eq!(io.files[".anvil/ci.just"], "upper\n");
+    assert!(!io.files.contains_key(".anvil/ci.just.anvil-proposed"));
 }
 
 #[test]

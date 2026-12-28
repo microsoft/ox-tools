@@ -2237,14 +2237,14 @@ fn plan_removals_with_array_hosts(
         let exact_exists = hosts.read_file(&repo_root.join(path))?.is_some();
         if live_files.contains(&resolved) {
             if &resolved != path {
-                retain_case_renamed_file_checksum(plan, path, &resolved, last);
+                retain_case_renamed_file_checksum(previous, plan, path, &resolved, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             }
             continue;
         }
         if !exact_exists && let Some(alias) = live_files.iter().find(|live| live.eq_ignore_ascii_case(path)) {
             if alias != path {
-                retain_case_renamed_file_checksum(plan, path, alias, last);
+                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             }
             continue;
@@ -2420,8 +2420,8 @@ fn plan_removals_with_array_hosts(
     Ok(())
 }
 
-fn retain_case_renamed_file_checksum(plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
-    if previous_path != live_path && !plan.file_has_checksum_update(live_path) {
+fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
+    if previous_path != live_path && !previous.files.contains_key(live_path) && !plan.file_has_checksum_update(live_path) {
         plan.push(PlanItem::insync(
             Target::File {
                 path: live_path.to_owned(),
