@@ -29,20 +29,6 @@ fn recipe_tools_available() -> bool {
         .all(|tool| Command::new(tool).arg("--version").output().is_ok())
 }
 
-fn write_cargo_each_stub(bin: &Path) {
-    #[cfg(windows)]
-    write(&bin.join("cargo-each.cmd"), "@exit /b 0\r\n");
-
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = bin.join("cargo-each");
-        write(&path, "#!/bin/sh\nexit 0\n");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
 #[test]
 #[serial]
 fn emitted_gate_checks_unchanged_workspace_members() {
@@ -108,7 +94,15 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         .trim_matches('"');
     let target = installation.path().join("target");
     let build = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--package", "cargo-unique-target-names"])
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--package",
+            "cargo-each",
+            "--package",
+            "cargo-unique-target-names",
+        ])
         .arg("--manifest-path")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml"))
         .arg("--target-dir")
@@ -130,7 +124,9 @@ fn emitted_gate_checks_unchanged_workspace_members() {
     let executable = bin.join(&binary_name);
     fs::create_dir_all(&bin).unwrap();
     fs::copy(target.join("debug").join(&binary_name), &executable).unwrap();
-    write_cargo_each_stub(&bin);
+    let cargo_each_name = format!("cargo-each{}", env::consts::EXE_SUFFIX);
+    let cargo_each_executable = bin.join(&cargo_each_name);
+    fs::copy(target.join("debug").join(&cargo_each_name), &cargo_each_executable).unwrap();
     let version = Command::new(&executable)
         .args(["unique-target-names", "--version"])
         .output()
@@ -142,6 +138,14 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         .strip_prefix("cargo-unique-target-names ")
         .unwrap()
         .to_owned();
+    let cargo_each_version = Command::new(&cargo_each_executable).args(["each", "--version"]).output().unwrap();
+    assert!(cargo_each_version.status.success());
+    let cargo_each_version = String::from_utf8(cargo_each_version.stdout)
+        .unwrap()
+        .trim()
+        .strip_prefix("cargo-each ")
+        .unwrap()
+        .to_owned();
     let parse_version = |value: &str| {
         let mut parts = value.split('.').map(|part| part.parse::<u64>().unwrap());
         (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap())
@@ -149,6 +153,10 @@ fn emitted_gate_checks_unchanged_workspace_members() {
     assert!(
         parse_version(&version) >= parse_version(pin),
         "fixture checker {version} is older than generated minimum {pin}"
+    );
+    assert!(
+        parse_version(&cargo_each_version) >= parse_version(cargo_each_pin),
+        "fixture cargo-each {cargo_each_version} is older than generated minimum {cargo_each_pin}"
     );
 
     let mut paths = vec![bin];
@@ -175,7 +183,7 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         &installation.path().join(".crates.toml"),
         &format!(
             "[v1]\n\
-             \"cargo-each {cargo_each_pin} (registry+https://github.com/rust-lang/crates.io-index)\" = [\"cargo-each\"]\n\
+             \"cargo-each {cargo_each_version} (registry+https://github.com/rust-lang/crates.io-index)\" = [\"{cargo_each_name}\"]\n\
              \"cargo-unique-target-names {version} (registry+https://github.com/rust-lang/crates.io-index)\" = [\"{binary_name}\"]\n"
         ),
     );

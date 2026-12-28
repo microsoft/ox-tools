@@ -1136,7 +1136,7 @@ fn customized_recipe_files_defer_coupled_recipe_updates() {
 }
 
 #[test]
-fn missing_recipe_file_is_regenerated_while_other_recipe_updates_are_deferred() {
+fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
     let recipe_catalog = |version: &str, suffix: &str| {
         let mut builder = Catalog::builder(CliMeta::new("anvil")).version(version);
         for path in [
@@ -1160,11 +1160,35 @@ fn missing_recipe_file_is_regenerated_while_other_recipe_updates_are_deferred() 
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
     assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
-    assert_eq!(io.files[".anvil/groups.just"], ".anvil/groups.just new\n");
-    for path in [".anvil/helpers.just", ".anvil/setup.just"] {
-        assert_eq!(io.files[path], format!("{path} old\n"));
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    for path in [".anvil/groups.just", ".anvil/helpers.just", ".anvil/setup.just"] {
+        if path != ".anvil/groups.just" {
+            assert_eq!(io.files[path], format!("{path} old\n"));
+        }
         assert_eq!(io.files[&format!("{path}.anvil-proposed")], format!("{path} new\n"));
     }
+}
+
+#[test]
+fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/CI.just", "upper\n"))
+        .with_artifact(Artifact::owned_file(".anvil/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(!io.files.contains_key(".anvil/CI.just"));
+    assert_eq!(io.files[".anvil/ci.just"], "lower\n");
 }
 
 #[test]

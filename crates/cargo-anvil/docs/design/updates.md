@@ -79,9 +79,11 @@ recipe set. If one of those files is customized, cargo-anvil proposes catalog
 changes to the other existing files in that set instead of updating them
 independently. The live recipe tree therefore stays on one compatible revision
 until the repository accepts the proposals together. Deferred proposals retain
-the previous tracking checksum, so restoring or deleting the customized file
-releases the complete update on the next run. A missing live file is always
-regenerated, including when another file in the set is customized.
+the previous tracking checksum, so deleting the customized file or accepting
+the complete proposal set releases the update on the next run. A missing live
+file normally requests regeneration. When another file in the coupled set is
+customized, the missing file is proposed with the rest instead, because writing
+one new file beside deferred old files could leave the recipe tree unparseable.
 
 ## 3. Managed regions
 
@@ -200,7 +202,9 @@ generated body, empty it, or deliberately remove it before retrying.
 `<path>.anvil-proposed` contains the current template, not a merge. The live
 file is untouched. Review and merge it, replace the original, or delete the
 proposal to dismiss it. The same template is not proposed again unless the
-catalog changes. Proposal files are not ignored by Git.
+catalog changes. Compatibility-held recipe files are the exception: their
+proposal repeats until the coupled set is accepted together or the customized
+file is deleted. Proposal files are not ignored by Git.
 
 ## 7. Dry-run and summary
 

@@ -48,7 +48,6 @@ pub fn plan_owned_file(
     let item = match decide(&inputs) {
         UpdateDecision::InSync => PlanItem::insync(target, template_checksum),
         UpdateDecision::LeaveAlone => PlanItem::noop(target, Decision::LeaveAlone),
-        UpdateDecision::Write if on_disk.is_none() => PlanItem::write_missing_file(relpath, rendered.to_owned(), template_checksum),
         UpdateDecision::Write => PlanItem::write_file(relpath, rendered.to_owned(), template_checksum),
         UpdateDecision::Propose => PlanItem::propose_file(relpath, rendered.to_owned(), template_checksum),
     };
@@ -70,7 +69,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let item = plan_owned_file(tmp.path(), &Manifest::default(), "a.txt", "content\n", read_file_if_present).unwrap();
         assert_eq!(item.decision, Decision::Write);
-        assert!(item.file_was_missing);
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]

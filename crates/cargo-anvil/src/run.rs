@@ -2235,10 +2235,8 @@ fn plan_removals_with_array_hosts(
         // when the renamed file was then deleted, cannot queue removal of the
         // artifact this pass writes.
         let resolved = hosts.resolve_path(repo_root, path)?;
-        if live_files
-            .iter()
-            .any(|live| live.eq_ignore_ascii_case(path) || live.eq_ignore_ascii_case(&resolved))
-        {
+        let exact_exists = hosts.read_file(&repo_root.join(path))?.is_some();
+        if live_files.contains(&resolved) || (!exact_exists && live_files.iter().any(|live| live.eq_ignore_ascii_case(path))) {
             continue;
         }
         // A path that is no longer an owned file but *is* the host of a live
