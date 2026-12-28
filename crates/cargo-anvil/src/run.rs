@@ -2234,17 +2234,23 @@ fn plan_removals_with_array_hosts(
         // when the renamed file was then deleted, cannot queue removal of the
         // artifact this pass writes.
         let resolved = hosts.resolve_path(repo_root, path)?;
-        let exact_exists = hosts.read_file(&repo_root.join(path))?.is_some();
         if live_files.contains(&resolved) {
             if &resolved != path {
-                retain_case_renamed_file_checksum(previous, plan, path, &resolved, last);
+                if !previous.files.contains_key(&resolved) {
+                    retain_case_renamed_file_checksum(previous, plan, path, &resolved, last);
+                }
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             }
             continue;
         }
-        if !exact_exists && let Some(alias) = live_files.iter().find(|live| live.eq_ignore_ascii_case(path)) {
+        if let Some(alias) = live_files
+            .iter()
+            .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
+        {
             if alias != path {
-                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
+                if !previous.files.contains_key(alias) {
+                    retain_case_renamed_file_checksum(previous, plan, path, alias, last);
+                }
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             }
             continue;

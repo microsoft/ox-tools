@@ -82,6 +82,8 @@ pub struct PlanItem {
     /// Whether the current owned-file template differs from its tracked
     /// template, including a brand-new file with no tracked checksum.
     pub(crate) file_has_pending_template_update: bool,
+    /// Whether an owned file was absent when its update was planned.
+    pub(crate) file_was_missing: bool,
     /// Structural JSON array selector whose provenance must be retained in
     /// the manifest. `None` for every other plan item.
     pub(crate) json_array_path: Option<Vec<String>>,
@@ -103,6 +105,7 @@ impl PlanItem {
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -119,6 +122,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -142,6 +146,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -157,6 +162,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: Some(checksum),
             file_has_pending_template_update: true,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -167,6 +173,7 @@ impl PlanItem {
     pub fn write_missing_file(path: impl Into<String>, rendered: String, checksum: String, template_changed: bool) -> Self {
         let mut item = Self::write_file(path, rendered, checksum);
         item.file_has_pending_template_update = template_changed;
+        item.file_was_missing = true;
         item
     }
 
@@ -180,6 +187,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -202,6 +210,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -220,6 +229,7 @@ impl PlanItem {
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -237,6 +247,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -257,6 +268,7 @@ impl PlanItem {
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -275,6 +287,7 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -427,6 +440,12 @@ impl Plan {
                     } if item_host == host && item_id == id
                 )
         })
+    }
+
+    pub(crate) fn file_was_missing(&self, path: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.file_was_missing && matches!(&item.target, Target::File { path: item_path } if item_path == path))
     }
 
     /// Record whether applying this plan would change `.anvil/manifest.toml`.
@@ -888,6 +907,7 @@ mod tests {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         });
