@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: recover coupled recipe updates
   - cargo-anvil: preserve coupled recipe upgrades
   - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
   - cargo-anvil: address review of the unique-target-names gate
