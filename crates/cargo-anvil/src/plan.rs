@@ -79,8 +79,9 @@ pub struct PlanItem {
     /// it for `Write`, `Propose` and `InSync` whenever it is present, so a
     /// decision that leaves it `None` leaves the previous checksum untouched.
     pub rendered_checksum: Option<String>,
-    /// Whether an owned file was absent when its update was planned.
-    pub(crate) file_was_missing: bool,
+    /// Whether the current owned-file template differs from its tracked
+    /// template, including a brand-new file with no tracked checksum.
+    pub(crate) file_has_pending_template_update: bool,
     /// Structural JSON array selector whose provenance must be retained in
     /// the manifest. `None` for every other plan item.
     pub(crate) json_array_path: Option<Vec<String>>,
@@ -101,7 +102,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -117,7 +118,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -140,7 +141,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -155,7 +156,7 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(checksum),
-            file_was_missing: false,
+            file_has_pending_template_update: true,
             json_array_path: None,
             json_scanner: false,
         }
@@ -163,9 +164,9 @@ impl PlanItem {
 
     /// Construct a `Write` decision for an owned file absent from disk.
     #[must_use]
-    pub fn write_missing_file(path: impl Into<String>, rendered: String, checksum: String) -> Self {
+    pub fn write_missing_file(path: impl Into<String>, rendered: String, checksum: String, template_changed: bool) -> Self {
         let mut item = Self::write_file(path, rendered, checksum);
-        item.file_was_missing = true;
+        item.file_has_pending_template_update = template_changed;
         item
     }
 
@@ -178,7 +179,7 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -200,7 +201,7 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -218,7 +219,7 @@ impl PlanItem {
             rendered: Some(body),
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -235,7 +236,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -255,7 +256,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -273,7 +274,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -357,11 +358,11 @@ impl Plan {
             .items
             .iter()
             .any(|item| is_coupled(item) && item.decision == Decision::LeaveAlone);
-        let has_existing_update = self
+        let has_pending_update = self
             .items
             .iter()
-            .any(|item| is_coupled(item) && item.decision == Decision::Write && !item.file_was_missing);
-        let held = has_proposal || has_customization && has_existing_update;
+            .any(|item| is_coupled(item) && item.decision == Decision::Write && item.file_has_pending_template_update);
+        let held = has_proposal || has_customization && has_pending_update;
         if !held {
             return;
         }
@@ -880,7 +881,7 @@ mod tests {
             rendered: Some("[advisories]\n".to_owned()),
             spliced_host: None,
             rendered_checksum: None,
-            file_was_missing: false,
+            file_has_pending_template_update: false,
             json_array_path: None,
             json_scanner: false,
         });

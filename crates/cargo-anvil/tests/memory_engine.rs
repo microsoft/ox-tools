@@ -1167,6 +1167,11 @@ fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
         }
         assert_eq!(io.files[&format!("{path}.anvil-proposed")], format!("{path} new\n"));
     }
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], ".anvil/groups.just new\n");
 }
 
 #[test]
