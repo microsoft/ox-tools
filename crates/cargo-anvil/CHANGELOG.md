@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.38.0] - 2026-12-28
+## [0.38.0] - 2026-12-29
 
 - ✨ Features
 
@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve renamed recipe tracking
   - cargo-anvil: preserve exact recipe ownership baselines
   - cargo-anvil: retain case-renamed recipe checksums
   - cargo-anvil: transfer case-only recipe ownership
@@ -27,6 +28,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 ownership notes
   - cargo-anvil: update 0.38.0 checksum notes
   - cargo-anvil: update 0.38.0 case-rename notes
   - cargo-anvil: update 0.38.0 coupling notes
