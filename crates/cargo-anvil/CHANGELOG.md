@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: retain case-renamed recipe checksums
   - cargo-anvil: transfer case-only recipe ownership
   - cargo-anvil: retain pending coupled recipe holds
   - cargo-anvil: scope coupled recipe holds to upgrades
@@ -25,6 +26,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 case-rename notes
   - cargo-anvil: update 0.38.0 coupling notes
   - cargo-anvil: update 0.38.0 upgrade notes
   - cargo-anvil: update 0.38.0 compatibility notes
