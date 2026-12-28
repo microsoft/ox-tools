@@ -82,8 +82,9 @@ until the repository accepts the proposals together. Deferred proposals retain
 the previous tracking checksum, so deleting the customized file or accepting
 the complete proposal set releases the update on the next run. A missing live
 file normally requests regeneration. When another file in the coupled set is
-customized, the missing file is proposed with the rest instead, because writing
-one new file beside deferred old files could leave the recipe tree unparseable.
+customized and a catalog update is pending for that set, the missing file is
+proposed with the rest instead, because writing one new file beside deferred
+old files could leave the recipe tree unparseable.
 
 ## 3. Managed regions
 

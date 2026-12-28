@@ -1170,6 +1170,28 @@ fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
 }
 
 #[test]
+fn missing_recipe_file_regenerates_when_no_coupled_update_is_pending() {
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    io.files.remove(".anvil/groups.just");
+
+    update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/groups.just"], "groups\n");
+    assert!(!io.files.contains_key(".anvil/groups.just.anvil-proposed"));
+}
+
+#[test]
 fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")

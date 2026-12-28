@@ -48,6 +48,7 @@ pub fn plan_owned_file(
     let item = match decide(&inputs) {
         UpdateDecision::InSync => PlanItem::insync(target, template_checksum),
         UpdateDecision::LeaveAlone => PlanItem::noop(target, Decision::LeaveAlone),
+        UpdateDecision::Write if on_disk.is_none() => PlanItem::write_missing_file(relpath, rendered.to_owned(), template_checksum),
         UpdateDecision::Write => PlanItem::write_file(relpath, rendered.to_owned(), template_checksum),
         UpdateDecision::Propose => PlanItem::propose_file(relpath, rendered.to_owned(), template_checksum),
     };

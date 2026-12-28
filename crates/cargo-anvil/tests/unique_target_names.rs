@@ -29,6 +29,28 @@ fn recipe_tools_available() -> bool {
         .all(|tool| Command::new(tool).arg("--version").output().is_ok())
 }
 
+fn compile_cargo_each_stub(root: &Path, bin: &Path, version: &str) -> String {
+    let name = format!("cargo-each{}", env::consts::EXE_SUFFIX);
+    let source = root.join("cargo-each-stub.rs");
+    write(
+        &source,
+        &format!("fn main() {{ if std::env::args().any(|arg| arg == \"--version\") {{ println!(\"cargo-each {version}\"); }} }}\n"),
+    );
+    let output = Command::new("rustc")
+        .args(["--edition", "2024"])
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join(&name))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "compiling cargo-each fixture failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    name
+}
+
 #[test]
 #[serial]
 fn emitted_gate_checks_unchanged_workspace_members() {
@@ -94,15 +116,7 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         .trim_matches('"');
     let target = installation.path().join("target");
     let build = Command::new("cargo")
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "--package",
-            "cargo-each",
-            "--package",
-            "cargo-unique-target-names",
-        ])
+        .args(["build", "--locked", "--offline", "--package", "cargo-unique-target-names"])
         .arg("--manifest-path")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml"))
         .arg("--target-dir")
@@ -124,9 +138,8 @@ fn emitted_gate_checks_unchanged_workspace_members() {
     let executable = bin.join(&binary_name);
     fs::create_dir_all(&bin).unwrap();
     fs::copy(target.join("debug").join(&binary_name), &executable).unwrap();
-    let cargo_each_name = format!("cargo-each{}", env::consts::EXE_SUFFIX);
+    let cargo_each_name = compile_cargo_each_stub(installation.path(), &bin, cargo_each_pin);
     let cargo_each_executable = bin.join(&cargo_each_name);
-    fs::copy(target.join("debug").join(&cargo_each_name), &cargo_each_executable).unwrap();
     let version = Command::new(&executable)
         .args(["unique-target-names", "--version"])
         .output()

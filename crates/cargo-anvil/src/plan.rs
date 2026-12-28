@@ -79,6 +79,8 @@ pub struct PlanItem {
     /// it for `Write`, `Propose` and `InSync` whenever it is present, so a
     /// decision that leaves it `None` leaves the previous checksum untouched.
     pub rendered_checksum: Option<String>,
+    /// Whether an owned file was absent when its update was planned.
+    pub(crate) file_was_missing: bool,
     /// Structural JSON array selector whose provenance must be retained in
     /// the manifest. `None` for every other plan item.
     pub(crate) json_array_path: Option<Vec<String>>,
@@ -99,6 +101,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -114,6 +117,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -136,6 +140,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -150,9 +155,18 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(checksum),
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
+    }
+
+    /// Construct a `Write` decision for an owned file absent from disk.
+    #[must_use]
+    pub fn write_missing_file(path: impl Into<String>, rendered: String, checksum: String) -> Self {
+        let mut item = Self::write_file(path, rendered, checksum);
+        item.file_was_missing = true;
+        item
     }
 
     /// Patch an existing repository-owned file without recording whole-file ownership.
@@ -164,6 +178,7 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -185,6 +200,7 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -202,6 +218,7 @@ impl PlanItem {
             rendered: Some(body),
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -218,6 +235,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -237,6 +255,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -254,6 +273,7 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -332,10 +352,16 @@ impl Plan {
     /// is reconciled.
     pub(crate) fn couple_owned_file_updates(&mut self, paths: &[&str]) {
         let is_coupled = |item: &PlanItem| matches!(&item.target, Target::File { path } if paths.iter().any(|candidate| candidate.eq_ignore_ascii_case(path)));
-        let held = self
+        let has_proposal = self.items.iter().any(|item| is_coupled(item) && item.decision == Decision::Propose);
+        let has_customization = self
             .items
             .iter()
-            .any(|item| is_coupled(item) && matches!(item.decision, Decision::Propose | Decision::LeaveAlone));
+            .any(|item| is_coupled(item) && item.decision == Decision::LeaveAlone);
+        let has_existing_update = self
+            .items
+            .iter()
+            .any(|item| is_coupled(item) && item.decision == Decision::Write && !item.file_was_missing);
+        let held = has_proposal || has_customization && has_existing_update;
         if !held {
             return;
         }
@@ -854,6 +880,7 @@ mod tests {
             rendered: Some("[advisories]\n".to_owned()),
             spliced_host: None,
             rendered_checksum: None,
+            file_was_missing: false,
             json_array_path: None,
             json_scanner: false,
         });
