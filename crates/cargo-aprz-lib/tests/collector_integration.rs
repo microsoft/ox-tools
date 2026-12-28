@@ -246,7 +246,7 @@ async fn collector_fails_fast_when_another_code_request_is_pending() {
     }
     Mock::given(method("GET"))
         .and(path_matcher("/v1/crates/failing-crate/1.0.0/code"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(400))
         .mount(&server)
         .await;
     Mock::given(method("GET"))

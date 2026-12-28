@@ -160,10 +160,18 @@ The client treats the affected metrics as missing under fail-open Policy.
 
 The client limits Fact Service request initiation with a 100-token bucket
 refilled at 100 tokens per second. It also limits the number of outstanding
-requests to 200 so response bodies cannot overwhelm the client. Requests wait
-in two FIFO lanes: initial probes take priority over retries, while each lane
-preserves arrival order. Progress includes queued requests that are waiting
-for either rate or outstanding-request capacity.
+requests to 10 to keep response bodies within the client CPU and memory budget.
+Requests wait in two FIFO lanes: initial probes take priority over retries,
+while each lane preserves arrival order. Progress includes queued requests
+that are waiting for either rate or outstanding-request capacity.
+
+The HTTP transport performs one attempt at a time. The client then applies one
+exponential retry schedule to recoverable transport failures and `408`, `429`,
+and `5xx` responses. It preserves the underlying failure when retries finish.
+Numeric `Retry-After` guidance on `429` and `503` adjusts the applicable delay
+within the schedule's bounds. Other `4xx` responses, response decoding
+failures, URL construction failures, and the overall `--wait-timeout` remain
+permanent. The retry limiter releases in-flight capacity before every backoff.
 
 If the deadline expires, the command fails with a single diagnostic that
 identifies the retrieval timeout. Ready data received before expiry remains

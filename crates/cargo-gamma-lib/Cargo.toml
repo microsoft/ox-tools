@@ -63,7 +63,8 @@ serde_json = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
 syn = { workspace = true, features = ["full", "parsing", "printing", "visit", "extra-traits", "clone-impls", "proc-macro"] }
 tempfile = { workspace = true, optional = true }
-tick = { workspace = true, features = ["fmt"] }
+# cargo-gamma-lib uses tick APIs and the `fmt` feature removed in tick 0.11.
+tick = { version = "0.8.0", default-features = false, features = ["fmt"] }
 toml = { workspace = true, features = ["parse", "display", "serde", "std"] }
 toml_edit = { workspace = true, features = ["parse", "display"] }
 unicode-width = { workspace = true }
@@ -90,7 +91,8 @@ cargo-gamma-attrs-impl = { path = "../cargo-gamma-attrs-impl", features = ["agre
 cargo-gamma-process = { workspace = true, features = ["fault-injection"] }
 quote = { workspace = true }
 tempfile = { workspace = true }
-tick = { workspace = true, features = ["test-util"] }
+# Keep test clocks on the same tick version as cargo-gamma-lib production code.
+tick = { version = "0.8.0", default-features = false, features = ["test-util"] }
 
 [[test]]
 name = "agreement"

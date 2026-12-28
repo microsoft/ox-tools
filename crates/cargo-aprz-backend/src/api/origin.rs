@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use axum::extract::{MatchedPath, Path, Request, State};
@@ -60,6 +61,8 @@ struct OriginState {
     clock: Clock,
     /// Azure Front Door identifier accepted for requests to protected routes.
     expected_afd_id: Option<Arc<str>>,
+    /// Publishes that the initial Catalog load completed and its state is ready for traffic.
+    ready: Arc<AtomicBool>,
 }
 
 impl OriginState {
@@ -78,6 +81,8 @@ impl OriginState {
         store.ensure_schema().await?;
         let state = Self::new_lazy(store, clock, expected_afd_id);
         state.reload().await?;
+        // Release publishes the initialized index and Storage schema to probes that acquire this flag.
+        state.ready.store(true, Ordering::Release);
         Ok(state)
     }
 
@@ -89,6 +94,7 @@ impl OriginState {
             reload_lock: Arc::new(Mutex::new(())),
             clock,
             expected_afd_id,
+            ready: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -242,6 +248,8 @@ impl CatalogReload {
         self.state.store.ensure_schema().await?;
         let next = self.state.load_latest_index().await?;
         *self.state.index.write().await = next;
+        // Release publishes the initialized index and Storage schema to probes that acquire this flag.
+        self.state.ready.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -306,6 +314,7 @@ fn router(state: OriginState) -> Router {
         .route("/v1/repos/{host}/{owner}/{repo}/coverage", get(coverage))
         .route("/health", get(health))
         .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .layer(CompressionLayer::new().br(true).gzip(true))
         .layer(from_fn_with_state(state.clone(), enforce_afd_id))
         .layer(from_fn(log_request))
@@ -317,7 +326,7 @@ async fn enforce_afd_id(State(state): State<OriginState>, request: Request, next
     let Some(expected) = state.expected_afd_id.as_deref() else {
         return next.run(request).await;
     };
-    if request.uri().path() == "/healthz" {
+    if matches!(request.uri().path(), "/healthz" | "/readyz") {
         return next.run(request).await;
     }
     let actual = request.headers().get("x-azure-fdid").and_then(|value| value.to_str().ok());
@@ -582,14 +591,21 @@ where
 
 async fn health(State(state): State<OriginState>) -> Response {
     match state.store.read_active_manifest().await {
-        Ok(_) => {
-            let mut response = Json(StatusEnvelope::ready(serde_json::json!({"storage":"reachable"}))).into_response();
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
-        }
-        Err(error) => internal_error(error),
+        Ok(_) => no_store(Json(StatusEnvelope::ready(serde_json::json!({"storage":"reachable"}))).into_response()),
+        Err(error) => no_store(internal_error(error)),
+    }
+}
+
+/// Reports whether the Origin completed initialization and can reach Storage.
+async fn ready(State(state): State<OriginState>) -> Response {
+    // Acquire observes the Catalog and Storage state published by the readiness Release.
+    if !state.ready.load(Ordering::Acquire) {
+        return no_store((StatusCode::SERVICE_UNAVAILABLE, Json(StatusEnvelope::<()>::unavailable())).into_response());
+    }
+
+    match state.store.read_active_manifest().await {
+        Ok(_) => no_store(Json(StatusEnvelope::ready(serde_json::json!({"storage":"reachable","catalog":"loaded"}))).into_response()),
+        Err(error) => no_store(operation_error(StatusCode::SERVICE_UNAVAILABLE, error)),
     }
 }
 
@@ -630,12 +646,17 @@ fn set_cache_control(headers: &mut HeaderMap, max_age: u32) {
 }
 
 fn internal_error(error: ohno::AppError) -> Response {
+    operation_error(StatusCode::INTERNAL_SERVER_ERROR, error)
+}
+
+/// Emits the same operation failure telemetry for every server-originated error response.
+fn operation_error(status: StatusCode, error: ohno::AppError) -> Response {
     let message = error.to_string();
     emit_operation(
         &sink(),
         Operation {
             operation: "api_internal_error",
-            http_status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
+            http_status: Some(status.as_u16()),
             outcome: "failed",
             error_kind: Some("api"),
             error: Some(&message),
@@ -644,7 +665,15 @@ fn internal_error(error: ohno::AppError) -> Response {
         true,
     );
     drop(error);
-    (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+    (status, message).into_response()
+}
+
+/// Prevents infrastructure health results from being reused by edge caches.
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn pending_retry_after_seconds(now_secs: i64, claim_created_at: i64) -> u32 {
@@ -658,6 +687,7 @@ fn pending_retry_after_seconds(now_secs: i64, claim_created_at: i64) -> u32 {
 mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use axum::http::StatusCode;
@@ -706,6 +736,44 @@ mod tests {
         drop(reload_guard);
     }
 
+    #[tokio::test]
+    async fn readyz_returns_503_before_initialization_and_200_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/catalog/catalog-manifest.json"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let state = test_state(&server, None);
+        let router = router(state.clone());
+
+        assert_eq!(
+            request_status(router.clone(), "/readyz", None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Directly publish initialization state to keep this unit test independent of storage schema setup.
+        state.ready.store(true, Ordering::Release);
+        assert_eq!(request_status(router, "/readyz", None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_503_when_storage_fails_after_initialization() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/catalog/catalog-manifest.json"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let state = test_state(&server, None);
+        state.ready.store(true, Ordering::Release);
+
+        assert_eq!(
+            request_status(router(state), "/readyz", None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[test]
     fn pending_retry_after_tracks_claim_age_with_a_bounded_fallback() {
         assert_eq!(pending_retry_after_seconds(100, 100), 30);
@@ -747,6 +815,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn afd_id_configured_readyz_bypasses_check() {
+        assert_eq!(
+            afd_status(normalized_afd_id(Some("expected-id")), "/readyz", None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
     async fn afd_id_unconfigured_or_empty_passes_through() {
         for expected in [normalized_afd_id(None), normalized_afd_id(Some("  "))] {
             assert_eq!(afd_status(expected, "/v1/crates/missing", None).await, StatusCode::OK);
@@ -759,11 +835,18 @@ mod tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(&mock)
             .await;
+        let state = test_state(&mock, expected);
+        request_status(router(state), path, actual).await
+    }
+
+    fn test_state(mock: &MockServer, expected_afd_id: Option<Arc<str>>) -> OriginState {
         let endpoint = url::Url::parse(&mock.uri()).expect("wiremock URL is valid");
         let endpoints = StorageEndpoints::custom("account", endpoint.clone(), endpoint.clone(), endpoint);
         let auth = StorageAuth::shared_key("account", "development-key").expect("development key is valid");
-        let state = OriginState::new_lazy(FactStore::new(endpoints, auth, "catalog"), Clock::new_tokio(), expected);
-        let router = router(state);
+        OriginState::new_lazy(FactStore::new(endpoints, auth, "catalog"), Clock::new_tokio(), expected_afd_id)
+    }
+
+    async fn request_status(router: axum::Router, path: &'static str, actual: Option<&str>) -> StatusCode {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("origin test port binds");

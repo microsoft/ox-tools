@@ -78,7 +78,9 @@ The backend reads individual records, updates records only when the stored value
 
 The CLI uses HTTP/2 multiplexing to request independent URLs in Wave 1 and Wave 2. Wave 1 requests crate and exact-version catalog URLs. For each package, the version response streams directly into Wave 2: `/code` and `/docs` always start, while `/git`, `/hosting`, and `/coverage` start when the version URL supplies `repo_spec`. One slow package does not create a global Wave 1 barrier for other packages.
 
-Each request stays independent through deduplication, polling, and aggregation. A 100-request-per-second token bucket limits initiation, while a cap of 200 outstanding requests bounds response-body work. Waiters use two FIFO lanes, with initial probes ahead of retries. The client polls only `pending` responses. It treats `unavailable` as terminal for that run and applies fail-open policy to the missing metrics.
+Each request stays independent through deduplication, polling, and aggregation. A 100-request-per-second token bucket limits initiation, while a cap of 10 outstanding requests bounds response-body work. Waiters use two FIFO lanes, with initial probes ahead of retries. The client polls only `pending` responses. It treats `unavailable` as terminal for that run and applies fail-open policy to the missing metrics.
+
+The `fetch` standard pipeline has transport retries, circuit breaking, and its total timeout disabled. It bounds one attempt, while `Collector` owns exponential retries, the `--wait-timeout` deadline, and transient/permanent classification. Each failed attempt releases its limiter permit before backoff. This separation keeps one recovery policy and preserves the original transport or HTTP cause when all attempts fail.
 
 ## Canonical identifiers
 

@@ -54,9 +54,16 @@ refresh are ACA scheduled Jobs with separate CPU and memory allocations.
 Azure Front Door Standard ends public HTTPS connections, caches status
 envelopes, and forwards to one API origin. Bicep passes the Front Door
 identifier into the API as `APRZ_AFD_ID`. When configured, the API requires a
-matching `X-Azure-FDID` on every route except `/healthz`. This origin
-lock-down prevents callers from using the Container Apps ingress directly
-while preserving infrastructure health probes.
+matching `X-Azure-FDID` on every route except `/healthz` and `/readyz`. This
+origin lock-down prevents callers from using the Container Apps ingress
+directly while preserving infrastructure health probes.
+
+The API Container App uses `/readyz` for startup and readiness. Its startup
+budget covers initial catalog loading, while readiness changes fail closed
+after the process becomes initialized if Storage is unreachable. It uses
+`/healthz` for liveness so a Catalog initialization retry does not restart an
+otherwise healthy process. Front Door continues to probe `/healthz`; readiness
+is an origin-local traffic gate rather than an edge-origin contract change.
 
 ## Identity and storage
 

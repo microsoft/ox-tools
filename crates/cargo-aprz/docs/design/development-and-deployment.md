@@ -148,8 +148,10 @@ The script rejects a dirty worktree unless the operator supplies
 The cloud topology runs `aprz-<env>-api`, `aprz-<env>-worker`, and scheduled
 `aprz-<env>-ingest` and `aprz-<env>-refresh` resources. The API trusts
 Front Door origin traffic only when `X-Azure-FDID` matches `APRZ_AFD_ID`;
-`/healthz` is the only bypass. The public edge cache continues to serve
-cacheable responses during a short replacement-revision transition.
+`/healthz` and `/readyz` are the probe bypasses. Container Apps uses `/readyz`
+for startup and readiness and `/healthz` for liveness, while Front Door keeps
+the liveness path as its origin health probe. The public edge cache continues
+to serve cacheable responses during a short replacement-revision transition.
 Interrupted queue work becomes visible again for another Worker.
 
 ## Testing and CI boundary
@@ -213,10 +215,11 @@ bugs and upstream drift without making pull-request validation flaky:
   DCE/DCR and `OTelLogs`, alongside Front Door records in
   `AzureDiagnostics` / `FrontDoorAccessLog`. The Bicep-deployed Workbook and
   Query Pack expose provider completion, deferral, poison, and operational
-  outcomes, plus the linked service-health and scale-event views. Service
-  health endpoints check only process health and Azure Storage reachability;
-  they never probe third-party providers, so an external outage cannot
-  restart healthy replicas.
+  outcomes, plus the linked service-health and scale-event views. The
+  liveness endpoint checks process health and Azure Storage reachability. The
+  readiness endpoint additionally requires the initial Catalog load. Neither
+  probes third-party providers, so an external provider outage cannot restart
+  healthy replicas.
 
 See [Local development and operations](../implementation/local-dev-and-operations.md)
 for the concrete scripts, Azurite configuration, Dev Tunnels supervision, and

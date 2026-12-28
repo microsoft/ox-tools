@@ -12,7 +12,9 @@ Azure Identity sends all HTTP traffic through `fetch_azure`, backed by the servi
 
 ## Public Origin
 
-The public Origin serves catalog, worker-artifact, and health routes. When `APRZ_AFD_ID` configures a non-empty Azure Front Door identifier, every route except `/healthz` must present that identifier in `X-Azure-FDID`. Missing or mismatched identifiers return `403 Forbidden`. `/healthz` remains available for infrastructure probes, and an empty value leaves the check disabled.
+The public Origin serves catalog, worker-artifact, liveness, and readiness routes. `/healthz` reports process liveness and Azure Storage reachability. `/readyz` additionally remains unavailable until the initial Catalog load completes. Both probe paths bypass the Azure Front Door identifier check, return `Cache-Control: no-store`, and remain visible to infrastructure that does not add the origin lock header.
+
+When `APRZ_AFD_ID` configures a non-empty Azure Front Door identifier, every other route must present that identifier in `X-Azure-FDID`. Missing or mismatched identifiers return `403 Forbidden`, and an empty value leaves the check disabled.
 
 ## Worker processes
 

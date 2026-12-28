@@ -40,8 +40,8 @@ var environmentResourceName = 'aprz-${environmentName}-cae'
 var workspaceName = 'aprz-${environmentName}-logs'
 var dataCollectionEndpointName = 'aprz-${environmentName}-dce'
 var dataCollectionRuleName = 'aprz-${environmentName}-dcr'
-var azureClientIdEnv = concat('$', '{env:AZURE_CLIENT_ID}')
-var otlpLogsEndpointEnv = concat('$', '{env:APRZ_OTLP_LOGS_ENDPOINT}')
+var azureClientIdEnv = join(['$', '{env:AZURE_CLIENT_ID}'], '')
+var otlpLogsEndpointEnv = join(['$', '{env:APRZ_OTLP_LOGS_ENDPOINT}'], '')
 var otelCollectorConfig = replace(replace('''
 extensions:
   azure_auth:
@@ -115,7 +115,7 @@ OTelLogs
     package_version, repo_spec, target_key, upstream_service, http_status, duration_ms,
     rate_limit_remaining, retry_after_secs, outcome, correlation_id, Body, error_kind, error
 '''
-var workerRateLimitKql = concat(otelLogsKql, '''
+var workerRateLimitKql = join([otelLogsKql, '''
 | where outcome in ('deferred', 'poisoned')
 | where operation in (
     'worker job deferred',
@@ -126,7 +126,7 @@ var workerRateLimitKql = concat(otelLogsKql, '''
   )
 | order by TimeGenerated desc
 | take 200
-''')
+'''], '')
 var thirdPartyServiceHealthKql = '''
 OTelLogs
 | extend
@@ -441,10 +441,13 @@ resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCom
             {
               type: 'Startup'
               httpGet: {
-                path: '/healthz'
+                path: '/readyz'
                 port: 8080
               }
-              periodSeconds: 30
+              initialDelaySeconds: 5
+              periodSeconds: 18
+              timeoutSeconds: 5
+              // Allow the initial catalog load to finish while tolerating repeated Storage startup outages within the platform limit.
               failureThreshold: 10
             }
             {
@@ -454,7 +457,7 @@ resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCom
                 port: 8080
                 scheme: 'HTTP'
               }
-              initialDelaySeconds: 10
+              initialDelaySeconds: 1
               periodSeconds: 30
               timeoutSeconds: 5
               failureThreshold: 3
@@ -462,11 +465,11 @@ resource apiApp 'Microsoft.App/containerApps@2025-02-02-preview' = if (deployCom
             {
               type: 'Readiness'
               httpGet: {
-                path: '/healthz'
+                path: '/readyz'
                 port: 8080
                 scheme: 'HTTP'
               }
-              initialDelaySeconds: 3
+              initialDelaySeconds: 1
               periodSeconds: 10
               timeoutSeconds: 5
               failureThreshold: 3
@@ -830,7 +833,7 @@ resource apiRequestsQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019
   name: guid(queryPack.id, 'api-requests-and-errors')
   properties: {
     displayName: 'API requests and errors'
-    body: concat(otelLogsKql, '''
+    body: join([otelLogsKql, '''
 | where operation == 'api_request'
 | summarize
     requests = count(),
@@ -838,7 +841,7 @@ resource apiRequestsQuery 'Microsoft.OperationalInsights/queryPacks/queries@2019
     p50_ms = percentile(duration_ms, 50),
     p95_ms = percentile(duration_ms, 95)
   by bin(TimeGenerated, 5m)
-''')
+'''], '')
     related: {
       categories: [
         'applications'
@@ -855,13 +858,13 @@ resource workerLifecycleQuery 'Microsoft.OperationalInsights/queryPacks/queries@
   name: guid(queryPack.id, 'worker-job-lifecycle')
   properties: {
     displayName: 'Worker job lifecycle'
-    body: concat(otelLogsKql, '''
+    body: join([otelLogsKql, '''
 | where operation == 'worker job completed'
 | summarize
     jobs = count(),
     p95_ms = percentile(duration_ms, 95)
   by job_kind, outcome, bin(TimeGenerated, 15m)
-''')
+'''], '')
     related: {
       categories: [
         'applications'
@@ -917,7 +920,7 @@ resource scheduledJobQuery 'Microsoft.OperationalInsights/queryPacks/queries@201
   name: guid(queryPack.id, 'scheduled-job-runs')
   properties: {
     displayName: 'Scheduled job runs'
-    body: concat(otelLogsKql, '''
+    body: join([otelLogsKql, '''
 | where operation in (
     'run-ingest started', 'run-ingest finished',
     'run-ingest failed',
@@ -926,7 +929,7 @@ resource scheduledJobQuery 'Microsoft.OperationalInsights/queryPacks/queries@201
   )
 | order by TimeGenerated desc
 | take 200
-''')
+'''], '')
     related: {
       categories: [
         'applications'
@@ -943,11 +946,11 @@ resource warningsAndErrorsQuery 'Microsoft.OperationalInsights/queryPacks/querie
   name: guid(queryPack.id, 'recent-warnings-and-errors')
   properties: {
     displayName: 'Recent warnings and errors'
-    body: concat(otelLogsKql, '''
+    body: join([otelLogsKql, '''
 | where SeverityText in ('WARN', 'WARNING', 'ERROR', 'FATAL')
 | order by TimeGenerated desc
 | take 200
-''')
+'''], '')
     related: {
       categories: [
         'applications'
@@ -1046,14 +1049,14 @@ resource workbook 'Microsoft.Insights/workbooks@2023-06-01' = if (deployCompute)
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: concat(otelLogsKql, '''
+            query: join([otelLogsKql, '''
 | where operation == 'api_request'
 | summarize
     requests = count(),
     server_errors = countif(http_status >= 500),
     p95_ms = percentile(duration_ms, 95)
   by bin(TimeGenerated, 5m)
-''')
+'''], '')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -1066,11 +1069,11 @@ resource workbook 'Microsoft.Insights/workbooks@2023-06-01' = if (deployCompute)
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: concat(otelLogsKql, '''
+            query: join([otelLogsKql, '''
 | where operation == 'worker job completed'
 | summarize jobs = count() by bin(TimeGenerated, 15m), job_kind, outcome
 | render timechart
-''')
+'''], '')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -1115,7 +1118,7 @@ AzureDiagnostics
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: concat(otelLogsKql, '''
+            query: join([otelLogsKql, '''
 | where operation in (
     'run-ingest started', 'run-ingest finished',
     'run-ingest failed',
@@ -1124,7 +1127,7 @@ AzureDiagnostics
   )
 | order by TimeGenerated desc
 | take 200
-''')
+'''], '')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'
@@ -1137,11 +1140,11 @@ AzureDiagnostics
           type: 3
           content: {
             version: 'KqlItem/1.0'
-            query: concat(otelLogsKql, '''
+            query: join([otelLogsKql, '''
 | where SeverityText in ('WARN', 'WARNING', 'ERROR', 'FATAL')
 | order by TimeGenerated desc
 | take 200
-''')
+'''], '')
             size: 0
             queryType: 0
             resourceType: 'microsoft.operationalinsights/workspaces'

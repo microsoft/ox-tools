@@ -50,7 +50,7 @@ The deployment builds the locked release binary under WSL2 Ubuntu, using a targe
 
 Typed `observed` events use native OTel logs. The four backend roles send OTLP/HTTP to one internal `aprz-<env>-otelcol` Container App, which exports through the Azure Monitor DCE/DCR into `OTelLogs` with dynamic `Attributes`. Azure Front Door diagnostic settings send `FrontDoorAccessLog` records to `AzureDiagnostics`. Bicep deploys an Azure Monitor Workbook and a Log Analytics Query Pack for these two log boundaries.
 
-When `APRZ_AFD_ID` is non-empty, the Origin accepts catalog and worker routes only from requests that carry the matching `X-Azure-FDID`. `/healthz` remains available without that header so Container Apps and Front Door probes can reach it.
+When `APRZ_AFD_ID` is non-empty, the Origin accepts catalog and worker routes only from requests that carry the matching `X-Azure-FDID`. `/healthz` and `/readyz` remain available without that header so Container Apps and Front Door probes can reach them. The former is the liveness contract; the latter also gates traffic on initial Catalog readiness and Storage reachability.
 
 ## Implementation chapters
 

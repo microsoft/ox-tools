@@ -12,7 +12,9 @@ The provider supplies a `fetch_azure::HttpClient` transport built from the same 
 
 ## Origin middleware
 
-Origin state carries the normalized Front Door identifier. Axum middleware checks the header before route handling while remaining inside request logging, so rejected requests produce normal request telemetry. The health probe path bypasses only the Front Door check; its handler still performs the liveness operation.
+Origin state carries the normalized Front Door identifier and an atomic readiness flag. Axum middleware checks the header before route handling while remaining inside request logging, so rejected requests produce normal request telemetry. `/healthz` and `/readyz` bypass only the Front Door check; their handlers still perform their health operations.
+
+The readiness flag starts false for the lazy API startup path. Initial catalog publication writes the flag with Release ordering after the Storage schema and cached index are ready. `/readyz` loads with Acquire ordering so a successful readiness response cannot observe pre-initialization Catalog state. It then verifies current Storage reachability. `/healthz` checks Storage without waiting for Catalog initialization, allowing the process to remain alive while initialization retries.
 
 Worker-backed `pending` responses use `ClaimEntity.created_at` to calculate
 `retry_after_seconds = clamp(30, 600, now - created_at)`. A missing or

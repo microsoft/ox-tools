@@ -773,7 +773,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "tick 0.8.0",
+ "tick 0.11.1",
  "tokio",
  "tower-http",
  "url",
@@ -802,6 +802,7 @@ dependencies = [
  "indicatif",
  "insta",
  "jiff 1.0.0",
+ "log",
  "ohno",
  "owo-colors",
  "percent-encoding",
@@ -815,7 +816,7 @@ dependencies = [
  "strum",
  "tempfile",
  "terminal_size",
- "tick 0.8.0",
+ "tick 0.11.1",
  "tokio",
  "toml",
  "unicode-width",
@@ -3692,11 +3693,13 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "performables"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a55224f3117dc71bf5c2c96c235e33e98231742cd927c6ff40d845c0050798c6"
+checksum = "d43fd00b5f27b216f8c100aabbd510708ba59e8e0e495be4c215388d6fa44c16"
 dependencies = [
+ "libc",
  "thread_aware_core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5332,10 +5335,9 @@ checksum = "6d78ddf145aada8350702c88dc94d6da7e4b08e4e18723484b2d244f8da5f20c"
 dependencies = [
  "futures-core",
  "jiff 0.2.38",
- "performables 0.3.0",
+ "performables 0.3.1",
  "pin-project-lite",
  "thread_aware",
- "tokio",
 ]
 
 [[package]]
