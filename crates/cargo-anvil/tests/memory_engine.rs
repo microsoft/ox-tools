@@ -551,12 +551,16 @@ fn nested_workspace_ado_roots_escape_all_powershell_single_quote_delimiters() {
 fn nested_workspace_line_breaks_are_rejected_without_writes() {
     for character in ['\n', '\r'] {
         let mut io = MemoryRepository::default();
-        io.insert(&format!("team{character}name/rust/Cargo.toml"), CARGO);
+        let path = format!("team{character}name/rust/Cargo.toml");
+        io.insert(&path, CARGO);
         let before = io.files.clone();
         let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
-        assert!(
-            error.to_string().contains("must not contain control characters or line breaks"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "workspace manifest '{}' must not contain control characters or line breaks",
+                path.escape_debug()
+            ),
         );
         assert_eq!(io.files, before);
         assert_eq!(io.mutations, Vec::<String>::new());

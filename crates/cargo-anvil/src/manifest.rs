@@ -600,12 +600,16 @@ mod tests {
     #[test]
     fn manifest_entries_reject_controls_and_unicode_line_breaks() {
         for character in ['\n', '\r', '\0', '\u{0085}', '\u{2028}', '\u{2029}'] {
+            let decoded = format!("unsafe{character}file");
             let escaped = format!("unsafe\\u{:04X}file", u32::from(character));
             let text = format!("version = 2\n\n[[file]]\npath = \"{escaped}\"\nchecksum = \"sha256:test\"\n");
             let error = Manifest::parse(&text).unwrap_err();
-            assert!(
-                error.to_string().contains("must not contain control characters or line breaks"),
-                "unexpected error for {character:?}: {error}"
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "[[file]] entry '{}' must not contain control characters or line breaks",
+                    decoded.escape_debug()
+                )
             );
         }
     }

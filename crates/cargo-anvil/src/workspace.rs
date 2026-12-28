@@ -256,6 +256,7 @@ fn validate_workspace_paths(workspace: Workspace) -> Result<Workspace, AppError>
     // expressions, `$(` triggers ADO macro expansion in `pwsh: |` and
     // `workingDirectory:`, and `: ` or ` #` break the unquoted YAML plain scalar
     // in `setup-action.yml`.
+    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Forbidden path sequences are checked as an unordered set; reversing the check order rejects the same paths.")]
     for sequence in ["${{", "}}", "$(", ": ", " #"] {
         if workspace.manifest_relpath.contains(sequence) {
             bail!(
